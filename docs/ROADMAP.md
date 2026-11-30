@@ -1,6 +1,6 @@
 # SoundBox roadmap
 
-Reviewed November28,2026. [HANDOFF](HANDOFF.md) records the actual source, installed
+Reviewed November30,2026. [HANDOFF](HANDOFF.md) records the actual source, installed
 app, release checks and pending acceptance. This page tracks current work;
 [dated release evidence](test-release-gate.md) and the
 [earlier roadmap](archive/roadmap-through-2026-11-05.md) retain historical results.
@@ -15,6 +15,15 @@ first complete waveform remain release requirements. DB acknowledgement,
 source identity, recovery and normal-Quit drains remain independent of immediate
 presentation. [Player contracts](PLAYER.md) and [runtime contracts](runtime-contracts.md)
 define those boundaries.
+
+The November30 prelaunch review holds the update for actual saved-state
+compatibility: ignoring520 unscoped historical disposal receipts changes Graveyard
+from16 to538 row occurrences. Original committed-operation evidence now proves
+their source ownership, but18 selected entries lack raw native-path proof; no
+attribution or migration has been applied. The
+[compatibility finding](critical-audit-2026-11.md#actual-install-graveyard-compatibility-hold--november30)
+records the evidence and remaining boundary. Current install/gate status and the
+restart decision belong in [HANDOFF](HANDOFF.md).
 
 The November23 follow-up separates requested Play/Pause from decoder snapshots,
 keeps exact seek/cue targets through decoder retry, and binds browser navigation

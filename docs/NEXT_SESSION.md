@@ -2,57 +2,64 @@
 
 Read [AGENTS](../AGENTS.md), [HANDOFF](HANDOFF.md), the complete
 [runtime contracts](runtime-contracts.md), [GOTCHAS](GOTCHAS.md) and relevant folder
-guides. Current user edits and fresh guards supersede every historical capture.
+guides. Fresh user edits and guards supersede every dated count, hash or capture.
 
-## November30 wrap is active
+## Restart checkpoint selected November30
 
-Sonny resumed normal development rules and requested full completion before a
-computer restart. The unattended source-only period is over. Wrap authorizes
-validated commit/push and guarded personal installation; no reboot command,
-real-app input/termination, live-source/device test or privileged helper follows.
-Rust remains deferred until the prioritized defects are addressed.
+Sonny resumed normal development rules. He explicitly chose to keep personal182
+installed and finish a clean published checkpoint before restarting, after the
+actual-state review exposed a Graveyard upgrade regression. No app replacement,
+launch/input/termination, state migration, source/device write or reboot occurred.
+The validated runtime source isafb27e9; the closing commit is documentation-only.
+Signed185 is retained as a held candidate, not an accepted upgrade.
 
-- [x] Preserve/review the complete inherited worktree and all71 changed
-  non-Markdown paths; no runtime/test/build inputs changed during this wrap.
-- [x] Complete the repository-wide161-item documentation/manifest/license audit,
-  including unchanged files, archive safety scope and pinned-upstream integrity.
-- [x] Bare final `./check.sh --render`:6348 unique cases pass,6269 offscreen plus79
-  Cocoa; zero skips/expected failures. Static/build/fixtures pass; render inspected.
-  The earlier intermittent Qt worker crash did not recur; cause remains unknown.
-- [ ] Commit the validated intended source, build/strictly inspect/isolate a fresh
-  personal candidate. Older signed184 predates the fixes; never restamp it.
-- [ ] Freshly verify actual SoundBox process absence. If running, Sonny must Quit
-  normally. Under the closed lease/area lock capture complete canonical state and
-  referenced records, authority/art/icon/preferences and bounded provider bytes.
-- [ ] Review saved queues, conversion/analysis/alias/migration/deletion/native
-  recovery and legacy disposal history without guessing its source. Preserve
-  originals and current curation; never replay an earlier capture/configuration.
-- [ ] Guard ditto/stage/publication with one previous app; verify signature,
-  closed preservation, normal launch/native startup and exact musical curation.
-- [ ] Record actual delivered identity/acceptance, retire completed scratch and
-  the sole previous app, finish docs/links/parity/diff checks, publish validated
-  commits and verify remote HEAD plus a clean worktree. HANDOFF owns current status.
+Completed: full6348-case bare render gate (6269 offscreen/79 Cocoa), zero skips/
+expected failures, static/native/Rust/type/fixtures/dependency checks, inspected
+render and packaged isolated/native/complete synthetic desktop readiness. The
+161-item documentation audit and full intended diff review include unchanged
+files. The earlier Qt signal did not recur; no causal fix is claimed.
 
-## After delivery / after restart
+## First: preserve the actual legacy Graveyard
 
-Keep CDJ GAP-001 publication/recovery and broader GAP-002 final-disposal holds
-explicit. A physical USB is unnecessary for private filesystem tests; hardware
-acceptance can wait. No replacing fallback, weaker preservation, removal of exFAT
-support or privileged-helper installation is approved. The USB isolation proposal
-is design-only and needs a product decision before adoption.
+The captured source would show16→538 Graveyard row occurrences under185's safe
+source-bound matcher.520 old disposal receipts lack active curation pins. Exact
+original terminal-operation proof now links all520 to five original operations;
+502 have raw native-path proof,18 non-active entries still lack it. Archives and
+matching canonical paths alone cannot supply the missing link or authorize pins.
+Do not restore broad raw-ID suppression, invent scope or silently accept the
+changed history. Implement and validate an exact-proof compatibility/adoption
+contract before an unchanged-behavior install, or obtain an explicit different
+reconciliation choice after presenting the concrete result.
 
-Do not retry narrow Qt crash loops or invent GC/dependency workarounds. A full
-passing run is not proof of its cause; retain the earlier failures and bounded
-ownership review. Reuse passing exact-input evidence until a concrete change or
-unresolved concern requires another check.
+Start with HANDOFF, [the compatibility finding](critical-audit-2026-11.md#actual-install-graveyard-compatibility-hold--november30)
+and compact private receipts in `wrap-restart-20261130/`. Their facts are historical
+inputs, not fresh installation authority. The full temporary capture and package
+scratch were retired after proving primary state and installed182 exact. Preserve
+actual original removal metadata/recovery; do not replay an old capture/config.
+The one failed conversion job remains saved and idle; never clear it or claim an
+unsupported timing-preserving codec conversion merely to empty the queue.
 
-The confirmed foreign-work queue policy still needs a coherent chosen contract;
-see [the critical audit](critical-audit-2026-11.md). Preserve source/library/local/
-native identities, shared physical paths, immutable requests and ready-row
-exceptions. Broader native fields/analysis/artwork, portable history and
-tag-order-only startup recovery discovery remain independent work. Current
-source fixes grant no broader accepted library/schema/version/firmware authority.
+After concrete runtime changes, run meaningful affected recovery/lifecycle cases,
+then the final bare gate. Build/strictly inspect/isolate a fresh personal candidate.
+For installation, Sonny quits normally if needed; use fresh closed process/area
+leases, complete canonical plus referenced-record/authority/art/icon/provider proof,
+queue/recovery review, guarded stage/ditto/one-previous-app publication and normal
+launch/curation verification. No old binary restamp or automated real-app input.
+Retire the previous app and completed captures only after accepted verification.
 
-If a genuine blocker prevents delivery, preserve the tested source and recovery,
-record its exact scope in HANDOFF and leave a restart-safe checkpoint. Never
-publish a failing gate or describe source validation as installed acceptance.
+## Independent holds
+
+CDJ GAP-001 publication/recovery and broader GAP-002 final disposal remain open.
+A physical USB is unnecessary for current private-image proofs; hardware acceptance
+can wait. No replacing fallback, weaker preservation, removal of exFAT support or
+privileged-helper installation is approved. The isolation proposal stays design-only.
+
+Keep the earlier Qt failure and bounded ownership review. Do not retry narrow
+crash loops or invent GC/dependency workarounds. Reuse passing exact-input evidence
+until a concrete change or unresolved concern warrants another check.
+
+Foreign-work queue policy, broader native technical/analysis/artwork fields,
+portable history and tag-order-only startup recovery discovery remain independent
+work in the critical/shared-library audits. Rust implementation remains deferred
+until prioritized defects are addressed. Normal development rules do not broaden
+accepted native libraries, source profiles, device experiments or app controls.

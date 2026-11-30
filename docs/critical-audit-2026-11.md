@@ -38,6 +38,44 @@ converted-WAV publication can still refuse stale native FileSize. Native SQL and
 authority profiles are unchanged. Exact final-gate and installed identities belong
 in [HANDOFF](HANDOFF.md); no live source/device experiment ran in this review.
 
+## Actual-install Graveyard compatibility hold — November30
+
+Fresh closed-app prelaunch captures confirm an actual saved-state compatibility
+hold. The source-bound disposal matcher correctly refuses520 older unscoped
+receipts, but the installed policy had suppressed their IDs globally. On this
+captured source, the candidate would change verified Graveyard contents from16
+to538 row occurrences (536 distinct IDs, including two playlist-removal rows).
+These additional rows become available to ordinary explicit Restore/Delete
+actions; filtering itself does not restore or delete audio. None of the520 has
+an active curation pin. Passing generated source-scope tests did not establish
+compatibility with this installation's historical receipts.
+
+The bounded supplemental review independently matches all520 records to five
+original immutable removal plans by their raw-byte SHA256, terminal committed
+results, confirmed selections, exact source/library/file identity and stored
+path/trash/kept values. It does not infer operation ownership from the separate
+historical identity archive. Of the520 selected entries,502 have raw native-path
+proof in the plan/target;18 selected non-active entries do not. Sixteen of those18
+have native UUIDs; two are imported entries without UUIDs. Those missing raw paths
+remain missing evidence, even though operation/source ownership is now proved.
+No attribution, migration, replay or canonical mutation has been applied.
+
+The proof used a fresh closed application lease and original captured metadata
+epochs. Full plan bytes were hashed in memory under a64MiB cap chosen after the
+known maximum30.17MB plan size; the single-link guard remained intact. No native
+DB, XML or audio was read or copied. Compact evidence is
+`wrap-restart-20261130/supplemental-removal-proof.json` under the SoundBox log root.
+The retained failed compressed-format conversion job stays idle and unchanged;
+it is not this installation blocker.
+
+At this November30 checkpoint, the clean185 candidate had passed the full6348-case
+gate, strict package, isolation and readiness checks, while the installed182 copy
+remained unchanged and the swap was held for compatibility. Sonny then selected
+keeping that installed182 copy and finishing a clean published source checkpoint
+before restart. No installation or migration was performed. Current operational
+status belongs solely in [HANDOFF](HANDOFF.md). This finding records no accepted
+repair design or migration.
+
 ## RC ownership recheck — November26
 
 After personal180 delivery, current production reproduced four open preservation
