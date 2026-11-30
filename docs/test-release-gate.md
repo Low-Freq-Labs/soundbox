@@ -90,6 +90,11 @@ it under `suites-phases/`; `--report PATH` selects another receipt and sibling
 phase directory. Reports start failed/running, clear old aggregate/phase JSON,
 and cannot become green with a failed/missing/mismatched child. Scope remains
 focused, so complete-release verification rejects these results.
+If a named child exits without a valid report, its phase receipt retains the
+actual exit code and report error; it credits no unreported cases. A launch
+failure records a null exit code because no child completion was observed.
+Parallel full-phase worker failure receipts retain the observed code too; a
+missing worker report credits zero cases and keeps the aggregate failed.
 
 The editable registry is `scripts/test-suites.json`; `scripts/test_suites.py`
 validates its static references without loading tests. The deepest union includes
@@ -160,6 +165,23 @@ The updater rejects focused/failed/incomplete timing evidence. It changes only
 whole-module scheduling weights, not inventory or fixture behavior. The dated
 [November20 audit](testing-runtime-audit.md#focused-workflow-and-scheduling-review--november20)
 distinguishes the measured current imbalance from the projected scheduling gain.
+
+## Defect-repair wrap source gate — November30,2026
+
+The bare `./check.sh --render` exits0 with6348 unique cases:6269 offscreen
+in755.066s and79 Cocoa in80.360s, zero skips/expected failures and exact reconciled
+inventories. Static checks,169-file engine types, native/CDJ builds,13 Rust tests,
+243 pinned vendor files and all required offline fixtures pass. The sandboxed
+12-song/zero-device render was inspected. Covered runtime/test/build inputs stayed
+byte-exact; runtime fingerprint is
+`7fd4fe2e3dd6b38e6ca69e08ec54326af54338714348e896aaaf60c0b65434e3`.
+Compact counts/report hashes and frozen inputs are under
+`~/Library/Logs/Soundbox/wrap-restart-20261130/`.
+
+The earlier Qt worker signal did not recur; no causal fix is claimed. Existing
+CDJ late-arrival preservation probes remain outside this inventory and open.
+This is source proof; [HANDOFF](HANDOFF.md) separately owns package, installation,
+normal launch, curation verification, cleanup and publication status.
 
 ## Complete wrap gate — November20
 

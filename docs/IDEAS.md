@@ -1,6 +1,6 @@
 # SoundBox exploratory ideas
 
-Reviewed November23,2026; October25 ranking findings remain dated evidence.
+Reviewed November28,2026; October25 ranking findings remain dated evidence.
 These are concepts requiring a UX workshop with Sonny,
 not active tasks or approved changes. Committed sequencing belongs in
 [ROADMAP](ROADMAP.md); current player behavior belongs in [PLAYER](PLAYER.md).
@@ -9,6 +9,14 @@ The original July 22 proposal is preserved in Git history.
 Keep the existing interface focused. Choose small, useful additions rather than
 implementing this list wholesale. Preserve source audio and the independently
 accepted rekordbox read/write boundaries; an idea never grants source authority.
+
+## USB write isolation — unaccepted architecture option
+
+The November28 defect pass has an [enforced-write-lease proposal](usb-write-isolation-design.md)
+for the remaining mounted-volume ownership races. An administrator-installed
+helper would change the current app-only installation boundary; its actual
+exclusion and recovery behavior must first be proved on private filesystem images.
+This is a review option, not an approved feature, privilege or compatibility change.
 
 ## Artwork decisions as ranking evidence — October 25 findings
 

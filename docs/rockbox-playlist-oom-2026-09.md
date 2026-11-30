@@ -6,6 +6,9 @@ Reviewed November3 against release `d08ee91`: sync still preserves user-owned
 Rockbox preferences. All device/config observations and proposed physical trials
 below are dated investigation history, not current live state or authorization.
 Current installation and acceptance limits are in [HANDOFF](HANDOFF.md).
+The November23 cleanup retired completed diagnostic captures and copies. Historical
+payload paths below may now retain only small receipts; they neither require
+recreating those archives nor permit another physical trial.
 
 ## Conclusion and scope
 

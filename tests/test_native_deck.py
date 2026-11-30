@@ -85,6 +85,80 @@ class TagPopupNativeGeometry(unittest.TestCase):
                 button.popup.close()
 
 
+class GraveyardPopupNative(unittest.TestCase):
+    def test_row_rebuild_during_real_menu_keeps_clicked_track(self):
+        from PySide6.QtCore import QTimer, Qt
+        from shiboken6 import isValid
+        from desktop.choices import Menu
+        from desktop.settings_page import _GRAVE_ROLE
+        from soundbox.library import Playlist
+        from test_graveyard_ui import GraveyardUI
+
+        # Compose the isolated fixture without duplicating its entire suite in
+        # the Cocoa phase. All source/disposal writers remain fixture-owned.
+        GraveyardUI.setUpClass()
+        case = GraveyardUI()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        w, app = case.w, case.app
+        track = w.lib.tracks_by_id['chosen']
+        w.lib.playlists = [Playlist('Before', [], ['chosen'], pid='removed')]
+        w.removals = {'removed': {'chosen': '2026-11-01'}}
+        w._refresh_graveyard()
+        w.body_stack.setCurrentIndex(1)
+        tabs = w._settings_tabs
+        tabs.setCurrentIndex(next(i for i in range(tabs.count()) if tabs.tabText(i) == 'Graveyard'))
+        w.show()
+        app.processEvents()
+        item = next(w._grave.topLevelItem(i) for i in range(w._grave.topLevelItemCount())
+                    if w._grave.topLevelItem(i).data(0, _GRAVE_ROLE)[1] == 'chosen')
+        position = w._grave.visualItemRect(item).center()
+        self.assertIs(w._grave.itemAt(position), item)
+        errors, observed = [], []
+
+        def close_owned_menus():
+            for menu in w.findChildren(Menu):
+                if isValid(menu):
+                    menu.close()
+
+        def browse():
+            try:
+                menu = app.activePopupWidget()
+                self.assertIsInstance(menu, Menu)
+                self.assertIs(menu.parent(), w)
+                self.assertTrue(menu.isVisible())
+                action = next(a for a in menu.actions() if a.text() == 'Load Track')
+                w.lib.playlists[0].name = 'After'
+                w._refresh_graveyard()
+                self.assertFalse(isValid(item))
+                observed.append(True)
+                QTest.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(action).center())
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                close_owned_menus()
+
+        def expired():
+            errors.append(AssertionError('Graveyard menu did not complete within five seconds'))
+            close_owned_menus()
+
+        deadline = QTimer(w)
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(expired)
+        QTimer.singleShot(0, w, browse)
+        with mock.patch.object(w, '_open_track') as load, mock.patch(
+                'sys.excepthook', side_effect=lambda _kind, error, _trace: errors.append(error)):
+            deadline.start(5000)
+            try:
+                w._grave_menu(position)
+            finally:
+                deadline.stop()
+        if errors:
+            raise errors[0]
+        self.assertEqual(observed, [True])
+        load.assert_called_once_with(track, autoplay=None, capture_autoplay=False, audition=True)
+
+
 class WaveformStreamRepair(unittest.TestCase):
     def test_soundbox_pwv5_color_is_restored_from_compact_overview(self):
         # Preserve each low seven-bit height/control payload while replacing

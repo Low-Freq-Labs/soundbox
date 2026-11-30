@@ -120,18 +120,18 @@ class PackagedRuntimeCode(unittest.TestCase):
         self.assertFalse(options['filter_submodules']('pyrekordbox.__main__'))
         self.assertEqual(collection_options('PIL'), {})
 
-    def test_raw_unused_dependency_files_are_rejected_without_pyz_entries(self):
-        app = self.root / 'Soundbox.app'
+    def _generated_artifact(self,profile='personal',name='Soundbox.app'):
+        app = self.root / name
         resources = app / 'Contents/Resources'
         for relative in ('Resources/assets/soundbox-wordmark.svg',
                          'Frameworks/native/libsoundbox_process_guard.dylib',
                          'Frameworks/native/soundbox-ipod-identity'):
             target = app / 'Contents' / relative
             target.parent.mkdir(parents=True, exist_ok=True);target.write_bytes(b'fixture')
-        manifest = {**composition('personal')['manifest'], 'source_sha256': 'a'*64}
+        manifest = {**composition(profile)['manifest'], 'source_sha256': 'a'*64}
         (resources / 'soundbox-build.json').write_text(json.dumps(manifest))
         (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(dict(
-            SoundboxBuildProfile='personal', SoundboxSourceFingerprint='a'*64,
+            SoundboxBuildProfile=profile, SoundboxSourceFingerprint='a'*64,
             SoundboxModules=[entry['id'] for entry in manifest['modules']])))
         from scripts.build_notices import FORMAT
         notices = resources / 'licenses/runtime'; notices.mkdir(parents=True)
@@ -142,9 +142,15 @@ class PackagedRuntimeCode(unittest.TestCase):
             records[name] = hashlib.sha256(raw).hexdigest()
         (notices / 'inventory.json').write_text(json.dumps(dict(
             format=FORMAT, distributions=[], sha256=records)))
-        pyz = SimpleNamespace(toc={'soundbox.providers': None, 'soundbox.artwork': None,
-                                  'soundbox_personal': None, 'yt_dlp': None})
+        modules={'soundbox.providers': None, 'soundbox.artwork': None}
+        if profile=='personal':modules.update(soundbox_personal=None,yt_dlp=None)
+        pyz = SimpleNamespace(toc=modules)
         archive = SimpleNamespace(open_embedded_archive=lambda _name: pyz)
+        return app,resources,archive
+
+    def test_raw_unused_dependency_files_are_rejected_without_pyz_entries(self):
+        app,resources,archive=self._generated_artifact()
+        notices=resources/'licenses/runtime'
         with mock.patch('PyInstaller.archive.readers.CArchiveReader', return_value=archive), \
                 mock.patch('scripts.build_composition.verify_startup_scripts', return_value={}), \
                 mock.patch('scripts.build_composition.verify_runtime_code', return_value=[]):
@@ -164,6 +170,82 @@ class PackagedRuntimeCode(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'Unused dependency artifact leaked'):
                         inspect_artifact(app, 'personal')
                     path.unlink();path.parent.rmdir()
+
+    def test_private_authority_curation_and_account_files_are_rejected_in_both_profiles(self):
+        paths=('rekordbox-metadata-authority.json','REKORDBOX-CUE-AUTHORITY.JSON',
+               '.state-records/song.json','.state-transaction/original.json',
+               'graveyard-identities/source.json','art/scoped/song.jpg',
+               'art/defaults/personal-photo.jpg','connections/soundcloud/account.json',
+               'rekordbox_recovery/tag-writes/source/master.db',
+               'native-removal-plans/operation/plan.json','native-analysis-plans/operation/plan.json',
+               'media-conversion-originals/operation/source.wav','wave-conversion-originals/source.wav',
+               'CDJ-RECOVERY/operation/receipt.json','backups/library-copy.json',
+               'track_analysis/song/preview.bin','stock_artwork/song.ithmb','rockbox_media/song.mp3',
+               'rockbox_artwork/song.bmp','stock_ipod_state/source.json','stock_catalog_state/device.json',
+               'stock_source_observations/source.json','art_review_scan/review.sqlite',
+               'libcache.json','browsercache.json','MEDIA-FORMAT-CACHE.JSON')
+        for profile in ('personal','public'):
+            for base in ('Resources','Frameworks'):
+                for index,relative in enumerate(paths):
+                    with self.subTest(profile=profile,base=base,private=relative):
+                        app,resources,archive=self._generated_artifact(profile,f'{profile}-{base}-{index}.app')
+                        for legitimate in ('soundbox/my_settings_fields.json','assets/art/example.svg',
+                                           'assets/backups/example.svg','soundbox/track_analysis.py',
+                                           'soundbox/stock_artwork.py'):
+                            asset=resources/legitimate;asset.parent.mkdir(parents=True,exist_ok=True)
+                            asset.write_bytes(b'generated distributable data')
+                        with mock.patch('PyInstaller.archive.readers.CArchiveReader',return_value=archive), \
+                                mock.patch('scripts.build_composition.verify_startup_scripts',return_value={}), \
+                                mock.patch('scripts.build_composition.verify_runtime_code',return_value=[]):
+                            clean=inspect_artifact(app,profile)
+                            self.assertEqual(clean['profile'],profile)
+                            self.assertFalse(clean['private_state_inventory']['known_private_state_found'])
+                            self.assertGreater(clean['private_state_inventory']['entries_checked'],0)
+                            private=app/'Contents'/base/relative
+                            private.parent.mkdir(parents=True,exist_ok=True)
+                            private.write_bytes(b'GENERATED PRIVATE STATE SENTINEL')
+                            with self.assertRaisesRegex(ValueError,'personal artifact|Private state'):
+                                inspect_artifact(app,profile)
+
+    def test_public_raw_provider_names_are_rejected_regardless_of_capitalization(self):
+        variants=('Resources/SOUNDBOX_PERSONAL/__init__.py','Resources/Soundbox_Personal/provider.py',
+                  'Frameworks/YT_DLP-2099.0.dist-info/METADATA','Frameworks/Yt_Dlp/extractor.py')
+        for index,relative in enumerate(variants):
+            with self.subTest(relative=relative):
+                app,resources,archive=self._generated_artifact('public',f'public-alias-{index}.app')
+                shared=resources/'assets/yt-dlp-notice.txt';shared.write_text('Generated shared notice')
+                with mock.patch('PyInstaller.archive.readers.CArchiveReader',return_value=archive), \
+                        mock.patch('scripts.build_composition.verify_startup_scripts',return_value={}), \
+                        mock.patch('scripts.build_composition.verify_runtime_code',return_value=[]):
+                    self.assertEqual(inspect_artifact(app,'public')['personal_packages'],
+                                     dict(soundbox_personal=False,yt_dlp=False))
+                    private=app/'Contents'/relative;private.parent.mkdir(parents=True,exist_ok=True)
+                    private.write_text('Generated restricted provider sentinel')
+                    with self.assertRaisesRegex(ValueError,'Personal package'):
+                        inspect_artifact(app,'public')
+
+    def test_provider_archive_aliases_cannot_bypass_code_or_profile_checks(self):
+        aliases=('SOUNDBOX_PERSONAL','Soundbox_Personal.connection','YT_DLP','Yt_Dlp.extractor')
+        for profile in ('public','personal'):
+            for index,alias in enumerate(aliases):
+                with self.subTest(profile=profile,alias=alias):
+                    app,_resources,archive=self._generated_artifact(profile,f'{profile}-pyz-alias-{index}.app')
+                    pyz=archive.open_embedded_archive('PYZ.pyz')
+                    with mock.patch('PyInstaller.archive.readers.CArchiveReader',return_value=archive), \
+                            mock.patch('scripts.build_composition.verify_startup_scripts',return_value={}), \
+                            mock.patch('scripts.build_composition.verify_runtime_code',return_value=[]):
+                        expected=dict.fromkeys(('soundbox_personal','yt_dlp'),profile=='personal')
+                        self.assertEqual(inspect_artifact(app,profile)['personal_packages'],expected)
+                        pyz.toc[alias]=None
+                        with self.assertRaisesRegex(ValueError,'provider package'):
+                            inspect_artifact(app,profile)
+        app,_resources,archive=self._generated_artifact('personal','personal-missing-canonical.app')
+        pyz=archive.open_embedded_archive('PYZ.pyz');pyz.toc.pop('soundbox_personal');pyz.toc['SOUNDBOX_PERSONAL']=None
+        with mock.patch('PyInstaller.archive.readers.CArchiveReader',return_value=archive), \
+                mock.patch('scripts.build_composition.verify_startup_scripts',return_value={}), \
+                mock.patch('scripts.build_composition.verify_runtime_code',return_value=[]):
+            with self.assertRaisesRegex(ValueError,'Incorrect provider package contents'):
+                inspect_artifact(app,'personal')
 
     def test_native_orm_and_encrypted_sql_run_with_development_modules_denied(self):
         # Exercise the actual native ORM schema and SQLCipher together on a

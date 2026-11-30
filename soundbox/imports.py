@@ -19,7 +19,9 @@ import math
 import os
 import stat
 import tempfile
+from collections.abc import Callable
 from datetime import date, datetime
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
@@ -276,6 +278,35 @@ def probe(path: Path) -> dict:
     return record
 
 
+@dataclass(frozen=True)
+class ProbeObservation:
+    """Transient header/bookmark freshness; never an audio or writer authority."""
+    path: Path
+    canonical: Path
+    epoch: tuple
+    record: dict
+
+    def current(self) -> bool:
+        try:
+            return self.path.resolve(strict=True)==self.canonical and file_locations.file_epoch(self.path)==self.epoch
+        except OSError:
+            return False
+
+
+def _observe_record(path: Path, read: Callable[[Path], dict]) -> ProbeObservation | None:
+    try:
+        canonical=path.resolve(strict=True);epoch=file_locations.file_epoch(path)
+        observed=ProbeObservation(path,canonical,epoch,dict(read(path)))
+        return observed if observed.current() else None
+    except OSError:
+        return None
+
+
+def observe_probe(path: Path) -> ProbeObservation | None:
+    """Keep header and bookmark reads on one observed regular file."""
+    return _observe_record(path,probe)
+
+
 def make_track(tid: str, rec: dict) -> Track:
     """An imported file as a first-class Track. No BPM/key (rekordbox never
     analyzed it) — the `imported` flag exempts it from the hide-untracked
@@ -298,6 +329,11 @@ def make_track(tid: str, rec: dict) -> Track:
                  imported=True)
 
 
+def needs_metadata(rec: dict) -> bool:
+    return not (type(rec.get('time')) is int and rec['time']>0
+                and type(rec.get('size')) is int and rec['size']>0)
+
+
 def refresh_metadata(imported: dict) -> int:
     """Backfill missing duration/size in existing imported records in place.
 
@@ -310,27 +346,29 @@ def refresh_metadata(imported: dict) -> int:
     for rec in imported.values():
         # Complete typed metadata needs no repair. This former health stat
         # produced no observation or source proof, including for missing files.
-        if (type(rec.get('time')) is int and rec['time'] > 0
-                and type(rec.get('size')) is int and rec['size'] > 0):
+        if not needs_metadata(rec):
             continue
         path = Path(str(rec.get("path", "")))
         if not path.is_file():
             continue
-        repaired = False
-        if int(rec.get("time", 0) or 0) <= 0:
-            secs = duration_seconds(path)
-            if secs > 0:
-                rec["time"] = secs
-                repaired = True
-        if int(rec.get("size", 0) or 0) <= 0:
-            try:
-                size = path.stat().st_size
-            except OSError:
-                size = 0
-            if size > 0:
-                rec["size"] = size
-                repaired = True
-        if repaired:
+        need_time=int(rec.get('time',0) or 0)<=0
+        need_size=int(rec.get('size',0) or 0)<=0
+        if not need_time and not need_size:continue
+        def read(candidate):
+            fields={}
+            if need_time:
+                secs=duration_seconds(candidate)
+                if secs>0:fields['time']=secs
+            if need_size:
+                try:size=candidate.stat().st_size
+                except OSError:size=0
+                if size>0:fields['size']=size
+            return fields
+        # Stage missing fields together. A replaced file must not leave an old
+        # duration paired with a new size and then look permanently complete.
+        observed=_observe_record(path,read)
+        if observed is not None and observed.record:
+            rec.update(observed.record)
             changed += 1
     return changed
 

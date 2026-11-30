@@ -20,6 +20,9 @@ from soundbox.native_media import metadata_identity_proof, METADATA_PENDING
 from soundbox.rekordbox_write import ConflictError,WriteProofError, assert_rekordbox_closed
 
 
+class _ConversionMetadataPending(Exception):pass
+
+
 class SharedImportController(QObject):
     def __init__(self, window, *, registration_factory=None, playlist_factory=None, loader=None):
         super().__init__(window)
@@ -29,10 +32,13 @@ class SharedImportController(QObject):
         self.loader=loader or rekordbox_db.load_live
         self.not_before=0.0
         self.conversion_tracks=set()
+        from .media_conversion import PathChangeOwnership
+        self.path_changes=PathChangeOwnership(self)
         self._analysis_deferred=set()
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(2000)
         self.timer.timeout.connect(self.pump)
         self._pump_wakeup=DeferredCall(lambda:self.pump(),self)
+        self._path_observation=DeferredCall(self._prepare_path_observation,self)
         self.tags.idle.connect(self.schedule)
 
     @property
@@ -44,7 +50,45 @@ class SharedImportController(QObject):
         except (WriteProofError,KeyError,TypeError,ValueError) as exc:return str(exc)
         return ''
 
+    @staticmethod
+    def _recoverable_pcm_error(job):
+        return (job['error']=='Only integer PCM WAVE is supported' and job['request'] is None
+                and not job['bindings'] and not job['membership'])
+
+    def failed_dependency_queue(self):
+        """Only a fully blocked producer FIFO can support dependent Quit proof."""
+        if (self.closing or self.cancelling or self.conversion_tracks or self.queue_error() or not self.pending
+                or any(not row['error'] or self._recoverable_pcm_error(row) for row in self.pending)):
+            return None
+        return self.pending
+
     def converting(self, track_id):return track_id in self.conversion_tracks
+
+    def _conversion_intents(self):
+        lib=self.window.lib
+        bindings={(row['source'],row['library_id'],row['local_id']):row
+                  for row in self.window.settings.get(jobs.BINDINGS,[])}
+        result=[]
+        for job in self.pending:
+            for item in job['tracks']:
+                if Path(item['path']).suffix.lower()=='.wav':continue
+                track=lib.tracks_by_id.get(item['id']) if lib is not None and (str(lib.source),lib.source_library_id)==(job['source'],job['library_id']) else None
+                native=[dict(id=track.native_id,uuid=track.source_uuid)] if track and track.source_uuid else []
+                if not native:
+                    binding=bindings.get((job['source'],job['library_id'],item['id']))
+                    if binding:native=[dict(id=binding['native_id'],uuid=binding['native_uuid'])]
+                result.append(dict(id=str(uuid5(UUID(job['id']),item['path'])),source=job['source'],library_id=job['library_id'],
+                    path=item['path'],ids=[item['id']],native=native,error=''))
+        return result
+
+    def path_change_pending(self,track_id=None):
+        return self.path_changes.blocks(self._conversion_intents(),track_id)
+
+    def _prepare_path_observation(self):
+        if (self.closing or not self.tags.verified or self.window._shutting_down or self.window._state_maintenance
+                or getattr(self.window,'_state_publication',False) or self.queue_error()):return
+        try:self.path_changes.blocks(self._conversion_intents(),any_source=True,native_only=False)
+        except (ValueError,KeyError,TypeError,AttributeError):return
 
     @property
     def source_priority(self):
@@ -78,7 +122,7 @@ class SharedImportController(QObject):
                 else 'Adding songs…')
 
     def schedule(self):
-        if not self.closing:self._pump_wakeup.schedule()
+        if not self.closing:self._pump_wakeup.schedule();self._path_observation.schedule()
 
     def _membership_readback(self,previous):
         """Fresh catalog/musical state after registration, without reopening media.
@@ -128,8 +172,7 @@ class SharedImportController(QObject):
                     if (not value['error'] and value['request'] is None and not value.get('media_ready',False)
                             and (value['source'],value['library_id'])==(str(lib.source),lib.source_library_id)):
                         job_index=index;job=deepcopy(value);break
-        if (job['error']=='Only integer PCM WAVE is supported' and job['request'] is None
-                and not job['bindings'] and not job['membership']):
+        if self._recoverable_pcm_error(job):
             # The old unsupported-float failure is now a recoverable import
             # stage. Keep the same job/order/destination and durable identity.
             previous=self.pending;queue=list(previous);queue[job_index]={**queue[job_index],'error':'','retry':False}
@@ -148,8 +191,23 @@ class SharedImportController(QObject):
         if not lib or not self.tags.verified or lib.source_kind!='rekordbox-db':return
         if (str(lib.source),lib.source_library_id)!=(job['source'],job['library_id']):
             self.status('Import pending in its original rekordbox library');return
-        if any(t['id'] in getattr(lib,'source_binding_issues',{}) for t in job['tracks']):
+        recovery_only=any(t['id'] in getattr(lib,'source_binding_issues',{}) for t in job['tracks'])
+        recoverable={binding['local_id'] for binding in w.settings.get(jobs.BINDINGS,[]) if
+                     (binding['source'],binding['library_id'])==(job['source'],job['library_id'])}
+        if recovery_only and (job['request'] is not None or any(item['id'] in lib.source_binding_issues
+                and (Path(item['path']).suffix.lower()=='.wav' or item['id'] not in recoverable) for item in job['tracks'])):
             self.fail('This song’s native identity changed; its original record and saved edits are preserved',job['id']);return
+        metadata_waiting_paths=set()
+        if job['request'] is None and not job.get('media_ready',False):
+            for item in job['tracks']:
+                if Path(item['path']).suffix.lower()=='.wav':continue
+                track=lib.tracks_by_id.get(item['id'])
+                native=[dict(id=track.native_id,uuid=track.source_uuid)] if track and track.source_uuid else []
+                conversion=dict(source=job['source'],library_id=job['library_id'],path=item['path'],ids=[item['id']],native=native)
+                try:
+                    waiting=media_conversion_jobs.metadata_relocation_pending(w.settings,conversion)
+                except ValueError as exc:self.fail(str(exc),job['id']);return
+                if waiting:metadata_waiting_paths.add(item['path'])
         try:local_analysis=self._local_analysis(job)
         except ValueError as exc:
             self.status('Import waiting for analysis — '+str(exc));return
@@ -201,12 +259,30 @@ class SharedImportController(QObject):
         except (AttributeError,KeyError,TypeError,ValueError):
             self.fail('Saved compatible-media receipt is invalid; import preserved',job['id']);return
         except WriteProofError as exc:self.fail(str(exc),job['id']);return
+        operations={str(uuid5(UUID(job['id']),t['path'])) for t in job['tracks']}
+        transition_intents=([intent for intent in self._conversion_intents() if intent['id'] in operations]
+            if recovery_only or job['request'] is None and not job.get('media_ready',False) else [])
+        transitions={intent['id']:False for intent in transition_intents}
         def guarded_work():
             try:assert_rekordbox_closed()
             except WriteProofError as exc:
                 if str(exc)=='Close rekordbox and its background agent before editing':return dict(waiting=True)
                 raise
             self.tags._recover_pending(lib)
+            if recovery_only:
+                from soundbox.media_conversion_store import ConversionStore,load_authority as media_authority
+                from .media_conversion import finish_conversion_locator
+                authority=media_authority(self.tags.data_root/'rekordbox-media-conversion-authority.json',lib.source,lib.source_library_id)
+                if authority is None:raise WriteProofError('The song identity needs its original conversion authority for reconciliation')
+                media=ConversionStore(authority,self.tags.data_root)
+                for intent in transition_intents:
+                    if intent['ids'][0] not in lib.source_binding_issues:continue
+                    try:receipt=media.convert(intent['path'],intent['id'],native=intent['native'],resume_only=True)
+                    finally:transitions[intent['id']]=media._folder(intent['id']).exists()
+                    if receipt.get('unstarted'):raise WriteProofError('This song’s native identity changed without a matching conversion receipt')
+                    finish_conversion_locator(receipt,lib,self.tags.data_root)
+                    return dict(media_conversion=receipt,media_intent=intent)
+                raise WriteProofError('This song’s native identity changed; its original record and saved edits are preserved')
             store=self._registration(lib)
             if job_index and (job['request'] is not None or job.get('media_ready',False)):
                 raise WriteProofError('Only compatibility preparation may bypass pending imports')
@@ -243,9 +319,15 @@ class SharedImportController(QObject):
                         track=lib.tracks_by_id.get(item['id'])
                         native=[dict(id=track.native_id,uuid=track.source_uuid)] if track and track.source_uuid else []
                         getattr(w,'_prepare_grid_cache',lambda _tid:None)(item['id'])
+                        def before_relocation():
+                            if str(path) in metadata_waiting_paths:raise _ConversionMetadataPending()
                         with phase('import_media_conversion'):
-                            receipt=media.convert(path,operation,native=native)
+                            try:receipt=media.convert(path,operation,native=native,before_relocation=before_relocation)
+                            except _ConversionMetadataPending:return dict(conversion_metadata_waiting=True)
+                            finally:transitions[operation]=media._folder(operation).exists()
                         if not receipt.get('unchanged'):
+                            from .media_conversion import finish_conversion_locator
+                            finish_conversion_locator(receipt,lib,self.tags.data_root)
                             intent=dict(id=operation,path=str(path),ids=[item['id']],native=native,
                                         source=job['source'],library_id=job['library_id'],error='')
                             return dict(media_conversion=receipt,media_intent=intent)
@@ -327,19 +409,29 @@ class SharedImportController(QObject):
                 return dict(metadata_waiting=True)
         def completed(worker):
             self.conversion_tracks.clear()
-            if worker.error:self.fail(worker.error,job['id']);return
+            if worker.error:
+                for intent in transition_intents:self.path_changes.settle(intent,unresolved=transitions[intent['id']])
+                self.fail(worker.error,job['id']);return
             value=worker.result
+            if value.get('conversion_metadata_waiting'):
+                for intent in transition_intents:self.path_changes.settle(intent)
+                metadata=getattr(w,'metadata_controller',None)
+                if metadata:metadata.schedule()
+                self.status('Import waiting for this song’s metadata saves');self.timer.start();return
             if value.get('metadata_waiting'):
+                for intent in transition_intents:self.path_changes.settle(intent)
                 self.not_before=time.monotonic()+2
                 self.status('Verifying audio…')
                 if not self.closing:self.timer.start()
                 return
             if value.get('deferred'):
+                for intent in transition_intents:self.path_changes.settle(intent)
                 self._analysis_deferred.add(job['id'])
                 self.status(analysis_waiting)
                 if not self.closing:self.timer.start()
                 return
             if value.get('waiting'):
+                for intent in transition_intents:self.path_changes.settle(intent)
                 self.not_before=time.monotonic()+2
                 self.status('Import pending — quit rekordbox to save');self.timer.start();return
             if not w.lib or (str(w.lib.source),w.lib.source_library_id)!=(job['source'],job['library_id']):
@@ -392,6 +484,7 @@ class SharedImportController(QObject):
                     if not w._save_state():raise OSError('Could not persist import progress; retry uses the same native receipts')
             except (WriteProofError,TypeError,ValueError,OSError) as exc:
                 w.settings.clear();w.settings.update(previous);w.imported=previous_imported;self.fail(str(exc),job['id']);return
+            for intent in transition_intents:self.path_changes.settle(intent)
             self._analysis_deferred.discard(job['id'])
             if 'conversions' in value and not self.closing and not w._shutting_down:
                 imports.inject(w.lib,w.imported,repair_missing=False)
@@ -409,16 +502,16 @@ class SharedImportController(QObject):
                 playback_before={track.track_id:(source_scope(w.lib),song_pin(track))
                     for track in w.lib.tracks_by_id.values()
                     if track.track_id in intent['ids'] and str(track.path)==receipt['path']}
+                from .media_conversion import publish_conversion_paths,refresh_conversion_player,rebind_conversion_playback
+                if any(tid not in w.lib.tracks_by_id for tid in intent['ids']) and intent['native']:
+                    projected=jobs.project(w.lib,w.settings.get(jobs.BINDINGS,[]),unavailable={})
+                    publish=getattr(w,'_on_refresh_done',None)
+                    if publish:publish(projected,prepared_native_ids=())
+                    else:w.lib=projected
+                publish_conversion_paths(w.lib,intent,receipt)
                 imports.inject(w.lib,w.imported,repair_missing=False)
-                if target!=receipt['path']:
-                    for tid,previous in playback_before.items():
-                        w._rebind_playback_path(tid,receipt['path'],target,previous=previous)
-                pb=getattr(w,'player_bar',None)
-                if pb and pb.current_track() in intent['ids']:
-                    if target!=receipt['path']:pb._src_path=target
-                    record=w.settings.get('analysis_results',{}).get(analysis.result_key(target))
-                    if record:pb.detected_analysis=record;pb._analysis_parts.update(_detected_sha256=record['sha256'],_detected_epoch=record['epoch'])
-                    pb.refresh_audio_detail(target)
+                rebind_conversion_playback(w,intent,receipt,playback_before)
+                refresh_conversion_player(w,intent,receipt)
                 if receipt.get('target',receipt['path'])!=receipt['path']:
                     w._analysis_queue=[entry for entry in w._analysis_queue if entry[1].track_id not in intent['ids']]
                     w._resume_analysis_jobs()
@@ -438,7 +531,10 @@ class SharedImportController(QObject):
         self.status(self.progress_text())
         if job['request'] is None and not job.get('media_ready',False):
             self.conversion_tracks={t['id'] for t in job['tracks']}
-        if not self.tags.run_registration_job(work,completed):self.conversion_tracks.clear()
+        for intent in transition_intents:self.path_changes.reserve(intent)
+        if not self.tags.run_registration_job(work,completed):
+            for intent in transition_intents:self.path_changes.settle(intent)
+            self.conversion_tracks.clear()
 
     def fail(self, error, job_id=None):
         self.timer.stop();w=self.window
@@ -466,6 +562,8 @@ class SharedImportController(QObject):
         w=self.window
         if (self.closing or self.cancelling or not self.pending or self.queue_error() or self.tags.owned
                 or w._state_maintenance or w._shutting_down):return
+        if self.path_changes.blocks(self._conversion_intents(),any_source=True,native_only=False):
+            self.status('Finish or retry converted song saves before discarding their import intentions');return
         pending=deepcopy(self.pending)
         if any(j['request'] is not None for j in pending) and (
                 not w.lib or not self.tags.verified or w._refresh_worker is not None or w._device_operation_owned()
@@ -494,6 +592,9 @@ class SharedImportController(QObject):
                     *getattr(w,'playlist_additions',{}).values()])
                 w.settings[jobs.BINDINGS]=jobs.remember(w.settings.get(jobs.BINDINGS,[]),bindings)
                 w.settings[jobs.KEY]=deepcopy(self.pending[len(pending):])
+                metadata=getattr(w,'metadata_controller',None)
+                if metadata is not None:
+                    metadata.stage_import_cancellation(pending,w.settings[jobs.KEY],library=library)
                 if not w._save_state():raise OSError('Could not persist import cancellation; intentions retained')
             except (WriteProofError,TypeError,ValueError,OSError) as exc:
                 w.settings.clear();w.settings.update(before);self.fail(str(exc));return
@@ -535,3 +636,4 @@ class SharedImportController(QObject):
     def stop(self):
         self.closing=True;self.tags.admission_paused=False;self.timer.stop()
         self._pump_wakeup.stop()
+        self._path_observation.stop()

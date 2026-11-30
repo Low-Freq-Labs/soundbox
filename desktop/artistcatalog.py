@@ -6,7 +6,7 @@ never touched.
 
 The dialog STAYS OPEN across changes (close it yourself when done). Each action
 is handed to the app via `on_action(choice, done)`; the app applies it (fetches
-off-thread where needed) and calls `done(ok, new_image_path)` back on the main
+off-thread where needed) and calls `done(ok, new_image_path, message='')` on the main
 thread so the row updates in place.
 """
 
@@ -27,7 +27,7 @@ class ArtistCatalogDialog(QDialog):
     def __init__(self, groups, on_action=None, parent=None, *, allow_url=False,
                  rename_bindings=("Ctrl+R",)):
         """`groups` = [(artist, [track_ids], image_path_or_None), ...]
-        `on_action(choice_dict, done_cb)` applies a change; done_cb(ok, img)."""
+        `on_action(choice_dict, done_cb)` applies a change; done_cb(ok, img, message='')."""
         super().__init__(parent)
         self.setWindowTitle("Artist pictures")
         self.resize(680, 620)
@@ -65,8 +65,8 @@ class ArtistCatalogDialog(QDialog):
         self.list.itemSelectionChanged.connect(self._sync_buttons)
         v.addWidget(self.list, 1)
 
-        # ⌘R renames the selected artist (SoundBox-side alias — rekordbox
-        # untouched; applies everywhere: display, folders, future exports).
+        # Rename uses the shared alias command and its durable admission.
+        # A native-backed library retains pending source publication ownership.
         for binding in rename_bindings:
             QShortcut(QKeySequence(binding), self, activated=self._rename)
 
@@ -114,12 +114,13 @@ class ArtistCatalogDialog(QDialog):
         self.status.setText(f"Applying to {choice['artist']}…")
         self._sync_buttons(busy=True)
 
-        def done(ok: bool, img=None):
+        def done(ok: bool, img=None, message=''):
             if self._closed:
                 return
             self._sync_buttons(busy=False)
             if not ok:
-                self.status.setText(f"No picture found for {choice['artist']}.")
+                self.status.setText(message or ("Artist name wasn't changed." if choice['kind']=='rename'
+                                    else f"No picture found for {choice['artist']}."))
                 return
             if choice["kind"] == "delete":
                 # No avatar left to show — the row leaves the catalog. The art
@@ -131,7 +132,8 @@ class ArtistCatalogDialog(QDialog):
                     self.list.takeTopLevelItem(
                         self.list.indexOfTopLevelItem(item))
                 return
-            self.status.setText(f"{choice['artist']} updated ✓")
+            self.status.setText(message or ('Artist name saved ✓' if choice['kind']=='rename'
+                                else f"{choice['artist']} updated ✓"))
             if item is not None:
                 if choice["kind"] == "rename":
                     item.setText(0, choice["new"])
@@ -154,8 +156,7 @@ class ArtistCatalogDialog(QDialog):
         artist, tids = cur
         new_name, ok = QInputDialog.getText(
             self, "Rename artist",
-            f"Rename “{artist}” everywhere in SoundBox "
-            "(rekordbox is never touched):", text=artist)
+            f"Rename “{artist}” everywhere:", text=artist)
         new_name = (new_name or "").strip()
         if ok and new_name and new_name != artist:
             self._dispatch({"kind": "rename", "artist": artist, "tids": tids,

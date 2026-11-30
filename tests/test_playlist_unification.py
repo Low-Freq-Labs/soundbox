@@ -2,6 +2,7 @@
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
+import threading
 import unittest
 from unittest import mock
 
@@ -10,7 +11,12 @@ from PySide6.QtCore import QEventLoop,QTimer
 import test_shared_import_controller as fixture
 from desktop.playlist_unification import PlaylistUnificationController
 from desktop.rekordbox_playlists import PlaylistEditController,QUEUE
-from soundbox import playlist_unification as merge,shared_imports,manifest
+from desktop.task_owner import TaskOwner
+from desktop.workers import OneShotTask
+from soundbox import playlist_unification as merge,shared_imports,manifest,imports
+from soundbox.library import Track
+from soundbox.state_repository import StateRepository
+from tests.support.audio import wave
 from soundbox.rekordbox_write import _connect,_state
 
 
@@ -127,6 +133,79 @@ class UnifiedPlaylists(unittest.TestCase):
         self.controller.schedule();self.wait(self.complete)
         identity=self.window.settings[merge.KEY]['nodes']['custom:Favorites']['id']
         self.assertEqual(next(p.keys for p in self.window.lib.playlists if p.pid==identity),ids)
+
+    def test_adoption_waits_for_running_and_finished_unretired_expansion_then_preserves_membership(self):
+        w=self.window;self.controller.schedule();self.wait(self.complete)
+        repository=StateRepository(self.fixture.root/'adoption-state/library.json')
+        original_save=w._save_state
+        def save():
+            if not original_save():return False
+            repository.save(dict(settings=w.settings,custom=w.custom,imported=w.imported));return True
+        w._save_state=save
+        reopened=deepcopy(w.settings[merge.KEY]);reopened['customs_done']=False
+        self.assertTrue(self.controller.save(reopened));before=self.state()
+        path=self.fixture.root/'late-folder.wav';wave(path)
+        track=Track('sb-late-folder','Late folder','',path.as_uri(),imported=True)
+        entered=threading.Event();release=threading.Event();errors=[]
+        owner=w._import_tasks=TaskOwner(w)
+        self.addCleanup(owner.drain);self.addCleanup(release.set)
+        def expand():
+            entered.set()
+            if not release.wait(5):raise AssertionError('Held generated expansion was not released')
+            return [str(path)]
+        def retired(job):
+            if job.cancellation.is_set():return
+            try:
+                self.assertEqual(job.result,[str(path)])
+                w.imported={**w.imported,track.track_id:dict(path=str(path),time=1,size=path.stat().st_size)}
+                w.custom={**w.custom,'Favorites':[*w.custom['Favorites'],track.track_id]}
+                imports.inject(w.lib,w.imported,repair_missing=False)
+                w.settings[shared_imports.KEY]=shared_imports.admit(w.shared_import_controller.pending,w.lib,
+                    [track],dict(kind='custom',name='Favorites'),dict(automatic=False))
+                self.assertTrue(w._save_state());w.shared_import_controller.schedule();self.controller.schedule()
+            except BaseException as exc:errors.append(exc)
+        worker=OneShotTask(expand);owner.adopt(worker,retired);worker.start()
+        self.assertTrue(entered.wait(2));self.controller.pump()
+        self.assertFalse(w.settings[merge.KEY]['customs_done']);self.assertEqual(self.state(),before)
+        self.assertFalse(w.playlist_controller.pending);self.assertFalse(w.shared_import_controller.pending)
+        release.set();self.assertTrue(worker.wait(5000));self.assertEqual(owner.pending,1)
+        self.controller.pump()
+        self.assertFalse(w.settings[merge.KEY]['customs_done']);self.assertEqual(self.state(),before)
+        self.wait(lambda:owner.pending==0);self.assertFalse(errors,errors)
+        self.wait(self.complete)
+        identity=w.settings[merge.KEY]['nodes']['custom:Favorites']['id']
+        self.assertEqual(next(p.keys for p in w.lib.playlists if p.pid==identity),w.custom['Favorites'])
+        self.assertEqual(w.custom['Favorites'],[t.track_id for t in self.tracks]+[track.track_id])
+        durable=StateRepository(repository.path).load()
+        self.assertTrue(durable['settings'][merge.KEY]['customs_done'])
+        self.assertEqual(durable['custom'],w.custom);self.assertEqual(durable['imported'],w.imported)
+
+    def _empty_expansion_resumes_without_source_changes(self,*,cancelled):
+        w=self.window;w.custom={};w.imported={};w.settings.pop('custom_playlist_tree')
+        w._visible_collection_tracks=lambda:[];before=self.state()
+        entered=threading.Event();release=threading.Event();published=[]
+        owner=w._import_tasks=TaskOwner(w);self.addCleanup(owner.drain);self.addCleanup(release.set)
+        def expand():
+            entered.set()
+            if not release.wait(5):raise AssertionError('Empty generated expansion was not released')
+            return []
+        def retired(job):
+            if not job.cancellation.is_set():published.append(job.result)
+        worker=OneShotTask(expand);owner.adopt(worker,retired);worker.start();self.assertTrue(entered.wait(2))
+        if cancelled:worker.cancel()
+        self.controller.pump();self.assertFalse(w.settings[merge.KEY]['customs_done'])
+        release.set();self.assertTrue(worker.wait(5000));self.assertEqual(owner.pending,1)
+        self.controller.pump();self.assertFalse(w.settings[merge.KEY]['customs_done'])
+        self.wait(lambda:owner.pending==0)
+        self.wait(lambda:w.settings[merge.KEY]['customs_done'] and not self.controller.timer.isActive())
+        self.assertEqual(published,[] if cancelled else [[]]);self.assertEqual(self.state(),before)
+        self.assertFalse(w.playlist_controller.pending);self.assertFalse(w.shared_import_controller.pending)
+
+    def test_empty_expansion_resumes_adoption_without_source_changes(self):
+        self._empty_expansion_resumes_without_source_changes(cancelled=False)
+
+    def test_cancelled_expansion_resumes_adoption_without_source_changes(self):
+        self._empty_expansion_resumes_without_source_changes(cancelled=True)
 
     def test_fresh_native_library_never_creates_artist_state_or_source_jobs(self):
         w=self.window;w.settings.pop(merge.KEY);w.settings.pop('custom_playlist_tree')

@@ -1,12 +1,17 @@
 # Shared-library completeness audit — November12,2026
 
-Implementation audit begun November12; current inventory reviewed November25.
+Implementation audit begun November12; inventory reconciled November28.
 This is not a source-approval or native-acceptance receipt. [HANDOFF](HANDOFF.md)
 records the installed app separately from changing source. Dated checkpoints
 below retain their then-current open/pending status; the current inventory here
 supersedes those status statements without widening any accepted profile.
+At the November28,2026 checkpoint, personal182 was installed and signed184 was
+an uninstalled candidate predating the new defect fixes. Its earlier gate failure
+and the later green inherited baseline are dated evidence. [HANDOFF](HANDOFF.md)
+alone records current installation and gate status; focused checks below never
+imply installation.
 
-## Current boundary and dated metadata checkpoints
+## Shared-library boundary and dated metadata checkpoints
 
 Exact-library v5 Title/Artist profiles and general activation were independently
 accepted. The preserved3121-pair migration completed and was verified before the
@@ -145,8 +150,8 @@ Device ownership and application preferences remain application-specific.
 | Legacy membership removal | The two retained exclusions belong to GENRES/RIDDIM, a native smart playlist. Ordinary member removal cannot represent them; tag removal would affect other views. Preserve this migration input until its native representation is decided and proven. Current verified identity cannot manufacture an old UUID pin. |
 | Cues | DB-only durable cues and initial-analysis ordering are implemented and source-tested, including missing/corrupt DAT companion cases. Individual synced cue deletion and cue-first then later preserving analysis remain open native profiles. |
 | Manual grid/BPM | Production prep admission now checks native lock, profile and codec before accepting a draft. Saves require only their own authority and use fresh read-only companion snapshots. Focused tests retain drafts/recovery and preserve cue data; broader profiles remain open. |
-| Analyze/reanalyze and key | Accepted source profiles cover initial narrow WAV/CBR MP3 only. UI/local decoder supports more formats and existing analysis; those broader paths are unfinished shared persistence. Do not enqueue every non-MP3 as WAV. |
-| Import and conversion | Separate accepted stores remain. Source fixes pin exact-job/source callbacks and conversion acknowledgement across source ID collisions. Missing/replaced files remain explicit unresolved items. |
+| Analyze/reanalyze and key | Accepted source profiles cover initial narrow WAV/CBR MP3 only. Discovery now filters unsupported suffix routes; same-profile unstarted intents can renew current saved records after exact identity/private-folder checks. Actual codec/native technical-row guards remain, including converted WAV with stale native FileSize. UI/local decoder supports more formats and existing analysis; those broader paths remain unfinished shared persistence. |
+| Import and conversion | Separate accepted stores remain. Conversion ACK now transfers exact selected logical bindings, uncaptured metadata, origins and pins; registered reimport completes its independent Locator transaction first. Fresh per-ID raw-before facts prove distinct aliases without upgrading legacy receipts. Captured/frozen requests settle unchanged; transition ownership preserves failed ACK, Cancel/Discard and receipt-only restart recovery. Missing/replaced identities stay explicit. These source fixes do not rewrite stale native technical fields or establish installed acceptance. |
 | Collection removal and Graveyard | Confirmed native-and-disk Graveyard has its own accepted scope. A dormant native-only backend/controller reuses accepted Collection-removal SQL/XML and preserves all audio/analysis/artwork without inspecting them. Isolated recovery/ACK/restart tests pass, but lossless native Restore is still unproven and production admission stays disabled; ordinary Collection removal continues to hide locally. |
 | Source switching | Source/library/native-ID/UUID curation partitions and atomic selection staging are implemented in source. Foreign pending metadata generations reject new gestures; modal acceptance also binds native/local paths. Missing or replaced identities remain retained for review. |
 | Restart/retry/export/quit | Every durable domain must share recovery dispatch, writer ownership, fair admission, actionable retry and source-bound quit/export draining. No local acknowledgement may drop a committed native intention after storage failure. |

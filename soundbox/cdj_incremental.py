@@ -74,16 +74,36 @@ def artwork_id(path):
     return int(match[1])
 
 
+def _reference_path(value):
+    """Match playback's device-root spelling without resolving parent traversal.
+
+    This is catalog comparison only; publication still validates every path.
+    PurePosixPath collapses repeated separators and dot components, preserving
+    case, Unicode, parent components and backslashes for the existing guards.
+    """
+    return str(PurePosixPath(value.lstrip('/')))
+
+
 def referenced_files(view):
     result = set()
     for row in view['track_rows']:
-        result.add(row['audio'].lstrip('/'))
+        result.add(_reference_path(row['audio']))
         if row['analysis']:
             base = PurePosixPath(row['analysis'].lstrip('/'))
             result.update(str(base.with_suffix('.'+ext)) for ext in ('DAT','EXT','2EX'))
         if row['artwork']:
             result.update(artwork_paths(artwork_id(row['artwork'])))
     return result
+
+
+def _reference_key(value):
+    return unicodedata.normalize('NFD',_reference_path(value)).casefold()
+
+
+def unreferenced_files(view, needed):
+    """Keep physical spellings while comparing conservative FAT asset identities."""
+    surviving={_reference_key(path) for path in needed}
+    return {path for path in referenced_files(view) if _reference_key(path) not in surviving}
 
 
 def _catalog_unchanged(catalog, view):
@@ -137,9 +157,12 @@ def _catalog(library, playlists, previous, all_playlists, additive, standalone=(
     def track_identity(t):return int(t['master_db_id']),int(t['source_id']),t['audio']
     for row in old['track_rows']:
         peer=classic.get(int(row['id']))
-        if int(row['master_db_id'])==int(library.source_library_id) and peer is not None and track_identity(peer)!=track_identity(row):
+        if (int(row['master_db_id'])==int(library.source_library_id) and peer is not None
+                and track_identity(peer)!=track_identity(row)
+                and by_source.get(int(row['source_id']))==int(row['id'])):
             # A numeric ID can already name a different recording in Classic.
-            # Allocate a fresh selected ID rather than overwrite that recording.
+            # Reject only that chosen binding; an unrelated old duplicate must
+            # not erase a valid selected ID published by an earlier export.
             by_source.pop(int(row['source_id']),None)
     candidates_by_name: dict[tuple, set[int]] = {}
     for identity, existing in nodes.items():
@@ -285,8 +308,7 @@ def _placements(changed, catalog, previous, reuse=None):
         stem = value[:-len(suffix)] if suffix else value
         encoded = stem.encode()[:120-len(suffix.encode())]
         return (encoded.decode(errors='ignore').rstrip('. ') or 'Unknown')+suffix
-    def key(value):
-        return unicodedata.normalize('NFD',value).casefold()
+    key=_reference_key
     def analysis(audio):
         encoded = audio.encode('utf-16-le');value = 0
         for at in range(0,len(encoded),2):
@@ -295,22 +317,34 @@ def _placements(changed, catalog, previous, reuse=None):
         shard = sum(((value>>bit)&1)<<i for i,bit in enumerate((0,2,6,7,9,13,16)))
         return f'/PIONEER/USBANLZ/P{shard:03X}/{value:08X}'
     inventory_rows=[*previous['view'].get('classic_track_rows',[]),*previous['view']['track_rows']]
-    audio_used:dict[str,tuple[int,int]|None] = {key(t['audio']):(int(t['master_db_id']),int(t['source_id'])) for t in inventory_rows}
-    analysis_used:dict[str,tuple[int,int]|None] = {key(str(PurePosixPath(t['analysis']).parent)):(int(t['master_db_id']),int(t['source_id'])) for t in inventory_rows if t['analysis']}
+    audio_used:dict[str,tuple[int,int]|None]={}
+    analysis_used:dict[str,tuple[int,int]|None]={}
+    audio_unowned:set[str]=set();analysis_unowned:set[str]=set()
+    def reserve(used:dict[str,tuple[int,int]|None],path:str,owner:tuple[int,int]):
+        normalized=key(path)
+        # Both firmware catalogs retain independent ownership. A later matching
+        # row cannot erase an earlier conflicting owner of the same FAT path.
+        used[normalized]=None if normalized in used and used[normalized]!=owner else owner
     for row in inventory_rows:
-        if not previous['files'].get(row['audio'].lstrip('/'),{}).get('owned'):
-            audio_used[key(row['audio'])] = None
+        owner=(int(row['master_db_id']),int(row['source_id']))
+        reserve(audio_used,row['audio'],owner)
+        if not previous['files'].get(_reference_path(row['audio']),{}).get('owned'):
+            audio_unowned.add(key(row['audio']))
         if row['analysis']:
             base = PurePosixPath(row['analysis'].lstrip('/'))
+            reserve(analysis_used,str(PurePosixPath(row['analysis']).parent),owner)
             if any(not previous['files'].get(str(base.with_suffix('.'+ext)),{}).get('owned') for ext in ('DAT','EXT','2EX')):
-                analysis_used[key(str(base.parent))] = None
+                analysis_unowned.add(key(str(PurePosixPath(row['analysis']).parent)))
     result = {}
     for dto in changed:
         tid = int(dto['id']);device_id = catalog['by_source'][tid]
         owner=(catalog['db_id'],tid)
         if reuse and tid in reuse:
             audio,anlz=reuse[tid]
-            if analysis(audio)==anlz:
+            # Native first-drop reuse may retain unowned bytes, but never a
+            # path another observed source/song also owns in either catalog.
+            if (audio_used.get(key(audio))==owner and analysis_used.get(key(anlz))==owner
+                    and analysis(audio)==anlz):
                 result[tid]=(audio,anlz)
                 continue
             reuse.pop(tid)
@@ -322,7 +356,8 @@ def _placements(changed, catalog, previous, reuse=None):
             filename = leaf if not attempt else name(f'sb{device_id}-{attempt}-'+stem+suffix)
             audio = f'/Contents/{artist}/{album}/{filename}'
             anlz = analysis(audio)
-            if audio_used.get(key(audio),owner)==owner and analysis_used.get(key(anlz),owner)==owner:
+            if (audio_used.get(key(audio),owner)==owner and analysis_used.get(key(anlz),owner)==owner
+                    and key(audio) not in audio_unowned and key(anlz) not in analysis_unowned):
                 audio_used[key(audio)] = owner;analysis_used[key(anlz)] = owner
                 result[tid] = (audio,anlz)
                 break
@@ -522,7 +557,7 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
         shutil.rmtree(inputs)
         # Profiles stay byte-identical and are carried by committed inventory.
         needed = referenced_files(view)|referenced_files({'track_rows':view.get('classic_track_rows',[])})|{p for p,_ in native.files if p not in DATABASE_FILES}
-        removed = referenced_files({'track_rows':view.pop('removed_track_rows',[])})-needed
+        removed = unreferenced_files({'track_rows':view.pop('removed_track_rows',[])},needed)
         present = {p.relative_to(root/'candidate').as_posix() for p in (root/'candidate').rglob('*') if p.is_file()}
         retained = (needed|previous['files'].keys())-present-removed
         retained &= previous['files'].keys()

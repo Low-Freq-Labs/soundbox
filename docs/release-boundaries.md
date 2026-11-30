@@ -38,7 +38,7 @@ Build/install validation is recorded in the current handoff.
 “Public” means intended shared product scope, subject to the release gates in
 [ROADMAP.md](ROADMAP.md), not a declaration that today's build is ready to ship.
 Device management is shared: selected-playlist Export/Delete, consented Configure
-for an unconfigured USB, Import My Settings, confirmed Reformat USB and Eject are
+for an unconfigured USB, device/global My Settings controls, confirmed Reformat USB and Eject are
 current generic-USB controls; iPod tools
 retain their own sync/maintenance surfaces. Raw filesystem editing and generic
 Erase backends remain legacy maintenance code, not the current visible device UI.
@@ -103,7 +103,7 @@ or completed dependency clearance.
 | Managed playlist deletion, reference-counted cleanup | Keep, confirmed | Same | Core sync semantics, not an unlock bypass |
 | Rockbox append adoption into custom playlists | Keep | Same | Existing managed paths only; no rekordbox writes |
 | Verify / Deep Verify | Keep, explicit | Same | Read-only; never prerequisite for idle eject |
-| Native USB music/settings browsing and Import My Settings | Keep | Same | Explicit browser/settings reads; no raw filesystem tab |
+| Native USB music/settings browsing and Load Global / Save to Global My Settings | Keep | Same | Explicit browser/settings reads; no raw filesystem tab |
 | Reformat USB | Keep, separately confirmed | Same | Exact generic-USB target/source/layout guards; not enabled for stock/dual |
 | Legacy raw filesystem browsing/import/editing and generic Erase backends | Retained core code; not current visible controls | Same | Legacy maintenance boundaries remain guarded; do not advertise a raw file manager or Erase action in the current USB UI |
 | Backup/restore | Keep | Same | Staged restore/recovery and serialized core state ownership |
@@ -118,12 +118,44 @@ or private workflows belong in a distributable artifact. Private workflows
 outside this application remain outside repository documentation and module
 discovery; this design does not import or describe them.
 
+Artifact inspection rejects known private-state paths in both profiles, including
+case variants of native authority filenames, linked-state/recovery/history
+components and the bundle data roots for artwork/account state. Ordinary nested
+dependency/assets paths retain their separate admission. Installer receipts must
+retain the versioned `soundbox-known-private-paths-v1` inspection result before
+claiming no recipient data was included. This is a known-path guard, not content
+classification of arbitrary renamed photos/secrets. Actual recipe membership,
+profile/code parity, exact package comparison and independent recipient/native
+acceptance remain required.
+
+Installer admission applies that same pure path guard to the exact captured
+payload manifest after artifact inspection. The scoped receipt records the
+manifest digest; staged and expanded payloads must match it. A known private
+file arriving between inspection and capture therefore cannot borrow the earlier
+clean path result. Signature verification remains independently required.
+
+Known recovery/original namespaces are also excluded: `rekordbox_recovery`,
+`native-removal-plans`, `native-analysis-plans`, `media-conversion-originals`,
+`wave-conversion-originals` and `cdj-recovery`. They may contain source snapshots,
+intentions, device receipts or original audio. The exact private cache filenames
+`libcache.json`, `browsercache.json` and `media-format-cache.json` are excluded.
+AppData-shaped root folders for backups, track analysis, stock/Rockbox media/art,
+stock shadow/catalog/observations and artwork review are rejected directly under
+`Contents/Resources` or `Contents/Frameworks`. Generic nested asset names and
+runtime modules such as `soundbox/track_analysis.py` remain distributable.
+
+Public raw provider-package exclusion is case-insensitive for the existing known
+package/metadata names. PYZ roots with noncanonical capitalization of known
+personal providers are rejected in either profile; they cannot evade code/profile
+checks or substitute for required canonical personal modules. Shared core and
+notices remain separately admitted. This adds no arbitrary renamed-code detector.
+
 ## What the public UI loses
 
 The same main window, deck, library and device tabs remain. The online fetch,
 rescan, URL and Unknown-Artist discovery actions disappear. “Choose cover art…”
 still opens local selection. The artist catalog retains local image controls.
-Selected-playlist Export/Delete, consented Configure, Import My Settings,
+Selected-playlist Export/Delete, consented Configure, device/global My Settings controls,
 confirmed Reformat USB and Eject remain shared USB controls. Managed iPod
 Sync/Delete/Verify retain their own
 device-specific safeguards. Retained raw-file-editing and generic Erase backends
@@ -173,8 +205,9 @@ No locked buttons, empty provider panels, upgrade banners or alternate layout.
    Both builds share the core state schema; concurrent app instances must not
    write that state independently. Detach is not a cache reset or migration.
 7. Public packaging explicitly excludes personal code/dependencies, checks the
-   built artifact and records profile/module provenance. Core tests run without
-   private packages installed; personal tests run with them. “Public” is not
+   built artifact and records profile/module provenance. Core isolation tests use a copied source tree without the personal package and
+   explicitly deny optional-provider imports/network; clean-recipient dependency
+   absence remains a separate acceptance lane. Personal tests exercise admitted modules. “Public” is not
    merely a runtime boolean hiding an already-bundled provider.
 
 These in-process interfaces organize trusted code; they are not a security

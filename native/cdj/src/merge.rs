@@ -25,17 +25,24 @@ pub struct Request {
     #[serde(skip)] pub retired_plus_ids:BTreeSet<u32>,
 }
 
+/// Compare admitted device-root references without resolving '..' or changing
+/// raw catalog paths. Use the pinned exporter's NFC/lowercase device path policy.
+fn reference_key(path:&str)->String {
+    use unicode_normalization::UnicodeNormalization;
+    path.split('/').filter(|part|!part.is_empty() && *part!=".").collect::<Vec<_>>().join("/")
+        .nfc().collect::<String>().to_lowercase()
+}
+
 /// Only old members of the playlists being replaced can become cleanup candidates.
 /// Count references in both firmware catalogs, including unrelated playlists.
-fn retired_tracks(request:&Request)->Result<(BTreeSet<u32>,BTreeSet<u32>)> {
-    let before=rbl_export::snapshot::Snapshot::read(&request.baseline)?;
+fn retired_tracks(request:&Request,before:&rbl_export::snapshot::Snapshot)->(BTreeSet<u32>,BTreeSet<u32>) {
     let mut used_paths=BTreeSet::new();
     for library in [&before.legacy,&before.one].into_iter().flatten() {
         let tracks=library.tracks.iter().map(|t|(t.id,t)).collect::<BTreeMap<_,_>>();
         for playlist in &library.playlists {
             if !request.selected_playlist_ids.contains(&playlist.id) {
                 for id in &playlist.tracks {
-                    if let Some(track)=tracks.get(id){used_paths.insert(track.path.clone());}
+                    if let Some(track)=tracks.get(id){used_paths.insert(reference_key(&track.path));}
                 }
             }
         }
@@ -46,10 +53,10 @@ fn retired_tracks(request:&Request)->Result<(BTreeSet<u32>,BTreeSet<u32>)> {
         let Some(library)=library else{return BTreeSet::new();};
         let candidates=library.playlists.iter().filter(|p|request.selected_playlist_ids.contains(&p.id))
             .flat_map(|p|p.tracks.iter().copied()).collect::<BTreeSet<_>>();
-        library.tracks.iter().filter(|t|candidates.contains(&t.id) && !selected.contains(&t.id) && !used_paths.contains(&t.path))
+        library.tracks.iter().filter(|t|candidates.contains(&t.id) && !selected.contains(&t.id) && !used_paths.contains(&reference_key(&t.path)))
             .map(|t|t.id).collect()
     };
-    Ok((retired(&before.legacy),retired(&before.one)))
+    (retired(&before.legacy),retired(&before.one))
 }
 
 fn read_rows(db:&Connection, table:&str) -> Result<(Vec<String>,Vec<Vec<Value>>)> {
@@ -254,7 +261,10 @@ fn plus(request:&Request, partial:Option<&Path>, output:&Path) -> Result<()> {
 }
 
 pub fn merge(request:&mut Request) -> Result<()> {
-    (request.retired_classic_ids,request.retired_plus_ids)=retired_tracks(request)?;
+    // This copied baseline belongs to one local merge. Reuse its parsed rows
+    // for retirement and preservation checks; candidate readback stays fresh.
+    let before=rbl_export::snapshot::Snapshot::read(&request.baseline)?;
+    (request.retired_classic_ids,request.retired_plus_ids)=retired_tracks(request,&before);
     let dir=request.output.join("PIONEER/rekordbox");std::fs::create_dir_all(&dir)?;
     for name in ["export.pdb","exportExt.pdb","exportLibrary.db"] {std::fs::copy(request.baseline.join("PIONEER/rekordbox").join(name),dir.join(name))?;}
     let partial=request.partial.as_ref().map(|p|p.join("PIONEER/rekordbox"));
@@ -303,7 +313,7 @@ pub fn merge(request:&mut Request) -> Result<()> {
     }
     std::fs::write(dir.join("exportExt.pdb"),file.finish())?;
     if request.selected_only {
-        verify_selected(request)?;
+        verify_selected(request,&before)?;
     } else {
         let report=rbl_export::verify_databases(&request.output)?;
         if !report.is_ok(){return Err(rbl_export::verification_failure(&report).into());}
@@ -311,9 +321,8 @@ pub fn merge(request:&mut Request) -> Result<()> {
     Ok(())
 }
 
-fn verify_selected(request:&Request)->Result<()> {
+fn verify_selected(request:&Request,before:&rbl_export::snapshot::Snapshot)->Result<()> {
     use rbl_export::snapshot::Snapshot;
-    let before=Snapshot::read(&request.baseline)?;
     let after=Snapshot::read(&request.output)?;
     let (Some(classic),Some(plus))=(&after.legacy,&after.one) else {
         return Err("selected export needs both native catalogs".into());
@@ -355,10 +364,13 @@ fn verify_selected(request:&Request)->Result<()> {
     }
     // Each firmware's unrelated state is its own baseline. Existing differences
     // between the two catalogs never authorize repairing or rejecting that state.
-    for (old,new,retired) in [(&before.legacy,&after.legacy,&request.retired_classic_ids),(&before.one,&after.one,&request.retired_plus_ids)] {
-        let (Some(old),Some(new))=(old,new) else {return Err("native baseline disappeared".into());};
-        let tracks=new.tracks.iter().map(|t|(t.id,t)).collect::<BTreeMap<_,_>>();
-        let playlists=new.playlists.iter().map(|p|(p.id,p)).collect::<BTreeMap<_,_>>();
+    // Reuse indexes of this same fresh candidate; retain raw vectors below so
+    // duplicate IDs cannot hide a surviving reference to a retired track.
+    for (old,new,tracks,playlists,retired) in [
+        (&before.legacy,classic,&left,&left_playlists,&request.retired_classic_ids),
+        (&before.one,plus,&right,&right_playlists,&request.retired_plus_ids),
+    ] {
+        let Some(old)=old else {return Err("native baseline disappeared".into());};
         for track in old.tracks.iter().filter(|t|!request.selected_track_ids.contains(&t.id) && !retired.contains(&t.id)) {
             if tracks.get(&track.id).copied()!=Some(track){return Err("unselected native track was changed".into());}
         }
@@ -380,6 +392,14 @@ fn verify_selected(request:&Request)->Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reference_comparison_matches_device_root_aliases_without_resolving_traversal() {
+        assert_eq!(reference_key("/Contents/Artist/song.wav"),reference_key("Contents//./Artist/song.wav"));
+        assert_ne!(reference_key("Contents/Artist/../song.wav"),reference_key("Contents/song.wav"));
+        assert_ne!(reference_key("Contents\\Artist\\song.wav"),reference_key("Contents/Artist/song.wav"));
+        assert_eq!(reference_key("Contents/ARTIST/song.wav"),reference_key("Contents/Artist/song.wav"));
+        assert_eq!(reference_key("/Contents/Caf\u{e9}/song.wav"),reference_key("Contents/Cafe\u{301}/song.wav"));
+    }
     #[test]
     fn preserved_entry_grouping_keeps_opaque_bytes_and_ignores_short_rows() {
         let first=rbl_pdb::rows::playlist_entry_row(3,11,7);

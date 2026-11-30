@@ -7,12 +7,13 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import QCoreApplication, QEvent, QItemSelectionModel
-from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox, QTreeWidget, QTreeWidgetItem
+from PySide6.QtCore import QCoreApplication, QEvent, QItemSelectionModel, QTimer, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QInputDialog, QLineEdit, QMainWindow, QMessageBox, QTreeWidget, QTreeWidgetItem
 
 from desktop.model import TrackModel
 from desktop.playlist_folders import PlaylistFoldersMixin
-from desktop.trees import COLLECTION_ROLE, TrackTable
+from desktop.trees import COLLECTION_ROLE, CUSTOM_ROLE, TrackTable
 from soundbox.library import Library, Track
 from soundbox.state_repository import StateRepository
 
@@ -184,3 +185,98 @@ class LocalFolderDeletion(unittest.TestCase):
         self.assertEqual(w.settings['custom_playlist_tree'], tree)
         self.assertIs(w.model._rows, rows)
         w._refresh_custom.assert_not_called()
+
+
+class LocalPlaylistActionAdmission(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        from desktop.app import MainWindow
+        from soundbox.providers import Providers
+        area=tempfile.TemporaryDirectory();self.addCleanup(area.cleanup);self.root=Path(area.name).resolve()
+        with mock.patch('soundbox.rekordbox_db.db_available',return_value=False):
+            self.window=MainWindow(providers=Providers('public'),isolated_dir=self.root/'state')
+        self.addCleanup(self.retire);w=self.window
+        w.lib=Library({},[],self.root/'master.db',source_kind='rekordbox-db',source_library_id='42')
+        self.adoption=None
+        self.enterContext(mock.patch.object(w.unification_controller,'state',side_effect=lambda:self.adoption))
+        self.enterContext(mock.patch.object(w.unification_controller,'schedule'))
+        w.custom={'Set':[]};w.settings['custom_playlist_tree']=[{'playlist':'Set'}]
+        w._refresh_custom();self.assertTrue(w._save_state())
+
+    def retire(self):
+        self.window.shutdown();self.window.close();self.window.deleteLater();self.app.processEvents()
+
+    def complete_adoption(self):
+        self.adoption=dict(customs_done=True,nodes={'custom:Set':dict(id='42',uuid='adopted')})
+
+    def name_during(self,action,during,value='Late playlist'):
+        failures=[]
+        def respond():
+            dialog=QApplication.activeModalWidget()
+            try:
+                self.assertIsInstance(dialog,QInputDialog);during();dialog.setTextValue(value)
+            except BaseException as exc:failures.append(exc)
+            finally:
+                if dialog is not None:dialog.accept()
+        QTimer.singleShot(0,self.window,respond);action()
+        if failures:raise failures[0]
+
+    def test_retained_new_playlist_menu_refuses_terminal_adoption_before_prompt(self):
+        w=self.window;before=w._data_file.read_bytes();custom=w.custom
+        menu=w._local_context_menu(None);self.addCleanup(menu.deleteLater)
+        self.complete_adoption()
+        with mock.patch('desktop.playlist_folders.QInputDialog.getText',return_value=('Late playlist',True)) as prompt:
+            menu.actions()[0].trigger()
+        prompt.assert_not_called();self.assertIs(w.custom,custom);self.assertEqual(w._data_file.read_bytes(),before)
+
+    def test_naming_dialog_refuses_adoption_completed_inside_its_modal_loop(self):
+        w=self.window;before=w._data_file.read_bytes();custom=w.custom
+        self.name_during(w._new_local_playlist,self.complete_adoption)
+        self.assertIs(w.custom,custom);self.assertEqual(w.custom,{'Set':[]})
+        self.assertEqual(w._data_file.read_bytes(),before)
+
+    def test_retained_rename_delete_actions_refuse_source_change_before_backend(self):
+        w=self.window
+        item=next(w.sb_tree.topLevelItem(i) for i in range(w.sb_tree.topLevelItemCount())
+                  if w.sb_tree.topLevelItem(i).data(0,CUSTOM_ROLE)=='Set')
+        menu=w._local_context_menu(item);self.addCleanup(menu.deleteLater)
+        w.lib=replace(w.lib,source=self.root/'other.db')
+        with mock.patch.object(w,'_rename_local_node') as rename,mock.patch.object(w,'_delete_local_node') as delete:
+            menu.actions()[2].trigger();menu.actions()[3].trigger()
+        rename.assert_not_called();delete.assert_not_called()
+
+    def test_folder_naming_dialog_refuses_changed_restore_epoch_before_commit(self):
+        w=self.window;before=w._data_file.read_bytes()
+        def restored():w._state_repository.area.generation+=1
+        with mock.patch.object(w,'_commit_local_tree',wraps=w._commit_local_tree) as commit:
+            self.name_during(w._new_local_folder,restored,'Late folder')
+        commit.assert_not_called();self.assertEqual(w._data_file.read_bytes(),before)
+
+    def test_fresh_xml_creation_preserves_later_unrelated_tree_and_saves_before_refresh(self):
+        w=self.window;w.lib=replace(w.lib,source=self.root/'library.xml',source_kind='rekordbox-xml')
+        later=dict(folder=OTHER,name='Later folder',children=[])
+        def newer():
+            w.settings['custom_playlist_tree'].append(deepcopy(later));self.assertTrue(w._save_state())
+        refresh=w._refresh_custom
+        def publish():
+            state=StateRepository(w._data_file).load()
+            self.assertEqual(state['custom'],{'Set':[],'New playlist':[]})
+            self.assertIn(later,state['settings']['custom_playlist_tree']);refresh()
+        with mock.patch.object(w,'_refresh_custom',side_effect=publish) as published:
+            self.name_during(w._new_local_playlist,newer,'New playlist')
+        published.assert_called_once_with()
+        self.assertEqual(w.sb_tree.currentItem().data(0,CUSTOM_ROLE),'New playlist')
+        w.lib=replace(w.lib,source=self.root/'master.db',source_kind='rekordbox-db')
+        with mock.patch.object(w,'_native_new') as native:w._new_custom()
+        native.assert_called_once_with()
+
+    def test_inline_rename_keeps_its_opening_source_until_queued_commit(self):
+        w=self.window;before=w._data_file.read_bytes();w.show();self.app.processEvents()
+        self.assertTrue(w._rename_local_node('playlist','Set'));self.app.processEvents()
+        editor,=w.sb_tree.findChildren(QLineEdit)
+        w.lib=replace(w.lib,source=self.root/'new-source.db')
+        editor.selectAll();QTest.keyClicks(editor,'Stale rename');QTest.keyClick(editor,Qt.Key_Return)
+        self.app.processEvents();QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete);self.app.processEvents()
+        self.assertEqual(w.custom,{'Set':[]});self.assertEqual(w._data_file.read_bytes(),before)

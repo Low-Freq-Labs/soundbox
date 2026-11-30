@@ -15,6 +15,113 @@ from .rekordbox_write import _connect, _identity, _rows, _digest, _cell
 
 
 RECOVERED_FORMAT='soundbox-graveyard-identities-v1'
+DISPOSAL_KEY='graveyard_disposals'
+DISPOSAL_FORMAT='soundbox-graveyard-disposal-v1'
+
+
+def _disposal_record(record):
+    common={'format','kind','source','source_kind','library_id','local_id','native_id'}
+    if (not isinstance(record,dict) or not common<=set(record) or record['format']!=DISPOSAL_FORMAT
+            or record['source_kind']!='rekordbox-db'
+            or any(type(record[key]) is not str or not record[key] or '\0' in record[key]
+                   for key in common-{'format','kind'})
+            or not Path(record['source']).is_absolute()):raise ValueError('Invalid scoped disposal identity')
+    if record['kind']=='track-disposal':
+        fields={'uuid','path','native_path','operation_id','trash','kept','plan_sha256'}
+        if (set(record)!=common|fields or type(record['kept']) is not bool
+                or any(type(record[key]) is not str or '\0' in record[key] for key in fields-{'kept'})
+                or not Path(record['path']).is_absolute() or not Path(record['native_path']).is_absolute()
+                or not record['operation_id'] or len(record['plan_sha256'])!=64
+                or any(c not in '0123456789abcdef' for c in record['plan_sha256'])):
+            raise ValueError('Incomplete disposal path/receipt identity')
+    elif record['kind']=='unresolved-entry-dismissal':
+        if set(record)!=common|{'proof'} or not _absence_proof(record['proof']):
+            raise ValueError('Invalid scoped native-absence receipt')
+    else:raise ValueError('Unknown scoped disposal kind')
+    return record
+
+
+def _absence_proof(proof):
+    return (isinstance(proof,dict) and set(proof)=={'kind','database_sha256'}
+        and proof['kind']=='native-absent-snapshot' and type(proof['database_sha256']) is str
+        and len(proof['database_sha256'])==64 and all(c in '0123456789abcdef' for c in proof['database_sha256']))
+
+
+def disposal_key(record):
+    return 'source-bound:'+_digest(_disposal_record(record))
+
+
+def remember_disposal(existing,record):
+    """Append exact compact receipts without attributing or replacing legacy rows."""
+    if not isinstance(existing,dict):raise ValueError('Saved disposal history needs reconciliation')
+    key=disposal_key(record)
+    if key in existing and existing[key]!=record:raise ValueError('Saved disposal receipt changed')
+    return {**existing,key:deepcopy(record)}
+
+
+def disposed_ids(library,settings,track_ids,*,verified=False):
+    """Read-only history matching; no audio resolution or source authority.
+
+    Native aliases retain distinct raw/canonical facts. An absent row can use
+    only its current scope's preserved curation pin. Unknown legacy receipts
+    remain history and cannot veto a known source's unrelated logical ID.
+    """
+    from . import source_truth
+    if library is None or library.source_kind!='rekordbox-db':return set()
+    try:scope=source_truth.scope(library)
+    except (ValueError,TypeError):return set()
+    records=settings.get(DISPOSAL_KEY,{})
+    if not isinstance(records,dict):return set()
+    wanted=set(track_ids)
+    if not wanted:return set()
+    result=set();native_ids=None
+    current_scope=(scope['source'],scope['kind'],scope['library_id'])
+    header=settings.get(source_truth.CURATION,{})
+    active=(header.get('active',{}) if isinstance(header,dict) and header.get('format')==source_truth._FORMAT else {})
+    pins=(active.get('pins',{}) if isinstance(active,dict) and active.get('scope')==scope else {})
+    if not isinstance(pins,dict):pins={}
+    for key,record in records.items():
+        if not isinstance(record,dict):continue
+        if record.get('format')==DISPOSAL_FORMAT:
+            # Foreign/unrequested rows grant no suppression and need no hash
+            # proof. Fully verify every remaining current candidate freshly.
+            if (record.get('source'),record.get('source_kind'),record.get('library_id'))!=current_scope:continue
+            local=record.get('local_id')
+            if type(local) is not str or local not in wanted:continue
+            try:
+                if key!=disposal_key(record):continue
+            except (ValueError,TypeError,KeyError):continue
+        elif ('format' not in record and record.get('kind')=='unresolved-entry-dismissal'
+                and (record.get('source'),record.get('library_id'))==(scope['source'],scope['library_id'])
+                and isinstance(record.get('native_id'),str) and record['native_id'] and _absence_proof(record.get('proof'))):
+            # This older receipt already captured its native source/absence;
+            # its map key supplies the historical logical ID, not a new scope.
+            local=key
+        else:continue
+        if local not in wanted or local in library.source_binding_issues:continue
+        current=library.tracks_by_id.get(local)
+        if record['kind']=='unresolved-entry-dismissal':
+            if not verified or current is not None:continue
+            if native_ids is None:native_ids={track.native_id for track in library.tracks_by_id.values()}
+            if record['native_id'] not in native_ids:result.add(local)
+            continue
+        raw=record['native_path']
+        if current is not None:
+            if (record['uuid'] and current.imported
+                    or not record['uuid'] and (not current.imported or record['native_id']!=local)):continue
+            if ((current.native_id,current.source_uuid)!=(record['native_id'],record['uuid'])
+                    or (current.source_native_path or str(current.path))!=raw):continue
+            # A reader exposing a separate raw alias has independent canonical
+            # facts too; both must still match. A raw-only reader matches the
+            # exact captured native spelling without resolving it on the GUI.
+            if current.source_native_path and str(current.path)!=record['path']:continue
+            result.add(local)
+        else:
+            pin=pins.get(local)
+            if (isinstance(pin,dict) and (pin.get('native_id'),pin.get('uuid'),pin.get('path'))
+                    ==(record['native_id'],record['uuid'],raw)):
+                result.add(local)
+    return result
 
 
 def archive_path(root,source,library_id):

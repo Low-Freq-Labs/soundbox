@@ -1,6 +1,7 @@
 """Native app-only packaging and preflight tests use disposable fixture bundles."""
 from pathlib import Path
 import json
+import hashlib
 import os
 import plistlib
 import shutil
@@ -28,6 +29,8 @@ class MacosInstaller(unittest.TestCase):
             SoundboxSourceRevision='a' * 40)
         self.info['SoundboxSourceDirty'] = False
         (self.app / 'Contents/Info.plist').write_bytes(plistlib.dumps(self.info))
+        self.inspection=dict(source_sha256='b'*64,private_state_inventory=dict(
+            format='soundbox-known-private-paths-v1',entries_checked=3,known_private_state_found=False))
 
     def test_installer_distribution_pins_native_platform_and_app_only_upgrade(self):
         doc = ET.fromstring(package.distribution('179'))
@@ -94,7 +97,7 @@ class MacosInstaller(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0, '', '')
             return native_run(args)
         with mock.patch.object(package, 'run', side_effect=command), mock.patch.object(package,
-                'inspect_artifact', return_value={'source_sha256': 'b' * 64}), \
+                'inspect_artifact', return_value=self.inspection), \
                 mock.patch.object(package, 'source_fingerprint', return_value='b' * 64):
             receipt = package.build(self.app, output)
         self.assertEqual(package.manifest(self.app), before)
@@ -102,6 +105,11 @@ class MacosInstaller(unittest.TestCase):
         self.assertEqual(receipt['package_sha256'], package.digest(output))
         self.assertEqual(receipt['payload_paths'], ['Applications/Soundbox.app'])
         self.assertFalse(receipt['recipient_data_included'])
+        captured=receipt['recipient_data_check']
+        self.assertFalse(captured['known_private_state_found'])
+        self.assertEqual(captured['entries_checked'],len(before))
+        self.assertEqual(captured['payload_manifest_sha256'],hashlib.sha256(
+            json.dumps(before,sort_keys=True,separators=(',',':')).encode()).hexdigest())
         self.assertEqual(json.loads(output.with_suffix('.json').read_text()), receipt)
         expanded = self.root / 'independent-expanded'
         native_run(['/usr/sbin/pkgutil', '--expand-full', output, expanded])
@@ -126,7 +134,7 @@ class MacosInstaller(unittest.TestCase):
                 raise OSError('generated receipt failure')
             return native_open(path, *args, **kwargs)
         with mock.patch.object(package, 'run', side_effect=command), mock.patch.object(package,
-                'inspect_artifact', return_value={'source_sha256': 'b' * 64}), \
+                'inspect_artifact', return_value=self.inspection), \
                 mock.patch.object(package, 'source_fingerprint', return_value='b' * 64), \
                 mock.patch.object(os, 'link', side_effect=publish), mock.patch.object(Path, 'open', opening):
             with self.assertRaisesRegex(OSError, 'receipt failure'):
@@ -144,6 +152,38 @@ class MacosInstaller(unittest.TestCase):
                 package.build(self.app, output)
         command.assert_not_called()
         self.assertFalse(output.parent.exists())
+
+    def test_missing_or_failed_private_inventory_is_refused_before_staging(self):
+        output=self.root/'release'/package.ASSET_NAME
+        for proof in (None,{},dict(format='wrong',entries_checked=3,known_private_state_found=False),
+                      dict(format='soundbox-known-private-paths-v1',entries_checked=0,known_private_state_found=False),
+                      dict(format='soundbox-known-private-paths-v1',entries_checked=3,known_private_state_found=True)):
+            with self.subTest(proof=proof), \
+                    mock.patch.object(package,'app_identity',return_value=self.info), \
+                    mock.patch.object(package,'inspect_artifact',return_value=dict(source_sha256='b'*64,private_state_inventory=proof)), \
+                    mock.patch.object(package,'source_fingerprint',return_value='b'*64), \
+                    mock.patch.object(package,'run') as command:
+                with self.assertRaisesRegex(ValueError,'private-state inventory'):
+                    package.build(self.app,output)
+                command.assert_not_called();self.assertFalse(output.parent.exists())
+
+    def test_private_arrival_after_inspection_is_rejected_from_the_captured_payload(self):
+        output=self.root/'release'/package.ASSET_NAME
+        private=self.app/'Contents/Resources/rekordbox-metadata-authority.json'
+        def inspected(*_args):
+            self.assertFalse(private.exists())
+            private.parent.mkdir(parents=True,exist_ok=True)
+            private.write_bytes(b'GENERATED PRIVATE AUTHORITY SENTINEL')
+            return self.inspection
+        with mock.patch.object(package,'app_identity',return_value=self.info), \
+                mock.patch.object(package,'inspect_artifact',side_effect=inspected), \
+                mock.patch.object(package,'source_fingerprint',return_value='b'*64), \
+                mock.patch.object(package,'run',side_effect=AssertionError('No copy before captured-payload privacy check')) as command:
+            with self.assertRaisesRegex(ValueError,'Private state'):
+                package.build(self.app,output)
+            command.assert_not_called()
+        self.assertEqual(private.read_bytes(),b'GENERATED PRIVATE AUTHORITY SENTINEL')
+        self.assertFalse(output.exists());self.assertFalse(output.parent.exists())
 
 
 class NativeInstallerPreflight(unittest.TestCase):

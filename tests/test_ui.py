@@ -5829,6 +5829,9 @@ class PlayerHardening(unittest.TestCase):
                 self.x = x
                 self._buttons = buttons
 
+            def button(self):
+                return Qt.LeftButton
+
             def position(self):
                 return type("P", (), {"x": lambda _self: self.x})()
 
@@ -6133,6 +6136,9 @@ class PlayerHardening(unittest.TestCase):
                 self.state = PlaybackState.PLAYING
 
         class Ev:
+            def button(self):
+                return Qt.LeftButton
+
             def position(self):
                 return type("P", (), {
                     "x": lambda _self: 300.0,
@@ -6663,6 +6669,9 @@ class PlayerHardening(unittest.TestCase):
                 self.x = x
                 self._buttons = buttons
 
+            def button(self):
+                return Qt.LeftButton
+
             def position(self):
                 return type("P", (), {"x": lambda _self: self.x})()
 
@@ -6696,6 +6705,9 @@ class PlayerHardening(unittest.TestCase):
                 self._x = x
                 self._y = y
 
+            def button(self):
+                return Qt.LeftButton
+
             def position(self):
                 return type("P", (), {
                     "x": lambda _self: self._x,
@@ -6724,6 +6736,9 @@ class PlayerHardening(unittest.TestCase):
         class Ev:
             def __init__(self, x, y):
                 self._x, self._y = x, y
+
+            def button(self):
+                return Qt.LeftButton
 
             def position(self):
                 return type("P", (), {
@@ -6778,6 +6793,9 @@ class PlayerHardening(unittest.TestCase):
             def __init__(self, x, buttons=Qt.NoButton):
                 self.x = x
                 self._buttons = buttons
+
+            def button(self):
+                return Qt.LeftButton
 
             def position(self):
                 return type("P", (), {"x": lambda _self: self.x})()
@@ -7238,7 +7256,7 @@ class ArtistCatalog(unittest.TestCase):
         # app side: rename applies via the alias/merge machinery
         _win._on_catalog_action(
             {"kind": "rename", "artist": "zedd", "new": "ZED", "tids": ["1"]},
-            lambda ok, img: None)
+            lambda ok, img, message='': None)
         self.assertEqual(_win.aliases.get("zedd"), "ZED")
         _win.aliases.clear()
         _win._build_artist_registry()

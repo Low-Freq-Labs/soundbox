@@ -59,7 +59,9 @@ stay fixed. Creation remains inert on release even if its save finishes while
 the key is held. A held active-page cue remembers its original page and
 slot, so switching pages or releasing modifiers first cannot strand or release
 the wrong cue. Focus loss, shutdown and a successfully changed keymap release
-held keyboard controls. Repeated key events never retrigger commands. Multiple
+held keyboard controls. Starting shortcut recording also releases existing holds
+before its exclusive capture filter is installed. Cancel or a refused mapping
+save keeps those physical holds released and preserves the previous keymap. Repeated key events never retrigger commands. Multiple
 bindings sharing the same control keep it held until the final key releases.
 
 The cue controls use the active page only; the separate Direct Hot Cues and Direct

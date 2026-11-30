@@ -39,9 +39,23 @@ songs. Filtering/selection made after a load request keeps its own seat. Accepte
 conversion path changes retain these cursors through an exact old/new handoff;
 unknown source/song replacements cannot inherit them. Stable SoundBox import IDs
 retain their logical identity when native registration supplies new native facts.
+Distinct native aliases additionally require the conversion owner's matched
+source/local/native ID/UUID and original raw-path witness. Presentation compares
+captured scalars without resolving paths or writing source data; occurrence and
+latest-load fences remain in force.
 Artists actions resolve a visible leaf in the active browser rather than hidden
 ordinary-table or filtered-tree selection. Loaded Info fallback requires the
 committed source/song/path, not a matching numeric ID alone.
+
+Collection and USB loads share PlayerBar's load-request ownership. An accepted
+USB gesture captures its device snapshot and token before scan/preparation;
+resumption keeps both. A newer accepted load or Stop invalidates it before source,
+error/status or autoplay-context publication. Refused file/device gestures do not
+replace the admitted request. Only accepted source loading installs USB context.
+The request carries ordinary play intent across an obsolete fade; a newer
+transport command supplies the latest intent instead. Internal fade continuation
+keeps the same token, and device/mount/worker ownership remains independently
+required. These are in-memory presentation owners, not source-write permissions.
 
 ## Artwork decode ownership
 
@@ -272,6 +286,17 @@ Native-deleted rows can use a source-bound historical native identity for this
 read-only dialog; no unrelated loaded song is substituted. Confirmed Graveyard
 disposal stops a selected loaded track only after the committed receipt, and
 preserves its stored musical data. Unaffected decks are not reloaded.
+
+Graveyard's context-menu Load captures the clicked song's source and native/path
+identity before the menu runs. A compatible row rebuild or changed selection
+does not retarget it; a replaced source/song refuses before loading. The retained
+action never owns a tree item that a normal refresh may delete. Direct row Load
+keeps the same audition and transport behavior.
+All Graveyard menu actions also retain opening source/history/repository/restore
+ownership. A newer source publication or source round trip requires reopening,
+as do maintenance/shutdown and repository replacement. Ordinary saves and row
+rebuilds keep the menu valid. Restore/Delete use the current same-source selection
+when activated; Load keeps the originally clicked song.
 
 ## October31 taller-player layout and saved-accent icon
 
@@ -797,6 +822,9 @@ The fixed cyan playhead sits over three waveform lanes:
    lines.
 
 The `−` and `+` controls change only the detail lane. The overview never zooms.
+Waveform dragging, overview seeking and these zoom controls use the left mouse
+button. Secondary presses/releases leave transport, zoom and an existing left
+drag's origin/preview untouched; only that left release commits its one seek.
 There are thirteen persistent scales governed by one UI/native zoom contract:
 
 `24, 32, 48, 64, 92, 128, 184, 256, 384, 576, 864, 1152, 1500 points/s`.

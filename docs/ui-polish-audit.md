@@ -1,6 +1,6 @@
 # UI polish review — November 3, 2026
 
-## Current delivery boundary — reviewed November23
+## Dated delivery boundary — reviewed November23
 
 The November20–21 artwork worker, complete review-cover and duplicate-comparison
 changes below are included in the November21 personal 174/runtime `7a5c` installation.

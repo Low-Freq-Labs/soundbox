@@ -564,6 +564,41 @@ class SharedImports(unittest.TestCase):
         self.assertFalse(self.window.lib.tracks_by_id['sb-cancelled'].imported)
         self.assertIn('sb-cancelled',{b['local_id'] for b in self.window.settings[jobs.BINDINGS]})
 
+    def test_reimport_revives_cancelled_metadata_and_promotes_the_same_intention_after_registration(self):
+        from desktop.metadata_controller import IMPORT_REGISTRATION_CANCELLED, KEY, MetadataController
+        from soundbox.state_repository import StateRepository
+        track=self.admit(('metadata-recovery',),native=False)[0];w=self.window
+        # The actual-window regression owns enqueue/Discard/Quit. This native
+        # fixture continues that same saved recovery shape through registration.
+        intention=dict(id='a'*32,source=str(self.database),library_id='123',local_id=track.track_id,
+            native_id='',track_uuid='',path=str(track.path),field='title',value='Preserved title',
+            request=None,retry=False,error=IMPORT_REGISTRATION_CANCELLED)
+        w.settings[KEY]=[intention];w.titles={track.track_id:'Preserved title'};w.overrides={};w.aliases={}
+        w._flash_status=mock.Mock()
+        repository=StateRepository(self.root/'canonical/library.json')
+        def save(_settings):
+            repository.save(dict(settings=w.settings,title_overrides=w.titles,
+                artist_overrides=w.overrides,artist_aliases=w.aliases,imported=w.imported))
+            return True
+        self.save_hook=save;self.assertTrue(w._save_state())
+        source_store=mock.Mock(side_effect=AssertionError('Promotion must not admit metadata SQL'))
+        with mock.patch.object(MetadataController,'schedule'):
+            controller=MetadataController(w,store_factory=source_store,batch_size=1)
+            w.metadata_controller=controller;self.addCleanup(controller.stop)
+            self.assertTrue(controller.retry())
+            self.controller.schedule()
+            self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+            binding=w.settings[jobs.BINDINGS][0]
+            self.assertIn(binding['native_id'],self.load(self.database).tracks_by_id)
+            self.assertFalse(w.lib.tracks_by_id[track.track_id].imported)
+            controller.pump()
+        expected={**intention,'error':'','retry':True,'native_id':binding['native_id'],
+                  'track_uuid':binding['native_uuid'],'path':binding.get('native_path') or binding['canonical']}
+        self.assertEqual(controller.pending,[expected])
+        self.assertEqual(repository.load()['settings'][KEY],[expected])
+        self.assertEqual(repository.load()['title_overrides'],{track.track_id:'Preserved title'})
+        source_store.assert_not_called()
+
     def test_source_lane_and_original_destination_are_not_retargeted(self):
         self.admit(('one',));self.window.tag_controller.busy=True
         with mock.patch.object(self.registration,'prepare') as prepare:self.controller.pump();prepare.assert_not_called()

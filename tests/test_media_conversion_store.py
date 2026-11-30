@@ -67,6 +67,13 @@ class ExistingMediaConversion(unittest.TestCase):
         self.assertEqual(self.convert(),result)
         self.assertFalse(list(self.audio.parent.glob('.soundbox-media-*')))
 
+    def test_completed_conversion_replay_still_requires_its_admitted_native_references(self):
+        result=self.convert();audio=self.audio.read_bytes();database=(self.source/'master.db').read_bytes()
+        with self.assertRaises(ConflictError):
+            self.writer.convert(self.audio,self.op,native=[dict(id='1',uuid='different')])
+        self.assertEqual(self.audio.read_bytes(),audio);self.assertEqual((self.source/'master.db').read_bytes(),database)
+        self.assertEqual(self.convert(),result)
+
     def test_changed_native_uuid_or_shared_unknown_journal_never_reaches_audio_replacement(self):
         raw=self.audio.read_bytes()
         conn=_connect(self.source/'master.db')
@@ -316,6 +323,81 @@ s.ConversionStore(s.ConversionAuthority(**b['authority']),b['data']).convert(b['
             row=locator.encoded_row(conn,'djmdContent','1');self.assertEqual(row['FolderPath'],str(path.with_suffix('.wav')))
             self.assertEqual(row['UUID'],UUID);self.assertEqual(row['FileType'],11)
         finally:conn.close()
+
+    def registered_alias_codec(self):
+        import numpy as np
+        import soundfile as sf
+        from soundbox import rekordbox_locator_store as locator
+        path=self.audio.with_name(self.op+'.flac');sf.write(path,np.zeros((44100,2)),44100,subtype='PCM_24')
+        directory=self.root/'native-alias'
+        if not directory.exists():directory.symlink_to(path.parent,target_is_directory=True)
+        raw=str(directory/path.name)
+        conn=_connect(self.source/'master.db')
+        try:
+            columns={r[1] for r in conn.execute('PRAGMA table_info(djmdContent)')}
+            for name in ('FileNameL','rb_file_id','usn','rb_local_synced','rb_local_usn','updated_at'):
+                if name not in columns:conn.execute('ALTER TABLE djmdContent ADD COLUMN '+name+' TEXT')
+            conn.execute("UPDATE djmdContent SET FolderPath=?,FileType=5,FileNameL=?,rb_local_synced=0 WHERE ID='1'",(raw,path.name))
+            schema=tags._schema(conn)
+        finally:conn.close()
+        self.authority=store.ConversionAuthority(str(self.source/'master.db'),'123',schema,'0'*64,True)
+        self.writer=store.ConversionStore(self.authority,self.root/'data')
+        authority=locator.LocatorAuthority(str(self.source/'master.db'),'123',schema,'1'*64,('1',))
+        (self.root/'data/rekordbox-media-locator-authority.json').write_text(json.dumps(dict(format=locator.AUTHORITY_FORMAT,**asdict(authority))))
+        return path,raw
+
+    def test_cold_alias_conversion_recovers_exact_raw_paths_before_and_after_displacement(self):
+        for phase in ('journal','displaced'):
+            with self.subTest(phase=phase):
+                self.op=str(uuid4());path,raw=self.registered_alias_codec();original=path.read_bytes()
+                config=self.root/'alias-child.json'
+                config.write_text(json.dumps(dict(authority=asdict(self.authority),data=str(self.root/'data'),
+                    path=str(path),operation=self.op,native=self.native,phase=phase)))
+                code='''import json,os,sys
+from pathlib import Path
+from soundbox import media_conversion_store as s,rekordbox_cue_store as c,rekordbox_tags as t
+b=json.loads(Path(sys.argv[1]).read_bytes());c._closed=lambda:None;t._assert_closed=lambda:None
+c._installed_version=t._installed_version=lambda:t.NATIVE_VERSION
+w=s.ConversionStore(s.ConversionAuthority(**b['authority']),Path(b['data']))
+s._fault=lambda p:os._exit(73) if p==b['phase'] else None
+w.convert(Path(b['path']),b['operation'],native=b['native'])
+'''
+                child=subprocess.run([sys.executable,'-c',code,str(config)],capture_output=True,text=True)
+                self.assertEqual(child.returncode,73,child.stderr)
+                fresh=store.ConversionStore(self.authority,self.root/'data');result=fresh.recover()
+                self.assertEqual(result['native_paths'],{'1':raw})
+                self.assertEqual(Path(result['original']).read_bytes(),original)
+                self.assertTrue(path.with_suffix('.wav').is_file());self.assertFalse(path.exists())
+                self.assertEqual(fresh.convert(path,self.op,native=self.native),result)
+                self.assertFalse(fresh.journal.exists())
+
+    def test_changed_raw_alias_after_journal_preserves_original_and_pending_recovery(self):
+        path,raw=self.registered_alias_codec();original=path.read_bytes()
+        def pause(phase):
+            if phase=='journal':raise RuntimeError('Generated interruption')
+        with mock.patch.object(store,'_fault',side_effect=pause),self.assertRaises(RuntimeError):
+            self.writer.convert(path,self.op,native=self.native)
+        conn=_connect(self.source/'master.db')
+        try:conn.execute("UPDATE djmdContent SET FolderPath=? WHERE ID='1'",(str(path),))
+        finally:conn.close()
+        fresh=store.ConversionStore(self.authority,self.root/'data')
+        with self.assertRaisesRegex(ConflictError,'raw paths changed'):fresh.recover()
+        self.assertEqual(path.read_bytes(),original);self.assertFalse(path.with_suffix('.wav').exists())
+        self.assertTrue(fresh.journal.exists())
+        conn=_connect(self.source/'master.db')
+        try:conn.execute("UPDATE djmdContent SET FolderPath=? WHERE ID='1'",(raw,))
+        finally:conn.close()
+        self.assertEqual(fresh.recover()['native_paths'],{'1':raw})
+
+    def test_receipt_cannot_replace_the_durable_raw_alias_capture(self):
+        path,raw=self.registered_alias_codec();result=self.writer.convert(path,self.op,native=self.native)
+        receipt=self.writer._folder(self.op)/'receipt.json';original=receipt.read_bytes()
+        changed={**result,'native_paths':{'1':str(path)}};receipt.write_text(json.dumps(changed))
+        with self.assertRaisesRegex(ConflictError,'different audio bytes'):
+            store.ConversionStore(self.authority,self.root/'data').convert(path,self.op,native=self.native)
+        self.assertTrue(path.with_suffix('.wav').is_file())
+        receipt.write_bytes(original)
+        self.assertEqual(store.ConversionStore(self.authority,self.root/'data').convert(path,self.op,native=self.native)['native_paths'],{'1':raw})
 
 
 class TechnicalHeaderProjection(unittest.TestCase):

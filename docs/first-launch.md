@@ -16,7 +16,8 @@ manual edits and aliases within their independently supported write domains.
 
 Artwork is an independent, initially unchecked option. No automatic cover search
 starts before the saved setup choices. Turning it off leaves explicit Fetch and
-Choose artwork actions available. Settings → Cover Art can change the automatic
+Choose artwork actions available. Settings → General → Find missing covers
+automatically can change the automatic
 choice later. A provider-free build explains that local artwork remains available.
 
 Setup saves choices before constructing the ordinary main window. Failed storage

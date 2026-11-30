@@ -1,9 +1,11 @@
 # macOS beta installer
 
-The personal beta is distributed as `Soundbox-macOS-arm64.pkg` for Apple Silicon
+The personal beta installer format is `Soundbox-macOS-arm64.pkg` for Apple Silicon
 Macs running macOS 14 or later. The same package handles a first install and an
 upgrade. Use the official GitHub release download; the application’s update check
-opens that installer instead of replacing a running app.
+opens that installer instead of replacing a running app. Actual recipient delivery
+remains gated by [the RC checklist](rc-beta-checklist.md); packaging support alone
+does not establish a published or accepted tester release.
 
 In Settings → General → Updates, **Check for Updates…** requests the official
 latest stable release. A newer personal build changes the button to **Download
@@ -41,7 +43,9 @@ unsupported: keep Soundbox closed until Installer finishes.
 
 ## Build and verify
 
-After the complete release gate and a personal app build:
+After the complete release gate, build a personal app from the clean intended
+release commit. The distributable installer refuses dirty or incomplete signed
+build metadata; a dirty local candidate is not a distributable package input.
 
 ```sh
 PYTHONPATH=. .venv/bin/python scripts/package_macos.py \

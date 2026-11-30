@@ -54,7 +54,8 @@ class GraveyardController(QObject):
 
     def ids(self):
         w=self.window
-        return (set(getattr(w,'hidden',set()))|{tid for bag in getattr(w,'removals',{}).values() for tid in bag})-set(w.settings.get('graveyard_disposals',{}))
+        ids=set(getattr(w,'hidden',set()))|{tid for bag in getattr(w,'removals',{}).values() for tid in bag}
+        return ids-graveyard.disposed_ids(w.lib,w.settings,ids,verified=w.tag_controller.verified)
 
     def _key(self):
         w=self.window;lib=w.lib

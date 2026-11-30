@@ -127,7 +127,7 @@ class ConversionStore:
         return rows
 
     def _codec_bindings(self,path,expected):
-        if not expected:self._unregistered(path);return
+        if not expected:self._unregistered(path);return {}
         from .rekordbox_locator_store import load_authority
         authority=load_authority(self.data_root/'rekordbox-media-locator-authority.json',self.database,self.authority.library_id)
         if authority is None or authority.track_ids and any(r['id'] not in authority.track_ids for r in expected):
@@ -143,6 +143,7 @@ class ConversionStore:
                 raise WriteProofError('This native sync state cannot be relocated; original audio retained')
             if row['ID'] not in matched and paths[row['ID']]==path.with_suffix('.wav'):
                 raise ConflictError('The WAVE destination belongs to another native track; original audio retained')
+        return {row['ID']:row['FolderPath'] for row in rows if row['ID'] in matched}
 
     def _unregistered(self,path):
         if any(Path(r['FolderPath']).resolve(strict=False)==path for r in self._rows()):
@@ -169,7 +170,21 @@ class ConversionStore:
             raise RecoveryRequired('Conversion recovery escaped its selected audio')
         original=folder/('original'+source.suffix.lower());_regular(original)
         if _sha(original)!=plan['before_sha256']:raise RecoveryRequired('Original conversion backup changed')
+        if 'native_paths' in plan:self._native_paths(plan)
         return plan
+
+    @staticmethod
+    def _native_paths(plan):
+        paths=plan['native_paths']
+        if (not isinstance(paths,dict) or set(paths)!={ref['id'] for ref in plan['native']}
+                or any(type(raw) is not str or '\0' in raw or not Path(raw).is_absolute() for raw in paths.values())):
+            raise RecoveryRequired('Conversion native path capture changed')
+        return paths
+
+    def _check_codec_bindings(self,path,plan):
+        current=self._codec_bindings(path,plan['native'])
+        if 'native_paths' in plan and current!=self._native_paths(plan):
+            raise ConflictError('Conversion native raw paths changed after capture')
 
     def _record(self):
         _regular(self.journal);record=json.loads(self.journal.read_bytes())
@@ -201,7 +216,7 @@ class ConversionStore:
                 _audio(target)
                 if _sha(target)!=plan['after_sha256']:raise RecoveryRequired('Conversion destination has different bytes')
             else:
-                self._codec_bindings(path,plan['native']);current,current_epoch=_current_audio(path)
+                self._check_codec_bindings(path,plan);current,current_epoch=_current_audio(path)
                 if current!=plan['before_sha256']:raise RecoveryRequired('Original codec bytes changed')
                 _audio(stage)
                 if _sha(stage)!=plan['after_sha256']:raise RecoveryRequired('Prepared codec bytes changed')
@@ -209,7 +224,7 @@ class ConversionStore:
                 os.link(stage,target);stage.unlink();sync_dir(target.parent);_fault('replaced')
             displaced=folder/('displaced'+path.suffix.lower())
             if path.exists() or path.is_symlink():
-                self._codec_bindings(path,plan['native']);current,current_epoch=_current_audio(path)
+                self._check_codec_bindings(path,plan);current,current_epoch=_current_audio(path)
                 if current!=plan['before_sha256'] or displaced.exists():raise RecoveryRequired('Original codec occupant changed')
                 self.lease._guard();_require_audio_epoch(path,current_epoch)
                 path.rename(displaced);sync_dir(path.parent);_fault('displaced')
@@ -226,13 +241,14 @@ class ConversionStore:
             before_sha256=plan['before_sha256'],after_sha256=plan['after_sha256'],before_epoch=plan['before_epoch'],
             epoch=verified_epoch,size=verified_epoch[2],facts=facts,measurements=plan['measurements'],
             original=str(original),native=plan['native'])
+        if 'native_paths' in plan:result['native_paths']=plan['native_paths']
         atomic_bytes(folder/'receipt.json',_json(result));_fault('receipt')
         self.journal.unlink();sync_dir(self.root);return result
 
     def recover(self):
         with self.lease._lock():return self._recover_locked()
 
-    def convert(self,path,operation_id,*,native=()):
+    def convert(self,path,operation_id,*,native=(),before_relocation=lambda:None,resume_only=False):
         path=Path(path)
         unique:dict[str,dict]={}
         for ref in native:
@@ -247,7 +263,10 @@ class ConversionStore:
         folder=self._folder(operation_id)
         with self.lease._lock():
             recovered=self._recover_locked()
-            if recovered and recovered['operation_id']==operation_id:return recovered
+            if recovered and recovered['operation_id']==operation_id:
+                if recovered.get('native')!=native or recovered.get('path')!=str(path):
+                    raise ConflictError('Recovered conversion differs from its admitted native references')
+                return recovered
             self.lease._guard()
             receipt=folder/'receipt.json'
             if receipt.exists():
@@ -255,12 +274,25 @@ class ConversionStore:
                 plan=self._load(folder,_sha(folder/'plan.json'))
                 if (result.get('operation_id')!=operation_id or result.get('format')!=FORMAT
                         or result['path']!=str(path) or result.get('target',str(path))!=str(target)
-                        or result['after_sha256']!=plan['after_sha256'] or result['before_sha256']!=plan['before_sha256']):
+                        or result['after_sha256']!=plan['after_sha256'] or result['before_sha256']!=plan['before_sha256']
+                        or result.get('native')!=plan['native'] or native!=plan['native']
+                        or result.get('native_paths')!=plan.get('native_paths')):
                     raise ConflictError('Completed conversion belongs to different audio bytes')
                 actual,verified_epoch=_current_audio(target)
                 if actual!=result['after_sha256']:raise ConflictError('Completed conversion belongs to different audio bytes')
                 facts=compatibility.inspect(target);_require_audio_epoch(target,verified_epoch,phase='acknowledgement')
                 result.update(epoch=verified_epoch,size=verified_epoch[2],facts=facts);return result
+            if resume_only:
+                plan_file=folder/'plan.json'
+                if plan_file.exists():
+                    plan=self._load(folder,_sha(plan_file))
+                    if plan['path']!=str(path) or plan['native']!=native:
+                        raise ConflictError('Interrupted conversion differs from its selected native identities')
+                    record=dict(format=FORMAT,source=str(self.database),library_id=self.authority.library_id,
+                        source_file_id=list(self.file_id),folder=str(folder),plan_sha256=_sha(plan_file))
+                    self.lease._guard();atomic_bytes(self.journal,_json(record));return self._recover_locked()
+                if folder.exists() or folder.is_symlink():raise RecoveryRequired('Unknown conversion evidence retained; review before retiring its intention')
+                return dict(unstarted=True,path=str(path))
             _audio(path)
             # Provider header seeks can fail even after a successful stream.
             # Inspect and render the one verified local capture, never reopen
@@ -275,7 +307,8 @@ class ConversionStore:
                 if facts.get('codec') in ('mp3','aac'):
                     raise WriteProofError('This compressed format needs a verified timing-preserving conversion; original retained')
                 if target!=path:
-                    self._codec_bindings(path,native)
+                    before_relocation()
+                    native_paths=self._codec_bindings(path,native)
                     if path.stat().st_dev!=self.data_root.stat().st_dev:raise WriteProofError('Codec replacement requires the desktop recovery volume')
                 else:self._bindings(path,native)
                 if target!=path and (target.exists() or target.is_symlink()):raise ConflictError('A same-name WAVE already exists; original retained')
@@ -321,6 +354,7 @@ class ConversionStore:
                         operation_id=operation_id,path=str(path),target=str(target),stage=str(stage),native=list(native),
                         before_sha256=captured.sha256,after_sha256=_sha(stage),before_epoch=identity(captured.observation),
                         measurements=measurements)
+                    if target!=path:plan['native_paths']=native_paths
                     atomic_bytes(folder/'plan.json',_json(plan))
                     _fault('prepared')
                     record=dict(format=FORMAT,source=str(self.database),library_id=self.authority.library_id,

@@ -269,6 +269,13 @@ class LocatorStore:
         from uuid import uuid5
         target=receipt.get('target',receipt['path'])
         if target==receipt['path'] or not receipt.get('native'):return receipt
+        native_paths=receipt.get('native_paths',{ref['id']:receipt['path'] for ref in receipt['native']})
+        if (not isinstance(native_paths,dict) or set(native_paths)!={ref['id'] for ref in receipt['native']}
+                or any(type(raw) is not str or '\0' in raw or not Path(raw).is_absolute() for raw in native_paths.values())):
+            raise WriteProofError('Conversion native path capture is invalid; original evidence retained')
+        tracks=[dict(id=ref['id'],uuid=ref['uuid'],before_path=native_paths[ref['id']],target=target,
+                     original=receipt['original'],before_sha256=receipt['before_sha256'],after_sha256=receipt['after_sha256'])
+                for ref in receipt['native']]
         op=uuid5(UUID(receipt['operation_id']),'native-locator');index=0
         # A rollback is a valid recovery outcome. Renew its immutable intention,
         # while a completed save replays without undoing newer musical edits.
@@ -276,6 +283,8 @@ class LocatorStore:
             folder=self.root/('media-locator-'+str(op))
             if not folder.exists():break
             record=json.loads((folder/'operation.json').read_bytes());self._validate(record)
+            if [{key:row[key] for key in tracks[0]} for row in record['tracks']]!=tracks:
+                raise ConflictError('Locator intention differs from the exact conversion native paths')
             result=folder/'result.json'
             if result.exists() and json.loads(result.read_bytes()).get('outcome')=='rolled-back':
                 index+=1;op=uuid5(UUID(receipt['operation_id']),'native-locator-'+str(index));continue
@@ -289,9 +298,6 @@ class LocatorStore:
                             raise ConflictError('Completed conversion was independently relocated')
                 finally:conn.close()
             return receipt
-        tracks=[dict(id=ref['id'],uuid=ref['uuid'],before_path=receipt['path'],target=target,
-                     original=receipt['original'],before_sha256=receipt['before_sha256'],after_sha256=receipt['after_sha256'])
-                for ref in receipt['native']]
         record=self.prepare(tracks,operation_id=str(op));self.apply(record);return receipt
 
     def apply(self,record):

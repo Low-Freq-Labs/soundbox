@@ -10,7 +10,7 @@ from PySide6.QtCore import QItemSelectionModel, QModelIndex, Qt
 
 from desktop.cdj import CdjDeviceMixin
 from desktop.model import COLUMNS
-from desktop.playback_navigation import song_pin, source_scope
+from desktop.playback_navigation import capture,rebind_path,song_pin,source_scope
 from soundbox.library import Library, Track
 from tests import test_browser_readiness as fixtures
 
@@ -58,7 +58,8 @@ class BrowserPlaybackNavigation(unittest.TestCase):
 
     def play(self, identity, path, **options):
         if self.pending is not None:
-            self.pending[2]['on_cancelled']()
+            cancelled=self.pending[2].get('on_cancelled')
+            if cancelled:cancelled()
         self.pending = identity, str(path), options
         self.loads.append(self.pending)
         if not self.deferred:
@@ -69,11 +70,13 @@ class BrowserPlaybackNavigation(unittest.TestCase):
         self.pending = None
         self.w.player_bar._track_id = identity
         self.w.player_bar._src_path = path
-        options['on_started']()
+        started=options.get('on_started')
+        if started:started()
 
     def cancel(self):
         pending, self.pending = self.pending, None
-        pending[2]['on_cancelled']()
+        cancelled=pending[2].get('on_cancelled')
+        if cancelled:cancelled()
 
     def rebind_pending(self, identity, old, new):
         if self.pending is None or self.pending[:2] != (identity, old):
@@ -86,6 +89,92 @@ class BrowserPlaybackNavigation(unittest.TestCase):
 
     def selected_row(self):
         return self.w.table.currentIndex().row()
+
+    def usb_preparation(self):
+        from desktop.devices import DeviceFacts
+        from desktop.usb_device_view import UsbSnapshot
+        from soundbox.cdj_usb import CdjSong
+        self.app.processEvents()  # retire the fixture's initial unavailable-deck notice
+        target=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.w.usb_device_pages._snapshot=UsbSnapshot(target,9,DeviceFacts(volume_uuid='generated-usb'))
+        song=CdjSong('7','/Contents/song.wav','Exported song','Exported artist',14000)
+        started=[]
+        self.enterContext(mock.patch.object(self.w,'_defer_device_operation_until_scan_finishes',return_value=False))
+        self.enterContext(mock.patch.object(self.w,'_device_operation_owned',return_value=False))
+        self.enterContext(mock.patch.object(self.w,'_start_device_worker',side_effect=lambda worker,*_:started.append(worker)))
+        prepare=self.enterContext(mock.patch('soundbox.cdj_usb.prepare_playback',return_value=(target/'Contents/song.wav',None)))
+        return song,started,prepare
+
+    def finish_usb(self,worker):
+        worker.run();worker.finished.emit();self.app.processEvents()
+
+    def test_late_usb_preparation_cannot_replace_a_newer_accepted_collection_load(self):
+        self.load_row(0);song,workers,prepare=self.usb_preparation()
+        self.w._load_usb_song(song);self.assertEqual(len(workers),1)
+        self.load_row(2);context=self.w._autoplay_context;cursor=self.w._navigation().committed
+        with mock.patch.object(self.w,'_flash_status') as status:self.finish_usb(workers[0])
+        prepare.assert_called_once()
+        self.assertEqual([load[0] for load in self.loads],['a','b'])
+        self.assertEqual(self.w.player_bar.current_track(),'b')
+        self.assertIs(self.w._autoplay_context,context);self.assertIs(self.w._navigation().committed,cursor)
+        status.assert_not_called();self.assertIsNone(self.w._cdj_worker)
+
+    def test_stop_retires_pending_usb_load_without_publishing_its_context(self):
+        self.load_row(0);song,workers,_prepare=self.usb_preparation()
+        context=self.w._autoplay_context;self.w._load_usb_song(song)
+        self.w.player_bar.stop()
+        with mock.patch.object(self.w,'_flash_status') as status:self.finish_usb(workers[0])
+        self.assertEqual([load[0] for load in self.loads],['a'])
+        self.assertIs(self.w._autoplay_context,context);status.assert_not_called()
+
+    def test_stale_usb_failure_cannot_replace_the_newer_load_status(self):
+        song,workers,prepare=self.usb_preparation();self.w._load_usb_song(song)
+        self.load_row(2);prepare.side_effect=OSError('generated old USB failure')
+        with mock.patch.object(self.w,'_flash_status') as status:self.finish_usb(workers[0])
+        self.assertEqual([load[0] for load in self.loads],['b']);status.assert_not_called()
+
+    def test_current_usb_load_publishes_context_only_after_its_accepted_fade(self):
+        self.load_row(0);song,workers,_prepare=self.usb_preparation()
+        context=self.w._autoplay_context;self.w._load_usb_song(song);self.deferred=True
+        with mock.patch.object(self.w,'_flash_status') as status:
+            self.finish_usb(workers[0]);self.assertIs(self.w._autoplay_context,context)
+            status.assert_not_called();self.start()
+        self.assertEqual(self.w.player_bar.current_track(),'usb:generated-usb:7')
+        self.assertEqual(self.w._autoplay_order,['usb:generated-usb:7'])
+        self.assertIsNone(self.w._autoplay_context);self.assertIsNone(self.w._navigation().committed)
+        status.assert_called_once_with('Loaded from USB',5)
+
+    def test_rejected_local_or_busy_usb_gesture_preserves_the_admitted_usb_request(self):
+        song,workers,_prepare=self.usb_preparation();self.w._load_usb_song(song)
+        request=self.w.player_bar._load_request_token
+        track=self.w.lib.tracks_by_id['b']
+        self.assertFalse(self.w._open_track(replace(track,location_uri='file:///generated/missing.wav'),False))
+        with mock.patch.object(self.w,'_device_operation_owned',return_value=True):self.w._load_usb_song(song)
+        self.assertTrue(self.w.player_bar.load_request_current(request));self.assertEqual(len(workers),1)
+        self.finish_usb(workers[0])
+        self.assertEqual([load[0] for load in self.loads],['usb:generated-usb:7'])
+
+    def test_deferred_usb_gesture_keeps_its_original_snapshot_without_reviving_after_new_local_load(self):
+        song,workers,prepare=self.usb_preparation();deferred=[]
+        def wait(callback,**_):deferred.append(callback);return True
+        with mock.patch.object(self.w,'_defer_device_operation_until_scan_finishes',side_effect=wait):
+            self.w._load_usb_song(song)
+        self.assertEqual(len(deferred),1);self.assertEqual(workers,[])
+        self.load_row(2);deferred[0]()
+        self.assertEqual(workers,[]);prepare.assert_not_called()
+        self.assertEqual([load[0] for load in self.loads],['b'])
+
+    def test_current_deferred_usb_request_uses_original_device_after_page_changes(self):
+        from desktop.devices import DeviceFacts
+        from desktop.usb_device_view import UsbSnapshot
+        song,workers,prepare=self.usb_preparation();snapshot=self.w.usb_device_pages._snapshot;deferred=[]
+        with mock.patch.object(self.w,'_defer_device_operation_until_scan_finishes',
+                side_effect=lambda callback,**_:deferred.append(callback) or True):
+            self.w._load_usb_song(song)
+        self.w.usb_device_pages._snapshot=UsbSnapshot(Path('/generated/other-usb'),88,DeviceFacts(volume_uuid='other'))
+        deferred[0]();self.assertEqual(len(workers),1);self.finish_usb(workers[0])
+        prepare.assert_called_once_with(snapshot.target,snapshot.mount_token,song)
+        self.assertEqual([load[0] for load in self.loads],['usb:generated-usb:7'])
 
     def test_next_and_previous_walk_duplicate_occurrences_and_restart_the_second_copy(self):
         self.load_row(0)
@@ -232,7 +321,7 @@ class BrowserPlaybackNavigation(unittest.TestCase):
         self.w._load_track(self.w.lib.tracks_by_id['a'])
         self.assertFalse(self.loads[-1][2]['force_reload'])
 
-    def accepted_path(self, identity):
+    def accepted_path(self, identity, *, native_reference=None):
         track = self.w.lib.tracks_by_id[identity]
         old = str(track.path)
         previous = source_scope(self.w.lib), song_pin(track)
@@ -240,8 +329,53 @@ class BrowserPlaybackNavigation(unittest.TestCase):
         target.write_bytes(b'Generated converted placeholder; never decoded')
         self.w.lib.tracks_by_id[identity] = replace(
             track, location_uri=target.as_uri(), source_native_path=str(target))
-        self.w._rebind_playback_path(identity, old, str(target), previous=previous)
+        self.w._rebind_playback_path(identity, old, str(target), previous=previous,native_reference=native_reference)
         return old, target
+
+    def native_alias(self):
+        track=self.w.lib.tracks_by_id['a'];raw=str(track.path.parent/'native-alias')+'//original.flac'
+        self.w.lib=replace(self.w.lib,source='/synthetic/master.db',source_kind='rekordbox-db',source_library_id='123',
+            tracks_by_id={**self.w.lib.tracks_by_id,'a':replace(track,source_native_id='42',source_native_path=raw)})
+        return dict(id='42',uuid=track.source_uuid,path=raw)
+
+    def test_accepted_raw_alias_conversion_keeps_duplicate_cursor_without_reloading_decoder(self):
+        reference=self.native_alias();self.load_row(1)
+        before=self.w._autoplay_context;sequence=self.w._navigation().sequence
+        token=self.w.player_bar._load_request_token
+        with mock.patch.object(Path,'resolve',side_effect=AssertionError('Playback must not resolve the native alias')):
+            old,target=self.accepted_path('a',native_reference=reference)
+        self.assertEqual(self.w.player_bar._src_path,old)
+        self.assertEqual(self.w._navigation().sequence,sequence)
+        self.assertIs(self.w.player_bar._load_request_token,token)
+        self.assertEqual(self.w._autoplay_index,1)
+        self.assertEqual([entry.token for entry in self.w._autoplay_context.entries],[entry.token for entry in before.entries])
+        self.assertEqual(self.w._navigation().committed.entry.song,song_pin(self.w.lib.tracks_by_id['a']))
+        self.w._play_relative(-1)
+        self.assertEqual(self.loads[-1][:2],('a',str(target)))
+        self.assertTrue(self.loads[-1][2]['force_reload'])
+
+    def test_accepted_raw_alias_conversion_rebinds_only_the_current_pending_occurrence(self):
+        reference=self.native_alias();self.load_row(0);self.deferred=True
+        self.w._play_relative(1);token=self.w.player_bar._load_request_token
+        old,target=self.accepted_path('a',native_reference=reference)
+        self.pending_rebind.assert_called_once_with('a',old,str(target))
+        self.assertIs(self.w.player_bar._load_request_token,token)
+        self.start()
+        self.assertEqual(self.w.player_bar._src_path,str(target))
+        self.assertEqual(self.w._autoplay_index,1)
+        self.assertTrue(self.w._navigation().committed.order.valid(self.w.lib,1))
+
+    def test_alias_completion_cannot_retarget_a_later_pending_song(self):
+        reference=self.native_alias();self.load_row(0);self.deferred=True
+        self.w._play_relative(1);self.load_row(2)
+        pending=self.pending;sequence=self.w._navigation().sequence;token=self.w.player_bar._load_request_token
+        self.accepted_path('a',native_reference=reference)
+        self.assertEqual(self.pending,pending);self.pending_rebind.assert_not_called()
+        self.assertEqual(self.w._navigation().sequence,sequence)
+        self.assertIs(self.w.player_bar._load_request_token,token)
+        self.start()
+        self.assertEqual(self.w.player_bar.current_track(),'b')
+        self.assertEqual(self.w._autoplay_index,2)
 
     def test_accepted_conversion_preserves_duplicate_cursor_order_and_decoder_ownership(self):
         self.load_row(1)
@@ -444,3 +578,67 @@ class BrowserPlaybackNavigation(unittest.TestCase):
         host.device_content_stack.currentIndex = lambda: 1
         CdjDeviceMixin._load_browser_selection(host)
         host._play_row.assert_not_called()
+
+
+class RawAliasPathRebinding(unittest.TestCase):
+    def setUp(self):
+        self.old='/generated/audio.flac';self.target='/generated/audio.wav'
+        self.raw='/generated/native-alias//audio.flac'
+        self.track=Track('local','Generated','Artist',Path(self.old).as_uri(),source_native_id='42',
+                         source_uuid='accepted-uuid',source_native_path=self.raw)
+        other=Track('other','Other','Artist','file:///generated/other.wav',source_uuid='other-uuid')
+        library=Library({'local':self.track,'other':other},[],'/generated/master.db',
+                        source_kind='rekordbox-db',source_library_id='123')
+        self.order=capture(library,('playlist','selected'),[{'id':key} for key in ('local','local','other')],
+                           lambda row:('track',row['id']))
+        self.previous=source_scope(library),song_pin(self.track)
+        self.current=replace(self.track,location_uri=Path(self.target).as_uri(),source_native_path=self.target)
+        self.library=replace(library,tracks_by_id={**library.tracks_by_id,'local':self.current})
+        self.reference=dict(id='42',uuid='accepted-uuid',path=self.raw)
+
+    def test_exact_raw_before_witness_preserves_occurrences_and_detaches_the_old_order(self):
+        with mock.patch.object(Path,'resolve',side_effect=AssertionError('Alias witness must remain a raw scalar')):
+            result=rebind_path(self.order,self.library,self.previous,self.old,self.target,native_reference=self.reference)
+        self.assertIsNot(result,self.order)
+        self.assertEqual([entry.token for entry in result.entries],[entry.token for entry in self.order.entries])
+        self.assertEqual([entry.song for entry in result.entries[:2]],[song_pin(self.current)]*2)
+        self.assertIs(result.entries[2],self.order.entries[2])
+        self.assertEqual(self.order.entries[0].song,self.previous[1])
+        self.assertTrue(result.valid(self.library,0));self.assertTrue(result.valid(self.library,1))
+
+    def test_missing_wrong_or_normalized_raw_witness_cannot_adopt_the_alias(self):
+        references=(None,{},dict(self.reference,id='other'),dict(self.reference,uuid='other'),
+                    dict(self.reference,path='/generated/foreign/audio.flac'),
+                    dict(self.reference,path=str(Path(self.raw))),dict(self.reference,path=''),
+                    dict(self.reference,id=42),dict(self.reference,extra='unproved'))
+        for reference in references:
+            with self.subTest(reference=reference):
+                result=rebind_path(self.order,self.library,self.previous,self.old,self.target,native_reference=reference)
+                self.assertIs(result,self.order)
+
+    def test_witness_cannot_adopt_changed_source_song_native_identity_or_target(self):
+        for drift in ('source','source-kind','uuid','native-id','local-id','old-path','new-path','new-raw','old-native-path'):
+            with self.subTest(drift=drift):
+                library=replace(self.library,tracks_by_id=dict(self.library.tracks_by_id))
+                previous=self.previous;old,target=self.old,self.target
+                if drift=='source':library.source_library_id='other'
+                elif drift=='source-kind':library.source_kind='xml'
+                elif drift=='uuid':library.tracks_by_id['local']=replace(self.current,source_uuid='later-uuid')
+                elif drift=='native-id':library.tracks_by_id['local']=replace(self.current,source_native_id='43')
+                elif drift=='local-id':library.tracks_by_id.pop('local')
+                elif drift=='old-path':old='/generated/unaccepted.flac'
+                elif drift=='new-path':target='/generated/unaccepted.wav'
+                elif drift=='new-raw':library.tracks_by_id['local']=replace(self.current,source_native_path='/generated/foreign.wav')
+                else:
+                    pin=list(previous[1]);pin[4]='/unproved/native.flac';previous=previous[0],tuple(pin)
+                result=rebind_path(self.order,library,previous,old,target,native_reference=self.reference)
+                self.assertIs(result,self.order)
+
+    def test_later_same_local_id_with_replacement_identity_keeps_its_own_order(self):
+        replacement=replace(self.track,source_uuid='later-uuid')
+        before=replace(self.library,tracks_by_id={'local':replacement})
+        order=capture(before,('playlist','later'),[{'id':'local'}],lambda row:('track',row['id']))
+        current=replace(before,tracks_by_id={'local':replace(replacement,location_uri=Path(self.target).as_uri(),
+                                                          source_native_path=self.target)})
+        self.assertIs(rebind_path(order,current,self.previous,self.old,self.target,
+                                  native_reference=self.reference),order)

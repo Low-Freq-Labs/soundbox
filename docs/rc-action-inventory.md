@@ -37,9 +37,9 @@ current targets rather than hard-coded device names.
 | Suggestion Stop/accept checked/Cancel; merge Apply/Cancel/Unmerge | [suggestion dialogs](../desktop/suggest.py) → current captured callback; metadata controller owns native intentions | META-006/007/012/017, ART-025 |
 | Browser column visibility menu, header drag/width and per-playlist layout | `_header_menu`, `_set_column_hidden`, header connections and [layout owner](../desktop/browser_columns.py); visibility/order/width persist per exact playlist while Collection/Artists share the default. Installed; Sonny confirms movement persists across normal Quit/reopen and device headers look consistent. Device frames stay independent. | UI-001–003 |
 | Export dialog playlist/target checks, Export/Cancel; transfer Cancel | [ExportDialog](../desktop/export_dialog.py), `_show_export_dialog`, `_cancel_export`; serialized target batch | USB-003/006–015, IPOD-002–007/012/014 |
-| Generic USB menu Export, Delete playlists, Reformat USB, Eject; companion iPod USB keeps Export/Delete/Eject | `_device_menu` generic-role early return; Reformat is installed below Delete with exact mount/role/source guards. [USB playlist footer/context](../desktop/usb_device_view.py) now has source-only explicit folder subtree/empty-root checks; nested export roots preserve canonical source ancestry. | USB-001–005/008/017/018/022/023 |
+| Generic USB menu Export, Delete playlists, Reformat USB, Eject; companion iPod USB keeps Export/Delete/Eject | `_device_menu` generic-role early return; Reformat is installed below Delete with exact mount/role/source guards. The accepted734894 delivery includes [explicit folder subtree/empty-root checks](../desktop/usb_device_view.py); nested export roots preserve canonical source ancestry. | USB-001–005/008/017/018/022/023 |
 | Stock/Rockbox Browse, Export; stock preview; Verify/Deep Verify; dual Repair; eligible non-stock Erase; Sync and Eject | `_device_menu` later profile-specific branch → each operation; [stock playlist context/footer](../desktop/stock_device_view.py) | IPOD-001–016, USB-005/022 |
-| USB Overview/Playlists/Category/Sort/Column/Color/My Settings; automatic quiet field application; load/promote global My Settings | Source follow-up removes Save to USB. [USB view](../desktop/usb_device_view.py), [USB preferences](../desktop/usb_preferences.py), [quiet durable controller](../desktop/usb_settings.py) and [CDJ mixin](../desktop/cdj.py) retain failed drafts/Retry, source/mount fences and joined acknowledgement. First entry after launch opens Overview for USB/iPod. | USB-004/018–023 |
+| USB Overview/Playlists/Category/Sort/Column/Color/My Settings; automatic quiet field application; load/promote global My Settings | The accepted734894 delivery removes Save to USB. [USB view](../desktop/usb_device_view.py), [USB preferences](../desktop/usb_preferences.py), [quiet durable controller](../desktop/usb_settings.py) and [CDJ mixin](../desktop/cdj.py) retain failed drafts/Retry, source/mount fences and joined acknowledgement. First entry after launch opens Overview for USB/iPod. | USB-004/018–023 |
 | New USB Configure/Not now; fresh Library/Cleanup/Artwork pages; Choose library/Back/Next/Cancel | [USB setup](../desktop/usb_setup.py), [OnboardingDialog](../desktop/onboarding.py), [pure onboarding](../soundbox/onboarding.py) | USB-002, INSTALL-005–009 |
 
 The actual player-layout selector contains **1 Player**, **2 Player**, **Simple**
@@ -81,6 +81,81 @@ Load Global are the actual profile actions. The separate
 [physical campaign](usb-physical-results-2026-11-26.md) records backend checks and
 the remaining installed/manual acceptance for USB-018/023.
 
+## My Settings field-level ownership — November27 source expansion
+
+Every row below is registered by `MySettingsEditor._build` from `GROUPS` and
+the [field catalogue](../soundbox/my_settings_fields.json). Static enumeration
+finds44 distinct fields and168 registered choices. Choice availability still
+depends on the captured profile/model; Unavailable is disabled, not a writable
+value. Counts describe registration, not an independent hardware acceptance.
+
+The two durable destinations are explicit for **each** listed field:
+
+- Global editor changes are drafts until **Save Global My Settings** invokes
+  `CdjDeviceMixin._save_global_my_settings`; ordinary canonical publication stores
+  `settings.cdj_my_settings[filename][key]`. Failure restores the prior profile.
+  **Save to Global** from a USB uses `_promote_usb_settings` and the same save.
+- USB selection emits `MySettingsEditor.auto_apply_requested`, then
+  `UsbDevicePages._emit_auto_settings` and the attachment-bound
+  `USBSettingsController.enqueue`. Durable `settings.usb_settings_edits` admission
+  precedes `cdj_export.plan_settings`/`my_settings.patch` and the existing CDJ
+  transaction. The destination is `<target>/PIONEER/<filename>`. Complete native
+  readback and joined canonical ACK precede retirement; failed/newer drafts retain
+  their existing owners. **Load Global** deliberately uses this same USB path.
+
+Neither route edits desktop rekordbox, stock iPod preferences or Rockbox config.
+Global profiles do not automatically propagate. Unknown native bytes/checksums,
+source/mount/role guards and the open CDJ publication/recovery findings remain
+independent. The native DB field `hotCueAutoLoad` in Track Info is not this USB
+player-profile `hotcue_autoload` operation.
+
+| Editor group | Registered control | Key | Native profile filename | Choices |
+| --- | --- | --- | --- | ---: |
+| Player DJ | Play mode / auto play mode | `play_mode` | `MYSETTING.DAT` | 2 |
+| Player DJ | Eject / load lock | `eject_lock` | `MYSETTING.DAT` | 2 |
+| Player DJ | Needle lock | `needle_lock` | `MYSETTING.DAT` | 2 |
+| Player DJ | Quantize beat value | `quantize_beat_value` | `MYSETTING.DAT` | 4 |
+| Player DJ | Hot cue auto load | `hotcue_autoload` | `MYSETTING.DAT` | 3 |
+| Player DJ | Hot cue color | `hotcue_color` | `MYSETTING.DAT` | 2 |
+| Player DJ | Auto cue level | `auto_cue_level` | `MYSETTING.DAT` | 10 |
+| Player DJ | Time mode | `time_mode` | `MYSETTING.DAT` | 2 |
+| Player DJ | Auto cue | `auto_cue` | `MYSETTING.DAT` | 2 |
+| Player DJ | Jog mode | `jog_mode` | `MYSETTING.DAT` | 2 |
+| Player DJ | Tempo range | `tempo_range` | `MYSETTING.DAT` | 4 |
+| Player DJ | Master tempo | `master_tempo` | `MYSETTING.DAT` | 2 |
+| Player DJ | Quantize | `quantize` | `MYSETTING.DAT` | 2 |
+| Player DJ | Sync (BPM / beat) | `sync` | `MYSETTING.DAT` | 2 |
+| Player DJ | Phase meter | `phase_meter` | `MYSETTING.DAT` | 2 |
+| Player DJ | Waveform / phase meter | `waveform` | `MYSETTING2.DAT` | 2 |
+| Player DJ | Waveform divisions | `waveform_divisions` | `MYSETTING2.DAT` | 2 |
+| Player DJ | Vinyl speed adjust | `vinyl_speed_adjust` | `MYSETTING2.DAT` | 3 |
+| Player DJ | Beat jump beat value | `beat_jump_beat_value` | `MYSETTING2.DAT` | 8 |
+| Player display | Language | `language` | `MYSETTING.DAT` | 18 |
+| Player display | LCD brightness | `lcd_brightness` | `MYSETTING.DAT` | 5 |
+| Player display | Jog LCD brightness | `jog_lcd_brightness` | `MYSETTING2.DAT` | 5 |
+| Player display | Jog display mode | `jog_display_mode` | `MYSETTING2.DAT` | 4 |
+| Player indicators | Slip flashing | `slip_flashing` | `MYSETTING.DAT` | 2 |
+| Player indicators | On air display | `on_air_display` | `MYSETTING.DAT` | 2 |
+| Player indicators | Jog ring brightness | `jog_ring_brightness` | `MYSETTING.DAT` | 3 |
+| Player indicators | Jog ring indicator | `jog_ring_indicator` | `MYSETTING.DAT` | 2 |
+| Player indicators | Disc slot illumination | `disc_slot_illumination` | `MYSETTING.DAT` | 3 |
+| Player indicators | Pad button brightness | `pad_button_brightness` | `MYSETTING2.DAT` | 4 |
+| Mixer DJ | Channel fader curve | `channel_fader_curve` | `DJMMYSETTING.DAT` | 3 |
+| Mixer DJ | Channel fader curve · long fader | `channel_fader_curve_long` | `DJMMYSETTING.DAT` | 3 |
+| Mixer DJ | Cross fader curve | `cross_fader_curve` | `DJMMYSETTING.DAT` | 3 |
+| Mixer DJ | Headphones · Pre EQ (A) | `headphones_pre_eq` | `DJMMYSETTING.DAT` | 2 |
+| Mixer DJ | Headphones · Mono Split (A) | `headphones_mono_split` | `DJMMYSETTING.DAT` | 2 |
+| Mixer DJ | Headphones · Mono Split (B) | `headphones_mono_split_b` | `DJMMYSETTING.DAT` | 3 |
+| Mixer DJ | Beat fx quantize | `beat_fx_quantize` | `DJMMYSETTING.DAT` | 2 |
+| Mixer DJ | Mic low cut | `mic_low_cut` | `DJMMYSETTING.DAT` | 2 |
+| Mixer DJ | Mic echo beats | `mic_echo_beats` | `DJMMYSETTING.DAT` | 8 |
+| Mixer DJ | Talkover mode | `talk_over_mode` | `DJMMYSETTING.DAT` | 2 |
+| Mixer DJ | Talkover level | `talk_over_level` | `DJMMYSETTING.DAT` | 5 |
+| Mixer DJ | MIDI channel | `midi_channel` | `DJMMYSETTING.DAT` | 16 |
+| Mixer DJ | MIDI button type | `midi_button_type` | `DJMMYSETTING.DAT` | 2 |
+| Mixer brightness | Display brightness | `display_brightness` | `DJMMYSETTING.DAT` | 6 |
+| Mixer brightness | Indicator brightness | `indicator_brightness` | `DJMMYSETTING.DAT` | 3 |
+
 ## Keyboard catalog
 
 [COMMANDS](../desktop/keyboard.py) defines 50 actions after expanding its slot/mode
@@ -113,10 +188,10 @@ native acceptance for every path.
 | Ordinary curation save, per-song state, import records, aliases and source-bound queues | `MainWindow._save_state` → [StateRepository.save/commit_patch](../soundbox/state_repository.py); [state records](../soundbox/state_records.py); shared [StateArea.lock/publish](../soundbox/state_io.py) | Manifest/record validation; `.state-transaction` and `.state-retired`; native ACK remains an independent source-controller step | WRITE-002/014/018/019, STATE-001–007 |
 | Small UI preferences and ordered canonical deltas | `_schedule_settings_save`/`_flush_settings_preferences` → [StateCommitter.queue_preferences/_submit](../desktop/state_commit.py), owned `_CommitTask` | Repository generation/revision and exact pending-value checks; joined continuation; errors retain unsaved work; Quit flushes preferences | WRITE-009/011/019, STATE-002/008 |
 | Alias/cleanup/metadata successor generations | [MetadataController](../desktop/metadata_controller.py), [source truth](../soundbox/source_truth.py), [alias intentions](../soundbox/alias_intents.py), [provenance](../soundbox/metadata_provenance.py) | Canonical intention precedes the separate native writer/readback/ACK; masks and newer gestures retain their identities | META-003/006–012/017, WRITE-011/014/016 |
-| Imported paths and automatic locator repair | `_repair_import_locations`, `_on_import_locations_repaired`, explicit `_fix_links`; [imports](../soundbox/imports.py), [shared import controller](../desktop/shared_imports.py) | Canonical imported records and native bindings are separate; stale completion/save-failure/uniqueness findings remain open | PREP-010–018, GAP-004–006 |
+| Imported paths and automatic locator repair | `_repair_import_locations`, `_on_import_locations_repaired`, explicit `_fix_links`; [imports](../soundbox/imports.py), [shared import controller](../desktop/shared_imports.py) | Canonical imported records and native bindings are separate; local stale/source/save-refusal guards are covered. Legacy audio-identity acceptance and full native Locator integration remain open | PREP-010–018, GAP-004–006 |
 | Manual/automatic cover bytes, index, source ownership, blocks and defaults | [ArtworkRequests](../desktop/artwork_requests.py) and worker tokens → [ArtCache._art_mutation/store_ok/store_many/block](../soundbox/artwork.py); `_area.lock`, generation/art revision, `StateArea.publish` | Exact source/song/manual reservations before publication; index/image/default changes share state transaction; backend native cover publisher is still a separate gap | ART-001/018–031/035, STATE-003/004 |
 | Cover review Keep/Replace/Undo and original ownership | [ArtReviewDialog](../desktop/artreview.py) → ArtCache review/snapshot methods | Current selection/snapshot guard and recoverable review data; completed review payload retirement needs its own lifecycle check | ART-020/024/027/028/031 |
-| Artist pictures and default-photo pool | [ArtistCatalogDialog](../desktop/artistcatalog.py), [DefaultPhotosDialog](../desktop/defaultphotos.py) → ArtCache group/default publication | Source ownership, manual priority and shared state lock; rename/save refusal truth remains independent audit work | ART-021/025/027/031, GAP-007 |
+| Artist pictures and default-photo pool | [ArtistCatalogDialog](../desktop/artistcatalog.py), [DefaultPhotosDialog](../desktop/defaultphotos.py) → ArtCache group/default publication | Catalog opening source/song/artwork/restore ownership is rechecked before dispatch; rename propagates durable refusal/pending acceptance. Defaults retain their own worker/publication guards; native cover persistence remains separate | ART-021/025/027/031, GAP-007 |
 | Disposable artwork comparisons and thumbnails | [ReviewScanStore](../soundbox/art_review_scan.py) writes SQLite checks/previews and LRU use; [image decoding](../desktop/image_decode.py), [thumbnails](../desktop/thumbnails.py) prepare display | Context stamps/epoch; bounded previews; cache rows grant no curated replacement or native authority | ART-008/011/016/022/026 |
 | Browser/native-library/waveform/media derivative caches | `_prepare_library_processes`, [CacheProcess](../soundbox/cache_process.py), [NativeReaderProcess](../soundbox/native_reader_process.py); [atomic_cache_bytes](../soundbox/cache_io.py); [browser cache](../soundbox/browser_cache.py), [libcache](../soundbox/libcache.py), [track analysis](../soundbox/track_analysis.py) | Derived checksums/versions and per-source byte/epoch fences; no writer authority; per-cache invalidation and no-op writes need separate coverage | WRITE-002/004/006/008, PREP-008, UI-004/013 |
 | Selected and library-wide preparation/analysis | [PlayerBar](../desktop/player.py) selected waveform/decode ownership; `_maybe_fill_waveforms` and [analysis jobs](../desktop/analysis.py); [NativeAnalysisController](../desktop/native_analysis.py) separately publishes accepted profiles | Complete selected surface/audio readiness, path/digest/epoch and generation checks; local results and native analysis ACKs are separate durable targets | PREP-004–009/011, UI-004/006/012/013 |
@@ -124,7 +199,7 @@ native acceptance for every path.
 | Graveyard identity archive refresh | [GraveyardController.prepare_library/scan](../desktop/graveyard.py) → [source-bound archive/snapshot](../soundbox/graveyard.py), joined TaskOwner | Historical rows are review evidence; archive source identity, backup inclusion and save-failure truth need their own tests, never source-write authority | PREP-021/022, STATE-003/006, GAP-008 |
 | Optional account startup/refresh/connect/disconnect | `_prepare_connections` and [SoundCloudSection](../desktop/connections.py) own joined jobs; [SoundCloudConnection._operations/_lock](../soundbox_personal/connection.py); `_publish` replaces metadata/index JSON | Account-bound disposable index; no shared state transaction; old cache bytes/hash need their own observation proof, distinct from canonical curation | ART-003/010/012/028, STATE-009, INSTALL-019 |
 | Credentials and refreshed account tokens | Provider [Keychain.write/delete](../soundbox_personal/connection.py), with system Security API | Keychain is separate from AppData/backups; no credential copying, logs or recipient-state reuse; failure/cancel tests remain required | ART-003, STATE-009, INSTALL-017 |
-| Backup/Restore | Settings maintenance/drain → [export_backup/restore_backup](../soundbox/backup.py), area lock and staged validation/publication | Portable state plus selected art/history items; source/native DB/audio are not backed up; Graveyard-identity and accepted-import-drain gaps need explicit closure | STATE-001/003–005/010, GAP-008 |
+| Backup/Restore | Settings maintenance/drain → [export_backup/restore_backup](../soundbox/backup.py), area lock and staged validation/publication | Portable state plus selected art/history items; source/native DB/audio are not backed up; accepted-import drain is covered; Graveyard-identity backup/native Restore remains open | STATE-001/003–005/010, GAP-008 |
 | Explicit update check and installer download | `_check_for_updates` owns OneShotTask → [latest_release/parse_release](../soundbox/release_updates.py); approved URL opens through `QDesktopServices` | Application does not download/replace an app itself; browser/Installer own download/install. No startup updater, auto-quit or native source authority | INSTALL-003/004/012–016 |
 | Theme preview/commit and saved icon | [SettingsPageMixin](../desktop/settings_page.py), [ThemeController](../desktop/theme_controller.py), [apply_saved_icon](../desktop/app_icon.py) | Commit saves canonical appearance; NSWorkspace owns root Finder/icon metadata, separate from signed Contents; OS metadata readback is separate evidence | UI-001, STATE-008, INSTALL-012 |
 
@@ -146,13 +221,14 @@ write boundary. The tables group generated controls; they are not one independen
 accepted test result per control. No performance, provider-service, native-version,
 clean-account or hardware acceptance follows from this static audit.
 
-## Next bounded source-safe cases — November26 follow-up audit
+## Historical queued source-safe cases — November26 follow-up audit
 
 Read-only inspection queued three owned-fixture cases for a later update: startup
 conversion/locator recovery before native reads; Restore while a real folder
 expansion worker is held; and portable historical Graveyard identity recovery
-into an empty state root. These are static concerns, not reproduced defects or
-completed acceptances. Existing adjacent recovery/maintenance/backup tests supply
-the starting oracles. Exact entry points and reasoning are retained privately in
+into an empty state root. Those were static concerns at that checkpoint. Later generated recovery and
+Restore regressions established and covered the first two triggers; portable
+historical identity remains open (RC-D13/D14). Read the current dispositions in
+[the results](rc-beta-results-2026-11-26.md) and [write ledger](rc-write-ledger.md). Exact entry points and reasoning are retained privately in
 `rc-20261126/next-source-safe-cases-static.json` under SoundBox’s logs. They do not
 broaden the current header/menu delivery or authorize live source/device tests.

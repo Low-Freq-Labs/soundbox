@@ -9,13 +9,13 @@ from uuid import UUID,uuid4
 from PySide6.QtCore import QObject,QTimer
 from PySide6.QtWidgets import QMessageBox
 
-from soundbox import shared_imports,rekordbox_removal_plan,rekordbox_db,native_identity
+from soundbox import shared_imports,rekordbox_removal_plan,rekordbox_db,native_identity,graveyard
 from soundbox.rekordbox_removal_store import RemovalStore,load_authority,confirmation
 from soundbox.rekordbox_write import _regular,ConflictError
 from .devices import human
 
 KEY='graveyard_delete_intent'
-DONE='graveyard_disposals'
+DONE=graveyard.DISPOSAL_KEY
 REVIEW='graveyard_delete_reviews'
 
 
@@ -294,10 +294,17 @@ class RemovalController(QObject):
         try:accepted=self.review(result,result['skipped'])
         finally:self.tags.admission_paused=False
         if not accepted:self._review_done(job['id']);return
-        previous=deepcopy(w.settings);done=deepcopy(w.settings.get(DONE,{}))
-        for entry in result['dismiss']:
-            done[entry['id']]=dict(kind='unresolved-entry-dismissal',source=str(lib.source),library_id=lib.source_library_id,
-                                   native_id=entry['native_id'],proof=entry['proof'])
+        previous=dict(w.settings);done=w.settings.get(DONE,{})
+        try:
+            for entry in result['dismiss']:
+                done=graveyard.remember_disposal(done,dict(format=graveyard.DISPOSAL_FORMAT,
+                    kind='unresolved-entry-dismissal',source=str(lib.source),source_kind='rekordbox-db',
+                    library_id=lib.source_library_id,local_id=entry['id'],native_id=entry['native_id'],proof=entry['proof']))
+        except (ValueError,TypeError,KeyError) as exc:
+            w.settings[REVIEW]=[{**row,'error':str(exc)} if row['id']==job['id'] else row
+                               for row in w.settings.get(REVIEW,[])]
+            if not w._save_state():w.settings.clear();w.settings.update(previous)
+            self.status('The stale entries need history reconciliation — '+str(exc));return
         w.settings[DONE]=done
         w.settings[REVIEW]=[j for j in w.settings.get(REVIEW,[]) if j['id']!=job['id']]
         if not w._save_state():
@@ -465,10 +472,20 @@ class RemovalController(QObject):
                 w._after_track_edit(f"Removed {len(job['ids'])} from native Collection; files kept",
                                     persist=False,refresh_devices=False)
             self.schedule();return
-        done=deepcopy(w.settings.get(DONE,{}))
-        for selected in plan['selections']:
-            done[selected['id']]=dict(operation_id=result['operation_id'],path=selected['path'],
-                trash=result['trash'].get(selected['path'],''),kept=selected.get('keep_file',False),plan_sha256=job['sha256'])
+        done=w.settings.get(DONE,{})
+        targets={target['id']:target for target in plan.get('targets',[])}
+        try:
+            for selected in plan['selections']:
+                raw=selected.get('native_path');target=targets.get(selected['native_id'])
+                if raw is None and target and target['uuid']==selected.get('uuid'):
+                    raw=target['path']  # already captured by older active-row plans
+                done=graveyard.remember_disposal(done,dict(format=graveyard.DISPOSAL_FORMAT,kind='track-disposal',
+                    source=job['source'],source_kind='rekordbox-db',library_id=job['library_id'],local_id=selected['id'],
+                    native_id=selected['native_id'],uuid=selected.get('uuid',''),native_path=raw,
+                    operation_id=result['operation_id'],path=selected['path'],trash=result['trash'].get(selected['path'],''),
+                    kept=selected.get('keep_file',False),plan_sha256=job['sha256']))
+        except (ValueError,TypeError,KeyError) as exc:
+            self._fail(job,'Files were deleted; their scoped local receipt needs reconciliation — '+str(exc));return
         w.settings[DONE]=done;w.settings.pop(KEY,None);w.hidden.update(job['ids'])
         for key,field in (('analysis_jobs','track_id'),('native_analysis_jobs','local_id')):
             w.settings[key]=[j for j in w.settings.get(key,[]) if j.get(field) not in job['ids']]

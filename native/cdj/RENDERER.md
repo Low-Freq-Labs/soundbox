@@ -33,6 +33,14 @@ both namespaces. Removed selected members are checked against remaining playlist
 references in both formats, and shared/unrelated assets survive. The parent
 transaction retains affected originals until durable commit, then retires exact
 removed-media backups to reclaim space. Plus-only display remains supported.
+Shared-reference comparison collapses optional root slashes, repeated separators
+and dot components without changing raw catalog rows or resolving parent traversal.
+Row retirement additionally follows the pinned exporter's NFC/lowercase path
+policy, using the already locked normalization crate. Python asset survival keeps
+its broader conservative NFD/casefold keys and original publication spellings.
+Inside one local merge, retirement and unrelated-state verification share one
+parsed snapshot of its copied baseline. Candidate readback stays fresh; this
+bounded reuse neither caches mounted inputs nor removes parent transaction guards.
 
 Source packaging includes the executable and upstream license/full GPL text, not
 private fixtures. Distribution review and the wider CDJ model/firmware/control

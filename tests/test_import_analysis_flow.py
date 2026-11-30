@@ -11,10 +11,10 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import QEvent, QMimeData, QPointF, QUrl, Qt
+from PySide6.QtCore import QObject, QEvent, QMimeData, QPointF, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QDropEvent, QKeyEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QTreeWidgetItem
+from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QMessageBox, QTreeWidgetItem
 
 from soundbox import analysis, analysis_jobs, imports, local_cues, local_grid, shared_imports
 from soundbox.library import Library, Track, Playlist
@@ -648,6 +648,140 @@ class ImportAnalysisFlow(unittest.TestCase):
             analyze.assert_not_called()
         self.assertEqual(len(imports.expand_paths([folder,folder / 'first.wav'])),2)
 
+    def _held_local_folder_drop(self, mutate, *, accepted=False):
+        w=self.win;w.custom={'Set':[]};w.settings['analysis']=dict(automatic=False)
+        self.assertTrue(w._save_state());w._refresh_custom()
+        folder=self.root/'held-local-target';folder.mkdir()
+        path=folder/'new.wav';path.write_bytes(b'owned import fixture')
+        entered=threading.Event();release=threading.Event();self.addCleanup(release.set)
+        expand=imports.expand_paths
+        def held(*args,**kwargs):
+            entered.set()
+            if not release.wait(5):raise AssertionError('Held folder expansion was not released')
+            return expand(*args,**kwargs)
+        with mock.patch('soundbox.imports.expand_paths',side_effect=held), \
+                mock.patch.object(w,'_probe_import_metadata'):
+            w.table.files_dropped.emit('Set',[str(folder)])
+            self.assertTrue(entered.wait(2));self.assertEqual(w._import_tasks.pending,1)
+            mutate()
+            before=StateRepository(w._data_file).load();raw=w._data_file.read_bytes()
+            members=list(w.custom.get('Set',[]))
+            release.set();self.wait(lambda:w._import_tasks.pending==0)
+        if accepted:
+            tid,=w.imported
+            self.assertEqual(w.custom['Set'],members+[tid])
+            self.assertEqual(w.lib.tracks_by_id[tid].path,path)
+            saved=StateRepository(w._data_file).load()
+            self.assertEqual(saved['custom'],w.custom);self.assertEqual(saved['imported'],w.imported)
+        else:
+            self.assertFalse(w.imported,'Expired destination admitted a fresh import')
+            self.assertEqual(StateRepository(w._data_file).load(),before)
+            self.assertEqual(w._data_file.read_bytes(),raw)
+            self.assertFalse(w.settings.get(shared_imports.KEY));self.assertFalse(w.settings.get(analysis_jobs.KEY))
+
+    def test_folder_drop_cannot_recreate_a_renamed_local_destination(self):
+        def rename():
+            self.win._rename_local_node('playlist','Set','Renamed')
+            self.assertEqual(self.win.custom,{'Renamed':[]})
+        self._held_local_folder_drop(rename)
+
+    def test_folder_drop_cannot_recreate_a_deleted_local_destination(self):
+        def delete():
+            with mock.patch('desktop.playlist_folders.QMessageBox.question',return_value=QMessageBox.Yes):
+                self.win._delete_local_node('playlist','Set')
+            self.assertEqual(self.win.custom,{})
+        self._held_local_folder_drop(delete)
+
+    def test_folder_drop_expires_after_destination_rename_round_trip(self):
+        def rename():
+            self.win._rename_local_node('playlist','Set','Renamed')
+            self.win._rename_local_node('playlist','Renamed','Set')
+            self.assertEqual(self.win.custom,{'Set':[]})
+        self._held_local_folder_drop(rename)
+
+    def test_folder_drop_expires_after_destination_delete_and_equal_recreation(self):
+        def recreate():
+            with mock.patch('desktop.playlist_folders.QMessageBox.question',return_value=QMessageBox.Yes):
+                self.win._delete_local_node('playlist','Set')
+            with mock.patch('desktop.playlist_folders.QInputDialog.getText',return_value=('Set',True)):
+                self.win._new_local_playlist(parent='')
+            self.assertEqual(self.win.custom,{'Set':[]})
+        self._held_local_folder_drop(recreate)
+
+    def test_folder_drop_keeps_an_unchanged_destination(self):
+        self._held_local_folder_drop(lambda:None,accepted=True)
+
+    def test_folder_drop_keeps_destination_through_membership_replacement_and_save(self):
+        def edit():
+            first=self.track('earlier');second=self.track('keep')
+            self.win._on_tracks_dropped('Set',[first.track_id,second.track_id])
+            self.win._remove_from_custom('Set',[first.track_id])
+            self.assertEqual(self.win.custom['Set'],[second.track_id])
+            self.win.settings['import_dir']=str(self.root/'other-choice')
+            self.assertTrue(self.win._save_state())
+        self._held_local_folder_drop(edit,accepted=True)
+
+    def test_folder_drop_keeps_destination_through_unrelated_tree_creation_and_move(self):
+        def edit():
+            with mock.patch('desktop.playlist_folders.QInputDialog.getText',return_value=('Folder',True)):
+                self.win._new_local_folder(parent='')
+            node=self.win.settings['custom_playlist_tree'][0]
+            if 'folder' not in node:node=self.win.settings['custom_playlist_tree'][1]
+            self.win._move_local_node('playlist:Set',node['folder'],0)
+            self.assertEqual(self.win.custom,{'Set':[]})
+        self._held_local_folder_drop(edit,accepted=True)
+
+    def test_folder_drop_keeps_destination_after_refused_rename_save(self):
+        def refused():
+            with mock.patch.object(self.win,'_save_state',return_value=False):
+                self.win._rename_local_node('playlist','Set','Refused')
+            self.assertEqual(self.win.custom,{'Set':[]})
+        self._held_local_folder_drop(refused,accepted=True)
+
+    def test_folder_drop_keeps_destination_after_refused_delete_save(self):
+        def refused():
+            with mock.patch('desktop.playlist_folders.QMessageBox.question',return_value=QMessageBox.Yes), \
+                    mock.patch.object(self.win,'_save_state',return_value=False):
+                self.win._delete_local_node('playlist','Set')
+            self.assertEqual(self.win.custom,{'Set':[]})
+        self._held_local_folder_drop(refused,accepted=True)
+
+    def test_folder_drop_keeps_destination_through_compatible_source_snapshot(self):
+        def refreshed():
+            self.win.lib=Library(dict(self.win.lib.tracks_by_id),[],self.win.lib.source)
+        self._held_local_folder_drop(refreshed,accepted=True)
+
+    def test_named_picker_refuses_renamed_destination_before_import_directory_changes(self):
+        w=self.win;w.custom={'Set':[]};w.settings['analysis']=dict(automatic=False)
+        self.assertTrue(w._save_state());before=w.settings.get('import_dir');saved=[]
+        path=self.root/'new.wav';path.write_bytes(b'owned import fixture')
+        def choose(*_args):
+            w._rename_local_node('playlist','Set','Renamed');saved.append(w._data_file.read_bytes())
+            return [str(path)],''
+        with mock.patch('desktop.app.QFileDialog.getOpenFileNames',side_effect=choose):
+            w._import_dialog('Set')
+        self.assertEqual(w.custom,{'Renamed':[]});self.assertFalse(w.imported)
+        self.assertEqual(w.settings.get('import_dir'),before);self.assertEqual(w._data_file.read_bytes(),saved[0])
+
+    def test_duplicate_import_cannot_cross_a_destination_rename_round_trip(self):
+        w=self.win;w.settings['analysis']=dict(automatic=False)
+        old=self.root/'old.wav';new=self.root/'new.wav'
+        old.write_bytes(b'old fixture');new.write_bytes(b'fresh fixture')
+        with mock.patch.object(w,'_probe_import_metadata'):
+            w._import_files([str(old)])
+        tid,=w.imported;w.custom={'Set':[tid]};self.assertTrue(w._save_state())
+        original=deepcopy(w.imported);saved=[]
+        def confirm(*_args):
+            w._rename_local_node('playlist','Set','Renamed')
+            w._rename_local_node('playlist','Renamed','Set')
+            self.assertEqual(w.custom,{'Set':[tid]});saved.append(w._data_file.read_bytes())
+            return True
+        with mock.patch.object(w,'_confirm_duplicate_add',side_effect=confirm), \
+                mock.patch.object(w,'_probe_import_metadata'):
+            w.table.files_dropped.emit('Set',[str(old),str(new)])
+        self.assertEqual(w.imported,original)
+        self.assertEqual(w.custom,{'Set':[tid]});self.assertEqual(w._data_file.read_bytes(),saved[0])
+
     def test_formatting_refuses_new_file_folder_dialog_and_shared_import_before_admission(self):
         path=self.root/'new.wav';path.write_bytes(b'owned import fixture')
         folder=self.root/'folder';folder.mkdir()
@@ -668,6 +802,100 @@ class ImportAnalysisFlow(unittest.TestCase):
         save.assert_not_called();picker.assert_not_called();expand.assert_not_called();probe.assert_not_called()
         self.assertEqual(status.call_count,4)
         self.assertTrue(all('formatting' in call.args[0] for call in status.call_args_list))
+
+    def _picker_refresh_fixture(self):
+        w=self.win
+        for name in ('_apply_loaded_library','_sync_rekordbox_connection','_sync_tags','_cache_library',
+                     '_arm_waveform_rechecks','_schedule_stock_artwork','_refresh_devices',
+                     '_resume_analysis_jobs','_probe_import_metadata'):
+            self.enterContext(mock.patch.object(w,name))
+        self.enterContext(mock.patch.object(w.shared_import_controller,'schedule'))
+        self.enterContext(mock.patch.object(w.media_controller,'discover'))
+        a=Library({},[],self.root/'a/master.db',source_kind='rekordbox-db',source_library_id='111')
+        b=Library({},[],self.root/'b/master.db',source_kind='rekordbox-db',source_library_id='222')
+        w.lib=Library({},[],self.root/'previous.xml',source_kind='rekordbox-xml')
+        self.assertTrue(w._on_refresh_done(a,selection_path=str(a.source)),w.status_label.text())
+        start=self.root/'picker-start';start.mkdir()
+        w.settings['import_dir']=str(start);w.settings['analysis']=dict(automatic=False)
+        self.assertTrue(w._save_state())
+        path=self.root/'chosen/picked.wav';path.parent.mkdir()
+        with wave.open(str(path),'wb') as audio:
+            audio.setnchannels(2);audio.setsampwidth(2);audio.setframerate(44100);audio.writeframes(b'\0'*4096)
+        return a,b,path
+
+    def _admitted_picker_refresh(self,library):
+        readers=[]
+        class Reader(QObject):
+            finished=Signal()
+            def __init__(self,_path):
+                super().__init__();self.result=library;self.error='';self.metadata_changed_ids=();readers.append(self)
+            def start(self):pass
+        self.enterContext(mock.patch('desktop.app.RefreshWorker',Reader))
+        self.win._start_rekordbox_refresh(library.source,selection=True)
+        self.assertEqual(len(readers),1);self.assertIs(self.win._refresh_worker,readers[0])
+        return readers[0]
+
+    def _choose_file_after(self,path,during):
+        errors=[];case=self
+        def choose(*_args,**_kwargs):
+            # Model the picker boundary with an owned real Qt modal loop, so
+            # queued source publication can run without browsing host folders.
+            dialog=QDialog(self.win)
+            def publish():
+                try:
+                    case.assertIs(QApplication.activeModalWidget(),dialog);during()
+                except BaseException as exc:errors.append(exc)
+                finally:dialog.accept()
+            QTimer.singleShot(0,dialog,publish)
+            try:dialog.exec()
+            finally:dialog.deleteLater()
+            return [str(path)],'Audio files'
+        with mock.patch('desktop.app.QFileDialog.getOpenFileNames',side_effect=choose):self.win._import_dialog(None)
+        if errors:raise errors[0]
+
+    def test_picker_opened_on_a_cannot_admit_into_queued_selected_b(self):
+        a,b,path=self._picker_refresh_fixture();w=self.win;reader=self._admitted_picker_refresh(b)
+        self.assertEqual(w.lib.source,a.source);expected=[]
+        def publish():
+            reader.finished.emit();self.assertEqual(w.lib.source,b.source)
+            expected.append(StateRepository(w._data_file).load())
+        self._choose_file_after(path,publish)
+        current=StateRepository(w._data_file).load()
+        self.assertEqual(current['settings'].get(shared_imports.KEY,[]),[])
+        self.assertEqual(current,expected[0]);self.assertEqual(w.imported,{})
+        self.assertEqual(w.lib.source,b.source);self.assertEqual(w.lib.source_library_id,'222')
+
+    def test_picker_allows_same_source_readback_and_retains_opening_analysis_options(self):
+        a,_b,path=self._picker_refresh_fixture();w=self.win;reader=self._admitted_picker_refresh(replace(a))
+        opening=shared_imports.import_preferences(w.settings['analysis'])
+        later=dict(automatic=True,bpm=False,key=False)
+        def publish():
+            reader.finished.emit();self.assertEqual(w.lib.source,a.source)
+            w.settings['analysis']=later;self.assertTrue(w._save_state())
+        self._choose_file_after(path,publish)
+        state=StateRepository(w._data_file).load();job,=state['settings'][shared_imports.KEY]
+        self.assertEqual((job['source'],job['library_id']),(str(a.source),'111'))
+        self.assertEqual(job['preferences'],opening);self.assertEqual(state['settings']['analysis'],later)
+        self.assertEqual(state['imported'],w.imported);self.assertEqual(len(w.imported),1)
+        self.assertEqual(state['settings']['import_dir'],str(path.parent))
+
+    def test_picker_restore_epoch_change_refuses_before_directory_or_import_mutation(self):
+        _a,_b,path=self._picker_refresh_fixture();w=self.win;before=w._data_file.read_bytes()
+        start=w.settings['import_dir']
+        def restored():w._state_repository.area.generation+=1
+        self._choose_file_after(path,restored)
+        self.assertEqual(w._data_file.read_bytes(),before);self.assertEqual(w.settings['import_dir'],start)
+        self.assertEqual(w.imported,{});self.assertFalse(w.settings.get(shared_imports.KEY))
+
+    def test_picker_shutdown_maintenance_and_cancel_leave_canonical_state_unchanged(self):
+        self._picker_refresh_fixture();w=self.win;before=w._data_file.read_bytes()
+        for flag in ('_shutting_down','_state_maintenance'):
+            with self.subTest(flag=flag),mock.patch.object(w,flag,True), \
+                    mock.patch('desktop.app.QFileDialog.getOpenFileNames') as picker:
+                w._import_dialog(None);picker.assert_not_called()
+        with mock.patch('desktop.app.QFileDialog.getOpenFileNames',return_value=([],'')):
+            w._import_dialog(None)
+        self.assertEqual(w._data_file.read_bytes(),before);self.assertEqual(w.imported,{})
 
     def test_admitted_folder_drop_blocks_format_until_complete_visible_and_durable_import(self):
         folder=self.root/'held-folder';folder.mkdir()
@@ -789,6 +1017,191 @@ class ImportAnalysisFlow(unittest.TestCase):
         self.assertEqual(StateRepository(w._data_file).load()['imported'],w.imported)
         self.assertTrue(w._begin_state_maintenance());w._end_state_maintenance()
 
+    def test_import_metadata_save_failure_retains_records_and_track_until_durable_retry(self):
+        track=self.track('metadata-save');path=track.path;w=self.win
+        with wave.open(str(path),'wb') as audio:
+            audio.setnchannels(1);audio.setsampwidth(2);audio.setframerate(44100)
+            audio.writeframes(b'\0\0'*44100)
+        w.imported={track.track_id:dict(path=str(path),size=0,time=0,added_ts=123)}
+        prior=w.imported;record=prior[track.track_id];before=deepcopy(prior)
+        original=imports.make_track(track.track_id,record);w.lib.tracks_by_id[track.track_id]=original
+        self.assertTrue(w._save_state());manifest=w._data_file.read_bytes()
+        with mock.patch.object(w._state_repository,'save',side_effect=OSError('generated metadata storage failure')), \
+                mock.patch.object(w,'_invalidate_rows') as invalidate,mock.patch.object(w,'_reload_current_view') as reload:
+            w._probe_import_metadata([track.track_id]);self.wait(lambda:w._import_tasks.pending==0)
+        self.assertIs(w.imported,prior);self.assertIs(w.imported[track.track_id],record)
+        self.assertEqual(w.imported,before);self.assertIs(w.lib.tracks_by_id[track.track_id],original)
+        self.assertEqual(w._data_file.read_bytes(),manifest);invalidate.assert_not_called();reload.assert_not_called()
+        def publish(_ids):
+            current=StateRepository(w._data_file).load()['imported']
+            self.assertEqual(current,w.imported);self.assertEqual(current[track.track_id]['time'],1)
+            self.assertGreater(current[track.track_id]['size'],0)
+            self.assertEqual(current[track.track_id]['added_ts'],123)
+            self.assertTrue(current[track.track_id].get('file_bookmark'))
+        with mock.patch.object(w,'_invalidate_rows',side_effect=publish) as invalidate, \
+                mock.patch.object(w,'_reload_current_view') as reload:
+            w._probe_import_metadata([track.track_id]);self.wait(lambda:w._import_tasks.pending==0)
+        invalidate.assert_called_once_with([track.track_id]);reload.assert_called_once_with()
+        self.assertEqual(w.lib.tracks_by_id[track.track_id].total_time,1)
+        self.assertEqual(w.imported[track.track_id]['added_ts'],123)
+
+    @staticmethod
+    def _probe_wav(path, *, frames=44100, rate=44100):
+        with wave.open(str(path),'wb') as audio:
+            audio.setnchannels(1);audio.setsampwidth(2);audio.setframerate(rate)
+            audio.writeframes(b'\0\0'*frames)
+
+    def _changed_probe_file(self,kind,*,during=False,reimport=False):
+        import os
+        w=self.win;track=self.track('probe-epoch');path=track.path
+        self._probe_wav(path);w.settings['analysis']=dict(automatic=False)
+        w.imported={track.track_id:dict(path=str(path),size=path.stat().st_size,time=0,
+            added_ts=123,file_bookmark='preserved earlier bookmark')}
+        original=imports.make_track(track.track_id,w.imported[track.track_id]);w.lib.tracks_by_id[track.track_id]=original
+        prior=w.imported;record=prior[track.track_id];before=deepcopy(prior)
+        self.assertTrue(w._save_state());manifest=w._data_file.read_bytes();old=path.stat()
+        def mutate():
+            if kind=='replace':
+                other=self.root/'replacement.wav';self._probe_wav(other,frames=88200);other.replace(path)
+                self.assertNotEqual(path.stat().st_ino,old.st_ino)
+            elif kind=='rewrite':
+                self._probe_wav(path,rate=22050)
+                os.utime(path,ns=(old.st_atime_ns,old.st_mtime_ns))
+                now=path.stat();self.assertEqual((now.st_ino,now.st_size,now.st_mtime_ns),
+                    (old.st_ino,old.st_size,old.st_mtime_ns))
+                self.assertNotEqual(now.st_ctime_ns,old.st_ctime_ns)
+            elif kind=='missing':path.unlink()
+            elif kind=='link':
+                other=self.root/'linked.wav';self._probe_wav(other,frames=88200)
+                path.unlink();path.symlink_to(other)
+            else:raise AssertionError('Unknown fixture mutation')
+        probe=imports.probe
+        def changed(candidate):
+            value=probe(candidate);mutate();return value
+        with mock.patch('soundbox.imports.probe',side_effect=changed if during else probe), \
+                mock.patch.object(w,'_invalidate_rows') as invalidate, \
+                mock.patch.object(w,'_reload_current_view') as reload:
+            w._probe_import_metadata([track.track_id]);worker=next(iter(w._import_tasks._workers))
+            self.assertTrue(worker.wait(5000));self.assertFalse(worker.isRunning())
+            self.assertEqual(w._import_tasks.pending,1)
+            if not during:mutate()
+            self.wait(lambda:w._import_tasks.pending==0)
+        self.assertTrue(w.imported is prior,'Stale probe replaced imported root')
+        self.assertTrue(w.imported[track.track_id] is record,'Stale probe replaced imported record')
+        self.assertTrue(w.imported==before,'Stale probe changed imported facts')
+        self.assertTrue(w.lib.tracks_by_id[track.track_id] is original,'Stale probe replaced Track')
+        self.assertTrue(w._data_file.read_bytes()==manifest,'Stale probe changed canonical state')
+        invalidate.assert_not_called();reload.assert_not_called()
+        if reimport:
+            w._import_files([str(path)]);self.wait(lambda:w._import_tasks.pending==0)
+            self.assertEqual(set(w.imported),{track.track_id})
+            self.assertEqual(w.imported[track.track_id]['time'],2)
+            self.assertEqual(w.imported[track.track_id]['size'],path.stat().st_size)
+            self.assertEqual(w.imported[track.track_id]['added_ts'],123)
+            self.assertEqual(w.lib.tracks_by_id[track.track_id].total_time,2)
+            self.assertEqual(StateRepository(w._data_file).load()['imported'],w.imported)
+
+    def test_joined_import_probe_cannot_publish_an_atomically_replaced_file(self):
+        self._changed_probe_file('replace',reimport=True)
+
+    def test_joined_import_probe_detects_same_inode_size_and_mtime_rewrite(self):
+        self._changed_probe_file('rewrite')
+
+    def test_import_probe_cannot_mix_facts_across_a_worker_side_replacement(self):
+        self._changed_probe_file('replace',during=True)
+
+    def test_joined_import_probe_preserves_records_when_file_disappears(self):
+        self._changed_probe_file('missing')
+
+    def test_joined_import_probe_refuses_a_leaf_link_replacement(self):
+        self._changed_probe_file('link')
+
+    def test_import_probe_keeps_unknown_duration_and_optional_bookmark_contract(self):
+        w=self.win;track=self.track('unknown-header');path=track.path
+        w.imported={track.track_id:dict(path=str(path),size=0,time=0,added_ts=123,file_bookmark='existing')}
+        self.assertTrue(w._save_state())
+        with mock.patch('soundbox.file_locations.create_bookmark',return_value=''):
+            w._probe_import_metadata([track.track_id]);self.wait(lambda:w._import_tasks.pending==0)
+        rec=w.imported[track.track_id]
+        self.assertEqual((rec['time'],rec['size'],rec['added_ts'],rec['file_bookmark']),
+                         (0,path.stat().st_size,123,'existing'))
+        self.assertEqual(set(rec),{'path','time','size','added_ts','file_bookmark'})
+        self.assertEqual(StateRepository(w._data_file).load()['imported'],w.imported)
+
+    def test_import_probe_publishes_only_unchanged_members_of_a_mixed_batch(self):
+        w=self.win;stale=self.track('stale-probe');good=self.track('good-probe')
+        self._probe_wav(stale.path);self._probe_wav(good.path,frames=132300)
+        w.imported={t.track_id:dict(path=str(t.path),size=0,time=0,added_ts=123) for t in (stale,good)}
+        prior=w.imported;old_record=prior[stale.track_id];self.assertTrue(w._save_state())
+        def published(ids):
+            self.assertEqual(ids,[good.track_id])
+            self.assertEqual(StateRepository(w._data_file).load()['imported'],w.imported)
+        with mock.patch.object(w,'_invalidate_rows',side_effect=published) as invalidate:
+            w._probe_import_metadata([stale.track_id,good.track_id]);worker=next(iter(w._import_tasks._workers))
+            self.assertTrue(worker.wait(5000));self.assertEqual(w._import_tasks.pending,1)
+            replacement=self.root/'replaced-batch.wav';self._probe_wav(replacement,frames=88200)
+            replacement.replace(stale.path)
+            self.wait(lambda:w._import_tasks.pending==0)
+        self.assertIs(w.imported[stale.track_id],old_record)
+        self.assertIs(w.lib.tracks_by_id[stale.track_id],stale)
+        self.assertEqual(w.imported[good.track_id]['time'],3)
+        self.assertEqual(w.imported[good.track_id]['size'],good.path.stat().st_size)
+        self.assertEqual(w.lib.tracks_by_id[good.track_id].total_time,3)
+        invalidate.assert_called_once_with([good.track_id])
+
+    def test_explicit_reimport_refreshes_complete_cached_details_without_losing_curation(self):
+        w=self.win;track=self.track('known-details');path=track.path;self._probe_wav(path)
+        w.settings['analysis']=dict(automatic=False)
+        w.imported={track.track_id:dict(path=str(path),size=path.stat().st_size,time=1,added_ts=123)}
+        w.lib.tracks_by_id[track.track_id]=imports.make_track(track.track_id,w.imported[track.track_id])
+        w.custom={'Keep':[track.track_id]};w.titles[track.track_id]='Curated title'
+        self.assertTrue(w._save_state());self._probe_wav(path,frames=88200)
+        w.table.files_dropped.emit('',[str(path)])
+        self.wait(lambda:getattr(getattr(w,'_import_tasks',None),'pending',0)==0)
+        self.assertEqual(set(w.imported),{track.track_id})
+        self.assertEqual((w.imported[track.track_id]['time'],w.imported[track.track_id]['size']),
+                         (2,path.stat().st_size))
+        self.assertEqual(w.imported[track.track_id]['added_ts'],123)
+        self.assertEqual(w.custom,{'Keep':[track.track_id]});self.assertEqual(w.titles[track.track_id],'Curated title')
+        self.assertEqual(w.lib.tracks_by_id[track.track_id].total_time,2)
+        saved=StateRepository(w._data_file).load()
+        self.assertEqual(saved['imported'],w.imported);self.assertEqual(saved['custom'],w.custom)
+        self.assertEqual(saved['title_overrides'],w.titles)
+
+    def test_skipped_complete_file_duplicate_does_not_probe_details(self):
+        w=self.win;track=self.track('skipped-details');path=track.path;self._probe_wav(path)
+        w.settings['analysis']=dict(automatic=False)
+        w.imported={track.track_id:dict(path=str(path),size=path.stat().st_size,time=1,added_ts=123)}
+        w.custom={'Set':[track.track_id]};self.assertTrue(w._save_state());before=deepcopy(w.imported)
+        self._probe_wav(path,frames=88200)
+        with mock.patch.object(w,'_confirm_duplicate_add',return_value=False) as confirm, \
+                mock.patch.object(w,'_probe_import_metadata') as probe:
+            w.table.files_dropped.emit('Set',[str(path)])
+        confirm.assert_called_once();probe.assert_not_called()
+        self.assertEqual(w.imported,before);self.assertEqual(w.custom,{'Set':[track.track_id]})
+
+    def test_accepted_new_membership_refreshes_complete_import_details(self):
+        w=self.win;track=self.track('member-details');path=track.path;self._probe_wav(path)
+        w.settings['analysis']=dict(automatic=False)
+        w.imported={track.track_id:dict(path=str(path),size=path.stat().st_size,time=1,added_ts=123)}
+        w.custom={'New':[]};self.assertTrue(w._save_state());self._probe_wav(path,frames=88200)
+        w.table.files_dropped.emit('New',[str(path)])
+        self.wait(lambda:getattr(getattr(w,'_import_tasks',None),'pending',0)==0)
+        self.assertEqual(w.custom,{'New':[track.track_id]})
+        self.assertEqual((w.imported[track.track_id]['time'],w.imported[track.track_id]['size']),
+                         (2,path.stat().st_size))
+        self.assertEqual(StateRepository(w._data_file).load()['imported'],w.imported)
+
+    def test_explicit_native_only_file_drop_does_not_create_an_import_probe(self):
+        w=self.win;path=self.root/'native.wav';self._probe_wav(path)
+        track=Track('17','Native','Artist',path.as_uri(),bpm='140')
+        w.lib.tracks_by_id={'17':track};w.imported={};w.settings['analysis']=dict(automatic=False)
+        self.assertTrue(w._save_state())
+        with mock.patch.object(w,'_probe_import_metadata') as probe:
+            w.table.files_dropped.emit('',[str(path)])
+        probe.assert_not_called();self.assertEqual(w.imported,{})
+        self.assertIs(w.lib.tracks_by_id['17'],track)
+
     def test_collection_drop_is_visible_before_slow_metadata_and_clears_stale_search_sort(self):
         old = self.track('older')
         old.added_ts = 1
@@ -825,6 +1238,155 @@ class ImportAnalysisFlow(unittest.TestCase):
         with mock.patch.object(self.win,'_flash_status') as status:
             self.assertFalse(self.win._queue_shared_import([missing],dict(kind='collection')))
             status.assert_called_once()
+
+    def test_late_stat_failure_in_a_multi_file_drop_exposes_no_partial_import(self):
+        w=self.win;existing=self.track('prior-import')
+        w.imported={existing.track_id:dict(path=str(existing.path),time=0,size=existing.path.stat().st_size)}
+        w.custom={'Existing':[existing.track_id]};self.assertTrue(w._save_state())
+        before=w._data_file.read_bytes();imported=w.imported;custom=w.custom;tracks=dict(w.lib.tracks_by_id)
+        first=self.root/'first.wav';second=self.root/'second.wav'
+        first.write_bytes(b'generated first source');second.write_bytes(b'generated second source')
+        allocate=imports.new_id;stat=Path.stat;allocated=[]
+        def new_identity():
+            identity=allocate();allocated.append(identity);return identity
+        def storage(path,*args,**kwargs):
+            if path==second and len(allocated)==2:raise OSError('generated disappearance after file admission checks')
+            return stat(path,*args,**kwargs)
+        with mock.patch('soundbox.imports.new_id',side_effect=new_identity), \
+                mock.patch.object(Path,'stat',storage),mock.patch.object(w,'_save_state') as save, \
+                mock.patch.object(w,'_probe_import_metadata') as probe, \
+                mock.patch.object(w,'_refresh_custom') as refresh,mock.patch.object(w,'_flash_status') as status:
+            w._import_files([str(first),str(second)],'Existing')
+        self.assertEqual(len(allocated),2);self.assertIs(w.imported,imported);self.assertIs(w.custom,custom)
+        self.assertEqual(w.lib.tracks_by_id,tracks);self.assertEqual(w._data_file.read_bytes(),before)
+        save.assert_not_called();probe.assert_not_called();refresh.assert_not_called()
+        self.assertIn('Couldn’t import files',status.call_args.args[0])
+        self.assertIn('after file admission',status.call_args.args[0])
+        self.assertTrue(w._save_state());self.assertEqual(w._data_file.read_bytes(),before)
+
+    def _duplicate_finder_fixture(self):
+        w=self.win;existing=self.track('duplicate-existing');later=self.track('later-membership')
+        w.imported={existing.track_id:dict(path=str(existing.path),size=existing.path.stat().st_size,time=0)}
+        w.custom={'Set':[existing.track_id]};w.settings['analysis']=dict(automatic=False)
+        self.assertTrue(w._save_state())
+        fresh=self.root/'new-duplicate-drop.wav';fresh.write_bytes(b'generated fresh import')
+        return existing,later,fresh
+
+    def _finder_drop_during_duplicate(self,paths,during,*,accept=True):
+        from desktop.duplicate_dialog import DuplicateAddDialog
+        failures=[];case=self
+        class Dialog(DuplicateAddDialog):
+            def __init__(self,*args,**kwargs):
+                super().__init__(*args,**kwargs);QTimer.singleShot(0,self,self.run_during)
+            def run_during(self):
+                try:
+                    case.assertIs(QApplication.activeModalWidget(),self);during()
+                except BaseException as exc:failures.append(exc)
+                finally:self.accept() if accept else self.reject()
+        with mock.patch('desktop.duplicate_dialog.DuplicateAddDialog',Dialog):
+            self.win.table.files_dropped.emit('Set',[str(path) for path in paths])
+        if failures:raise failures[0]
+
+    def test_finder_duplicate_modal_keeps_unaccepted_imports_out_of_nested_saves(self):
+        existing,_later,fresh=self._duplicate_finder_fixture();w=self.win
+        before=deepcopy(w.imported);prior=w.imported
+        def nested_save():
+            self.assertEqual(w.imported,before);self.assertIs(w.imported,prior)
+            w.settings['modal_note']='later preference';self.assertTrue(w._save_state())
+            self.assertEqual(StateRepository(w._data_file).load()['imported'],before)
+        with mock.patch.object(w,'_probe_import_metadata'),mock.patch.object(w,'_resume_analysis_jobs'):
+            self._finder_drop_during_duplicate([existing.path,fresh],nested_save)
+        self.assertEqual(len(w.imported),2)
+        self.assertEqual(StateRepository(w._data_file).load()['imported'],w.imported)
+
+    def test_finder_duplicate_modal_preserves_later_durable_membership(self):
+        existing,later,fresh=self._duplicate_finder_fixture();w=self.win
+        before=deepcopy(w.imported);root=w.custom;bag=root['Set'];expected=[]
+        def newer():
+            bag.append(later.track_id);self.assertTrue(w._save_state())
+            expected.append(StateRepository(w._data_file).load())
+        with mock.patch.object(w,'_probe_import_metadata') as probe, \
+                mock.patch.object(w,'_resume_analysis_jobs'),mock.patch.object(w,'_flash_status') as status:
+            self._finder_drop_during_duplicate([existing.path,fresh],newer)
+        self.assertIs(w.custom,root);self.assertIs(w.custom['Set'],bag)
+        self.assertEqual(bag,[existing.track_id,later.track_id]);self.assertEqual(w.imported,before)
+        self.assertEqual(StateRepository(w._data_file).load(),expected[0]);probe.assert_not_called()
+        self.assertFalse(any('Imported ' in call.args[0] for call in status.call_args_list))
+
+    def test_finder_duplicate_skip_keeps_existing_once_and_saves_new_song_before_refresh(self):
+        existing,_later,fresh=self._duplicate_finder_fixture();w=self.win
+        before=deepcopy(w.imported)
+        def publish():
+            saved=StateRepository(w._data_file).load()
+            self.assertEqual(saved['imported'],w.imported);self.assertEqual(saved['custom'],w.custom)
+        with mock.patch.object(w,'_probe_import_metadata') as probe, \
+                mock.patch.object(w,'_resume_analysis_jobs'),mock.patch.object(w,'_refresh_custom',side_effect=publish):
+            self._finder_drop_during_duplicate([existing.path,fresh],lambda:self.assertEqual(w.imported,before),accept=False)
+        fresh_id=next(tid for tid in w.imported if tid!=existing.track_id)
+        self.assertEqual(w.custom['Set'],[existing.track_id,fresh_id]);probe.assert_called_once_with([fresh_id])
+
+    def test_finder_duplicate_save_failure_retains_later_queue_and_exact_current_owners(self):
+        existing,later,fresh=self._duplicate_finder_fixture();w=self.win;owners=[];stored=[]
+        w.settings['analysis']=dict(automatic=True,bpm=True,key=False)
+        save=w._state_repository.save
+        def newer():
+            w.settings[analysis_jobs.KEY]=analysis_jobs.admit([],w.lib,[later],dict(bpm=True,key=False))
+            self.assertTrue(w._save_state())
+            owners.append((w.imported,w.custom,w.custom['Set'],w.settings[analysis_jobs.KEY]))
+            stored.append(StateRepository(w._data_file).load())
+        def storage(changes):
+            if owners:raise OSError('generated import save failure after nested edit')
+            return save(changes)
+        with mock.patch.object(w._state_repository,'save',side_effect=storage), \
+                mock.patch.object(w,'_probe_import_metadata') as probe, \
+                mock.patch.object(w,'_resume_analysis_jobs'),mock.patch.object(w,'_refresh_custom') as refresh:
+            self._finder_drop_during_duplicate([existing.path,fresh],newer)
+        previous,custom,bag,jobs=owners[0]
+        self.assertIs(w.imported,previous);self.assertIs(w.custom,custom);self.assertIs(w.custom['Set'],bag)
+        self.assertIs(w.settings[analysis_jobs.KEY],jobs)
+        self.assertEqual(StateRepository(w._data_file).load(),stored[0]);probe.assert_not_called();refresh.assert_not_called()
+
+    def test_finder_duplicate_success_appends_to_later_analysis_queue(self):
+        existing,later,fresh=self._duplicate_finder_fixture();w=self.win
+        w.settings['analysis']=dict(automatic=True,bpm=True,key=False)
+        def newer():
+            w.settings[analysis_jobs.KEY]=analysis_jobs.admit([],w.lib,[later],dict(bpm=True,key=False))
+            self.assertTrue(w._save_state())
+        with mock.patch.object(w,'_probe_import_metadata'),mock.patch.object(w,'_resume_analysis_jobs'):
+            self._finder_drop_during_duplicate([existing.path,fresh],newer)
+        fresh_id=next(tid for tid in w.imported if tid!=existing.track_id)
+        self.assertEqual(w.custom['Set'],[existing.track_id,existing.track_id,fresh_id])
+        self.assertEqual([job['track_id'] for job in w.settings[analysis_jobs.KEY]],[later.track_id,fresh_id])
+        self.assertEqual(StateRepository(w._data_file).load()['settings'][analysis_jobs.KEY],w.settings[analysis_jobs.KEY])
+
+    def test_finder_duplicate_refuses_path_already_admitted_by_a_nested_collection_import(self):
+        existing,_later,fresh=self._duplicate_finder_fixture();w=self.win;owners=[];stored=[]
+        def newer():
+            w._import_files([str(fresh)])
+            fresh_id=next(tid for tid,rec in w.imported.items() if rec['path']==str(fresh))
+            owners.append((w.imported,w.custom,fresh_id));stored.append(StateRepository(w._data_file).load())
+        with mock.patch.object(w,'_probe_import_metadata') as probe,mock.patch.object(w,'_resume_analysis_jobs'):
+            self._finder_drop_during_duplicate([existing.path,fresh],newer)
+        imported,custom,fresh_id=owners[0]
+        self.assertIs(w.imported,imported);self.assertIs(w.custom,custom)
+        self.assertEqual(w.custom['Set'],[existing.track_id]);self.assertEqual(len(w.imported),2)
+        self.assertEqual(StateRepository(w._data_file).load(),stored[0]);probe.assert_called_once_with([fresh_id])
+
+    def test_finder_duplicate_refuses_source_adoption_and_restore_changes_without_staging(self):
+        existing,_later,fresh=self._duplicate_finder_fixture();w=self.win
+        before=StateRepository(w._data_file).load();prior=w.imported;custom=w.custom
+        changes=(lambda:setattr(w,'lib',replace(w.lib,source='replacement-source')),
+                 lambda:setattr(w.unification_controller,'state',lambda:dict(customs_done=True,
+                     nodes={'custom:Set':dict(id='42',uuid='native')})),
+                 lambda:setattr(w._state_repository.area,'generation',w._state_repository.area.generation+1))
+        for change in changes:
+            with self.subTest(change=changes.index(change)), \
+                    mock.patch.object(w,'_probe_import_metadata') as probe, \
+                    mock.patch.object(w,'_resume_analysis_jobs'),mock.patch.object(w,'_refresh_custom') as refresh:
+                self._finder_drop_during_duplicate([existing.path,fresh],change)
+                self.assertIs(w.imported,prior);self.assertIs(w.custom,custom)
+                self.assertEqual(StateRepository(w._data_file).load(),before)
+                probe.assert_not_called();refresh.assert_not_called()
 
     def test_direct_native_playlist_file_drop_captures_target_and_both_collection_membership(self):
         from test_ui_source_playlists import native_catalog

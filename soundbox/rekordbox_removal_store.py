@@ -201,28 +201,34 @@ def _restore_audio(audio,trashed,*,parent_identity):
     finally:os.close(handle)
 
 
-def _restore_absent_bytes(path,raw,*,parent_identity):
+def _restore_absent_bytes(path,raw,*,parent_identity,temporary,record_stage,expected_sha256):
     """Only fill a proved vacancy; a later external occupant always wins."""
+    if hashlib.sha256(raw).hexdigest()!=expected_sha256:
+        raise RecoveryRequired('Native resource backup changed after recovery preflight')
     with _restore_parent(path,parent_identity) as (parent,name,guard):
-        temporary='.soundbox-removal-'+uuid4().hex+'.tmp'
         handle=os.open(temporary,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=parent)
+        recorded=False
         try:
             view=memoryview(raw)
             while view:
                 count=os.write(handle,view)
                 if count<=0:raise OSError('Recovery write made no progress')
                 view=view[count:]
-            os.fsync(handle);guard();_fault('resource-restore-ready');guard()
+            os.fsync(handle);os.fsync(parent);guard()
+            # Canonical publication can succeed before a directory flush raises.
+            # Preserve the stage on that uncertain return as well as success.
+            recorded=True;record_stage(parent,handle)
+            _fault('resource-restore-recorded');guard();_fault('resource-restore-ready');guard()
             try:_exclusive_restore((parent,temporary),parent,name)
             except OSError as exc:raise RecoveryRequired('Resource recovery destination changed; backup and journal retained') from exc
             guard()
             if (_entity(os.stat(name,dir_fd=parent,follow_symlinks=False))!=_entity(os.fstat(handle))
-                    or _fd_sha(handle)!=hashlib.sha256(raw).hexdigest()):
+                    or _fd_sha(handle)!=expected_sha256):
                 raise RecoveryRequired('Resource recovery publication changed; journal retained')
-            os.fsync(parent)
+            os.fsync(parent);_fault('resource-restore-published')
         finally:
             try:
-                if _entity(os.stat(temporary,dir_fd=parent,follow_symlinks=False))==_entity(os.fstat(handle)):
+                if not recorded and _entity(os.stat(temporary,dir_fd=parent,follow_symlinks=False))==_entity(os.fstat(handle)):
                     os.unlink(temporary,dir_fd=parent)
             except FileNotFoundError:pass
             os.close(handle)
@@ -426,6 +432,12 @@ class RemovalStore:
             try:
                 tables=self._catalog(conn)
                 native_rows={r['ID']:r for r in tables['djmdContent']}
+                for selected in plan['selections']:
+                    if 'native_path' not in selected:continue
+                    raw=selected['native_path'];row=native_rows.get(selected['native_id'])
+                    if (type(raw) is not str or '\0' in raw or not Path(raw).is_absolute()
+                            or row and (row['UUID'],row['FolderPath'])!=(selected['uuid'],raw)):
+                        raise RecoveryRequired('Removal history native-path identity changed')
                 if plan.get('native_only'):
                     uuids=Counter(row['UUID'] for row in tables['djmdContent'])
                     if any(uuids[target['uuid']]!=1 for target in plan['targets']):
@@ -515,6 +527,7 @@ class RemovalStore:
                         if not absent and canonical.stat().st_dev!=self.trash_root.parent.stat().st_dev:
                             raise WriteProofError('This file requires a different volume’s Trash; no deletion was started')
                         selections.append(dict(id=tid,native_id=native_id,uuid=known.get('uuid',''),path=str(canonical),
+                            native_path=row['FolderPath'] if row else entry['path'],
                             title=entry['display']['title'],native_active=bool(row and not row['rb_local_deleted']),missing=absent))
                         if canonical not in seen_paths:
                             if absent:missing.append(str(canonical))
@@ -677,6 +690,74 @@ class RemovalStore:
             try:os.stat(name,dir_fd=parent,follow_symlinks=False)
             except FileNotFoundError:return False
             self._verify_recovery_leaf(parent,name,token);return True
+
+    def _resource_restore_names(self,folder,resource,plan):
+        key=hashlib.sha256(resource['path'].encode()).hexdigest()[:16]
+        return folder/('resource-restore-'+key+'.json'),'.soundbox-removal-'+plan['operation_id']+'-'+key+'.restoring'
+
+    def _resource_restore_view(self,folder,resource,plan):
+        marker_path,stage=self._resource_restore_names(folder,resource,plan)
+        if not marker_path.exists() and not marker_path.is_symlink():
+            with _restore_parent(resource['path'],_recovery_parent(plan,resource['path'])) as (parent,_name,_guard):
+                try:os.stat(stage,dir_fd=parent,follow_symlinks=False)
+                except FileNotFoundError:return None
+            raise RecoveryRequired('Unrecorded native resource restore stage; preserve all evidence')
+        _regular(marker_path);marker=json.loads(marker_path.read_bytes())
+        parent_identity=_recovery_parent(plan,resource['path'])
+        if (not isinstance(marker,dict) or set(marker)!={'format','operation_id','source','parent','token'}
+                or marker['format']!='soundbox-removal-resource-restore-v1'
+                or marker['operation_id']!=plan['operation_id'] or marker['source']!=resource['path']
+                or marker['parent']!=list(parent_identity)):
+            raise RecoveryRequired('Native resource restore marker changed; preserve all evidence')
+        token=marker['token']
+        if (not isinstance(token,dict) or set(token)!={'entity','sha256'} or token['sha256']!=resource['sha256']
+                or not isinstance(token['entity'],list) or len(token['entity'])!=3
+                or any(type(value) is not int for value in token['entity'])
+                or token['entity'][0]!=parent_identity[0] or token['entity'][2]!=stat.S_IFREG):
+            raise RecoveryRequired('Native resource restore entity changed; preserve all evidence')
+        with _restore_parent(resource['path'],parent_identity) as (parent,name,_guard):
+            present=[]
+            for leaf in (name,stage):
+                try:os.stat(leaf,dir_fd=parent,follow_symlinks=False)
+                except FileNotFoundError:continue
+                self._verify_recovery_leaf(parent,leaf,token);present.append(leaf)
+            if len(present)!=1:
+                raise RecoveryRequired('Native resource restore entity is missing or duplicated; journal retained')
+        return marker,present[0]==name
+
+    def _verify_resource_recovery(self,folder,resource,plan):
+        if self._resource_restore_view(folder,resource,plan) is not None:return
+        # A backup digest identifies bytes, never a new same-byte live owner.
+        with _restore_parent(resource['path'],_recovery_parent(plan,resource['path'])) as (parent,name,_guard):
+            try:os.stat(name,dir_fd=parent,follow_symlinks=False)
+            except FileNotFoundError:return
+            try:self._verify_recovery_leaf(parent,name,self._resource_claim(resource,plan)[1])
+            except (OSError,WriteProofError) as exc:
+                raise RecoveryRequired('Native resource recovery occupant changed; backup and journal retained') from exc
+
+    def _restore_resource(self,folder,resource,plan):
+        path=Path(resource['path']);view=self._resource_restore_view(folder,resource,plan)
+        marker_path,stage=self._resource_restore_names(folder,resource,plan)
+        if view is not None:
+            marker,live=view
+            if not live:
+                with _restore_parent(path,_recovery_parent(plan,path)) as (parent,name,guard):
+                    self._move_recovery_leaf(parent,stage,name,marker['token'],guard,'resource-restore-published')
+            return
+        if path.exists() or path.is_symlink():
+            self._verify_resource_recovery(folder,resource,plan);return
+        if self._resource_claim_present(resource,plan):
+            claim,token=self._resource_claim(resource,plan)
+            with _restore_parent(path,_recovery_parent(plan,path)) as (parent,name,guard):
+                self._move_recovery_leaf(parent,claim,name,token,guard,'resource-original-restored')
+            return
+        def record_stage(parent,handle):
+            marker=dict(format='soundbox-removal-resource-restore-v1',operation_id=plan['operation_id'],
+                source=resource['path'],parent=list(_entity(os.fstat(parent))),
+                token=dict(entity=list(_entity(os.fstat(handle))),sha256=resource['sha256']))
+            atomic_bytes(marker_path,_json(marker))
+        _restore_absent_bytes(path,Path(resource['backup']).read_bytes(),parent_identity=_recovery_parent(plan,path),
+                              temporary=stage,record_stage=record_stage,expected_sha256=resource['sha256'])
 
     def _retire_resource_claim(self,resource,plan):
         name,token=self._resource_claim(resource,plan)
@@ -880,18 +961,12 @@ class RemovalStore:
                 path=Path(resource['path']);backup=Path(resource['backup']);_regular(backup)
                 if _sha(backup)!=resource['sha256'] or path.is_symlink() or path.exists() and _sha(path)!=resource['sha256']:
                     raise RecoveryRequired('Native resource recovery differs')
+                self._verify_resource_recovery(folder,resource,plan)
             for audio in plan['audio']:
                 path=Path(audio['path']);trashed=locations[audio['path']]
                 _restore_audio(audio,trashed,parent_identity=_recovery_parent(plan,path))
             for resource in plan['resources']:
-                path=Path(resource['path'])
-                if not path.exists():
-                    if self._resource_claim_present(resource,plan):
-                        claim,token=self._resource_claim(resource,plan)
-                        with _restore_parent(path,_recovery_parent(plan,path)) as (parent,name,guard):
-                            self._move_recovery_leaf(parent,claim,name,token,guard,'resource-original-restored')
-                    else:_restore_absent_bytes(path,Path(resource['backup']).read_bytes(),
-                                              parent_identity=_recovery_parent(plan,path))
+                self._restore_resource(folder,resource,plan)
         for resource in plan['resources']:self._retire_resource_claim(resource,plan)
         self._settle_xml(folder,plan,expected_xml.read_bytes())
         result=dict(format=FORMAT,source=str(self.database),library_id=self.authority.library_id,

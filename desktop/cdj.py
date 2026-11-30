@@ -1073,35 +1073,44 @@ class CdjDeviceMixin:
         # cover. USB rows describe their native catalog reference only.
         row['art'] = 'cover' if song.artwork else ''
 
-    def _load_usb_song(self, song):
-        snapshot = self.usb_device_pages._snapshot
+    def _load_usb_song(self, song, *, _snapshot=None, _load_request=None):
+        if self._shutting_down:return
+        if _load_request is not None and not self.player_bar.load_request_current(_load_request):return
+        snapshot = self.usb_device_pages._snapshot if _snapshot is None else _snapshot
         if not hasattr(snapshot,'target') or snapshot.error or snapshot.notice:
             return
         dev = str(snapshot.target)
-        if self._defer_device_operation_until_scan_finishes(lambda:self._load_usb_song(song)):
-            return
         if self._device_operation_owned():
             self._flash_status('Wait for the current device operation')
+            return
+        if _load_request is None:_load_request=self.player_bar.reserve_load_request()
+        if not self.player_bar.load_request_current(_load_request):return
+        if self._defer_device_operation_until_scan_finishes(lambda:self._load_usb_song(
+                song,_snapshot=snapshot,_load_request=_load_request),target=dev):
             return
         from soundbox.cdj_usb import prepare_playback
         self._release_eject_ready()
         worker = CdjWorker(lambda _cancel,_progress:prepare_playback(snapshot.target,snapshot.mount_token,song))
         self._cdj_worker = worker
         def loaded(result):
-            if worker.stop.is_set() or self._shutting_down:
+            if (worker.stop.is_set() or self._shutting_down
+                    or not self.player_bar.load_request_current(_load_request)):
                 return
             if isinstance(result,Exception):
                 self._flash_status(str(result),15)
                 return
             audio,analysis = result
             track_id = f'usb:{snapshot.facts.volume_uuid}:{song.id}'
-            self._capture_autoplay_context(track_id)
+            def started():
+                if not self.player_bar.load_request_current(_load_request):return
+                self._capture_autoplay_context(track_id)
+                self._sync_cue_editing()
+                self._update_player_navigation()
+                self._flash_status('Loaded from USB',5)
             title = f'{song.artist} — {song.title}' if song.artist else song.title
             self.player_bar.play_track(track_id,audio,title=title,bpm=f'{song.bpm/100:.2f}' if song.bpm else None,
-                analysis_path=str(analysis) if analysis else '',autoplay=None,cues=None)
-            self._sync_cue_editing()
-            self._update_player_navigation()
-            self._flash_status('Loaded from USB',5)
+                analysis_path=str(analysis) if analysis else '',autoplay=None,cues=None,
+                on_started=started,load_request=_load_request)
         worker.finished.connect(lambda w=worker:self._finish_device_result_worker('_cdj_worker',w,loaded))
         self._start_device_worker(worker,dev,'inspect')
 

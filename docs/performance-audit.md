@@ -5,6 +5,171 @@ captures/copies follow the current retention rules; preserve compact receipts,
 required fixtures and unfinished recovery. Historical approvals are not current
 source/device/app-control permissions. Current installation is in [HANDOFF](HANDOFF.md).
 
+November28 review: all measurements and validation totals below keep their dated
+scope. The earlier candidate is not installed and predates the new defect fixes.
+Its failed gate, later green inherited baseline and repaired-tree final validation
+have separate scopes; focused passes and benchmark equality are not release proof.
+Current blockers, installed182 and candidate identities are tracked in HANDOFF.
+
+## CDJ fresh candidate map reuse — November28 source-only
+
+`verify_selected` now reuses the two track/two playlist maps already built from
+its fresh candidate Snapshot for preservation lookups. It retains full unselected
+track equality, playlist fields/exact membership, missing-baseline checks and the
+final raw track/playlist vector retirement scans. The latter cannot become map
+iteration: last-wins maps can hide an earlier duplicate ID. Candidate parsing,
+PDB/SQL playback-record checks and publication IO/guards remain unchanged.
+
+Seven serial before/after samples use the same generated10000 tracks,2002 nodes
+and21993 memberships with `scripts/benchmark_cdj_merge.py`. Median complete local
+merge is1.573177→1.564302s (0.56% lower); before1.550578–1.655919s and after
+1.551466–1.601419s overlap. This does **not** establish a meaningful end-to-end
+speedup. Four redundant map constructions are removed; peak memory and physical
+USB/FAT32/exFAT throughput were not measured. Every input/decoded/native/view
+witness is identical, including source IDs1/2 retired and shared3 retained.
+
+94 affected compiled export/Delete/no-op/IO cases pass in248.168s, pinned
+renderer7+4+2 and read-only review pass. The generated catalog/recipe's four files
+(6705800 bytes) are retired; compact receipts are
+`build/check/background/cdj-map-reuse-{before,after,retirement}.json`.
+RC-D19 remains open, including planning/publication/cleanup and hardware proof.
+
+## Graveyard scoped disposal history — November27 source-only
+
+The shared pure matcher rejects foreign source/kind/library and unrequested local
+IDs before validating and hashing a compact receipt. Current candidate keys and
+all identity/path/absence proofs remain mandatory on every call. No cache or
+filesystem reads were added. Scanning history still costs O(history), with one
+native-ID set only when relevant absence records need it.
+
+`scripts/benchmark_graveyard_disposals.py` generates500 current tracks/receipts,
+2000 foreign receipts and500 legacy records in memory. Five serial100-call samples
+measure median28.699937→6.303315ms per call (4.55×). Both versions return the same
+500 IDs, preserve generated input witnesses and emit identical input/output
+SHA-256 values. Small receipts are `build/check/background/graveyard-history-`
+`{before,after}.json`.25 affected matching/readiness/actual-window cases pass,
+including malformed scope/local types and tampered current-candidate keys.
+This isolates matching cost, not complete GUI frames, large live histories or
+native/device throughput. Existing ambiguous legacy history remains unscoped.
+
+## CDJ retirement progress bookkeeping — November27 source-only
+
+`cdj_transaction._commit` used to sum every change's immutable `retire` flag for
+each retired-asset progress callback. It now captures that count once. This
+changes only bookkeeping: original hash, path/mount/parent checks, durable writes,
+publication, cleanup and recovery behavior remain independently required.
+
+Three matched serial generated TEMP transactions, each with2731 changes and2728
+tiny retirements, measured these medians:
+
+| Phase | Original count loop | Captured count |
+| --- | ---: | ---: |
+| Planning | 0.2651s | 0.2652s |
+| Complete commit | 4.2770s | 4.1322s |
+| Cleanup | 1.3599s | 1.1987s |
+
+Every run performs8193 full hashes,21858 guards and35527 revalidations, with exact
+normalized manifest and required publication/retirement callback hashes.
+Retained owned/unowned bytes/inodes/mtimes, both catalog candidates/original
+backups, removed-asset absence and final journal absence pass. Timing-throttled
+intermediate checking events are recorded but excluded from callback equality;
+their exact timestamps/counts are not deterministic. An earlier after-run
+overlapped another test process and is not used as a timing comparison.
+
+Reproduce with `PYTHONPATH=. .venv/bin/python scripts/benchmark_cdj_retirement.py`.
+The fixture uses opaque generated catalog bytes to isolate transaction mechanics;
+it does not exercise native rendering or represent real media/USB throughput.
+51 affected transaction/Delete/cancellation/recovery tests pass. The original
+physical cleanup prototype remains withdrawn. RC-D19 stays open: planning,
+native catalog work and actual FAT32/exFAT performance need separate evidence.
+
+## CDJ copied-baseline parse reuse — November27 source-only
+
+Within one local `merge`, retirement and selected-state preservation verification
+parsed the same copied baseline independently. They now share one immutable
+snapshot for that operation. Main inspection and fresh candidate parsing remain;
+no mounted/source reads, hash/parent/mount guards, journals or publication change.
+Vendor code and the accepted catalog output policy are unchanged.
+
+Seven serial matched deletions from the required offline five-track catalog
+measured complete renderer invocation median0.805814→0.743322s (7.76%). Each sample
+copies only its three immutable catalog files into TEMP, removes the selected
+playlist and verifies surviving playlists. All input SHA-256, complete returned
+views, independent decoded classic/extended/SQLCipher output hashes and raw
+classic/extended bytes match across every before/after sample. The encrypted
+SQLCipher bytes are not compared as if their per-write encryption were stable;
+its complete rows/schema/protocol and integrity are independently checked.
+
+`scripts/benchmark_cdj_merge.py --samples 7` reproduces the bounded measurement.
+The fixture goes from five to zero tracks while retaining its other nodes; this
+is a small copied-catalog result, not scaled library, physical USB throughput,
+complete planning or cleanup timing. RC-D19 remains open. Native build/regressions
+pass. Retaining that snapshot through transformations extends its memory lifetime;
+peak-memory impact is unmeasured. The named970-case USB recovery run stops without
+a child report and exits1: no complete-case count or suite pass is claimed.
+The subsequent focused catalog/Delete run passes53 cases in155.809s, exercising
+compiled merges and independent native decoders, shared/unowned retention,
+duplicate memberships, folders, cancellation and recovery. Broader combined
+validation was pending at this checkpoint; this passing focused proof does not replace the
+failed named run.
+
+## Scaled generated catalog deletion baseline — November27 source-only
+
+The same ordinary renderer benchmark now supports generated TEMP catalogs:
+`--source NEW_TEMP_PATH --generate 10000 2000`, then reuse `--source` for byte-
+identical catalog-only samples. Generation uses normal defaults, a one-second
+generated PCM WAV, saved-analysis packet and authoritative render request; no
+private loader, pre-staging shortcut, user music, live source or device is used.
+The recipe produces10000 tracks and2002 nodes, including two folders and21993
+memberships. Delete101 removes source songs1/2; shared3 survives. Every unrelated
+playlist, duplicate occurrence and retained classic/Plus track row stays exact.
+The general retirement oracle uses exact selected member IDs and retained paths
+across both firmware catalogs.
+
+Five serial complete merge processes measure1.529051,1.572194,1.563779,1.552139
+and1.562967s, median1.562967s. All samples share input hashes, returned views,
+raw classic/extended output and independent complete classic/extended/SQLCipher
+semantic witnesses. `build/check/background/cdj-merge-large-baseline.json` binds
+the renderer/source/recipe identities. The earlier generation run's1.542011s
+median is provisional harness evidence, not a before/after comparison. No native
+code changed in this chunk and no additional speedup is claimed.
+
+Static audit finds repeated candidate-map construction locally, and per-playlist
+membership filtering in the pinned Snapshot reader. Their measured contribution
+is unknown; leave both unchanged rather than replacing the pinned reader without
+proof. This baseline isolates copied-catalog work, excluding source planning,
+publication, fsync/retirement and hardware. RC-D19 stays open. Generated media/
+analysis retired normally; the four retained catalog/recipe files are now retired
+too (6705800 logical bytes, not physical-reclamation measurement). Small timing,
+identity and retirement receipts remain; no generated archive is retained.
+
+## Python catalog reconciliation copy — November27 source-only
+
+`current_baseline` copied the complete historical manifest/view, read that old
+view without changing it, then discarded its copied view for the separately
+detached fresh catalog. It now borrows historical rows for this comparison and
+deep-copies remaining manifest fields together. Fresh catalog detachment,
+unknown/history fields, non-view aliases, ownership forgetting and every source/
+catalog/hash/publication rule remain. No native or transaction behavior changed.
+
+`scripts/benchmark_cdj_catalog.py` generates3300 tracks,660 playlists and a4837526-
+byte historical scalar payload, below the saved manifest's8MiB budget. Five
+serial five-call samples measure complete Python reconciliation median
+129.104075→96.328266ms per call (25.39%). Input and complete canonical-output SHA
+values match exactly before/after; inputs stay unchanged, observed changed-row
+claims are forgotten and current playlist bindings remain. This excludes full
+planning, native rendering, transaction publication/retirement and hardware; no
+end-to-end Delete gain or peak-memory measurement is claimed.
+
+44 catalog/no-op/compiled selected-Delete cases pass in104.373s, including generic
+USB and iPod-role coexistence, shared/unowned media, classic-only rows, duplicate
+memberships, folders, cancellation/recovery and manifest/profile refusals. New
+ownership controls mutate returned nested view/manifest/history owners and prove
+both inputs unchanged, preserve unknown aliases and exercise foreign-master
+reset. Lint/types/review pass. Small before/after receipts are
+`build/check/background/cdj-catalog-copy-{before,after}.json`; the fixture is
+in-memory and retains no catalog/media tree. RC-D19 stays open.
+
 ## Metadata cleanup throughput — November25 first-tester preparation
 
 The current bulk path groups at most eight existing, exact single-field native
@@ -313,7 +478,7 @@ Pruning remains a separate measured cost: an earlier logged 23:33 plan spent
 entity policy does not authorize removing normal Sync's content checks. No prune
 ownership or recovery behavior changed in this update.
 
-## Current delivery and measurement boundary — reviewed November23
+## Dated delivery and measurement boundary — reviewed November23
 
 The performance and cleanup changes below were delivered in the November21
 personal 174 installation, runtime

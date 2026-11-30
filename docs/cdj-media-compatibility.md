@@ -96,6 +96,18 @@ collision. Registered cross-codec changes require their separate locator/type
 authority. The narrow named-track pilot is provisioned; the general native locator profile is now provisioned after acceptance. New shared imports finish conversion and acknowledge current
 analysis/grid/cue drafts/path/destination before registration.
 
+Current source additionally captures every selected native row's exact raw path
+in new codec plans/receipts. Locator consumes that per-ID witness; legacy receipts
+retain their original canonical-path interpretation without guessing alias proof.
+The same canonical ACK transfers exact logical bindings, uncaptured metadata
+intentions, origin provenance and active curation pins while preserving newer
+values and immutable captured requests. Frozen same-song source generations
+settle before replacement; new generation/derived publication waits through ACK.
+Discard and restart retain unresolved physical conversion/Locator ownership,
+including when the old logical binding is absent. That recovery route resumes
+saved evidence only; it cannot admit another conversion or registration. These
+are source-validated corrections; current installed acceptance is in HANDOFF.
+
 Real WAV acceptance is complete. Sonny confirmed both load at24-bit and their
 correct44.1/48 clocks, then quit normally. All native grid/waveform packets remain
 exact; newer native Kaivon cue edits are preserved. Reload Tags/deck load leaves
@@ -125,3 +137,11 @@ DB publication. A rolled-back locator intent renews; committed replay preserves
 later musical edits. No manual file chooser is part of this workflow. File-only
 WAV conversions still make no native SQL changes. Physical CDJ acceptance and
 unavailable cloud files remain separate from these format/preservation proofs.
+
+Conversion does not update native FileSize or other technical columns. Native
+analysis discovery selects only its existing WAV/MP3 publication routes; an
+unstarted same-profile intent may durably renew to the current saved result after
+exact source/song/native-ID/UUID checks and only without private captured intent
+evidence. A converted WAV with stale native FileSize still refuses the existing
+native analysis planner, retaining its intention/error for reconciliation. This
+path renewal is not broader codec/profile or converted-FLAC publication acceptance.

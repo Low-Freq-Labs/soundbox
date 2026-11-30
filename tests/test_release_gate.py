@@ -170,6 +170,16 @@ class Worker(unittest.TestCase):
             failed=json.loads(report.read_text())
             self.assertFalse(failed['passed']);self.assertEqual(failed['ran'],3)
             with self.assertRaises(ValueError):verify_workers(failed)
+            # A child may exit before writing any report. Preserve its observed
+            # code while crediting no cases from that incomplete partition.
+            target.write_text(target.read_text().replace('self.assertTrue(False)',"__import__('os')._exit(37)"))
+            completed=subprocess.run(command,cwd=root,env=environment,capture_output=True,text=True,timeout=30)
+            self.assertEqual(completed.returncode,1,completed.stdout+completed.stderr)
+            missing=json.loads(report.read_text());self.assertFalse(missing['passed'])
+            worker=next(row for row in missing['workers'] if row['selected']==['test_b.Worker.test_private_state_and_overlap'])
+            self.assertEqual(worker['exit_code'],37);self.assertEqual(worker['ran'],0)
+            self.assertEqual(missing['ran'],2)
+            with self.assertRaises(ValueError):verify_workers(missing)
 
 
 class ReleaseGate(unittest.TestCase):
@@ -442,6 +452,9 @@ class Native(unittest.TestCase):
         self.assertEqual(missing.returncode,1,missing.stdout+missing.stderr)
         report=json.loads(self.report.read_text());self.assertFalse(report['passed'])
         self.assertIn('error',report['phases'][1])
+        self.assertEqual(report['phases'][1]['exit_code'],3)
+        self.assertEqual(report['ran'],1)
+        self.assertEqual(report['selected'],['test_chosen.Check.test_one'])
         phases=self.report.parent/(self.report.stem+'-phases')
         self.assertFalse((phases/'native.json').exists())
         path=self.root/'scripts/test-suites.json';catalog=json.loads(path.read_text())

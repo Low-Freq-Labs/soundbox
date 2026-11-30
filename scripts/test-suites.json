@@ -36,6 +36,7 @@
         "test_prepared_browser_refresh",
         "test_prepared_native_publication",
         "test_shared_engine_infrastructure",
+        "test_import_metadata_cancellation",
         "test_shared_import_controller",
         "test_shared_imports",
         "test_source_acquisition",
@@ -106,6 +107,7 @@
         "test_rekordbox_tag_rename",
         "test_rekordbox_tags",
         "test_shared_identity",
+        "test_import_metadata_cancellation",
         "test_shared_import_controller",
         "test_shared_imports",
         "test_smart_append_desktop",
@@ -169,10 +171,12 @@
       "integration": [
         "test_artist_alias_handlers",
         "test_artist_profile_action",
+        "test_artist_catalog_ownership",
         "test_background_metadata_presentation",
         "test_metadata_async_state",
         "test_metadata_background_pause",
         "test_metadata_companions",
+        "test_import_metadata_cancellation",
         "test_metadata_controller",
         "test_metadata_edit_persistence",
         "test_metadata_refresh",
@@ -244,6 +248,7 @@
       "integration": [
         "test_collapsed_native_folder_drag",
         "test_creation_placement_ui",
+        "test_local_folder_deletion",
         "test_native_node_move_ui",
         "test_native_playlist_hover",
         "test_native_playlist_identity_drag",
@@ -336,6 +341,7 @@
         "test_autoplay_candidates",
         "test_beat_jump_hold",
         "test_decode_wake",
+        "test_keyboard_capture_lifecycle",
         "test_keyboard_lookup",
         "test_keyboard_ui",
         "test_macos_defaults",
@@ -482,6 +488,7 @@
       ],
       "integration": [
         "test_art_review_scan",
+        "test_artist_catalog_ownership",
         "test_artist_profile_action",
         "test_artreview",
         "test_artwork_completion",
@@ -839,6 +846,7 @@
       "description": "Test runner/catalog, release inventory, package profiles, provenance and developer isolation.",
       "quick": [
         "test_release_gate",
+        "test_benchmark_cdj_merge",
         "test_test_suites",
         "test_layout",
         "test_app_provenance"

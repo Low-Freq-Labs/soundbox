@@ -115,6 +115,13 @@ cache misses; model detection bounds each SysInfo read. These checks preserve
 existing ownership, source separation and firmware commit order. Validation and
 installed status are recorded separately in [HANDOFF](HANDOFF.md).
 
+These checks do not establish complete foreign-arrival preservation. CDJ final
+publication and recovery still have reproduced late-arrival overwrite failures;
+stock/removal final claim disposal and broader rollback families retain separate
+[GAP-001/002 audit holds](rc-write-ledger.md#gap-001-and-gap-002--current-disposition-november26).
+Earlier path observations, descriptor pinning and coordinator serialization alone
+do not close those mutation boundaries.
+
 FAT32 may assign a different file ID when an empty temporary first receives data.
 Publication ownership must use the current still-open descriptor and no-follow
 named entry, including cleanup; its empty-file ID is not a stable witness.
@@ -255,6 +262,13 @@ still need peak transaction free space. Retained songs are inventory, not an aud
 Interruption resumes internally, and newer coherent native exports supersede old
 pending catalogs. Fresh source metadata/cues and exact new
 audio copies remain required. Ordinary stock/dual/Rockbox PIONEER guards remain.
+
+Fresh write planning requires unique track IDs and unique playlist/folder IDs
+inside each firmware catalog, with independent track/playlist namespaces. A
+duplicate blocks Export, Delete and settings before reconciliation; read-only
+browsing preserves the raw diagnostic rows. Equal IDs across Classic and Plus
+remain valid. This refusal protects catalog peers, independently of the open
+late-arrival publication/recovery protocol above.
 
 USB tabs are Overview, Playlists, Category, Sort, Column, Color, My Settings.
 General is a compact two-column form. Category/Sort edit active lists/order;
@@ -950,10 +964,11 @@ whole iPod or media tree. Backup ownership belongs to the user.
 Incremental art records verified ranges and never overwrites a referenced slot.
 It atomically copies new media, publishes artwork, writes iTunesDB last, and
 archives consumed play counts. Failure attempts to restore the original database/
-artwork set and retire that transaction's new media. The later rollback of
-acknowledged copies still needs the foreign-replacement ownership correction
-tracked in the [critical audit](critical-audit-2026-11.md); the new-file copy
-helper's scoped failure cleanup does not complete that later transaction boundary. An
+artwork set and retire that transaction's new media. Stock acknowledged-copy
+compensation requires the live receipt's exact entity and fresh catalog-reference
+checks around an exclusive claim; foreign replacements or adoptions stay with
+recovery attention. Final claim disposal, legacy evidence and broader rollback
+families retain their separate [critical audit](critical-audit-2026-11.md) holds. An
 incomplete existing artwork set fails during the read-only plan instead of
 being silently discarded. A playlist drop remains additive, while ordinary Sync
 uses the committed shadow to remove only exact managed track records/media that

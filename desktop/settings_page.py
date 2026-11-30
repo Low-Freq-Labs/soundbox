@@ -22,12 +22,13 @@ from PySide6.QtWidgets import (
 from .choices import ComboBox as QComboBox, Menu as QMenu, exec_transient_menu
 from .trees import GraveyardTree
 from .color_button import ColorButton
+from .track_menu import capture_tracks,source_scope
 
 _GRAVE_ROLE = Qt.UserRole + 11  # ("del", tid, None) | ("rem", tid, pid)
 
 import logging
 
-from soundbox import engine, metadata
+from soundbox import engine, metadata, graveyard
 from . import theme
 
 LOG = logging.getLogger("soundbox")
@@ -482,7 +483,8 @@ class SettingsPageMixin:
         from .keyboard import Keymap
         from .keyboard_page import KeyboardPage
         self._keyboard_page = KeyboardPage(
-            Keymap(self._keyboard_router.keymap.dump()), self._save_keyboard)
+            Keymap(self._keyboard_router.keymap.dump()), self._save_keyboard,
+            before_capture=self._keyboard_router.release_all)
         add_tab(self._keyboard_page, "Keyboard")
         add_tab(graveyard_page, "Graveyard")
         from .connections import RekordboxSection
@@ -531,19 +533,19 @@ class SettingsPageMixin:
             info=controller.info(tid) if controller else None
             return info.get('title') if info else f"track {tid}"
 
+        ids=set(self.hidden)|{tid for bag in self.removals.values() for tid in bag}
+        disposed=graveyard.disposed_ids(self.lib,self.settings,ids,
+            verified=getattr(getattr(self,'tag_controller',None),'verified',False))
         rows=[]
         for tid in sorted(self.hidden):
-            if tid in self.settings.get('graveyard_disposals',{}):continue
+            if tid in disposed:continue
             rows.append((("del",tid,None),title_of(tid),self.hidden_dates.get(tid,"")))
         for pid, bag in self.removals.items():
             pname = by_pid.get(pid, "?")
             for tid, date in bag.items():
-                if tid in self.settings.get('graveyard_disposals',{}):continue
+                if tid in disposed:continue
                 rows.append((("rem",tid,pid),f"{title_of(tid)}   (from {pname})",date or ""))
-        repository=getattr(self,'_state_repository',None)
-        source=((str(self.lib.source),self.lib.source_kind,self.lib.source_library_id) if self.lib else None,
-                controller,getattr(controller,'_generation',None),repository,
-                getattr(repository,'generation',None),getattr(getattr(repository,'area',None),'generation',None))
+        source=self._grave_view_scope()
         paths=controller.prepared_paths() if controller and hasattr(controller,'prepared_paths') else {}
         wanted={key:(title,date) for key,title,date in rows}
         painted={key:(item.text(0),item.text(1)) for key,item in zip(old_keys,old_items)}
@@ -616,22 +618,44 @@ class SettingsPageMixin:
             item.setHidden(hidden)
         if controller:controller.selection_changed()
 
+    def _grave_view_scope(self):
+        controller=getattr(self,'graveyard_controller',None)
+        repository=getattr(self,'_state_repository',None)
+        return (source_scope(self.lib),controller,getattr(controller,'_generation',None),repository,
+                getattr(repository,'generation',None),getattr(getattr(repository,'area',None),'generation',None))
+
+    def _grave_menu_action(self,callback):
+        scope=self._grave_view_scope()
+        def invoke():
+            if (self._shutting_down or self._state_maintenance or self._grave_view_scope()!=scope):
+                self._flash_status('The Graveyard changed; reopen this menu',6);return False
+            return callback()
+        return invoke
+
     def _grave_menu(self, pos):
         g = self._grave
         menu = QMenu(self)
         item = g.itemAt(pos)
         if item is not None:
-            menu.addAction('Load Track', lambda: self._grave_load(item))
+            # A source acknowledgement can rebuild and delete this row while
+            # the menu runs. Keep song facts, never the transient Qt item.
+            tid=item.data(0,_GRAVE_ROLE)[1]
+            binding=capture_tracks(self,(tid,))
+            menu.addAction('Load Track',self._grave_menu_action(
+                self._track_menu_action(binding,lambda:self._grave_load_id(tid))))
             menu.addSeparator()
         self._add_grave_restore_action(menu)
         if g.selectedItems():
             menu.addSeparator()
-            menu.addAction('Delete from Collection and disk…',self.removal_controller.request)
+            menu.addAction('Delete from Collection and disk…',self._grave_menu_action(self.removal_controller.request))
         exec_transient_menu(menu, g.mapToGlobal(pos))
 
     def _grave_load(self, item):
         data = item.data(0, _GRAVE_ROLE) if item is not None else None
-        track = self.lib.tracks_by_id.get(data[1]) if self.lib and data else None
+        self._grave_load_id(data[1] if data else None)
+
+    def _grave_load_id(self,tid):
+        track = self.lib.tracks_by_id.get(tid) if self.lib and tid else None
         if track is None:
             self._flash_status('Track is no longer in the library', 5)
             return
@@ -643,13 +667,19 @@ class SettingsPageMixin:
         if g.selectedItems():
             n = len(g.selectedItems())
             menu.addAction("Restore" if n == 1 else f"Restore {n} tracks",
-                           self._grave_restore_selected)
+                           self._grave_menu_action(self._grave_restore_selected))
 
     def _grave_restore_selected(self):
         picks = [it.data(0, _GRAVE_ROLE) for it in self._grave.selectedItems()]
         picks = [x for x in picks if x]
         if not picks:
             return
+        previous=(self.hidden,self.hidden_dates,self.removals)
+        restored_playlists={pid for kind,_tid,pid in picks if kind!='del'}
+        self.hidden=set(self.hidden)
+        self.hidden_dates=dict(self.hidden_dates)
+        self.removals={pid:dict(bag or {}) if pid in restored_playlists else bag
+                       for pid,bag in self.removals.items()}
         restored_global = set()
         for kind, tid, pid in picks:
             if kind == "del":
@@ -661,10 +691,16 @@ class SettingsPageMixin:
                 bag.pop(tid, None)
                 if not bag:
                     self.removals.pop(pid, None)
+        saved=False
+        try:
+            saved=self._save_state()
+        finally:
+            if not saved:self.hidden,self.hidden_dates,self.removals=previous
+        if not saved:return
         if getattr(self, '_cue_audition_track', None) in {pick[1] for pick in picks}:
             self._cue_audition_track = None
             self._sync_cue_editing()
-        self._after_track_edit(f"Restored {len(picks)} ✓")
+        self._after_track_edit(f"Restored {len(picks)} ✓",persist=False)
         self._refresh_graveyard()
         if restored_global:
             # Restored tracks become active again. The ordinary bounded scan

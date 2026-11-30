@@ -133,6 +133,88 @@ class NativeAnalysisQueue(unittest.TestCase):
         self.window.settings['analysis_results'][result_key(track.path)]=record
         return track
 
+    def test_completed_publication_cannot_suppress_another_librarys_same_logical_song(self):
+        from soundbox.state_repository import StateRepository
+        w=self.window;first=replace(w.lib,tracks_by_id=dict(w.lib.tracks_by_id))
+        repository=StateRepository(Path(self.area.name)/'canonical/library.json');save=w._save_state
+        def persist():
+            if not save():return False
+            repository.save(dict(settings=w.settings));return True
+        w._save_state=persist
+        self.controller.discover();self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+        self.assertEqual(len(self.calls),1)
+        first_memo=deepcopy(repository.load()['settings'][DONE])
+        # Read persisted settings independently, then publish a separate native
+        # source with the same audio/result/logical ID and fresh row identity.
+        w.settings=json.loads(json.dumps(repository.load()['settings']))
+        track=replace(first.tracks_by_id['sb-one'],source_native_id='789',
+            source_uuid='00000000-0000-4000-8000-000000000789')
+        w.lib=replace(first,source=Path('/other/master.db'),source_library_id='987',tracks_by_id={'sb-one':track})
+        w.tag_controller.configure(w.lib,True);w.tag_controller.busy=True
+        self.controller.discover()
+        self.assertEqual(len(self.controller.pending),1)
+        queued=self.controller.pending[0]
+        self.assertEqual((queued['source'],queued['library_id'],queued['native_id'],queued['uuid']),
+            ('/other/master.db','987','789',track.source_uuid))
+        self.assertEqual(repository.load()['settings'][KEY],[queued])
+        w.tag_controller.busy=False;self.controller.pump()
+        self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+        self.assertEqual(len(self.calls),2)
+        memo=repository.load()['settings'][DONE]
+        self.assertEqual(len(memo),2)
+        self.assertTrue(all(memo.get(key)==value for key,value in first_memo.items()))
+
+    def memo_key(self,tid):
+        library=self.window.lib;track=library.tracks_by_id[tid]
+        return native.completion_key(dict(source=str(library.source),library_id=library.source_library_id,
+            local_id=tid,native_id=track.native_id,uuid=track.source_uuid,
+            profile=native.cbr.PROFILE if track.path.suffix.lower()=='.mp3' else native.INITIAL_WAV_PROFILE))
+
+    def test_same_identity_fresh_unanalysed_readback_reuses_its_completion_without_a_save(self):
+        w=self.window;first=replace(w.lib,tracks_by_id=dict(w.lib.tracks_by_id))
+        self.controller.discover();self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+        w.lib=replace(first,tracks_by_id=dict(first.tracks_by_id));w.tag_controller.configure(w.lib,True)
+        self.assertFalse(w.lib.tracks_by_id['sb-one'].source_analysis_path)
+        w.tag_controller.busy=True
+        with mock.patch.object(w,'_save_state') as save:self.controller.discover()
+        save.assert_not_called();self.assertFalse(self.controller.pending);self.assertEqual(len(self.calls),1)
+
+    def test_legacy_completion_is_preserved_without_inventing_its_native_source(self):
+        w=self.window;opaque={'unknown':['preserve']}
+        legacy={'sb-one':digest(self.record),'future':opaque};w.settings[DONE]=legacy
+        w.tag_controller.busy=True;self.controller.discover()
+        self.assertEqual(len(self.controller.pending),1)
+        self.assertIs(w.settings[DONE],legacy)
+        job=deepcopy(self.controller.pending[0]);w.tag_controller.busy=False;self.controller.pump()
+        self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+        self.assertEqual(w.settings[DONE]['sb-one'],digest(self.record))
+        self.assertIs(w.settings[DONE]['future'],opaque)
+        self.assertEqual(w.settings[DONE][native.completion_key(job)],digest(self.record))
+        self.assertEqual(len(w.settings[DONE]),3)
+
+    def test_each_native_scope_component_requires_its_own_durable_publication_intent(self):
+        w=self.window;first=replace(w.lib,tracks_by_id=dict(w.lib.tracks_by_id))
+        self.controller.discover();self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+        original=first.tracks_by_id['sb-one'];memo=deepcopy(w.settings[DONE])
+        for field in ('source','library_id','local_id','native_id','uuid'):
+            with self.subTest(field=field):
+                track=original;source=first.source;library_id=first.source_library_id
+                if field=='source':source=Path('/different/master.db')
+                elif field=='library_id':library_id='999'
+                elif field=='local_id':track=replace(track,track_id='other-logical')
+                elif field=='native_id':track=replace(track,source_native_id='999')
+                else:track=replace(track,source_uuid='00000000-0000-4000-8000-000000000999')
+                w.lib=replace(first,source=source,source_library_id=library_id,tracks_by_id={track.track_id:track})
+                w.tag_controller.configure(w.lib,True);w.tag_controller.busy=True
+                self.controller.discover();self.assertEqual(len(self.controller.pending),1)
+                queued=self.controller.pending[0]
+                self.assertEqual(queued['local_id'],track.track_id)
+                self.assertEqual(queued['record'],self.record)
+                self.assertEqual(self.persisted[-1][KEY],[queued])
+                self.assertNotIn(native.completion_key(queued),memo)
+                w.settings[KEY]=[];self.assertTrue(w._save_state())
+        self.assertEqual(w.settings[DONE],memo);self.assertEqual(len(self.calls),1)
+
     def add_cbr(self):
         original=self.window.lib.tracks_by_id['sb-one']
         track=replace(original,track_id='sb-cbr',name='CBR',location_uri='file:///synthetic/cbr.mp3',
@@ -140,6 +222,176 @@ class NativeAnalysisQueue(unittest.TestCase):
         self.window.lib.tracks_by_id[track.track_id]=track
         self.window.settings['analysis_results'][result_key(track.path)]={**deepcopy(self.record),'path':str(track.path)}
         return track
+
+    def legacy_relocated_intent(self):
+        self.window.tag_controller.busy=True;self.controller.discover()
+        old=deepcopy(self.controller.pending[0]);old['record']['path']='/synthetic/original.flac'
+        self.window.settings[KEY]=[old];self.window.tag_controller.busy=False
+        return old
+
+    def test_unsupported_suffixes_never_borrow_wav_analysis_admission(self):
+        w=self.window;original=w.lib.tracks_by_id['sb-one'];w.tag_controller.busy=True
+        for suffix in ('.flac','.aif','.aiff','.m4a','.aac','.ogg','.unknown'):
+            with self.subTest(suffix=suffix):
+                track=replace(original,location_uri='file:///synthetic/source'+suffix)
+                w.lib.tracks_by_id[track.track_id]=track
+                record={**deepcopy(self.record),'path':str(track.path)}
+                w.settings['analysis_results']={result_key(track.path):record};w.settings[KEY]=[]
+                self.controller.discover()
+                self.assertEqual(self.controller.pending,[])
+                self.assertIs(w.settings['analysis_results'][result_key(track.path)],record)
+        self.assertEqual(self.calls,[])
+
+    def test_unstarted_relocated_wav_intent_renews_before_old_path_rejection(self):
+        old=self.legacy_relocated_intent();self.controller.pump()
+        self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
+        self.assertEqual(len(self.calls),1);renewed=self.calls[0]
+        self.assertEqual({key:value for key,value in renewed.items() if key!='record'},
+                         {key:value for key,value in old.items() if key!='record'})
+        self.assertEqual(renewed['record'],self.record)
+        self.assertEqual(self.window.settings[DONE][native.completion_key(old)],digest(self.record))
+
+    def test_relocated_renewal_refuses_private_evidence_wrong_profiles_and_replaced_identities(self):
+        w=self.window;original=w.lib;track=original.tracks_by_id['sb-one']
+        for change in ('folder','intent','symlink','wrong-profile','no-result','source','uuid','local'):
+            with self.subTest(change=change):
+                w.lib=replace(original,tracks_by_id=dict(original.tracks_by_id));w.settings[KEY]=[]
+                w.settings['analysis_results']={result_key(track.path):deepcopy(self.record)}
+                old=self.legacy_relocated_intent()
+                from uuid import uuid4
+                old['id']=str(uuid4());w.settings[KEY]=[old]
+                folder=w.tag_controller.data_root/'native-analysis-plans'/old['id']
+                if change in ('folder','intent'):
+                    folder.mkdir(parents=True)
+                    if change=='intent':(folder/'intent.json').write_bytes(b'captured independent intention')
+                elif change=='symlink':
+                    folder.parent.mkdir(parents=True,exist_ok=True);folder.symlink_to(folder.parent/'absent-plan')
+                elif change=='wrong-profile':old['profile']=native.cbr.PROFILE
+                elif change=='no-result':w.settings['analysis_results']={}
+                elif change=='source':w.lib=replace(w.lib,source=Path('/different/master.db'))
+                elif change=='uuid':w.lib.tracks_by_id['sb-one']=replace(track,source_uuid='00000000-0000-4000-8000-000000000999')
+                elif change=='local':w.lib.tracks_by_id['sb-one']=replace(track,track_id='different-local')
+                before=deepcopy(old);self.controller.pump()
+                self.assertEqual(self.controller.pending[0]['record'],before['record'])
+                self.assertTrue(self.controller.pending[0]['error']);self.assertEqual(self.calls,[])
+                if change=='intent':self.assertEqual((folder/'intent.json').read_bytes(),b'captured independent intention')
+
+    def test_failed_relocated_renewal_retains_durable_intent_and_restart_retries_it(self):
+        from soundbox.state_repository import StateRepository
+        old=self.legacy_relocated_intent();w=self.window
+        repository=StateRepository(Path(self.area.name)/'canonical/library.json');save=w._save_state
+        def persist():
+            if not save():return False
+            repository.save(dict(settings=w.settings));return True
+        w._save_state=persist;self.assertTrue(w._save_state());owner=w.settings[KEY]
+        self.save_ok=False;self.controller.pump()
+        self.assertIs(w.settings[KEY],owner);self.assertEqual(repository.load()['settings'][KEY],[old]);self.assertEqual(self.calls,[])
+        factory=self.controller.factory;self.controller.stop();self.save_ok=True
+        w.settings=repository.load()['settings'];self.controller=NativeAnalysisController(w,factory=factory)
+        w.native_analysis_controller=self.controller;self.controller.pump()
+        self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+        self.assertEqual(len(self.calls),1);self.assertEqual(self.calls[0]['id'],old['id'])
+        self.assertEqual(self.calls[0]['record'],self.record)
+        self.assertEqual(repository.load()['settings'][KEY],[])
+
+    def converted_registered_flac(self):
+        """Actual file/Locator ACK; native analysis keeps its separate profile."""
+        from dataclasses import asdict
+        from uuid import uuid4
+        import numpy as np
+        import soundfile as sf
+        import test_analysis_workspace as fixtures
+        from desktop.media_conversion import MediaConversionController
+        from soundbox import media_conversion_store as conversion,rekordbox_locator_store as locator
+        from soundbox import rekordbox_analysis_store as backend,rekordbox_cue_store as cues,rekordbox_tags as tags
+        from soundbox.native_identity import Binding
+        from soundbox.rekordbox_write import _connect,_LINK_COLUMNS
+        from soundbox.state_repository import StateRepository
+        root=Path(self.area.name).resolve();source=root/'source';fixture=fixtures.fixture(source)
+        (source/'share').mkdir(mode=0o700);data=root/'appdata';data.mkdir()
+        path=root/'registered.flac';sf.write(path,np.zeros((44100*32,2)),44100,subtype='PCM_16')
+        conn=_connect(source/'master.db')
+        try:
+            conn.execute('CREATE TABLE djmdSongMyTag ('+','.join('"'+c+'" TEXT' for c in _LINK_COLUMNS)+')')
+            conn.execute('CREATE TABLE djmdMyTag(ID TEXT PRIMARY KEY,UUID TEXT,Attribute INTEGER,rb_local_deleted INTEGER)')
+            conn.execute('UPDATE djmdContent SET FolderPath=?,FileNameL=?,FileType=5,FileSize=?,rb_file_id=? WHERE ID=?',
+                (str(path),path.name,path.stat().st_size,str(path.stat().st_ino),'123'))
+            schema=tags._schema(conn)
+        finally:conn.close()
+        for obj,name,value in ((cues,'_closed',None),(tags,'_assert_closed',None),
+                (backend,'assert_rekordbox_closed',None)):
+            self.enterContext(mock.patch.object(obj,name,return_value=value))
+        for obj in (cues,tags,backend):
+            self.enterContext(mock.patch.object(obj,'_installed_version',return_value=tags.NATIVE_VERSION))
+        self.enterContext(mock.patch('desktop.media_conversion.assert_rekordbox_closed',return_value=None))
+        w=self.window;track=replace(w.lib.tracks_by_id['sb-one'],location_uri=path.as_uri(),size=path.stat().st_size,
+            source_uuid=fixture.track['UUID'])
+        w.lib=Library({track.track_id:track},[],str(source/'master.db'),source_kind='rekordbox-db',source_library_id='456')
+        w.tag_controller.data_root=data;w.tag_controller.lib=w.lib;w.tag_controller.verified=True
+        w.hidden=set();w.removals={};w._isolated=True;w._analysis_queue=[]
+        w._prepare_grid_cache=mock.Mock();w._resume_analysis_jobs=mock.Mock();w._rebind_playback_path=mock.Mock()
+        w._native_reconcile_source=mock.Mock();w._native_pending_changed=mock.Mock();w._track_analysis_dir=data/'cache'
+        w.imported={track.track_id:dict(path=str(path),size=path.stat().st_size,added='keep')}
+        binding=asdict(Binding(track.track_id,str(w.lib.source),'456','123',track.source_uuid,str(path)))
+        w.settings['native_track_bindings']=[binding]
+        self.record={**self.record,'path':str(path),'size':path.stat().st_size,'epoch':native.analysis.identity(path.stat()),
+            'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
+        w.settings['analysis_results']={result_key(path):deepcopy(self.record)}
+        repository=StateRepository(data/'library.json');w._state_repository=repository;save=w._save_state
+        def persist():
+            if not save():return False
+            repository.save(dict(settings=w.settings,imported=w.imported));return True
+        w._save_state=persist
+        authority=backend.AnalysisAuthority(str(w.lib.source),'456',schema,'0'*64,True)
+        (data/'rekordbox-analysis-authority.json').write_text(json.dumps(dict(format=backend.AUTHORITY_FORMAT,**asdict(authority))))
+        location=locator.LocatorAuthority(str(w.lib.source),'456',schema,'1'*64,('123',))
+        (data/'rekordbox-media-locator-authority.json').write_text(json.dumps(dict(format=locator.AUTHORITY_FORMAT,**asdict(location))))
+        writer=conversion.ConversionStore(conversion.ConversionAuthority(str(w.lib.source),'456',schema,'2'*64,True),data)
+        self.media=MediaConversionController(w,factory=lambda _lib:writer);w.media_controller=self.media;self.addCleanup(self.media.stop)
+        factory=self.controller.factory;self.controller.stop()
+        self.enterContext(mock.patch.object(NativeAnalysisController,'schedule'))
+        self.enterContext(mock.patch.object(NativeAnalysisController,'schedule_discovery'))
+        self.controller=NativeAnalysisController(w);w.native_analysis_controller=self.controller
+        self.controller.discover();self.assertEqual(self.controller.pending,[])
+        # Retain an earlier build's unstarted WAV-default intention. New builds
+        # leave unsupported FLAC analysis local until conversion completes.
+        old=dict(id=str(uuid4()),source=str(w.lib.source),library_id='456',local_id=track.track_id,
+            native_id='123',uuid=track.source_uuid,record=deepcopy(self.record),error='')
+        w.settings[KEY]=[old];self.assertTrue(w._save_state())
+        self.media.discover();self.wait(lambda:not self.media.pending and not w.tag_controller.owned and path.with_suffix('.wav').is_file())
+        target=path.with_suffix('.wav');self.record=w.settings['analysis_results'][result_key(target)]
+        self.assertEqual(str(w.lib.tracks_by_id[track.track_id].path),str(target))
+        self.assertEqual(self.controller.pending,[old]);self.controller.pump()
+        self.assertEqual(self.controller.pending[0]['record'],self.record)
+        self.assertEqual(self.controller.pending[0]['id'],old['id']);self.assertNotIn('profile',self.controller.pending[0])
+        return old,target,repository,factory
+
+    def test_actual_conversion_ack_renews_existing_intent_before_backend_handoff(self):
+        old,target,repository,factory=self.converted_registered_flac()
+        self.controller.factory=factory;self.controller.pump()
+        self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
+        self.assertEqual(len(self.calls),1);self.assertEqual(self.calls[0]['id'],old['id'])
+        self.assertEqual(self.calls[0]['record']['path'],str(target))
+        self.assertEqual(repository.load()['settings'][DONE][native.completion_key(old)],digest(self.record))
+
+    def test_real_converted_stale_technical_row_remains_guarded_with_renewed_recovery_intent(self):
+        from soundbox.rekordbox_write import _connect,_state
+        old,target,repository,_factory=self.converted_registered_flac();w=self.window
+        conn=_connect(Path(w.lib.source),readonly=True)
+        try:
+            before=_state(conn);row=conn.execute('SELECT FolderPath,FileType,FileSize FROM djmdContent WHERE ID=?',('123',)).fetchone()
+        finally:conn.close()
+        self.assertEqual(row[:2],(str(target),11));self.assertNotEqual(row[2],target.stat().st_size)
+        self.controller.pump();self.wait(lambda:bool(self.controller.pending[0]['error']) and not w.tag_controller.owned)
+        self.assertIn('unchanged bare registration',self.controller.pending[0]['error'])
+        self.assertEqual(self.controller.pending[0]['id'],old['id']);self.assertEqual(self.controller.pending[0]['record'],self.record)
+        folder=w.tag_controller.data_root/'native-analysis-plans'/old['id']
+        self.assertEqual(json.loads((folder/'intent.json').read_bytes())['result'],native.publication_record(self.record))
+        self.assertFalse((folder/'plan.json').exists());self.assertNotIn(native.completion_key(old),w.settings.get(DONE,{}))
+        conn=_connect(Path(w.lib.source),readonly=True)
+        try:self.assertEqual(_state(conn),before)
+        finally:conn.close()
+        self.assertEqual(repository.load()['settings'][KEY],self.controller.pending)
 
     def ctime_job(self, *, failed=False, prepared=True):
         path=(Path(self.area.name)/'one.wav').resolve();path.write_bytes(b'captured private fixture')
@@ -209,7 +461,7 @@ class NativeAnalysisQueue(unittest.TestCase):
             self.assertTrue(all(call.args[0].sha256==original['sha256'] for call in proof.call_args_list))
         self.assertEqual(events,['apply']);self.assertEqual((folder/'plan.json').read_bytes(),raw)
         self.assertEqual(self.window.settings['analysis_results'][result_key(path)],original)
-        self.assertEqual(self.window.settings[DONE]['sb-one'],digest(original))
+        self.assertEqual(self.window.settings[DONE][self.memo_key('sb-one')],digest(original))
         self.assertTrue(any(s[KEY] and s[KEY][0].get('ctime_rechecked') is True for s in self.persisted))
 
     def test_ctime_proof_covers_preparation_and_apply_without_rerender_or_new_epoch(self):
@@ -292,7 +544,7 @@ class NativeAnalysisQueue(unittest.TestCase):
         preserved=deepcopy(self.controller.pending[0]);self.add_second()
         self.window.settings[native.analysis_jobs.KEY]=jobs
         self.controller.discover();self.window.tag_controller.busy=False;self.controller.pump()
-        self.wait(lambda:'sb-two' in self.window.settings.get(DONE,{}) and not self.window.tag_controller.owned)
+        self.wait(lambda:self.memo_key('sb-two') in self.window.settings.get(DONE,{}) and not self.window.tag_controller.owned)
         self.assertEqual(self.controller.pending,[preserved])
         self.assertEqual([j['local_id'] for j in self.calls],['sb-two'])
 
@@ -459,7 +711,7 @@ class NativeAnalysisQueue(unittest.TestCase):
         tags.analysis_admission=w._analysis_source_priority;tags.source_admitted=w._analysis_source_admitted
         tags.busy=False
         AnalysisPriorityMixin._analysis_offer_source_turn(w,w.lib)
-        self.wait(lambda:'sb-two' in w.settings.get(DONE,{}) and not tags.owned)
+        self.wait(lambda:self.memo_key('sb-two') in w.settings.get(DONE,{}) and not tags.owned)
         self.assertEqual([j['local_id'] for j in self.calls],['sb-two'])
         self.assertEqual(self.controller.pending[0]['local_id'],'sb-one')
         self.assertEqual(w.settings[native.analysis_jobs.KEY],detection)
@@ -483,7 +735,7 @@ class NativeAnalysisQueue(unittest.TestCase):
         self.window.tag_controller._recover_pending.assert_called_once_with(self.window.lib)
         self.assertEqual(self.window.settings[native.analysis_jobs.KEY],detected)
         self.assertEqual(self.window.settings['analysis_results'][result_key(path)],newer)
-        self.assertEqual(self.window.settings[DONE]['sb-one'],digest(self.record))
+        self.assertEqual(self.window.settings[DONE][self.memo_key('sb-one')],digest(self.record))
 
     def test_unstarted_prepared_analysis_is_checked_once_without_apply_during_detection(self):
         _path,folder,plan=self.ctime_job()
@@ -513,7 +765,7 @@ class NativeAnalysisQueue(unittest.TestCase):
         self.assertEqual(self.window.tag_controller._recover_pending.call_count,1)
         self.window._analysis_priority_pending=lambda:False
         self.controller.pump()
-        self.wait(lambda:'sb-two' in self.window.settings.get(DONE,{}) and not self.window.tag_controller.owned)
+        self.wait(lambda:self.memo_key('sb-two') in self.window.settings.get(DONE,{}) and not self.window.tag_controller.owned)
         self.assertEqual([j['local_id'] for j in self.calls],['sb-two'])
         self.assertEqual(self.controller.pending[0]['local_id'],'sb-one')
 
@@ -544,8 +796,8 @@ class NativeAnalysisQueue(unittest.TestCase):
         self.block.set();self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
         self.assertEqual(self.calls,[job]);self.assertEqual(job['profile'],native.cbr.PROFILE)
         self.assertEqual(self.window.settings['analysis_results'][result_key(track.path)],newer)
-        self.assertEqual(self.window.settings[DONE][track.track_id],digest(job['record']))
-        self.assertNotIn(wav['local_id'],self.window.settings[DONE])
+        self.assertEqual(self.window.settings[DONE][self.memo_key(track.track_id)],digest(job['record']))
+        self.assertNotIn(native.completion_key(wav),self.window.settings[DONE])
 
     def test_absent_cbr_authority_keeps_existing_intent_without_wav_fallback(self):
         self.window.tag_controller.busy=True;self.add_cbr();self.controller.discover()
@@ -612,11 +864,11 @@ class NativeAnalysisQueue(unittest.TestCase):
                 raise native.ConflictError('CBR components require an unchanged bare unlocked native registration')
             return original(job)
         self.controller.factory=rejected;self.window.tag_controller.busy=False;self.controller.pump()
-        self.wait(lambda:'sb-one' in self.window.settings.get(DONE,{}) and not self.window.tag_controller.owned)
+        self.wait(lambda:self.memo_key('sb-one') in self.window.settings.get(DONE,{}) and not self.window.tag_controller.owned)
         self.assertEqual(len(self.controller.pending),1)
         self.assertEqual(self.controller.pending[0]['local_id'],track.track_id)
         self.assertIn('unchanged bare',self.controller.pending[0]['error'])
-        self.assertNotIn(track.track_id,self.window.settings[DONE])
+        self.assertNotIn(self.memo_key(track.track_id),self.window.settings[DONE])
 
     def test_concrete_cbr_receipt_replays_without_preparing_and_local_ack_retry_keeps_identity(self):
         self.window.tag_controller.busy=True;self.add_cbr();self.controller.discover()
@@ -652,7 +904,7 @@ class NativeAnalysisQueue(unittest.TestCase):
             self.controller.retry();self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
             self.assertEqual(constructor.call_args_list,[mock.call(authority,folder)]*2)
             self.assertEqual(store.apply.call_count,2);prepare.assert_not_called();wav.assert_not_called()
-        self.assertEqual(self.window.settings[DONE]['sb-cbr'],digest(job['record']))
+        self.assertEqual(self.window.settings[DONE][self.memo_key('sb-cbr')],digest(job['record']))
         self.assertEqual(self.window.lib.tracks_by_id['sb-cbr'].bitrate,'320')
         self.window._refresh_analysis_row.assert_called_once_with('sb-cbr')
 
@@ -676,11 +928,11 @@ class NativeAnalysisQueue(unittest.TestCase):
         failed=self.controller.pending[0];failed['error']='Audio bytes changed'
         before=deepcopy(failed);track=self.add_second();self.controller.discover()
         self.window.tag_controller.busy=False;self.controller.pump()
-        self.wait(lambda:track.track_id in self.window.settings.get(DONE,{}) and not self.window.tag_controller.owned)
+        self.wait(lambda:self.memo_key(track.track_id) in self.window.settings.get(DONE,{}) and not self.window.tag_controller.owned)
         self.assertEqual([j['local_id'] for j in self.calls],['sb-two'])
         self.assertEqual(self.controller.pending,[before])
         self.assertFalse(self.window.lib.tracks_by_id['sb-one'].source_analysis_path)
-        self.assertNotIn('sb-one',self.window.settings[DONE])
+        self.assertNotIn(self.memo_key('sb-one'),self.window.settings[DONE])
         self.assertTrue(self.window.lib.tracks_by_id['sb-two'].source_analysis_path)
 
     def test_second_failed_song_marks_its_own_intent_and_preserves_first_failure(self):
@@ -730,7 +982,7 @@ class NativeAnalysisQueue(unittest.TestCase):
         self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
         self.assertEqual(len(self.calls),1)
         self.assertEqual(self.window.lib.tracks_by_id['sb-one'].source_analysis_path,'/synthetic/share/ANLZ0000.DAT')
-        self.assertEqual(self.window.settings[DONE]['sb-one'],digest(old))
+        self.assertEqual(self.window.settings[DONE][self.memo_key('sb-one')],digest(old))
         self.assertEqual(self.window.settings['analysis_results'][result_key('/synthetic/one.wav')],old)
         self.window._refresh_analysis_row.assert_called_once_with('sb-one')
         self.controller.discover();self.app.processEvents();self.assertEqual(len(self.calls),1)
@@ -792,14 +1044,14 @@ class NativeAnalysisQueue(unittest.TestCase):
         operation=self.controller.pending[0]['id'];self.assertEqual(self.calls[0]['id'],operation)
         self.controller.retry();self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
         self.assertEqual([j['id'] for j in self.calls],[operation,operation])
-        self.assertEqual(self.window.settings[DONE]['sb-one'],digest(self.record))
+        self.assertEqual(self.window.settings[DONE][self.memo_key('sb-one')],digest(self.record))
         self.assertIs(self.window.settings['future'],opaque)
 
     def test_completed_source_worker_persists_receipt_while_quitting(self):
         self.block=threading.Event();self.controller.discover();self.wait(lambda:bool(self.calls))
         self.controller.stop();self.window._shutting_down=True;self.block.set()
         self.wait(lambda:not self.window.tag_controller.owned)
-        self.assertFalse(self.controller.pending);self.assertIn('sb-one',self.window.settings[DONE])
+        self.assertFalse(self.controller.pending);self.assertIn(self.memo_key('sb-one'),self.window.settings[DONE])
         self.window._refresh_analysis_row.assert_not_called()
 
     def test_local_receipt_exception_restores_namespaces_and_keeps_committed_intent(self):
@@ -814,7 +1066,7 @@ class NativeAnalysisQueue(unittest.TestCase):
         self.window._save_state=save
         self.controller.discover()
         self.wait(lambda:bool(self.controller.pending and self.controller.pending[0]['error']) and not self.window.tag_controller.owned)
-        self.assertTrue(raised);self.assertNotIn('sb-one',self.window.settings.get(DONE,{}))
+        self.assertTrue(raised);self.assertNotIn(self.memo_key('sb-one'),self.window.settings.get(DONE,{}))
         self.assertIs(self.window.settings['analysis_results'],originals)
         self.assertIs(self.window.settings['future'],opaque);self.assertIs(self.window.settings['alias'],opaque)
         self.assertEqual(len(self.calls),1)

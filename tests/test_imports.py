@@ -127,6 +127,77 @@ class Inject(unittest.TestCase):
             self.assertEqual(imports.refresh_metadata({'sb-retained': record}), 0)
         self.assertEqual(record, dict(path='/missing/retained.wav', time=240, size=1234))
 
+    def _backfill_during_file_change(self,kind):
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/'old.wav';_write_wav(path,seconds=1)
+            original=path.stat();record=dict(path=str(path),time=0,size=0,added_ts=123)
+            before=dict(record);imported={'sb-a':record};lib=self._lib();duration=imports.duration_seconds
+            def changed(candidate):
+                value=duration(candidate)
+                if kind=='replace':
+                    other=Path(td)/'next.wav';_write_wav(other,seconds=2);other.replace(path)
+                    self.assertNotEqual(path.stat().st_ino,original.st_ino)
+                elif kind=='rewrite':
+                    _write_wav(path,seconds=2,rate=4000)
+                    os.utime(path,ns=(original.st_atime_ns,original.st_mtime_ns))
+                    current=path.stat();self.assertEqual((current.st_ino,current.st_size,current.st_mtime_ns),
+                        (original.st_ino,original.st_size,original.st_mtime_ns))
+                    self.assertNotEqual(current.st_ctime_ns,original.st_ctime_ns)
+                elif kind=='missing':path.unlink()
+                else:raise AssertionError('Unknown fixture mutation')
+                return value
+            with mock.patch.object(imports,'duration_seconds',side_effect=changed):
+                self.assertEqual(imports.inject(lib,imported),0)
+            self.assertEqual(record,before)
+            self.assertEqual((lib.tracks_by_id['sb-a'].total_time,lib.tracks_by_id['sb-a'].size),(0,0))
+            if kind=='missing':_write_wav(path,seconds=2)
+            self.assertEqual(imports.inject(lib,imported),1)
+            self.assertEqual((record['time'],record['size'],record['added_ts']),(2,path.stat().st_size,123))
+            self.assertEqual((lib.tracks_by_id['sb-a'].total_time,lib.tracks_by_id['sb-a'].size),
+                             (2,path.stat().st_size))
+
+    def test_backfill_cannot_combine_duration_and_size_across_replacement(self):
+        self._backfill_during_file_change('replace')
+
+    def test_backfill_rejects_same_inode_size_and_mtime_rewrite(self):
+        self._backfill_during_file_change('rewrite')
+
+    def test_backfill_cannot_publish_duration_after_file_disappears(self):
+        self._backfill_during_file_change('missing')
+
+    def test_size_only_backfill_keeps_legacy_duration_without_header_or_bookmark_work(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/'size.wav';_write_wav(path,seconds=2)
+            record=dict(path=str(path),time='999',size=0,file_bookmark='retained')
+            with mock.patch.object(imports,'duration_seconds',side_effect=AssertionError('Read known duration')), \
+                    mock.patch('soundbox.file_locations.create_bookmark',side_effect=AssertionError('Startup bookmark work')):
+                self.assertEqual(imports.refresh_metadata({'sb-a':record}),1)
+            self.assertEqual(record,dict(path=str(path),time='999',size=path.stat().st_size,file_bookmark='retained'))
+
+    def test_duration_only_backfill_preserves_existing_size_and_skips_bookmark_work(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/'time.wav';_write_wav(path,seconds=2)
+            record=dict(path=str(path),time=0,size='123',added_ts=456)
+            with mock.patch('soundbox.file_locations.create_bookmark',side_effect=AssertionError('Startup bookmark work')):
+                self.assertEqual(imports.refresh_metadata({'sb-a':record}),1)
+            self.assertEqual(record,dict(path=str(path),time=2,size='123',added_ts=456))
+
+    def test_backfill_repairs_healthy_batch_entries_without_mixing_a_changed_entry(self):
+        with tempfile.TemporaryDirectory() as td:
+            first=Path(td)/'first.wav';second=Path(td)/'second.wav'
+            _write_wav(first,seconds=1);_write_wav(second,seconds=3)
+            records={name:dict(path=str(path),time=0,size=0) for name,path in (('a',first),('b',second))}
+            original=dict(records['a']);duration=imports.duration_seconds
+            def changed(path):
+                value=duration(path)
+                if path==first:
+                    other=Path(td)/'next.wav';_write_wav(other,seconds=2);other.replace(first)
+                return value
+            with mock.patch.object(imports,'duration_seconds',side_effect=changed):
+                self.assertEqual(imports.refresh_metadata(records),1)
+            self.assertEqual(records['a'],original)
+            self.assertEqual((records['b']['time'],records['b']['size']),(3,second.stat().st_size))
+
     def test_complete_missing_reference_still_joins_the_pool(self):
         lib = self._lib()
         imported = {'sb-retained': dict(path='/missing/retained.wav', time=240, size=1234)}
@@ -137,17 +208,18 @@ class Inject(unittest.TestCase):
         self.assertEqual(lib.tracks_by_id['sb-retained'].size, 1234)
 
     def test_incomplete_and_legacy_scalar_values_keep_their_original_repair_path(self):
-        for time_value, size_value in ((0, 7), (12, 0), ('12', '7'), (True, 7), (12.5, 7), (None, 7)):
-            with self.subTest(time=time_value, size=size_value):
-                record = dict(path='/generated/audio.wav', time=time_value, size=size_value)
-                with (mock.patch.object(Path, 'is_file', return_value=True) as observed,
-                      mock.patch.object(Path, 'stat', return_value=SimpleNamespace(st_size=7)),
-                      mock.patch.object(imports, 'duration_seconds', return_value=12)):
-                    changed = imports.refresh_metadata({'sb-a': record})
-                observed.assert_called_once()
-                self.assertEqual(changed, int(time_value in (0, None) or size_value == 0))
-                self.assertEqual(record['time'], 12 if time_value in (0, None) else time_value)
-                self.assertEqual(record['size'], 7 if size_value == 0 else size_value)
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/'audio.wav';path.write_bytes(b'fixture')
+            for time_value, size_value in ((0, 7), (12, 0), ('12', '7'), (True, 7), (12.5, 7), (None, 7)):
+                with self.subTest(time=time_value, size=size_value):
+                    record = dict(path=str(path), time=time_value, size=size_value)
+                    with (mock.patch.object(Path, 'is_file', return_value=True) as observed,
+                          mock.patch.object(imports, 'duration_seconds', return_value=12)):
+                        changed = imports.refresh_metadata({'sb-a': record})
+                    observed.assert_called_once()
+                    self.assertEqual(changed, int(time_value in (0, None) or size_value == 0))
+                    self.assertEqual(record['time'], 12 if time_value in (0, None) else time_value)
+                    self.assertEqual(record['size'], 7 if size_value == 0 else size_value)
 
     def test_malformed_metadata_keeps_missing_file_precedence_and_existing_file_error(self):
         for field in ('time', 'size'):

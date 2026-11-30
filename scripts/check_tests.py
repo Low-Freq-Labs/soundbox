@@ -129,17 +129,19 @@ def parallel(args,inventory,ids,discovery_seconds):
         report=directory/f'{index}.json';plan=directory/f'{index}-plan.json';log=directory/f'{index}.log'
         report.unlink(missing_ok=True)
         plan.write_text(json.dumps(dict(inventory=inventory,selected=selected)))
+        exit_code=None
         try:
             with log.open('w') as output:
                 completed=subprocess.run([sys.executable,str(Path(__file__).resolve()),'--phase',args.phase,
                     '--report',str(report),'--partition',str(plan),'--workers','1'],stdout=output,stderr=subprocess.STDOUT)
+            exit_code=completed.returncode
             value=json.loads(report.read_text())
             if value['selected']!=selected:raise ValueError('Worker did not report its assigned partition')
             value['exit_code']=completed.returncode
         except (OSError,KeyError,TypeError,ValueError) as exc:
             with log.open('a') as output:output.write(f'\nWorker report failed: {exc}\n')
             value=dict(scope='full',phase=args.phase,inventory=inventory,selected=selected,
-                       ran=0,skipped=0,expected_failures=0,passed=False,exit_code=1)
+                       ran=0,skipped=0,expected_failures=0,passed=False,exit_code=exit_code)
         return index,value,log
     workers=[]
     print(f'Running {len(groups)} isolated offscreen processes; Cocoa follows after all finish.',flush=True)
@@ -191,9 +193,11 @@ def run_suites(args,parser):
         command=[sys.executable,str(Path(__file__).resolve()),'--focus',*selectors,'--report',str(output)]
         if phase=='native':command.append('--cocoa')
         print(f'{phase}: {len(selectors)} planned selectors; log: {log}',flush=True)
+        exit_code=None
         try:
             with log.open('w') as handle:
                 completed=subprocess.run(command,stdout=handle,stderr=subprocess.STDOUT)
+            exit_code=completed.returncode
             child=json.loads(output.read_text());ids=child['selected']
             platform='cocoa' if phase=='native' else 'offscreen'
             if (child.get('scope')!='focused' or child.get('phase')!=phase or child.get('platform')!=platform
@@ -207,7 +211,7 @@ def run_suites(args,parser):
             for key in ('ran','skipped','expected_failures'):record[key]+=child[key]
             receipt=dict(phase=phase,exit_code=completed.returncode,passed=bool(valid),report=child,log=str(log))
         except (OSError,ValueError,KeyError,TypeError) as exc:
-            valid=False;receipt=dict(phase=phase,passed=False,error=str(exc),log=str(log))
+            valid=False;receipt=dict(phase=phase,passed=False,exit_code=exit_code,error=str(exc),log=str(log))
         record['phases'].append(receipt);passed=passed and valid
         print(f'{phase}: '+('PASS' if valid else 'FAIL'),flush=True)
         if not valid and log.exists():print(log.read_text()[-18000:],file=sys.stderr)

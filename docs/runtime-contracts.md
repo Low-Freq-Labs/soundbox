@@ -479,6 +479,12 @@ repository can answer the question.
   export updates only selected playlists; normal export never scans/hashes
   retained media just because rekordbox wrote the catalogs. Mount/source
   separation and supported-format guards still apply.
+  Audio/analysis placement combines both firmware catalogs' normalized path
+  owners. Conflicting master/source identities reserve the path permanently
+  within that plan; known native reuse needs observed unique matching owners
+  for both paths. Unowned paths block fresh writes while established unique-
+  owner first-drop retention stays available. Fresh placement removes any old
+  reuse exemption and transfers the selected source without changing peers.
 
 - Desktop rekordbox reads use a read-only DB/WAL snapshot; XML is a fallback.
   The October 26 prep plan authorizes narrowly scoped My Tag and Hot/Memory Cue
@@ -506,9 +512,12 @@ repository can answer the question.
   Cue session overlays are immediately usable while a FIFO saves in background;
   only verified target metadata reaches Library/cache, without reloading audio or
   the whole library. Normal shutdown drains accepted cue intents before stopping
-  TaskOwners. Ordinary native prep now persists per-song intentions before
-  presentation and retains them on failure/restart; source reconciliation and
-  exact receipt proofs precede retry. Legacy RAM-only overlays are not durable. Transport state edges must not
+  TaskOwners. Cue gestures publish exact pending overlays immediately while
+  ordered per-song canonical admission continues; durable admission precedes
+  native dispatch. Grid intentions retain their separate persist-before-presentation
+  boundary. Failed admission retains the owned pending cue view for retry;
+  source reconciliation and exact receipt proofs precede replay. RAM-only
+  overlays are not durable. Transport state edges must not
   scan library artwork or trigger device discovery. Grid native references and
   actual-source downbeat/BPM acceptance passed October 27. New My Tag definitions
   and tag-based intelligent-playlist creation passed separate November12 native
@@ -555,6 +564,15 @@ repository can answer the question.
   reconstructed on the next verified source read from preserved curation and
   frozen intentions. No edit is acknowledged or removed;
   captured/active metadata and other source domains keep their drain gates.
+  Normal Quit can also retain an entirely uncaptured/unbound metadata FIFO
+  blocked by exact durable failed imports. Every producer row must be failed
+  without automatic recovery; every metadata row must match its current verified
+  local import and a failed producer. Independent metadata validation, runnable
+  rows, migrations, readback/retirement and active or unretired owners keep their
+  gates. A fresh canonical checkpoint proves both complete queues and rechecks
+  source/controller/track/repository ownership before close. Rows, values, errors
+  and IDs stay unchanged; Retry Import keeps its existing promotion path. The
+  exact checkpoint-token exception is read-only and grants no source admission.
   Export waits report terminal saved/admission errors and stop polling; they
   preserve every source intention and another device owner's progress. Accepted
   progressing edits still finish and rebind before export capture.
@@ -715,6 +733,30 @@ repository can answer the question.
   adds no general source restore API. That completed recovery and its compact
   receipt are historical evidence, not permission to replay an old repair tool.
   Retain unknown/pending repair evidence for its separately scoped resolution.
+- Local file-import destinations keep a per-name RAM lineage through chooser,
+  folder expansion and any duplicate confirmation. Capture logical source,
+  repository/restore ownership and adoption with the lineage before yielding;
+  recheck the same destination immediately before staging records/jobs. Durable
+  rename/removal expires the old lineage, including equal-name recreation;
+  failed saves do not. Ordinary membership/list replacement, tree moves and
+  compatible logical-source readback remain valid and use current membership.
+  This adds no persisted playlist identity or native destination authority.
+- Asynchronous imported-header metadata keeps header/bookmark IO on its worker.
+  Capture canonical path and regular-file epoch before/after those reads and
+  revalidate the transient witness at joined GUI staging. Changed/unavailable
+  entries retain existing records/Tracks; unaffected entries may finish. Preserve
+  stable unknown duration, optional bookmarks, admission order and newer fields;
+  canonical save precedes Track/row publication. Explicit accepted re-import
+  refreshes accepted imported-file details, including positive legacy cache values,
+  without changing logical IDs or creating an automatic retry loop. Skipped
+  playlist duplicates and native-only IDs do not probe. Epochs grant neither
+  audio-content proof nor native writer authority; native-bound Tracks stay source-owned.
+- Startup imported-metadata backfill stages newly read missing fields under the
+  same transient canonical/regular-file observation before applying them together.
+  Complete typed positive records retain their zero-path/IO fast path. Preserve
+  legacy positive values and missing-file/malformed-scalar ordering; those retained
+  values are not freshly proven. Do not add bookmark work to startup backfill or
+  confuse per-read metadata freshness with immutable whole-library/audio proof.
 - Ordinary explicit file imports and imported-track playlist drops use the
   separately accepted `soundbox.rekordbox_registration_store` authority, bound to
   the exact native library/schema/rekordbox6.8.7.0303. Sonny approved its two-WAV
@@ -744,6 +786,49 @@ repository can answer the question.
   new source publishers or broader musical-data migration. Preserve completed
   musical results/drafts and hidden/disposed songs. Sonny also requested showing
   native divider/test entries: disable hide-untracked for this merge.
+- Import Discard stages a recovery failure for an uncaptured, unbound metadata
+  intention only when its exact source/library/local-ID/canonical-path producer
+  was discarded and no exact surviving import or freshly verified native binding
+  remains. Save this transition with cancellation's bindings/queue retirement;
+  storage refusal restores the exact prior metadata queue owner. Preserve curation,
+  intention IDs/values, captured native requests and independent errors. The
+  persisted cancellation message is a stable recovery discriminator, not source
+  authority. Retry retains it until an exact error-free reimport or verified
+  native binding exists. Existing registration and metadata promotion/readback
+  then resume; ordinary Quit verifies the failed intention's canonical retention.
+  Other producer failures keep their existing handling.
+- A completed conversion/locator transition must retain the exact logical song
+  binding in the same canonical ACK. Match source/library, local ID, native ID/
+  UUID and admitted/returned native references; move only the proved old path or
+  accept exact completed replay. Distinct raw aliases need independent locator
+  proof: new codec plans/receipts preserve each freshly verified native row's
+  exact raw before-path. Legacy receipts keep their original interpretation and
+  cannot infer missing alias proof. Dedicated conversion and registered reimport
+  join the separately authorized Locator operation before canonical ACK or the
+  next registration phase. That ACK transfers only exact selected logical
+  bindings, uncaptured metadata intentions, raw origins and active curation pins,
+  preserving values, operation IDs, errors and newer manual tokens.
+  Captured native requests and frozen generations settle before a path change;
+  new selected generation/derived publication waits through its durable ACK.
+  Ordinary per-field gestures remain owned. Transition observations prepare off
+  the GUI thread and supply scheduling only, never source authority. Cancellation
+  or Discard reconciles actual conversion/Locator effects before retiring its
+  producer, including failed ACK/restart. Loaded cursors require exact source/
+  song/native identity and the accepted raw-before witness; later loads survive.
+  This adds no SQL, codec, metadata or source authority. HANDOFF separates source
+  validation, legacy/unsupported recovery attention and installed acceptance.
+- Native-analysis completion memos bind source/library, logical ID, native ID/
+  UUID and publication profile, retaining the full saved-result digest as value.
+  Discovery and canonical completion share that exact identity. Preserve older
+  unscoped entries without assigning them a source or using them to suppress a
+  current source's work. This changes no authority, initial-only planner guard,
+  native request or recovery rule and performs no legacy-state migration.
+  Discovery selects only the existing WAV/MP3 routes; a suffix never positively
+  admits a codec. An unstarted intent may renew from the current saved result
+  before old-path refusal only after exact source/local/native/UUID and unchanged
+  publication-profile checks, with no private intent folder. Captured plans stay
+  immutable. Fresh codec/native technical-row guards remain; a converted WAV
+  with stale native FileSize does not gain broader publication authority.
 - Initial shared analysis uses the separately accepted `rekordbox_analysis_store`
   authority for this exact library/schema/version. Only initial full BPM/Grid+Key
   and native waveforms on bare stereo PCM16/24 WAV44.1/48kHz are accepted. Render
@@ -806,6 +891,26 @@ repository can answer the question.
   instead of guessing. Keep SoundBox curation/analysis and exact coordinated native
   recovery. No permanent unlink, Trash emptying, table purge or general orphan
   cleanup is authorized. Existing exporter/source-immutability rules remain.
+
+  Compact disposal history binds exact source/kind/library/local/native/UUID
+  and captured canonical/raw paths, with distinct source-bound keys preserving
+  other receipts. Controller and row filters share one read-only matcher. Keep
+  legacy unscoped receipts without assigning them to the active source; they
+  cannot veto an unrelated known-source row. Preserved current-scope curation
+  pins may identify an absent original row. UUID-less stale-entry dismissal is
+  separate: only a verified current absence qualifies, and a reappearing native
+  identity wins. Unknown formats remain uninterpreted. New plans capture raw
+  paths; old active plans retain their exact target facts. A historical ACK
+  lacking raw identity stays pending for reconciliation, without another deletion
+  or false completion. This grants no new removal/Restore or source authority.
+
+  Removal resource rollback accepts original or explicitly recorded restored
+  entities, never a foreign equal-byte leaf. Before a new resource publishes,
+  its operation/source/original-parent/staged-entity marker must be durable.
+  Cold recovery validates that complete evidence before restoring siblings;
+  uncertain marker writes retain the stage, and unrecorded stages require
+  attention. These source-only safeguards do not certify final claim retirement
+  or expand any accepted native library/profile authority.
 
   November1 explicit import-only exception: Sonny requested automatic float32
   WAVE to24-bit integer WAVE at the same path, auditioned original/clipped/
@@ -1050,6 +1155,11 @@ repository can answer the question.
   selections by source/ID/UUID before device writes.
   USB-song playback validates actual device audio/analysis in the read lane and
   uses a separate track ID without desktop source-edit authority.
+  Its original load token/device snapshot survive scan deferral. Newer accepted
+  loads and Stop invalidate late source/context/error publication; busy/refused
+  gestures leave the admitted owner intact. USB context publishes at accepted
+  load, preserving ordinary playing intent across old fades while newer Pause
+  wins. Independent mount/worker guards and complete-waveform readiness remain.
   Overview/Playlists/Category/Sort/Column/Color/My Settings share the USB header.
   My Settings has44 recognized player/mixer controls, a SoundBox-global logical
   profile seeded from the active USB, and explicit Save to Global / Load Global.
@@ -1154,10 +1264,12 @@ artwork as verified new copies when the guarded destination is absent. Normal
 Sync trusts retained manifest inventory and does not look for missing files.
 Existing occupants, symlinks,
 and inaccessible paths are not treated as missing; commit rechecks vacancy and
-rollback is intended to retire only transaction-created copies. Acknowledged-copy
-rollback still has the replacement-ownership gap recorded in the
-[critical audit](critical-audit-2026-11.md); these guards do not establish safe
-disposal of a foreign replacement. A fully reconciled stock
+rollback is intended to retire only transaction-created copies. Stock
+acknowledged-copy compensation requires the live verified receipt's exact entity,
+fresh catalog-reference checks before and after an exclusive claim, and claimed
+entity verification. Foreign replacements or adoptions remain preserved with
+recovery attention. Final claim disposal, legacy evidence and broader rollback
+families retain separate [critical audit](critical-audit-2026-11.md) holds. A fully reconciled stock
 library with no semantic changes retains its original iTunesDB bytes even when
 the disposable stock shadow is absent.
 
@@ -1256,7 +1368,10 @@ preserved migration input. Explicit `settings.playlist_unification` binds the
 requested merge to one source/library and records exact created native identities
 alongside the existing persisted FIFOs. Register visible old imports first; create
 custom folders/playlists with exact order/duplicates, then cut over their display
-only after verified readback. Artists remains a virtual SoundBox grouping of
+only after verified readback. Retained import TaskOwners, including finished
+threads whose joined callbacks have not published, prevent terminal cutover;
+their final memberships and registration intentions must participate first.
+Artists remains a virtual SoundBox grouping of
 Collection; it creates no native folder, per-artist playlist or maintenance job.
 Native names alone never authorize adoption. Unresolved identities, source changes
 and unknown recovery retain the intentions and fail closed. No deletion/restoration
@@ -1267,8 +1382,16 @@ This is a one-time internal upgrade, not a release-user workflow. No merge comma
 belongs in the UI. Fresh native libraries create no migration state or artist
 organization job; source selection alone never activates old-import/custom
 backfill. New playlists/folders use the existing accepted native writer. Legacy local-only
-sources retain local folder handling. Folder clicks expand/collapse without changing
+sources retain local folder handling; their retained actions/dialogs/inline edits
+bind opening source, repository/restore and adoption ownership. Terminal adoption
+refuses hidden local commits. Folder clicks expand/collapse without changing
 the active track view. Up/Down after playlist selection browse its songs.
+Graveyard menu actions bind opening source, prepared-history generation and
+repository/restore ownership, refusing after source publication/round trip,
+maintenance or shutdown. Compatible row rebuilds and ordinary saves retain the
+context. Restore/Delete resolve the current same-source selection at activation;
+Load retains the clicked song's additional native/UUID/canonical/raw pins without
+retaining a transient Qt item. This GUI fence grants no native edit authority.
 November21 ordering requirement: only Collection and smart playlists default
 newest first; ordinary native/XML/local playlists retain authored occurrence
 order, including repeated songs. Explicit header sorts remain view-only, and
@@ -1300,7 +1423,7 @@ This proof never broadens native SQL or represents smart-playlist exclusions.
 | `docs/software-audit-2026-09.md` | Architecture, lifecycle, persistence and performance findings with evidence |
 | `docs/release-boundaries.md` | Public/personal scope, provider contract and distribution boundaries |
 | `docs/KEYBOARD.md` | Keymap editor, action catalog, default numeric cues and held-key routing |
-| `docs/soundcloud-connection.md` | Personal OAuth/Keychain setup, likes index and acceptance boundary |
+| `docs/soundcloud-connection.md` | Personal connection/Keychain setup, likes index and acceptance boundary |
 | `docs/PLAYER.md` | Player behavior, native architecture, cache formats, cue/transport/render invariants, QA references, and deferred grid work |
 | `docs/archive/waveform-reuse-audit-2026-09.md` | Rekordbox-first waveform implementation, storage audit, diagnostic previews and remaining acceptance |
 | `docs/DEVICES.md` | Rockbox/stock/dual-boot/generic layouts, capability boundaries, and validation |
@@ -1587,19 +1710,30 @@ curation, transaction recovery or required offline fixtures.
    commit/push or wrap-up, pass the complete bare `./check.sh --render`.
    Build with `./build_app.sh`, then verify the signed composition and isolated
    packaged runtime. Record whether source validation was focused or complete.
-2. Back up and hash complete SoundBox state: preserve exact `library.json` plus
-   referenced `.state-records/` and materialize portable JSON under the area lock.
-   A manifest alone is insufficient. Record cache counts when relevant.
+2. Have Sonny quit SoundBox normally and verify its process exited. Hold the
+   closed AppData process lease while capturing and comparing install state;
+   recheck fresh process absence before replacement. Preserve and hash exact
+   `library.json` plus referenced `.state-records/`, and materialize portable JSON
+   under the state-area lock after excluding unresolved publication/recovery.
+   A manifest alone is insufficient. Capture current icon/preferences and accepted
+   authority files without changing them; record cache counts when relevant.
    If provider metadata may refresh at launch, capture its bounded prelaunch
    bytes/hashes and row/account comparison inputs privately too; filesystem
    epochs alone cannot prove retained content after refresh. Record permitted
    refresh deltas separately from exact retained rows, without reading Keychain
    credentials. Retire completed payloads after acceptance, keeping small results.
-3. Quit SoundBox gracefully and verify its process exited.
-4. Move the old `/Applications/Soundbox.app` to a temporary rollback directory;
-   install with `ditto`. **Never use `rm -rf` for app installation.**
-5. Verify the signature, relaunch, and confirm the native-deck startup log,
-   library load, zero unnecessary preparation, and curated-state integrity.
+3. Copy the tested bundle with `ditto` into an absent staging name. Strictly verify
+   its signature, exact signed Contents, composition/profile and source identity.
+   Before swapping, freshly compare the closed app/state/icon capture and guards.
+4. Move the old `/Applications/Soundbox.app` to one temporary rollback directory,
+   then publish the verified stage. Guard the first move, publication and receipt
+   writes together. On failure restore that exact previous app only if the final
+   app path is absent; preserve an unexpected occupant for review.
+   **Never use `rm -rf` for app installation.**
+5. Verify the installed signature, Contents, icon and exact curated state while
+   still closed. Release the lease for the authorized normal relaunch, then
+   confirm the actual process, native-deck startup log, library load, zero
+   unnecessary preparation and curated-state integrity.
    Verify fresh packages strictly before first launch. Saved-color Finder/Dock
    customization adds OS-owned Icon\r/Finder metadata outside Contents: ordinary
    deep verification and exact signed-Contents/identity checks must still pass.

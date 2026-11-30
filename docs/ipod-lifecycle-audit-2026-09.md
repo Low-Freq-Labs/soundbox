@@ -8,10 +8,12 @@ See HANDOFF for source/package/install status.
 Historical implementation audit of the September 26 dirty checkout (base
 bb0a202), when Favorites contained 202 entries. That count is not a current
 restore target; use `HANDOFF.md` for the latest curated baseline, installation
-and acceptance gates. Preserve generation-58 recovery until separately reviewed
-hardware acceptance; automated fixtures are not that acceptance.
+and acceptance gates. The September checkpoint required generation-58 recovery
+pending hardware acceptance; current HANDOFF/retention rules determine which
+unfinished recovery remains protected. Do not recreate completed retired payloads.
+Automated fixtures are not hardware acceptance.
 
-Reviewed November3 against release `d08ee91`; the current wrapper was rechecked
+Reviewed November3 against release `d08ee91`; this dated wrapper was rechecked
 November5 against responsiveness build167/runtime `3fb0ff60…`. This document records the dated
 September implementation and runs, including failures before later fixes. Current
 installed provenance and gates are in [HANDOFF](HANDOFF.md); later source-level

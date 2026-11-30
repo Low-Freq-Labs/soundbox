@@ -40,10 +40,9 @@ class Deck:
     def set_visual_position(self, position, preview): self.visual.append((position, preview))
 
 
-def mouse(kind, x=300, y=100):
-    return QMouseEvent(kind, QPointF(x, y), QPointF(x, y), Qt.LeftButton,
-                       Qt.NoButton if kind == QEvent.MouseButtonRelease else Qt.LeftButton,
-                       Qt.NoModifier)
+def mouse(kind, x=300, y=100, *, button=Qt.LeftButton, buttons=None):
+    if buttons is None:buttons=Qt.NoButton if kind==QEvent.MouseButtonRelease else button
+    return QMouseEvent(kind, QPointF(x, y), QPointF(x, y), button,buttons,Qt.NoModifier)
 
 
 class _PlayerFixture:
@@ -86,6 +85,47 @@ class _PlayerFixture:
 
 
 class PlayerGestureFreshness(_PlayerFixture, unittest.TestCase):
+    def test_secondary_buttons_do_not_start_transport_drag_or_change_waveform_zoom(self):
+        for button in (Qt.RightButton,Qt.MiddleButton):
+            for x,y in ((300,100),(300,10),(50,40),(20,40)):
+                with self.subTest(button=button,point=(x,y)):
+                    pb,deck=self.player()
+                    before=(deck.state,deck.pos,list(deck.positions),deck.plays,pb.wave.PIXELS_PER_SECOND)
+                    self.app.sendEvent(pb.wave,mouse(QEvent.MouseButtonPress,x,y,button=button))
+                    self.app.sendEvent(pb.wave,mouse(QEvent.MouseButtonRelease,x,y,button=button))
+                    self.assertEqual((deck.state,deck.pos,deck.positions,deck.plays,pb.wave.PIXELS_PER_SECOND),before)
+                    self.assertFalse(pb.wave.is_dragging());self.assertFalse(pb._deck_drag_active)
+
+    def test_secondary_press_cannot_replace_the_owned_left_drag_origin_or_preview(self):
+        for button in (Qt.RightButton,Qt.MiddleButton):
+            with self.subTest(button=button):
+                pb,deck=self.player();pb._waveform_ready=True
+                self.app.sendEvent(pb.wave,mouse(QEvent.MouseButtonPress))
+                self.app.sendEvent(pb.wave,mouse(QEvent.MouseMove,x=315,button=Qt.NoButton,buttons=Qt.LeftButton))
+                before=(pb.wave._drag_origin_x,pb.wave._drag_origin_ms,pb.wave._drag_preview_ms,
+                        pb.wave._overview_drag,deck.state,list(deck.positions))
+                self.app.sendEvent(pb.wave,mouse(QEvent.MouseButtonPress,100,10,button=button,buttons=Qt.LeftButton|button))
+                self.assertEqual((pb.wave._drag_origin_x,pb.wave._drag_origin_ms,pb.wave._drag_preview_ms,
+                    pb.wave._overview_drag,deck.state,deck.positions),before)
+                self.assertTrue(pb.wave.is_dragging());self.assertTrue(pb._deck_drag_active)
+                self.app.sendEvent(pb.wave,mouse(QEvent.MouseButtonRelease,x=315))
+                self.assertEqual(deck.positions,[before[2]]);self.assertEqual(deck.plays,1)
+
+    def test_secondary_release_cannot_finish_a_still_held_left_drag(self):
+        for button in (Qt.RightButton,Qt.MiddleButton):
+            with self.subTest(button=button):
+                pb,deck=self.player();pb._waveform_ready=True
+                self.app.sendEvent(pb.wave,mouse(QEvent.MouseButtonPress))
+                self.app.sendEvent(pb.wave,mouse(QEvent.MouseMove,x=315,button=Qt.NoButton,buttons=Qt.LeftButton))
+                preview=pb.wave._drag_preview_ms
+                self.app.sendEvent(pb.wave,mouse(QEvent.MouseButtonRelease,100,10,button=button,buttons=Qt.LeftButton))
+                self.assertEqual(deck.positions,[]);self.assertEqual(deck.plays,0)
+                self.assertEqual(pb.wave._drag_preview_ms,preview)
+                self.assertTrue(pb.wave.is_dragging());self.assertTrue(pb._deck_drag_active)
+                self.app.sendEvent(pb.wave,mouse(QEvent.MouseButtonRelease,x=315))
+                self.assertEqual(deck.positions,[preview]);self.assertEqual(deck.plays,1)
+                self.assertFalse(pb.wave.is_dragging());self.assertFalse(pb._deck_drag_active)
+
     def test_stop_pause_error_and_cue_supersede_held_main_or_overview_gesture(self):
         for overview in (False, True):
             for command in ('stop', 'pause', 'error', 'cue', 'seek', 'toggle'):
@@ -285,6 +325,48 @@ class PendingNativePlayback(_PlayerFixture, unittest.TestCase):
 
 
 class TrackLoadOwnership(_PlayerFixture, unittest.TestCase):
+    def test_reserved_external_load_cancels_older_fade_once_without_accepting_its_source(self):
+        pb,deck=self.player(True);ramps=[]
+        del pb._animate_gain
+        deck.ramp_gain=lambda _gain,_ms,done:ramps.append(done)
+        old_started,old_cancelled=mock.Mock(),mock.Mock()
+        pb.play_track('B','/synthetic/B.wav',on_started=old_started,on_cancelled=old_cancelled)
+        request=pb.reserve_load_request()
+        old_cancelled.assert_called_once_with();self.assertEqual(pb.current_track(),'A')
+        ramps[0]();old_started.assert_not_called();old_cancelled.assert_called_once_with()
+        started=mock.Mock()
+        pb.play_track('USB','/synthetic/usb.wav',autoplay=None,load_request=request,on_started=started)
+        self.assertEqual(pb.current_track(),'USB');started.assert_called_once_with()
+        self.assertTrue(pb._pending_should_play)
+
+    def test_new_load_or_stop_rejects_old_reserved_source_before_deck_mutation(self):
+        for command in ('source','stop'):
+            with self.subTest(command=command):
+                pb,deck=self.player(False);request=pb.reserve_load_request()
+                if command=='source':pb.play_track('C','/synthetic/C.wav',autoplay=False)
+                else:pb.stop()
+                before=(pb.current_track(),pb._src_path,pb._analysis_generation,deck.state,deck.pos,list(deck.positions))
+                started,cancelled=mock.Mock(),mock.Mock()
+                pb.play_track('USB','/synthetic/usb.wav',load_request=request,on_started=started,on_cancelled=cancelled)
+                self.assertEqual((pb.current_track(),pb._src_path,pb._analysis_generation,deck.state,deck.pos,deck.positions),before)
+                started.assert_not_called();cancelled.assert_called_once_with()
+
+    def test_pause_keeps_reserved_load_and_supplies_latest_paused_autoplay_intent(self):
+        pb,_deck=self.player(False);request=pb.reserve_load_request();pb.pause()
+        self.assertTrue(pb.load_request_current(request))
+        pb.play_track('USB','/synthetic/usb.wav',autoplay=None,load_request=request)
+        self.assertEqual(pb.current_track(),'USB');self.assertFalse(pb._pending_should_play)
+
+    def test_explicit_pause_overrides_playing_intent_reserved_before_an_old_source_fade_finishes(self):
+        pb,deck=self.player(True);ramps=[]
+        del pb._animate_gain
+        deck.ramp_gain=lambda _gain,_ms,done:ramps.append(done)
+        pb.play_track('B','/synthetic/B.wav',autoplay=None)
+        request=pb.reserve_load_request();ramps[0]();pb.pause()
+        self.assertTrue(pb.load_request_current(request))
+        pb.play_track('USB','/synthetic/usb.wav',autoplay=None,load_request=request)
+        self.assertEqual(pb.current_track(),'USB');self.assertFalse(pb._pending_should_play)
+
     def test_accepted_conversion_retargets_only_exact_owned_fade_without_new_intent(self):
         pb, deck = self.player(True)
         ramps = []
@@ -310,10 +392,12 @@ class TrackLoadOwnership(_PlayerFixture, unittest.TestCase):
         del pb._animate_gain
         deck.ramp_gain = lambda _gain, _ms, done: ramps.append(done)
         started, cancelled = mock.Mock(), mock.Mock()
-        pb.play_track('B', '/synthetic/B.wav', on_started=started, on_cancelled=cancelled)
+        request=pb.reserve_load_request()
+        pb.play_track('B', '/synthetic/B.wav', on_started=started, on_cancelled=cancelled,load_request=request)
         self.assertEqual(pb.current_track(), 'A')
         started.assert_not_called(); cancelled.assert_not_called()
         ramps[0]()
+        self.assertTrue(pb.load_request_current(request))
         self.assertEqual(pb.current_track(), 'B')
         started.assert_called_once_with(); cancelled.assert_not_called()
         ramps[0]()

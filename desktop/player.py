@@ -931,6 +931,9 @@ class WaveformBar(QWidget):
         self.seeked.emit(target / self._duration_ms)
 
     def mousePressEvent(self, ev):
+        if ev.button()!=Qt.LeftButton:
+            ev.ignore()
+            return
         point = ev.position()
         point_y = point.y() if hasattr(point, "y") else _ZOOM_TOP
         zoom_direction = self._zoom_button_at(point.x(), point_y)
@@ -983,6 +986,9 @@ class WaveformBar(QWidget):
         ev.accept()
 
     def mouseReleaseEvent(self, ev):
+        if ev.button()!=Qt.LeftButton:
+            ev.ignore()
+            return
         if self._drag_origin_ms is None:
             return
         overview = self._overview_drag
@@ -1622,6 +1628,8 @@ class PlayerBar(QWidget):
         self._gain_completion = None
         self._gain_epoch = 0
         self._transport_epoch = 0
+        self._load_request_token = None
+        self._load_request_intent = None
         self._pause_pending = False
         self._pause_clock = QElapsedTimer()
         self._pause_floor_ms = 0
@@ -2050,10 +2058,26 @@ class PlayerBar(QWidget):
              or (self._pause_pending and self._transport_play_active))
             and (not self._cue_preview_active or self._cue_preview_latched))
 
+    def reserve_load_request(self):
+        """Own an accepted load gesture before deferred source preparation."""
+        token=object();self._load_request_token=token
+        self._load_request_intent=(self._transport_epoch,self._wants_ordinary_playback())
+        self._cancel_pending_track_load()
+        return token
+
+    def load_request_current(self,token):
+        return token is not None and self._load_request_token is token
+
+    def _cancel_pending_track_load(self):
+        pending,self._pending_track_load=self._pending_track_load,None
+        if pending is not None and pending['on_cancelled'] is not None:
+            pending['on_cancelled']()
+
     def play_track(self, track_id: str, path, title: str = "", bpm=None,
                    analysis_path: str = "", autoplay: bool | None = True,
                    cues: list[dict] | None = None, detected_analysis=None, *,
-                   on_started=None, on_cancelled=None, force_reload: bool = False):
+                   on_started=None, on_cancelled=None, force_reload: bool = False,
+                   load_request=None):
         """Load a track, optionally starting once its first grid beat is known.
 
         ``autoplay=False`` still waits for prepared analysis and positions the
@@ -2063,6 +2087,10 @@ class PlayerBar(QWidget):
         readiness/audio and later decoder errors do not roll back acceptance.
         A new occurrence of the same song can explicitly request a fresh load.
         """
+        if load_request is None:load_request=self.reserve_load_request()
+        if not self.load_request_current(load_request):
+            if on_cancelled is not None:on_cancelled()
+            return
         path = str(path)
         changed = (force_reload or track_id != self._track_id or path != self._src_path
                    or analysis_path != self._analysis_path)
@@ -2070,7 +2098,10 @@ class PlayerBar(QWidget):
             # Resolve before the old source's fade clears its playback request.
             # A polled PAUSED snapshot during refill is not a user pause; a
             # momentary CUE preview is not ordinary playback either.
-            autoplay = self._wants_ordinary_playback()
+            epoch,wants_play=self._load_request_intent
+            # An obsolete source fade may finish during USB preparation.
+            # Keep its requested play state until a newer transport command.
+            autoplay = (wants_play if epoch==self._transport_epoch else self._wants_ordinary_playback())
         self._begin_transport_intent()
         if changed:
             self._ordinary_playback_requested = False
@@ -2093,7 +2124,7 @@ class PlayerBar(QWidget):
                 self.play_track(track_id, request['path'], title=title, bpm=bpm,
                     analysis_path=analysis_path, autoplay=autoplay, cues=cues,
                     detected_analysis=detected_analysis, on_started=on_started,
-                    on_cancelled=on_cancelled, force_reload=force_reload)
+                    on_cancelled=on_cancelled, force_reload=force_reload,load_request=load_request)
 
             self._pause_clean(start)
             return
@@ -2219,9 +2250,7 @@ class PlayerBar(QWidget):
     def _begin_transport_intent(self) -> int:
         """Invalidate every completion created by an older user command."""
         self._transport_epoch += 1
-        pending, self._pending_track_load = self._pending_track_load, None
-        if pending is not None and pending['on_cancelled'] is not None:
-            pending['on_cancelled']()
+        self._cancel_pending_track_load()
         if self._deck_drag_active or self._deck_drag_target is not None:
             self._deck_drag_active = False
             self._deck_drag_resume = False
@@ -2547,6 +2576,8 @@ class PlayerBar(QWidget):
         self._cue_press()
 
     def stop(self):
+        self._load_request_token = None
+        self._load_request_intent = None
         self._ordinary_playback_requested = False
         self._begin_transport_intent()
         self._gain_completion = None

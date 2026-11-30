@@ -86,8 +86,9 @@ without an extra first-generation plan confirmation. USB Export and drops
 are additive to the existing library: only the selected playlists are reconciled,
 without applying later source edits to unrelated previously exported playlists;
 Preference gestures apply automatically through durable admission and verified
-readback, without a Save to USB button or routine footer notice. None adds a second prepared-plan
-confirmation. Drops prepare selected new/changed inputs only. Unchanged native
+readback, without a Save to USB button or routine footer notice. First-generation
+exports need no extra prepared-plan confirmation; replacing named existing
+playlists retains its overwrite confirmation. Drops prepare selected new/changed inputs only. Unchanged native
 records may be adopted by source identity, counters and metadata, without reading
 USB media. Existing audio placement survives display-only changes. Replacing a selected
 playlist removes its old memberships. A removed song is pruned only when no
@@ -96,6 +97,34 @@ remain. Unrelated collection-only songs and other playlists stay untouched.
 Existing unrelated differences between classic and Plus are preserved separately
 and do not block a selected export. Selected records and exact memberships are
 validated in both formats. There is no whole-drive orphan sweep.
+Write planning requires unique native track IDs and unique playlist/folder IDs
+within each firmware catalog. Track and playlist IDs have separate namespaces.
+Ambiguous IDs block export, Delete and native settings before reconciliation;
+read-only browsing retains the raw rows and does not repair them. Equal IDs across the two formats and
+distinct native IDs sharing a source ID remain valid independent cases.
+These inventory checks do not close the reproduced portable late-arrival
+publication/recovery race, [GAP-001](rc-write-ledger.md#november27-source-only-cdj-preservation-checkpoint).
+An unrelated file arriving after an earlier observation can still be lost at
+those mutation boundaries. A supported ownership-safe protocol remains unfinished;
+observed exFAT no-replace rename is unsupported, so a replacing fallback is forbidden.
+Audio paths and analysis directories reserve normalized FAT/Unicode keys across
+both catalogs. Differing master/source owners keep a conflict even if a later row
+matches the selected song. Changed exports use a distinct placement; known native
+placement reuse requires one observed matching owner for both paths. Unique-owner
+native first-drop reuse can retain unowned bytes under its existing guards;
+fresh placement never grants overwrite of unowned paths or analysis. Rejecting a
+known placement also removes its reuse exemption so fresh audio is transferred.
+Comparison keys treat optional root slashes, repeated separators and `.` components
+as the same device-root reference, matching read-only playback. Shared-reference
+retirement uses that lexical identity in both Python and the renderer. Raw
+retained catalog strings stay unchanged; this does not resolve parent traversal
+or reinterpret backslashes. Asset-survival comparisons use conservative NFD/
+casefold keys while returning original physical spellings. Renderer row retirement
+follows the pinned exporter's NFC/lowercase keys; these are not identical full-
+Unicode policies. Generated successful Delete proof covers ASCII-case and NFC/NFD
+composition aliases; hardware and broader filesystem equivalence remain separate.
+A source binding is rejected only when its chosen native row conflicts with the
+other catalog; an unrelated historical duplicate cannot erase a valid chosen ID.
 A repeated unchanged export writes nothing. Pure catalog reconstruction may be
 reused only under the current render policy, exact captured input signatures and
 fresh matching committed catalog/profile bytes; source, target and recovery
@@ -177,7 +206,7 @@ describe the USB catalog reference rather than the current Mac artwork cache.
 
 Category and Sort support enabling, disabling and reordering their lists while
 retaining mandatory native entries. Column sets the default native right-hand
-column. Color edits the eight comment titles. Explicit saves patch requested
+column. Color edits the eight comment titles. Admitted preference gestures patch requested
 classic and Plus rows, preserving unknown flags and unrelated catalog content.
 The sort menu never rewrites playlist membership order. Active/inactive lists
 have contrasting panels and visible borders. Color inputs sit directly beside
@@ -539,9 +568,10 @@ CDJ contract above now defines the scoped exception and remaining hardware gates
 ordinary stock, dual and Rockbox/filesystem exporters retain their guard. Do not borrow iPod recovery
 as permission to modify a CDJ USB.
 
-The shared app integration and normal release/install gates are complete for the
-current personal release; the wider device/feature matrix remains open. Keep
-capability reporting bounded to the recorded evidence.
+Accepted deliveries and their release/install evidence are recorded in HANDOFF;
+source candidate validation and installation must be recorded separately. The
+wider device/feature matrix remains open. Keep capability reporting bounded to
+the recorded evidence.
 Distribution review of any scaffold/spec/dependency is separate from personal
 hardware acceptance. Manual grid editing and writing playlists into rekordbox's
 desktop DB are separate features, not prerequisites silently included in this task.

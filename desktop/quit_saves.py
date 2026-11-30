@@ -32,6 +32,7 @@ class QuitSaves(QObject):
         self.requested = False
         self.checkpoint = None
         self.verified = None
+        self._metadata_retention = None
         self.error = None
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
@@ -42,9 +43,12 @@ class QuitSaves(QObject):
         repository, proof, values = self.verified
         w = self.window
         if (w._state_repository is repository and repository.current_verification(proof)
-                and all(w.settings.get(key) == value for key, value in values.items())):
+                and all(w.settings.get(key) == value for key, value in values.items())
+                and (self._metadata_retention is None or self._metadata_retention[0].import_failure_retention_current(
+                    self._metadata_retention[1]))):
             return tuple(values)
         self.verified = None
+        self._metadata_retention = None
         return ()
 
     def defer(self, *, requested):
@@ -56,6 +60,10 @@ class QuitSaves(QObject):
             self.error = None
         if self.checkpoint is None and self.error is None:
             values = failed_intentions(w.settings)
+            metadata=getattr(w,'metadata_controller',None)
+            capture_dependencies=getattr(metadata,'import_failure_retention_capture',lambda:None)
+            dependencies=capture_dependencies()
+            if dependencies is not None:values.update(deepcopy(dependencies['values']))
             acknowledgements=[]
             for name in ('playlist_controller','tag_definition_controller','usb_settings_controller'):
                 controller=(vars(w).get(name) if name=='usb_settings_controller' else getattr(w,name,None))
@@ -69,12 +77,15 @@ class QuitSaves(QObject):
                 if repository is not None:
                     if getattr(w, '_state_committer', None) is None:w._state_committer = StateCommitter(w)
                     owner = object(); self.checkpoint = owner
+                    checkpoint_token=None
                     expected={('settings',key):value for key,value in values.items()
                               if key not in {ack.key for ack,_captured in acknowledgements}}
                     def current():
                         return bool(self.checkpoint is owner and not w._shutting_down
                             and w._state_repository is repository
                             and all(w.settings.get(key) == value for key, value in values.items())
+                            and (dependencies is None or metadata.import_failure_retention_current(
+                                dependencies,checkpoint_token=checkpoint_token))
                             and all(ack.retention_current(captured) for ack,captured in acknowledgements))
                     def complete(payload, proof):
                         def finish():
@@ -87,6 +98,7 @@ class QuitSaves(QObject):
                                     failed(StateChangedError('Saved source acknowledgement lost its Quit owner'));return
                             self.checkpoint = None
                             self.verified = repository, proof, payload
+                            self._metadata_retention=(metadata,dependencies) if dependencies is not None else None
                             if self.requested:self.poll()
                         QTimer.singleShot(0,self,finish)
                     def failed(error):
@@ -108,8 +120,8 @@ class QuitSaves(QObject):
                                     break
                                 else:raise StateChangedError('Saved source queue differs from both verified ACK outcomes')
                         return payload
-                    w._state_committer.queue_checkpoint(capture, complete, failed, current=current,
-                                                        validate=validate, with_verification=True)
+                    checkpoint_token=w._state_committer.queue_checkpoint(capture, complete, failed, current=current,
+                                                                         validate=validate, with_verification=True)
                 else:
                     self.requested = False  # No canonical proof can authorize this close.
             elif 'attention' in remaining.lower():

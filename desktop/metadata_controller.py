@@ -23,6 +23,9 @@ ACKS='metadata_receipt_acks'
 PAUSE_KEY='metadata_background_pauses'
 EDITING_DISABLED_REASON='Title and artist saving is unavailable for this library'
 BACKGROUND_PAUSED_STATUS='Background song updates paused'
+# Exact persisted v1 recovery discriminator: retain this text across releases.
+IMPORT_REGISTRATION_CANCELLED=('Import registration was discarded. Import this file again in its original library, '
+                               'then retry metadata saves.')
 _JOB={'id','source','library_id','local_id','native_id','track_uuid','path','field','value','request','retry','error'}
 _BUILDING='soundbox-source-truth-building-v1'
 
@@ -36,6 +39,34 @@ def _matches_track(job,track):
     if not job['track_uuid']:return job['path']==str(track.path)
     return (job['native_id'],job['track_uuid'],job['path'])==(track.native_id,track.source_uuid,
         track.source_native_path or str(track.path))
+
+
+def _validate_queue(queue):
+    if not isinstance(queue,list) or len(queue)>256:raise ValueError('Queue')
+    seen=set()
+    for job in queue:
+        if (not isinstance(job,dict) or not _JOB<=set(job) or set(job)-_JOB-{'companion_conflict','curation'}
+                or not native._operation(job['id']) or job['id'] in seen
+                or any(type(job[k]) is not str for k in _JOB-{'request','retry'})
+                or not Path(job['source']).is_absolute() or not job['library_id'] or not job['local_id']
+                or not Path(job['path']).is_absolute() or type(job['retry']) is not bool
+                or bool(job['native_id'])!=bool(job['track_uuid'])):raise ValueError('Identity')
+        if job['native_id']:native._native_id(job['native_id'])
+        if job['field'] not in ('title','artist'):raise ValueError('Field')
+        _intent_value(job['value'],job['field'])
+        if 'curation' in job:provenance.validate_snapshot(job['curation'])
+        if 'companion_conflict' in job:
+            proof=job['companion_conflict']
+            if (not isinstance(proof,dict) or set(proof)!={'field','value','accepted'}
+                    or proof['field'] not in {'title','artist'}-{job['field']}
+                    or type(proof['accepted']) is not bool):raise ValueError('Companion proof')
+            _intent_value(proof['value'],proof['field'])
+        if job['request'] is not None:
+            request=native.validate_request(job['request'])
+            if any(request[k]!=job[j] for k,j in (('operation_id','id'),('library_id','library_id'),
+                ('track_id','native_id'),('track_uuid','track_uuid'),('path','path'),('field','field'),('value','value'))):
+                raise ValueError('Captured request differs from intention')
+        seen.add(job['id'])
 
 
 class MetadataController(QObject):
@@ -459,6 +490,7 @@ class MetadataController(QObject):
             # manufacture a second unresolved import intention meanwhile.
             if track.imported and not track.source_uuid:missing.append(local);continue
             if any(job['local_id']==local for job in self.pending):continue
+            if self._path_change_pending(local):continue
             row=dict(scope=scope,local_id=local,native_id=track.native_id,uuid=track.source_uuid,
                 path=track.source_native_path or str(track.path),name=track.name,artist=track.artist,
                 stem=track.path.stem,native_file_type=track.info.get('nativeFileType'),
@@ -507,6 +539,7 @@ class MetadataController(QObject):
             for row,(title,artist,shown,origin) in results:
                 local=row['local_id'];track=w.lib.tracks_by_id.get(local);key=alias_intents.key(scope,row)
                 if (self._derived_dirty.get(local)!=selected[local] or track is None
+                        or self._path_change_pending(local)
                         or (track.native_id,track.source_uuid,track.source_native_path or str(track.path),track.name,track.artist)
                         !=(row['native_id'],row['uuid'],row['path'],row['name'],row['artist'])
                         or bool(row['issue'])!=bool(not track.source_uuid or local in w.lib.source_binding_issues)
@@ -986,6 +1019,9 @@ class MetadataController(QObject):
     def _stage_generation(self,aliases,artists,*,info=None,changed_artists=None,policy_changes=None):
         """One successor owns a global artist policy change and its preimage."""
         w=self.window
+        if self._path_change_pending():
+            w._flash_status('Finish or retry the audio path update, then retry this artist or cleanup change',12)
+            return False
         scope=source_truth.scope(w.lib);visible={};owned={};owned_titles={};previous={}
         for track in w.lib.tracks_by_id.values():
             identity=alias_intents.key(scope,dict(local_id=track.track_id,native_id=track.native_id,
@@ -1062,6 +1098,15 @@ class MetadataController(QObject):
         if not w._save_state():
             w.settings=before_settings;w.aliases=before_aliases;w.overrides=before_artists;return False
         w._build_artist_registry();self.status('Artist updates pending');self.schedule();return True
+
+    def _path_change_pending(self,track_id=None):
+        for name in ('media_controller','shared_import_controller'):
+            controller=getattr(self.window,name,None)
+            pending=getattr(controller,'path_change_pending',None)
+            try:
+                if pending is not None and pending(track_id):return True
+            except (ValueError,KeyError,TypeError,AttributeError):return True
+        return False
 
     def _resume_alias_build(self):
         w=self.window;next_plan=w.settings.get(alias_intents.NEXT)
@@ -1198,34 +1243,127 @@ class MetadataController(QObject):
         if self._state_commit_error:return self._state_commit_error
         if self._retirement_error():return self._retirement_error()
         try:
-            queue=self.window.settings.get(KEY,[])
-            if not isinstance(queue,list) or len(queue)>256:raise ValueError('Queue')
-            seen=set()
-            for job in queue:
-                if (not isinstance(job,dict) or not _JOB<=set(job) or set(job)-_JOB-{'companion_conflict','curation'}
-                        or not native._operation(job['id']) or job['id'] in seen
-                        or any(type(job[k]) is not str for k in _JOB-{'request','retry'})
-                        or not Path(job['source']).is_absolute() or not job['library_id'] or not job['local_id']
-                        or not Path(job['path']).is_absolute() or type(job['retry']) is not bool
-                        or bool(job['native_id'])!=bool(job['track_uuid'])):raise ValueError('Identity')
-                if job['native_id']:native._native_id(job['native_id'])
-                if job['field'] not in ('title','artist'):raise ValueError('Field')
-                _intent_value(job['value'],job['field'])
-                if 'curation' in job:provenance.validate_snapshot(job['curation'])
-                if 'companion_conflict' in job:
-                    proof=job['companion_conflict']
-                    if (not isinstance(proof,dict) or set(proof)!={'field','value','accepted'}
-                            or proof['field'] not in {'title','artist'}-{job['field']}
-                            or type(proof['accepted']) is not bool):raise ValueError('Companion proof')
-                    _intent_value(proof['value'],proof['field'])
-                if job['request'] is not None:
-                    request=native.validate_request(job['request'])
-                    if any(request[k]!=job[j] for k,j in (('operation_id','id'),('library_id','library_id'),
-                        ('track_id','native_id'),('track_uuid','track_uuid'),('path','path'),('field','field'),('value','value'))):
-                        raise ValueError('Captured request differs from intention')
-                seen.add(job['id'])
+            _validate_queue(self.window.settings.get(KEY,[]))
         except (ValueError,KeyError,TypeError,WriteProofError):return 'Saved metadata edits need attention; intentions are preserved'
         return self._migration_error()
+
+    @staticmethod
+    def _import_key(row,track):
+        return row['source'],row['library_id'],track['id'],track['path']
+
+    def _registered_import_keys(self,library=None):
+        """Require the ordinary binding projection against verified readback."""
+        w=self.window
+        if library is None:
+            if not self.tags.verified:return set()
+            library=w.lib
+        if library is None or library.source_kind!='rekordbox-db':return set()
+        bindings=w.settings.get(shared_imports.BINDINGS,[])
+        if bindings==[]:return set()
+        unavailable={}
+        projected=shared_imports.project(library,bindings,unavailable=unavailable)
+        keys=set()
+        for binding in bindings:
+            local=binding['local_id']
+            if ((binding['source'],binding['library_id'])!=(str(library.source),library.source_library_id)
+                    or local in unavailable or local in library.source_binding_issues):continue
+            track=projected.tracks_by_id.get(local)
+            if (track is not None and not track.imported and track.source_uuid
+                    and str(track.path)==binding['canonical']):
+                keys.add((binding['source'],binding['library_id'],local,binding['canonical']))
+        return keys
+
+    def stage_import_cancellation(self,discarded,surviving,*,library=None):
+        """Stage dependent failures inside the import owner's single save.
+
+        Curation, captured requests and other failure reasons remain owned by
+        their existing workflows. The caller restores settings if its save fails.
+        """
+        _validate_queue(self.window.settings.get(KEY,[]))
+        shared_imports.validate(discarded);shared_imports.validate(surviving)
+        cancelled={self._import_key(row,track) for row in discarded for track in row['tracks']}
+        retained={self._import_key(row,track) for row in surviving for track in row['tracks']}
+        queue=self.pending
+        candidates=[job for job in queue if job['request'] is None and not job['native_id'] and not job['track_uuid']
+                    and job['error'] in ('',IMPORT_REGISTRATION_CANCELLED)
+                    and (job['source'],job['library_id'],job['local_id'],job['path']) in cancelled-retained]
+        if not candidates:return
+        ready=self._registered_import_keys(library)
+        staged=[]
+        for job in queue:
+            key=(job['source'],job['library_id'],job['local_id'],job['path'])
+            if (job['request'] is None and not job['native_id'] and not job['track_uuid']
+                    and job['error'] in ('',IMPORT_REGISTRATION_CANCELLED)
+                    and key in cancelled and key not in retained and key not in ready):
+                job={**job,'error':IMPORT_REGISTRATION_CANCELLED}
+            staged.append(job)
+        if staged!=queue:self.window.settings[KEY]=staged
+
+    def _cancelled_import_retry_ready(self,job):
+        key=(job['source'],job['library_id'],job['local_id'],job['path'])
+        try:
+            producers=shared_imports.validate(self.window.settings.get(shared_imports.KEY,[]))
+            return (any(not row['error'] and self._import_key(row,track)==key
+                        for row in producers for track in row['tracks'])
+                    or key in self._registered_import_keys())
+        except (ValueError,KeyError,TypeError,WriteProofError):return False
+
+    def import_failure_retention_capture(self):
+        return self._import_failure_retention_capture()
+
+    def _import_failure_retention_capture(self,checkpoint_token=None):
+        """Keep idle uncaptured dependencies behind a wholly failed import FIFO.
+
+        This is a canonical-retention proof, never a source acknowledgement.
+        Migrations, readback groups and unrelated runnable work keep draining.
+        """
+        w=self.window;lib=w.lib;imports=getattr(w,'shared_import_controller',None)
+        if (self.closing or w._shutting_down or w._state_maintenance or getattr(w,'_state_publication',False)
+                or getattr(w,'metadata_controller',None) is not self
+                or lib is None or lib.source_kind!='rekordbox-db' or not self.tags.verified
+                or self._state_commit_pending or self._state_commit_error or self.tasks.pending
+                or self.planning_pending or self._readback_group is not None
+                or self._retirement_ack is not None or self._retirement_group_ack is not None
+                or w.settings.get(ACKS) or w.settings.get(source_truth.MIGRATION) is not None
+                or w.settings.get(alias_intents.NEXT) is not None
+                or w._refresh_worker is not None or getattr(w,'_analysis_worker',None) is not None
+                or getattr(getattr(w,'_import_tasks',None),'pending',0)
+                or device_blocks_library_work(w) or getattr(self.tags,'_closing',False)
+                or getattr(getattr(self.tags,'owner',None),'stopping',False)
+                or getattr(getattr(self.tags,'owner',None),'pending',0)
+                or (self.tags.owned and not self.tags.state_commit_only(checkpoint_token))
+                or imports is None or self.queue_error()):return None
+        try:
+            producers=imports.failed_dependency_queue()
+            if producers is None:return None
+            queue=self.pending;_validate_queue(queue)
+            if not queue:return None
+            failed={self._import_key(row,track) for row in producers for track in row['tracks']}
+            registered=self._registered_import_keys()
+            bindings=w.settings.get(shared_imports.BINDINGS,[])
+            pins=[]
+            for job in queue:
+                key=(job['source'],job['library_id'],job['local_id'],job['path'])
+                track=lib.tracks_by_id.get(job['local_id'])
+                if (job['error'] or job['request'] is not None or job['native_id'] or job['track_uuid']
+                        or 'companion_conflict' in job
+                        or (job['source'],job['library_id'])!=(str(lib.source),lib.source_library_id)
+                        or key not in failed or key in registered or job['local_id'] in lib.source_binding_issues
+                        or track is None or not track.imported or track.source_uuid or track.source_native_id
+                        or str(track.path)!=job['path'] or w.imported.get(job['local_id'],{}).get('path')!=job['path']
+                        or any((row['source'],row['library_id'],row['local_id'])==key[:3] for row in bindings)):
+                    return None
+                pins.append((job['local_id'],str(track.path),track.imported,track.source_uuid,
+                             track.source_native_id,track.source_native_path))
+            return dict(library=lib,imports=imports,epoch=self._truth_epoch(),scope=self._truth_source_context(),pins=tuple(pins),
+                        values=deepcopy({shared_imports.KEY:producers,KEY:queue}))
+        except (ValueError,KeyError,TypeError,AttributeError,WriteProofError):return None
+
+    def import_failure_retention_current(self,captured,*,checkpoint_token=None):
+        current=self._import_failure_retention_capture(checkpoint_token)
+        return bool(current is not None and current['library'] is captured['library']
+                    and current['imports'] is captured['imports']
+                    and all(current[key]==captured[key] for key in ('epoch','scope','pins','values')))
 
     def can_quit_with_unadmitted_metadata(self):
         """Preserve disabled intentions on disk without claiming publication.
@@ -1563,6 +1701,8 @@ class MetadataController(QObject):
         failed_job=next((row for row in self.pending if row['error']),None)
         if failed_job is not None:
             self.status('Metadata save needs attention — '+failed_job['error'],attention=True);return
+        if self._path_change_pending(self.pending[0]['local_id']):
+            self.timer.start(2000);return
         if (self.tags.source_job_owned and not self._owns_group_source() or self.tags.prep_priority or w._refresh_worker is not None
                 or w._state_maintenance or device_blocks_library_work(w)):self.timer.start(2000);return
         imports=getattr(w,'shared_import_controller',None)
@@ -1571,13 +1711,21 @@ class MetadataController(QObject):
         if reason:self.status(reason,attention=True);return
         if time.monotonic()<self.not_before:self.schedule();return
         if group is None and self.batch_size>1:
-            jobs=batch_prefix(self.pending,self.batch_size)
+            jobs=[]
+            for candidate in batch_prefix(self.pending,self.batch_size):
+                if self._path_change_pending(candidate['local_id']):break
+                jobs.append(candidate)
             if len(jobs)>1:
                 group=MetadataReadbackGroup(jobs,self._truth_epoch(),self._truth_source_context())
                 group.continuation=self._group_continuation(group)
                 self._readback_group=group
         index=group.next_index(self.pending) if group is not None else 0
         job=deepcopy(self.pending[index]);lib=w.lib
+        if self._path_change_pending(job['local_id']):
+            # Every applied group field already owns its immutable durable
+            # request/receipt. Release only RAM grouping so the ordinary head
+            # can reconcile those receipts before a blocked later song.
+            self._release_readback_group();self.timer.start(2000);return
         bindings_owner=w.settings.get(shared_imports.BINDINGS)
         captured_bindings=deepcopy(bindings_owner) if bindings_owner is not None else None
         if (str(lib.source),lib.source_library_id)!=(job['source'],job['library_id']):
@@ -1935,6 +2083,11 @@ class MetadataController(QObject):
             self.schedule();return True
         before=self.window.settings[KEY];queue=list(before)
         retry_index=next((index for index,row in enumerate(queue) if row['error']),0)
+        candidate=queue[retry_index]
+        if (candidate['error']==IMPORT_REGISTRATION_CANCELLED and candidate['request'] is None
+                and not candidate['native_id'] and not candidate['track_uuid']
+                and not self._cancelled_import_retry_ready(candidate)):
+            self.window._flash_status(IMPORT_REGISTRATION_CANCELLED,15);return False
         queue[retry_index]={**queue[retry_index],'error':'','retry':True}
         if 'companion_conflict' in queue[retry_index]:
             job=queue[retry_index];scope=dict(source=job['source'],kind='rekordbox-db',library_id=job['library_id'])

@@ -1,6 +1,6 @@
 # SoundBox roadmap
 
-Reviewed November23,2026. [HANDOFF](HANDOFF.md) records the actual source, installed
+Reviewed November28,2026. [HANDOFF](HANDOFF.md) records the actual source, installed
 app, release checks and pending acceptance. This page tracks current work;
 [dated release evidence](test-release-gate.md) and the
 [earlier roadmap](archive/roadmap-through-2026-11-05.md) retain historical results.
@@ -96,6 +96,18 @@ recovery depths, including separate core USB/CDJ and iPod areas. Exact selectors
 remain available. Small local fixes use affected coverage and guarded package/
 install checks; the complete zero-skip gate remains required before publication.
 See [the test workflow](test-release-gate.md).
+
+## Staged Rust rebuild
+
+Sonny chose a staged Rust rebuild on November28,2026, then prioritized closing
+the defects first. Migration implementation is deferred during that repair pass.
+The chosen direction preserves the working app
+while moving toward a Rust foundation. The [migration plan](rust-migration.md)
+starts with explicit behavior/performance baselines and pure catalog identity
+validation, then prepared library work, canonical state, independently ported
+writers and a measured macOS UI replacement. Preserve the existing native audio/
+Metal engine during those stages. Toolkit selection and implementation cutovers
+remain ahead; this decision does not claim a completed port or new authority.
 
 ## Shared rekordbox persistence
 

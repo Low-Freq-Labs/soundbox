@@ -198,12 +198,20 @@ class TagEditController(TagAssignmentIntents, QObject):
 
     @property
     def owned(self):
+        return self._has_ownership()
+
+    def _has_ownership(self,*,include_state_commit=True):
         return (self.busy or self.checking or bool(self._cue_queue) or self.grid_waiting
-                or self.admission_paused or self.state_commit_owned or self.source_ack_pending or self.tag_ack_pending
+                or self.admission_paused or (include_state_commit and self.state_commit_owned) or self.source_ack_pending or self.tag_ack_pending
                 or self.tag_state_lane.pending or bool(self.tag_state_lane.failed)
                 or self.assignment_owned
                 or bool(getattr(getattr(self._tag_intent_owner,'tag_definition_controller',None),
                                 'publication_retry_pending',False)))
+
+    def state_commit_only(self,token):
+        """Read-only verification can recognize its own canonical interlock."""
+        return bool(token is not None and self._state_commit_token is token
+                    and not self.owner.pending and not self._has_ownership(include_state_commit=False))
 
     @property
     def source_job_owned(self):

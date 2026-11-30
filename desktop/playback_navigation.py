@@ -4,6 +4,7 @@ These are presentation cursors, never source membership or file-read authority.
 Capturing them reads model scalars only; ordinary load validation stays separate.
 """
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 
 def source_scope(library):
@@ -83,10 +84,11 @@ def capture(library, view, rows, identity):
     return Order(source_scope(library), view, tuple(entries))
 
 
-def rebind_path(order, library, previous, old_path, new_path):
+def rebind_path(order, library, previous, old_path, new_path, *, native_reference=None):
     """Retain occurrences through one durably accepted local path transition.
 
     The completion owner supplies the exact pre-publication source/song pin.
+    Distinct native aliases additionally require its accepted raw-before witness.
     This does not adopt a refresh, a different song or another source domain.
     """
     source, old = previous
@@ -96,8 +98,18 @@ def rebind_path(order, library, previous, old_path, new_path):
     if track is None:
         return order
     new = song_pin(track)
-    if (old[:3] != new[:3] or old[3:5] != (old_path, old_path)
-            or old[5] not in ('', old_path) or new[3:5] != (new_path, new_path)
+    native_before=old[3:5]==(old_path,old_path) and old[5] in ('',old_path)
+    if native_reference is not None:
+        if (not isinstance(native_reference,dict) or set(native_reference)!={'id','uuid','path'}
+                or any(type(value) is not str or not value for value in native_reference.values())
+                or source[1]!='rekordbox-db'
+                or (native_reference['id'],native_reference['uuid'])!=old[1:3]):
+            return order
+        raw=native_reference['path']
+        # native_path is a Path display scalar; source_native_path retains the
+        # exact raw spelling independently proved by the conversion owner.
+        native_before=old[3]==old_path and old[4]==str(Path(raw)) and old[5]==raw
+    if (old[:3] != new[:3] or not native_before or new[3:5] != (new_path, new_path)
             or new[5] not in ('', new_path)):
         return order
     if not any(entry.song == old for entry in order.entries):

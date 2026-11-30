@@ -521,7 +521,8 @@ def _commit(plan, *, should_cancel, on_progress):
     _check_cancel(should_cancel, 'CDJ export cancelled before publication')
     phase_progress('CDJ saving',0,1,'')
     session.atomic_write(session.target/JOURNAL, _json(journal))
-    total=len(plan.changes)+sum(c.retire for c in plan.changes)
+    retirement_count=sum(c.retire for c in plan.changes)
+    total=len(plan.changes)+retirement_count
     try:
         # Retire each original immediately before its replacement. The durable
         # intent covers the whole set: original bytes remain live or in recovery
@@ -556,10 +557,10 @@ def _commit(plan, *, should_cancel, on_progress):
         raise
     cleanup_started=time.perf_counter_ns()
     try:
-        phase_progress('CDJ cleanup',0,sum(c.retire for c in plan.changes),'')
+        phase_progress('CDJ cleanup',0,retirement_count,'')
         def retired(done,path):
             on_progress(len(plan.changes)+done,total,path)
-            phase_progress('CDJ cleanup',done,sum(c.retire for c in plan.changes),path)
+            phase_progress('CDJ cleanup',done,retirement_count,path)
         _retire_removed(session,journal,should_cancel=should_cancel,
                         on_progress=retired)
         _check_cancel(should_cancel, 'CDJ cleanup cancelled after saving the export')

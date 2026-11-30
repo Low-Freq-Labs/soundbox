@@ -1,5 +1,6 @@
 """Actual window review/selection/durable acknowledgement without real disposal."""
 from copy import deepcopy
+from dataclasses import replace
 import json
 import hashlib
 from pathlib import Path
@@ -8,7 +9,7 @@ import time
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import QPoint,Qt
+from PySide6.QtCore import QObject,QPoint,Qt,Signal
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication,QAbstractItemView
 
@@ -31,17 +32,22 @@ class GraveyardUI(unittest.TestCase):
         self.w._ensure_settings_page()
         self.addCleanup(self.close);w=self.w
         self.path=self.root/'chosen.wav';self.path.write_bytes(b'private synthetic audio')
-        tracks={tid:Track(tid,tid,'Artist',self.path.as_uri()) for tid in ('chosen','untouched')}
+        self.uuid='00000000-0000-4000-8000-000000000001'
+        tracks={tid:Track(tid,tid,'Artist',self.path.as_uri(),source_native_id=str(index),
+            source_uuid='00000000-0000-4000-8000-'+f'{index:012d}')
+            for index,tid in enumerate(('chosen','untouched'),1)}
         w.lib=Library(tracks,[],self.root/'master.db',source_kind='rekordbox-db',source_library_id='123')
         w.hidden={'chosen','numeric'};w.hidden_dates={'chosen':'2026-11-01','numeric':'2026-11-01'}
         w.tag_controller.configure(w.lib,True);w._state_maintenance=False
         w.graveyard_controller.timer.stop();w.graveyard_controller.schedule=lambda *_:None
-        self.entries={'chosen':dict(id='chosen',native_id='1',native=dict(uuid='u'),path=str(self.path),canonical=str(self.path),
+        self.entries={'chosen':dict(id='chosen',native_id='1',native=dict(uuid=self.uuid),path=str(self.path),canonical=str(self.path),
             display=dict(title='Recovered name',artist='Artist'),exists=True,size=self.path.stat().st_size,allocated=4096,epoch=[1,2,3,4,5]),
             'numeric':dict(id='numeric',path='',error='No verified file path is available')}
         w.graveyard_controller.entries=deepcopy(self.entries);w._refresh_graveyard()
         self.confirm=mock.Mock(return_value=False);w.removal_controller.review=self.confirm
-        self.plan=dict(selections=[dict(id='chosen',native_id='1',path=str(self.path),title='Recovered name',native_active=True)],
+        self.plan=dict(selections=[dict(id='chosen',native_id='1',uuid=self.uuid,path=str(self.path),native_path=str(self.path),
+                                      title='Recovered name',native_active=True)],
+            targets=[dict(id='1',uuid=self.uuid,path=str(self.path))],
             audio=[dict(path=str(self.path),size=self.path.stat().st_size,sha256='a'*64)],playlists=['2'])
         self.folder=self.root/'prepared';self.folder.mkdir();(self.folder/'plan.json').write_text(json.dumps(self.plan))
         self.sha=hashlib.sha256((self.folder/'plan.json').read_bytes()).hexdigest()
@@ -61,6 +67,121 @@ class GraveyardUI(unittest.TestCase):
         while not predicate() and time.monotonic()<until:QTest.qWait(5)
         self.assertTrue(predicate())
 
+    def disposal_receipts(self,tid,settings=None):
+        settings=self.w.settings if settings is None else settings
+        return [row for row in settings.get(DONE,{}).values() if isinstance(row,dict)
+                and row.get('format')==graveyard.DISPOSAL_FORMAT and row.get('local_id')==tid]
+
+    def known_disposal_sources(self):
+        from soundbox import source_truth
+        w=self.w
+        w.hidden=set();w.hidden_dates={};w.titles={};w.overrides={};w.aliases={}
+        w.custom={};w.removals={};w.playlist_additions={}
+        w.settings.pop(source_truth.CURATION,None)
+        libraries=[]
+        for name,uid,library_id in (('A','00000000-0000-4000-8000-000000000001','123'),
+                                    ('B','00000000-0000-4000-8000-000000000002','456')):
+            path=self.root/(name+'.wav');path.write_bytes(('generated '+name).encode())
+            track=Track('1',name,'Artist',path.as_uri(),source_native_id='1',source_uuid=uid)
+            libraries.append(Library({'1':track},[],self.root/name/'master.db',
+                source_kind='rekordbox-db',source_library_id=library_id))
+        first,second=libraries
+        self.switch_disposal_source(first,bootstrap=True)
+        self.switch_disposal_source(second)  # both sources become known before either owns ID1 curation
+        w.hidden={'1'};w.hidden_dates={'1':'B hidden'}
+        self.assertTrue(w._accept_source_curation(second,force_save=True))
+        self.switch_disposal_source(first)
+        w.hidden={'1'};w.hidden_dates={'1':'A hidden'}
+        self.assertTrue(w._accept_source_curation(first,force_save=True))
+        return first,second
+
+    def switch_disposal_source(self,library,*,bootstrap=False):
+        self.assertTrue(self.w._accept_source_curation(library,bootstrap=bootstrap,force_save=True))
+        self.w.lib=library;self.w.tag_controller.configure(library,True)
+        self.w.graveyard_controller.prepare_library();self.w._refresh_graveyard()
+
+    def acknowledge_source_disposal(self,library):
+        from soundbox.rekordbox_removal_store import confirmation
+        track=library.tracks_by_id['1'];folder=self.root/('prepared-'+library.source_library_id);folder.mkdir()
+        selected=dict(id='1',native_id='1',uuid=track.source_uuid,path=str(track.path),
+            native_path=str(track.native_path),title=track.name,native_active=True)
+        plan=dict(selections=[selected],targets=[dict(id='1',uuid=track.source_uuid,path=str(track.native_path))],
+            audio=[dict(path=str(track.path),size=track.path.stat().st_size,sha256=hashlib.sha256(track.path.read_bytes()).hexdigest())],
+            playlists=[])
+        raw=json.dumps(plan).encode();(folder/'plan.json').write_bytes(raw);sha=hashlib.sha256(raw).hexdigest()
+        job=dict(folder=str(folder),sha256=sha,selection_sha256=confirmation(plan),source=str(library.source),
+                 library_id=library.source_library_id,ids=['1'],error='')
+        result=dict(outcome='committed',operation_id='generated-'+library.source_library_id,
+            plan_sha256=sha,trash={str(track.path):'/generated/trash/'+track.path.name})
+        self.w.settings[KEY]=job;self.assertTrue(self.w._save_state())
+        self.w.removal_controller.acknowledge(job,result)
+        self.w._refresh_graveyard()
+
+    def test_disposal_in_one_known_library_does_not_hide_another_librarys_reused_id(self):
+        first,second=self.known_disposal_sources();self.acknowledge_source_disposal(first)
+        self.assertEqual(self.w.graveyard_controller.ids(),set())
+        self.switch_disposal_source(second)
+        self.assertEqual(self.w.hidden,{'1'})
+        self.assertEqual(self.w.graveyard_controller.ids(),{'1'})
+        self.assertEqual(self.w._grave.topLevelItemCount(),1)
+        item=self.w._grave.topLevelItem(0);item.setSelected(True)
+        self.assertTrue(item.isSelected());self.assertEqual(item.text(0),'B')
+        self.switch_disposal_source(first)
+        self.assertEqual(self.w.graveyard_controller.ids(),set())
+
+    def test_two_sources_retain_independent_receipts_and_legacy_path_never_acquires_a_source(self):
+        first,second=self.known_disposal_sources();legacy=dict(path=str(second.tracks_by_id['1'].path),operation_id='legacy')
+        self.w.settings[DONE]={'1':deepcopy(legacy)};self.assertTrue(self.w._save_state())
+        self.acknowledge_source_disposal(first);self.switch_disposal_source(second)
+        self.assertEqual(self.w.graveyard_controller.ids(),{'1'})
+        self.assertEqual(self.w._grave.topLevelItemCount(),1)
+        self.acknowledge_source_disposal(second)
+        receipts=self.disposal_receipts('1')
+        self.assertEqual({(row['source'],row['library_id']) for row in receipts},
+            {(str(first.source),'123'),(str(second.source),'456')})
+        self.assertEqual(len(receipts),2);self.assertEqual(self.w.settings[DONE]['1'],legacy)
+        self.assertEqual(read_state(self.w._data_file)['settings'][DONE],self.w.settings[DONE])
+        self.switch_disposal_source(first);self.assertEqual(self.w.graveyard_controller.ids(),set())
+        self.switch_disposal_source(second);self.assertEqual(self.w.graveyard_controller.ids(),set())
+
+    def fixture_ack(self,plan):
+        from soundbox.rekordbox_removal_store import confirmation
+        raw=json.dumps(plan).encode();(self.folder/'plan.json').write_bytes(raw);sha=hashlib.sha256(raw).hexdigest()
+        job=dict(folder=str(self.folder),sha256=sha,selection_sha256=confirmation(plan),source=str(self.w.lib.source),
+                 library_id='123',ids=['chosen'],error='')
+        self.w.settings[KEY]=job;self.assertTrue(self.w._save_state())
+        result={**self.store.apply.return_value,'plan_sha256':sha}
+        self.w.removal_controller.acknowledge(job,result)
+        return job
+
+    def test_older_active_plan_retains_scoped_receipt_using_its_captured_target_raw_path(self):
+        plan=deepcopy(self.plan);plan['selections'][0].pop('native_path')
+        self.fixture_ack(plan)
+        self.assertNotIn(KEY,self.w.settings);rows=self.disposal_receipts('chosen')
+        self.assertEqual(len(rows),1)
+        self.assertEqual((rows[0]['uuid'],rows[0]['native_path']),(self.uuid,str(self.path)))
+        self.assertNotIn('chosen',self.w.graveyard_controller.ids())
+
+    def test_unproved_older_historical_alias_does_not_retire_its_pending_ack(self):
+        plan=deepcopy(self.plan);plan['selections'][0].pop('native_path')
+        plan['selections'][0]['native_active']=False;plan['targets']=[]
+        job=self.fixture_ack(plan);pending=self.w.settings[KEY]
+        self.assertEqual({**pending,'error':''},job);self.assertIn('reconciliation',pending['error'])
+        self.assertNotIn(DONE,self.w.settings)
+        self.assertEqual(read_state(self.w._data_file)['settings'][KEY],pending)
+        self.assertTrue((self.folder/'plan.json').is_file())
+
+    def test_refused_absence_receipt_save_restores_exact_prior_history_and_review_owners(self):
+        w=self.w;job=dict(id='generated-review',source=str(w.lib.source),library_id='123',ids=['numeric'],error='')
+        entry=dict(id='numeric',native_id='42',proof=dict(kind='native-absent-snapshot',database_sha256='a'*64))
+        history={'legacy':{'path':str(self.path)}};reviews=[job]
+        w.settings[DONE]=history;w.settings[REVIEW]=reviews;self.confirm.return_value=True
+        self.assertTrue(w._save_state());before=w._data_file.read_bytes()
+        with mock.patch.object(w._state_repository,'save',side_effect=OSError('generated scoped history refusal')):
+            w.removal_controller._dismiss_unresolved(job,w.lib,dict(dismiss=[entry],skipped=['numeric']))
+        self.assertIs(w.settings[DONE],history);self.assertIs(w.settings[REVIEW],reviews)
+        self.assertEqual(w._data_file.read_bytes(),before);self.assertIn('numeric',w.graveyard_controller.ids())
+
     def test_delete_menu_is_selection_scoped_and_cancel_never_saves_or_applies_disposal(self):
         w=self.w;menu=mock.Mock();actions=[];menu.addAction.side_effect=lambda title,*_:actions.append(title)
         with mock.patch('desktop.settings_page.QMenu',return_value=menu):w._grave_menu(QPoint())
@@ -68,6 +189,191 @@ class GraveyardUI(unittest.TestCase):
         w.removal_controller.request();self.wait(lambda:self.confirm.called)
         self.assertEqual(self.confirm.call_args.args[1],['numeric']);self.store.apply.assert_not_called();self.assertNotIn(KEY,w.settings)
         self.assertTrue(self.path.exists());self.assertEqual(w.hidden,{'chosen','numeric'})
+
+    def grave_menu(self,during,*,identity='chosen',action='Load Track'):
+        from desktop.settings_page import _GRAVE_ROLE
+        w=self.w;errors=[]
+        item=next(w._grave.topLevelItem(index) for index in range(w._grave.topLevelItemCount())
+            if w._grave.topLevelItem(index).data(0,_GRAVE_ROLE)[1]==identity)
+        position=w._grave.visualItemRect(item).center()
+        self.assertIs(w._grave.itemAt(position),item)
+        def execute(menu,_position):
+            try:
+                during(item)
+                next(entry for entry in menu.actions() if entry.text()==action).trigger()
+            finally:menu.deleteLater()
+        with mock.patch('desktop.settings_page.exec_transient_menu',side_effect=execute),mock.patch('sys.excepthook',side_effect=lambda _kind,error,_trace:errors.append(error)):
+            w._grave_menu(position)
+        if errors:raise errors[0]
+
+    def test_load_menu_survives_playlist_rename_row_rebuild_and_keeps_clicked_track(self):
+        from shiboken6 import isValid
+        from soundbox.library import Playlist
+        w=self.w;track=w.lib.tracks_by_id['chosen']
+        w.lib.playlists=[Playlist('Before',[],['chosen'],pid='removed')]
+        w.removals={'removed':{'chosen':'2026-11-01'}};w._refresh_graveyard()
+        def rename(item):
+            w.lib.playlists[0].name='After';w._refresh_graveyard()
+            self.assertFalse(isValid(item))
+        with mock.patch.object(w,'_open_track') as load:self.grave_menu(rename)
+        load.assert_called_once_with(track,autoplay=None,capture_autoplay=False,audition=True)
+
+    def test_load_menu_keeps_clicked_track_when_graveyard_selection_moves(self):
+        from desktop.settings_page import _GRAVE_ROLE
+        w=self.w;track=w.lib.tracks_by_id['chosen']
+        def select_other(_item):
+            w._grave.clearSelection()
+            other=next(w._grave.topLevelItem(index) for index in range(w._grave.topLevelItemCount())
+                if w._grave.topLevelItem(index).data(0,_GRAVE_ROLE)[1]=='numeric')
+            w._grave.setCurrentItem(other);other.setSelected(True)
+        with mock.patch.object(w,'_open_track') as load:self.grave_menu(select_other)
+        load.assert_called_once_with(track,autoplay=None,capture_autoplay=False,audition=True)
+
+    def test_load_menu_refuses_replaced_source_song_paths_and_removed_track(self):
+        w=self.w;library=w.lib;track=library.tracks_by_id['chosen']
+        changes=[('source',lambda:setattr(w,'lib',replace(library,source=self.root/'other.db'))),
+            ('library-id',lambda:setattr(w,'lib',replace(library,source_library_id='456'))),
+            ('native-id',lambda:library.tracks_by_id.update(chosen=replace(track,source_native_id='99'))),
+            ('uuid',lambda:library.tracks_by_id.update(chosen=replace(track,source_uuid='replacement-uuid'))),
+            ('audio',lambda:library.tracks_by_id.update(chosen=replace(track,location_uri=(self.root/'replacement.wav').as_uri()))),
+            ('raw-native-path',lambda:library.tracks_by_id.update(chosen=replace(track,source_native_path=str(self.root/'alias.wav')))),
+            ('removed',lambda:library.tracks_by_id.pop('chosen'))]
+        for label,change in changes:
+            with self.subTest(label=label):
+                w.lib=library;library.tracks_by_id['chosen']=track;w._refresh_graveyard()
+                with mock.patch.object(w,'_open_track') as load:
+                    self.grave_menu(lambda _item:change())
+                load.assert_not_called()
+                self.assertIn('changed',w._flash_status.call_args.args[0])
+        w.lib=library;library.tracks_by_id['chosen']=track
+
+    def test_direct_graveyard_load_preserves_audition_arguments(self):
+        from desktop.settings_page import _GRAVE_ROLE
+        w=self.w
+        item=next(w._grave.topLevelItem(index) for index in range(w._grave.topLevelItemCount())
+            if w._grave.topLevelItem(index).data(0,_GRAVE_ROLE)[1]=='chosen')
+        with mock.patch.object(w,'_open_track') as load:w._grave_load(item)
+        load.assert_called_once_with(w.lib.tracks_by_id['chosen'],autoplay=None,capture_autoplay=False,audition=True)
+
+    def queued_grave_source(self):
+        w=self.w
+        for name in ('_refresh_devices','_cache_library','_resume_analysis_jobs','_arm_waveform_rechecks',
+                     '_schedule_stock_artwork','_maybe_fill_waveforms'):
+            self.enterContext(mock.patch.object(w,name))
+        for controller,method in ((w.tag_definition_controller,'schedule'),(w.metadata_controller,'schedule'),
+                (w.shared_import_controller,'schedule'),(w.native_analysis_controller,'discover'),
+                (w.media_controller,'discover'),(w.unification_controller,'schedule'),
+                (w.removal_controller,'schedule'),(w.removal_controller,'pump')):
+            self.enterContext(mock.patch.object(controller,method))
+        first,second=self.known_disposal_sources();w._refresh_graveyard();w._grave.selectAll()
+        readers=[]
+        class Reader(QObject):
+            finished=Signal()
+            def __init__(self,_path):
+                super().__init__();self.result=second;self.error='';self.metadata_changed_ids=();readers.append(self)
+            def start(self):pass
+        self.enterContext(mock.patch('desktop.app.RefreshWorker',Reader))
+        w._start_rekordbox_refresh(second.source,selection=True)
+        self.assertIs(w.lib,first);self.assertEqual(len(readers),1)
+        self.assertIs(w._refresh_worker,readers[0])
+        def publish(_item):
+            from soundbox import source_truth
+            readers[0].finished.emit()
+            self.assertIsNone(w._refresh_worker)
+            self.assertEqual((w.lib.source,w.lib.source_library_id),(second.source,second.source_library_id))
+            self.assertTrue(w._rekordbox_source_verified)
+            self.assertEqual(w.hidden,{'1'});self.assertEqual(w.hidden_dates,{'1':'B hidden'})
+            state=read_state(w._data_file)
+            self.assertEqual(set(state['hidden_tracks']),{'1'})
+            self.assertEqual(state['settings'][source_truth.CURATION]['active']['scope']['source'],str(second.source))
+            self.assertEqual(len(w._grave.selectedItems()),1)
+        return publish,second
+
+    def test_retained_restore_menu_cannot_unhide_newly_published_known_source(self):
+        w=self.w;publish,second=self.queued_grave_source()
+        self.grave_menu(publish,identity='1',action='Restore')
+        self.assertEqual(w.lib.source,second.source)
+        self.assertEqual(w.hidden,{'1'});self.assertEqual(w.hidden_dates,{'1':'B hidden'})
+        self.assertEqual(set(read_state(w._data_file)['hidden_tracks']),{'1'})
+
+    def test_retained_delete_menu_cannot_queue_newly_published_known_source(self):
+        w=self.w;publish,second=self.queued_grave_source()
+        self.grave_menu(publish,identity='1',action='Delete from Collection and disk…')
+        self.assertEqual(w.lib.source,second.source);self.assertEqual(w.hidden,{'1'})
+        self.assertFalse(w.settings.get(REVIEW));self.assertNotIn(KEY,w.settings)
+        self.assertFalse(read_state(w._data_file)['settings'].get(REVIEW))
+        self.store.prepare.assert_not_called();self.store.apply.assert_not_called()
+
+    def select_grave(self,identity):
+        from desktop.settings_page import _GRAVE_ROLE
+        self.w._grave.clearSelection()
+        item=next(self.w._grave.topLevelItem(index) for index in range(self.w._grave.topLevelItemCount())
+            if self.w._grave.topLevelItem(index).data(0,_GRAVE_ROLE)[1]==identity)
+        self.w._grave.setCurrentItem(item);item.setSelected(True)
+
+    def rebuild_grave_and_select_numeric(self,_item):
+        w=self.w;w.lib.tracks_by_id['chosen'].name='Fresh same-source title'
+        w.settings['generated_unrelated_preference']='saved during menu'
+        self.assertTrue(w._save_state());w._refresh_graveyard();self.select_grave('numeric')
+
+    def test_retained_restore_menu_uses_latest_same_source_selection_after_rebuild_and_save(self):
+        w=self.w;self.select_grave('chosen')
+        with mock.patch.object(w,'_maybe_fill_waveforms'):
+            self.grave_menu(self.rebuild_grave_and_select_numeric,action='Restore')
+        self.assertEqual(w.hidden,{'chosen'});state=read_state(w._data_file)
+        self.assertEqual(set(state['hidden_tracks']),{'chosen'})
+        self.assertEqual(state['settings']['generated_unrelated_preference'],'saved during menu')
+
+    def test_retained_delete_menu_uses_latest_same_source_selection_after_rebuild_and_save(self):
+        w=self.w;self.select_grave('chosen')
+        with mock.patch.object(w.removal_controller,'pump'),mock.patch.object(w.removal_controller,'schedule'):
+            self.grave_menu(self.rebuild_grave_and_select_numeric,action='Delete from Collection and disk…')
+        self.assertEqual(w.hidden,{'chosen','numeric'})
+        job=w.settings[REVIEW][0];self.assertEqual(job['ids'],['numeric'])
+        self.assertEqual((job['source'],job['library_id']),(str(w.lib.source),w.lib.source_library_id))
+        self.assertEqual(read_state(w._data_file)['settings'][REVIEW],[job])
+        self.store.prepare.assert_not_called();self.store.apply.assert_not_called()
+
+    def test_retained_restore_menu_refuses_source_round_trip_with_original_library_object(self):
+        w=self.w;publish,second=self.queued_grave_source();first=w.lib
+        def round_trip(item):
+            publish(item)
+            self.assertTrue(w._on_refresh_done(first,selection_path=str(first.source)))
+            self.assertEqual(w.lib.source,first.source);self.assertEqual(w.hidden_dates,{'1':'A hidden'})
+        self.grave_menu(round_trip,identity='1',action='Restore')
+        self.assertEqual(w.hidden,{'1'});self.assertEqual(w.hidden_dates,{'1':'A hidden'})
+        self.assertEqual(set(read_state(w._data_file)['hidden_tracks']),{'1'})
+        self.assertNotEqual(first.source,second.source)
+
+    def test_retained_graveyard_actions_refuse_repository_restore_publication_and_lifecycle_changes(self):
+        from soundbox.state_repository import StateRepository
+        w=self.w;repository=w._state_repository
+        self.assertTrue(w._save_state());before=w._data_file.read_bytes()
+        for action in ('Restore','Delete from Collection and disk…','Load Track'):
+            for changed in ('repository','repository-generation','restore-generation','source-publication','maintenance','shutdown'):
+                with self.subTest(action=action,changed=changed):
+                    self.select_grave('chosen')
+                    generation=repository.generation;area_generation=repository.area.generation
+                    def change(_item):
+                        if changed=='repository':w._state_repository=StateRepository(self.root/'other-state'/'library.json')
+                        elif changed=='repository-generation':repository.generation+=1
+                        elif changed=='restore-generation':repository.area.generation+=1
+                        elif changed=='source-publication':w.graveyard_controller.prepare_library()
+                        elif changed=='maintenance':w._state_maintenance=True
+                        else:w._shutting_down=True
+                    try:
+                        with mock.patch.object(w,'_save_state',wraps=w._save_state) as save, \
+                                mock.patch.object(w,'_open_track') as load:
+                            self.grave_menu(change,action=action)
+                        save.assert_not_called();load.assert_not_called()
+                        self.assertEqual(w.hidden,{'chosen','numeric'})
+                        self.assertFalse(w.settings.get(REVIEW));self.assertNotIn(KEY,w.settings)
+                        self.assertEqual(w._data_file.read_bytes(),before)
+                        self.assertIn('reopen',w._flash_status.call_args.args[0])
+                    finally:
+                        w._state_repository=repository;repository.generation=generation
+                        repository.area.generation=area_generation
+                        w._state_maintenance=False;w._shutting_down=False
 
     def test_confirmation_persists_before_apply_then_only_committed_receipt_removes_presentation(self):
         w=self.w;self.confirm.return_value=True;w.titles['chosen']='Curated'
@@ -78,12 +384,12 @@ class GraveyardUI(unittest.TestCase):
             state=read_state(w._data_file);self.assertEqual(state['settings'][KEY]['sha256'],self.sha)
             return self.store.apply.return_value
         self.store.apply.side_effect=check;w.removal_controller.request()
-        self.wait(lambda:'chosen' in w.settings.get(DONE,{}))
+        self.wait(lambda:self.disposal_receipts('chosen'))
         self.assertNotIn(KEY,w.settings);self.assertEqual(w.settings['analysis_results'],saved)
         self.assertEqual(w.titles['chosen'],'Curated');self.assertEqual(w.graveyard_controller.ids(),{'numeric'})
         self.assertTrue(self.path.exists());w._after_track_edit.assert_called_once()
         self.assertEqual(w._after_track_edit.call_args.kwargs,dict(persist=False,refresh_devices=False))
-        self.assertIn('chosen',read_state(w._data_file)['settings'][DONE])
+        self.assertEqual(self.disposal_receipts('chosen',read_state(w._data_file)['settings']),self.disposal_receipts('chosen'))
 
     def test_failed_local_confirmation_save_never_reaches_apply_and_unrelated_queue_does_not_block(self):
         w=self.w;self.confirm.return_value=True;w.settings['analysis_jobs']=[dict(track_id='untouched')]
@@ -136,7 +442,7 @@ class GraveyardUI(unittest.TestCase):
         self.addCleanup(lambda:setattr(w,'_analysis_worker',None))
         w.settings['analysis_jobs']=[dict(track_id='chosen'),dict(track_id='untouched')]
         w._analysis_queue=[(w.lib,w.lib.tracks_by_id[tid],{},tid) for tid in ('chosen','untouched')]
-        w.removal_controller.request();self.wait(lambda:'chosen' in w.settings.get(DONE,{}))
+        w.removal_controller.request();self.wait(lambda:self.disposal_receipts('chosen'))
         cancel.assert_called_once();self.assertEqual(w.settings['analysis_jobs'],[dict(track_id='untouched')])
         self.assertEqual([item[1].track_id for item in w._analysis_queue],['untouched'])
 
@@ -144,7 +450,10 @@ class GraveyardUI(unittest.TestCase):
         w=self.w;w.graveyard_controller.selection_changed()
         self.assertIn('1 files',w._grave_storage.text());self.assertIn('1 paths unresolved',w._grave_storage.text())
         self.assertEqual(graveyard.totals(self.entries)['size'],self.path.stat().st_size)
-        w.settings[DONE]={'chosen':dict(path=str(self.path))};w._refresh_graveyard()
+        record=dict(format=graveyard.DISPOSAL_FORMAT,kind='track-disposal',source=str(w.lib.source),
+            source_kind='rekordbox-db',library_id='123',local_id='chosen',native_id='1',uuid=self.uuid,
+            path=str(self.path),native_path=str(self.path),operation_id='stats-fixture',trash='',kept=False,plan_sha256=self.sha)
+        w.settings[DONE]=graveyard.remember_disposal({},record);w._refresh_graveyard()
         self.assertEqual(w._grave.topLevelItemCount(),1);self.assertIn('chosen',w.hidden)
 
     def test_confirmed_absent_unresolved_entry_can_be_cleared_without_a_source_writer_or_file_operation(self):
@@ -157,19 +466,20 @@ class GraveyardUI(unittest.TestCase):
             item=w._grave.topLevelItem(i)
             if item.data(0,_GRAVE_ROLE)[1]=='numeric':item.setSelected(True)
         original=self.path.read_bytes();w.removal_controller.request()
-        self.wait(lambda:'numeric' in w.settings.get(DONE,{}))
+        self.wait(lambda:self.disposal_receipts('numeric'))
         self.store.prepare.assert_not_called();self.store.apply.assert_not_called()
         self.assertEqual(self.path.read_bytes(),original)
         self.assertEqual(w.graveyard_controller.ids(),{'chosen'})
         self.assertIn('numeric',w.hidden)
-        self.assertEqual(w.settings[DONE]['numeric']['kind'],'unresolved-entry-dismissal')
+        self.assertEqual(self.disposal_receipts('numeric')[0]['kind'],'unresolved-entry-dismissal')
 
     def test_failed_receipt_save_preserves_durable_intent_for_idempotent_retry(self):
         w=self.w;job=dict(folder=str(self.folder),sha256=self.sha,selection_sha256='x',source=str(w.lib.source),library_id='123',ids=['chosen'],error='')
         w.settings[KEY]=deepcopy(job)
         with mock.patch.object(w,'_save_state',return_value=False):w.removal_controller.acknowledge(job,self.store.apply.return_value)
         self.assertEqual(w.settings[KEY],job);self.assertNotIn(DONE,w.settings)
-        w.removal_controller.acknowledge(job,self.store.apply.return_value);self.assertIn('chosen',w.settings[DONE]);self.assertNotIn(KEY,w.settings)
+        w.removal_controller.acknowledge(job,self.store.apply.return_value)
+        self.assertEqual(len(self.disposal_receipts('chosen')),1);self.assertNotIn(KEY,w.settings)
 
     def test_late_committed_receipt_cannot_retire_a_replacement_delete(self):
         w=self.w
@@ -317,3 +627,65 @@ class GraveyardUI(unittest.TestCase):
         first=g.itemAt(1,1);following=g.itemBelow(first).data(0,Qt.UserRole+11)[1];g.setCurrentItem(first)
         with mock.patch.object(w,'_maybe_fill_waveforms'):w._grave_restore_selected()
         self.app.processEvents();self.assertEqual(g.itemAt(1,1).data(0,Qt.UserRole+11)[1],following)
+
+    def test_restore_save_failure_preserves_exact_state_rows_and_audition_until_retry(self):
+        from desktop.app import MainWindow
+        from desktop.settings_page import _GRAVE_ROLE
+        w=self.w;g=w._grave
+        w.removals={'playlist':{'chosen':'2026-11-03','untouched':'2026-11-04'},
+                    'other':{'untouched':'2026-11-05'}}
+        w._refresh_graveyard();g.clearSelection()
+        rows=[g.topLevelItem(i) for i in range(g.topLevelItemCount())]
+        for item in rows:item.setSelected(item.data(0,_GRAVE_ROLE)[1]=='chosen')
+        selected={tuple(item.data(0,_GRAVE_ROLE)) for item in g.selectedItems()}
+        owners=(w.hidden,w.hidden_dates,w.removals,w.removals['playlist'],w.removals['other'])
+        values=deepcopy((w.hidden,w.hidden_dates,w.removals))
+        w._cue_audition_track='chosen';self.assertTrue(w._save_state())
+        canonical=read_state(w._data_file);w._flash_status.reset_mock()
+        with mock.patch.object(w,'_after_track_edit',MainWindow._after_track_edit.__get__(w)), \
+                mock.patch.object(w._state_repository,'save',side_effect=OSError('generated storage failure')), \
+                mock.patch.object(w,'_refresh_devices') as devices, \
+                mock.patch.object(w,'_maybe_fill_waveforms') as prepare, \
+                mock.patch.object(w,'_sync_cue_editing') as cues, \
+                mock.patch.object(w,'_apply_settings_to_lib') as publish:
+            w._grave_restore_selected()
+        self.assertEqual(read_state(w._data_file),canonical)
+        self.assertEqual((w.hidden,w.hidden_dates,w.removals),values)
+        self.assertTrue(all(actual is expected for actual,expected in zip(
+            (w.hidden,w.hidden_dates,w.removals,w.removals['playlist'],w.removals['other']),owners)))
+        self.assertEqual(w._cue_audition_track,'chosen')
+        self.assertEqual([g.topLevelItem(i) for i in range(g.topLevelItemCount())],rows)
+        self.assertEqual({tuple(item.data(0,_GRAVE_ROLE)) for item in g.selectedItems()},selected)
+        prepare.assert_not_called();cues.assert_not_called();publish.assert_not_called();devices.assert_not_called()
+        self.assertTrue(any('NOT saved' in call.args[0] for call in w._flash_status.call_args_list))
+        self.assertFalse(any('Restored' in call.args[0] for call in w._flash_status.call_args_list))
+        w._after_track_edit.reset_mock()
+        with mock.patch.object(w,'_maybe_fill_waveforms') as prepare, \
+                mock.patch.object(w,'_sync_cue_editing') as cues:
+            w._grave_restore_selected()
+        saved=read_state(w._data_file)
+        self.assertNotIn('chosen',saved['hidden_tracks'])
+        self.assertEqual(saved['playlist_removals']['playlist'],{'untouched':'2026-11-04'})
+        self.assertEqual(saved['playlist_removals']['other'],{'untouched':'2026-11-05'})
+        self.assertIn('numeric',saved['hidden_tracks']);self.assertIsNone(w._cue_audition_track)
+        w._after_track_edit.assert_called_once_with('Restored 2 ✓',persist=False)
+        prepare.assert_called_once_with();cues.assert_called_once_with()
+
+    def test_playlist_only_restore_is_durable_before_publication_without_analysis(self):
+        from desktop.settings_page import _GRAVE_ROLE
+        w=self.w;g=w._grave
+        w.removals={'playlist':{'chosen':'2026-11-03','untouched':'2026-11-04'}}
+        w._refresh_graveyard();g.clearSelection()
+        for index in range(g.topLevelItemCount()):
+            item=g.topLevelItem(index)
+            item.setSelected(tuple(item.data(0,_GRAVE_ROLE))==('rem','chosen','playlist'))
+        self.assertTrue(w._save_state());before=read_state(w._data_file)
+        def published(*_args,**_kwargs):
+            saved=read_state(w._data_file)
+            self.assertEqual(saved['playlist_removals'],{'playlist':{'untouched':'2026-11-04'}})
+            self.assertEqual(saved['hidden_tracks'],before['hidden_tracks'])
+        w._after_track_edit.side_effect=published
+        with mock.patch.object(w,'_maybe_fill_waveforms') as prepare:
+            w._grave_restore_selected()
+        w._after_track_edit.assert_called_once_with('Restored 1 ✓',persist=False)
+        prepare.assert_not_called()

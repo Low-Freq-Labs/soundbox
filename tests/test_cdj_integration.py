@@ -65,9 +65,10 @@ class CdjIntegrationTests(unittest.TestCase):
         self.plans.append(plan)
         return plan
 
-    def selected(self, playlists, *, standalone=(), art_cache=None):
+    def selected(self, playlists, *, standalone=(), art_cache=None,capture_calls=None):
         def capture(_library, tracks, **_kwargs):
             value=deepcopy(self.request);ids={int(t.track_id) for t in tracks}
+            if capture_calls is not None:capture_calls.append(tuple(t.track_id for t in tracks))
             value['tracks']=[t for t in value['tracks'] if int(t['id']) in ids]
             value['track_extras']=[t for t in value['track_extras'] if int(t['source_id']) in ids]
             return value
@@ -323,6 +324,357 @@ class CdjIntegrationTests(unittest.TestCase):
         self.assertIn('Different Plus title',[p['title'] for p in view['playlists']])
         self.assertIn('Ordered Fixture',[p['title'] for p in view['classic_playlists']])
         with mock.patch.object(Path,'open',guarded):cdj_transaction.commit(plan)
+
+    def _check_cross_catalog_path_owner_preservation(self,*,distinct_classic_id,relative_classic_paths=False,
+                                                   repeated_classic_separator=False,repeat=False,delete=False,
+                                                   classic_audio_alias=None):
+        import struct,wave
+        from research.cdj_export.export_compare import pdb_rows
+        from soundbox.cdj_incremental import referenced_files
+        if classic_audio_alias=='nfd':self.request['tracks'][0]['artist']='Café Fixture'
+        keep=Playlist('Unselected peer',[],keys=['17'],pid='keep-peer');self.lib.playlists.append(keep)
+        cdj_transaction.commit(self.selected([self.playlist,keep]))
+        initial=read_library(self.target,self.token);original=initial.songs[0]
+        classic_path=self.target/DATABASE_FILES[0];raw=classic_path.read_bytes();edited=bytearray(raw)
+        if delete:
+            # Retain the already generated Classic Keep while normal Delete
+            # removes its Plus peer. This leaves an outside Classic-only owner.
+            keep_id=next(p.id for p in initial.playlists if p.title==keep.name)
+            drop=cdj_export.plan_playlist_delete(self.target,[keep_id],token=self.token,
+                volume_uuid=self.volume,recovery_root=self.recovery,expected_catalog_files=dict(initial.files))
+            self.plans.append(drop);cdj_transaction.commit(drop)
+        row=pdb_rows(raw)[0][0];self.assertEqual(raw.count(row),1);offset=raw.index(row)
+        struct.pack_into('<2I',edited,offset+20,901,77)
+        foreign_id=5000 if distinct_classic_id else int(original.id)
+        if distinct_classic_id:
+            struct.pack_into('<I',edited,offset+72,foreign_id)
+            for entry in pdb_rows(raw)[8]:
+                if struct.unpack_from('<I',entry,4)[0]!=int(original.id):continue
+                self.assertEqual(raw.count(entry),1)
+                struct.pack_into('<I',edited,raw.index(entry)+4,foreign_id)
+        if relative_classic_paths:
+            from research.cdj_export.rows import read_string,write_string
+            from soundbox.cdj_pdb import audit
+            for slot in (14,20):
+                pointer=struct.unpack_from('<H',row,94+2*slot)[0]
+                text,encoding,length=read_string(row,pointer)
+                self.assertTrue(text.startswith('/'))
+                shorter=write_string(text[1:],encoding);self.assertLessEqual(len(shorter),length)
+                edited[offset+pointer:offset+pointer+length]=shorter+b'\0'*(length-len(shorter))
+                self.assertEqual(read_string(edited,offset+pointer)[0],text[1:])
+            self.assertEqual(len(edited),len(raw));self.assertEqual(audit(edited)['issues'],[])
+        if repeated_classic_separator:
+            from research.cdj_export.rows import read_string,write_string
+            from soundbox.cdj_pdb import audit
+            pointer=struct.unpack_from('<H',row,94+2*20)[0]
+            text,encoding,length=read_string(row,pointer)
+            self.assertTrue(text.startswith('/Contents/'))
+            alias=text[1:].replace('/','//',1)
+            encoded=write_string(alias,encoding);self.assertEqual(len(encoded),length)
+            edited[offset+pointer:offset+pointer+length]=encoded
+            self.assertEqual(read_string(edited,offset+pointer)[0],alias)
+            if not delete:
+                # Give this foreign audio owner its own analysis directory so
+                # an independent analysis collision cannot mask the audio gap.
+                pointer=struct.unpack_from('<H',row,94+2*14)[0]
+                text,encoding,length=read_string(row,pointer)
+                peer_analysis='/PIONEER/USBANLZ/PEER/ANLZ0000.DAT'
+                encoded=write_string(peer_analysis,encoding);self.assertLessEqual(len(encoded),length)
+                edited[offset+pointer:offset+pointer+length]=encoded+b'\0'*(length-len(encoded))
+                for extension in ('DAT','EXT','2EX'):
+                    destination=(self.target/peer_analysis.lstrip('/')).with_suffix('.'+extension)
+                    destination.parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copyfile((self.target/text.lstrip('/')).with_suffix('.'+extension),destination)
+            self.assertEqual(len(edited),len(raw));self.assertEqual(audit(edited)['issues'],[])
+        if classic_audio_alias:
+            import unicodedata
+            from research.cdj_export.rows import read_string,write_string
+            from soundbox.cdj_pdb import audit
+            pointer=struct.unpack_from('<H',row,94+2*20)[0]
+            text,encoding,length=read_string(row,pointer)
+            alias=(unicodedata.normalize('NFD',text.lstrip('/')) if classic_audio_alias=='nfd'
+                   else text.replace('Fixture Artist','fixture Artist'))
+            self.assertNotEqual(alias,text)
+            encoded=write_string(alias,encoding);self.assertLessEqual(len(encoded),length)
+            edited[offset+pointer:offset+pointer+length]=encoded+b'\0'*(length-len(encoded))
+            self.assertEqual(read_string(edited,offset+pointer)[0],alias)
+            self.assertEqual(len(edited),len(raw));self.assertEqual(audit(edited)['issues'],[])
+        classic_path.write_bytes(edited)
+        before=read_library(self.target,self.token)
+        peer=next(row for row in before.catalog['classic_track_rows'] if row['id']==foreign_id)
+        self.assertEqual((peer['master_db_id'],peer['source_id']),(77,901))
+        if relative_classic_paths or repeated_classic_separator or classic_audio_alias:
+            from soundbox.cdj_usb import prepare_playback
+            if not classic_audio_alias or classic_audio_alias=='nfd':self.assertFalse(peer['audio'].startswith('/'))
+            if relative_classic_paths:self.assertFalse(peer['analysis'].startswith('/'))
+            if repeated_classic_separator:self.assertIn('//',peer['audio'])
+            selected_peer=replace(original,id=str(peer['id']),source_id=str(peer['source_id']),
+                                  path=peer['audio'],analysis=peer['analysis'])
+            audio,analysis=prepare_playback(self.target,self.token,selected_peer)
+            self.assertTrue(audio.samefile(self.target/original.path.lstrip('/')))
+            self.assertTrue(analysis.samefile(self.target/peer['analysis'].lstrip('/')))
+        peer_playlist=next(row for row in before.catalog['classic_playlists'] if row['title']=='Unselected peer')
+        references=referenced_files({'track_rows':[peer]})
+        facts={path:((self.target/path).read_bytes(),(self.target/path).stat().st_ino,
+                     (self.target/path).stat().st_mtime_ns) for path in references}
+        if delete:
+            owned=json.loads((self.target/cdj_transaction.MANIFEST).read_bytes())
+            self.assertTrue(owned['files'][original.path.lstrip('/')]['owned'])
+            selected_id=next(p.id for p in before.playlists if p.title==self.playlist.name)
+            with mock.patch('soundbox.cdj_source.capture_metadata',side_effect=AssertionError('Delete read source')):
+                plan=cdj_export.plan_playlist_delete(self.target,[selected_id],token=self.token,
+                    volume_uuid=self.volume,recovery_root=self.recovery,expected_catalog_files=dict(before.files))
+            self.plans.append(plan);cdj_transaction.commit(plan)
+            after=read_library(self.target,self.token)
+            for key in ('playlists','classic_playlists'):
+                self.assertNotIn(int(selected_id),{int(row['id']) for row in after.catalog[key]})
+            for path,(contents,inode,mtime) in facts.items():
+                current=self.target/path
+                self.assertTrue(current.exists(),'Outside peer asset deleted: '+path)
+                self.assertTrue(current.read_bytes()==contents,'Outside peer bytes changed: '+path)
+                self.assertEqual((current.stat().st_ino,current.stat().st_mtime_ns),(inode,mtime))
+            self.assertFalse(any(change.retire and change.path==original.path.lstrip('/') for change in plan.changes))
+            self.assertEqual(next(row for row in after.catalog['classic_track_rows'] if row['id']==foreign_id),peer)
+            self.assertEqual(next(row for row in after.catalog['classic_playlists'] if row['id']==peer_playlist['id']),peer_playlist)
+            self.assertIn(int(original.id),{int(row['id']) for row in after.catalog['track_rows']})
+            return
+        # Change only generated source audio, keeping the leaf that collides
+        # with the native placement. Required immutable fixture stays exact.
+        immutable=self.fixture/'source.wav';immutable_raw=immutable.read_bytes()
+        source=self.root/'changed-source'/'source.wav';source.parent.mkdir()
+        with wave.open(str(immutable),'rb') as stream:
+            params=stream.getparams();frames=bytearray(stream.readframes(stream.getnframes()))
+        self.assertTrue(frames);frames[0]^=1
+        with wave.open(str(source),'wb') as stream:stream.setparams(params);stream.writeframes(frames)
+        wanted=source.read_bytes();self.assertNotEqual(wanted,(self.target/original.path.lstrip('/')).read_bytes())
+        self.request['tracks'][0].update(source_path=str(source),file_size=source.stat().st_size)
+        self.request['track_extras'][0]['information_update_count']+=1
+        self.lib.tracks_by_id['17']=replace(self.lib.tracks_by_id['17'],location_uri=source.as_uri())
+        plan=self.selected([self.playlist]);cdj_transaction.commit(plan)
+        after=read_library(self.target,self.token)
+        for path in sorted(references):
+            current=self.target/path;old_bytes,inode,mtime=facts[path]
+            # Full byte equality, with a bounded failure message: unittest's
+            # multiline diff of native binary packets can dominate a red case.
+            self.assertTrue(current.read_bytes()==old_bytes,'Unrelated asset bytes changed: '+path)
+            self.assertEqual((current.stat().st_ino,current.stat().st_mtime_ns),(inode,mtime))
+        self.assertEqual(next(row for row in after.catalog['classic_track_rows'] if row['id']==foreign_id),peer)
+        self.assertEqual(next(row for row in after.catalog['classic_playlists'] if row['id']==peer_playlist['id']),peer_playlist)
+        selected=next(row for row in after.playlists if row.title==self.playlist.name)
+        fresh=next(song for song in after.songs if song.id==selected.song_ids[0])
+        self.assertEqual(fresh.source_id,'17');self.assertNotEqual(fresh.path,original.path)
+        self.assertTrue((self.target/fresh.path.lstrip('/')).read_bytes()==wanted,'Selected audio differs from source')
+        self.assertTrue(immutable.read_bytes()==immutable_raw,'Required immutable source fixture changed')
+        self.assertFalse((self.target/cdj_transaction.JOURNAL).exists())
+        if repeat:
+            from soundbox import cdj_incremental
+            selected_row=next(row for row in after.catalog['track_rows'] if str(row['id'])==fresh.id)
+            protected=references|referenced_files({'track_rows':[selected_row]})|{p for p,_ in after.files}|{cdj_transaction.MANIFEST}
+            before_repeat={path:((self.target/path).read_bytes(),(self.target/path).stat().st_ino,
+                                (self.target/path).stat().st_mtime_ns) for path in protected}
+            commands=[];captures=[];renderer=cdj_incremental.run_renderer
+            def guarded(command,*args,**kwargs):
+                commands.append(command)
+                if command in ('render','merge'):raise AssertionError('Unchanged export reconstructed catalogs')
+                return renderer(command,*args,**kwargs)
+            with mock.patch.object(cdj_incremental,'acquire_source',side_effect=AssertionError('Unchanged source audio acquired')), \
+                    mock.patch.object(cdj_incremental,'run_renderer',side_effect=guarded):
+                same=self.selected([self.playlist],capture_calls=captures)
+                self.assertFalse(same.changes);self.assertFalse(same.requires_commit)
+                cdj_transaction.commit(same)
+            self.assertEqual(commands,[]);self.assertEqual(captures,[('17',),('17',)])
+            again=read_library(self.target,self.token)
+            self.assertEqual(next(song for song in again.songs if song.id==fresh.id),fresh)
+            self.assertEqual(next(row for row in again.catalog['classic_track_rows'] if row['id']==foreign_id),peer)
+            for path,(contents,inode,mtime) in before_repeat.items():
+                current=self.target/path
+                self.assertTrue(current.read_bytes()==contents,'No-op changed bytes: '+path)
+                self.assertEqual((current.stat().st_ino,current.stat().st_mtime_ns),(inode,mtime))
+
+    def test_changed_audio_with_conflicting_classic_identity_keeps_unselected_peer_bytes(self):
+        self._check_cross_catalog_path_owner_preservation(distinct_classic_id=False)
+
+    def test_known_native_placement_with_another_classic_owner_keeps_unselected_peer_bytes(self):
+        self._check_cross_catalog_path_owner_preservation(distinct_classic_id=True)
+
+    def test_relative_classic_path_owner_keeps_unselected_peer_bytes_during_changed_export(self):
+        self._check_cross_catalog_path_owner_preservation(distinct_classic_id=False,relative_classic_paths=True)
+
+    def test_repeat_after_classic_identity_conflict_keeps_new_binding_without_source_acquisition(self):
+        self._check_cross_catalog_path_owner_preservation(distinct_classic_id=False,repeat=True)
+
+    def test_repeat_after_distinct_classic_owner_keeps_unchanged_native_placement(self):
+        self._check_cross_catalog_path_owner_preservation(distinct_classic_id=True,repeat=True)
+
+    def test_repeated_separator_classic_owner_keeps_peer_bytes_during_changed_export(self):
+        self._check_cross_catalog_path_owner_preservation(distinct_classic_id=True,repeated_classic_separator=True)
+
+    def test_delete_preserves_classic_only_owner_using_a_repeated_separator(self):
+        self._check_cross_catalog_path_owner_preservation(distinct_classic_id=True,repeated_classic_separator=True,delete=True)
+
+    def test_delete_preserves_classic_only_owner_using_a_case_alias(self):
+        self._check_cross_catalog_path_owner_preservation(distinct_classic_id=True,delete=True,classic_audio_alias='case')
+
+    def test_delete_preserves_classic_only_owner_using_an_nfd_alias(self):
+        self._check_cross_catalog_path_owner_preservation(distinct_classic_id=True,delete=True,classic_audio_alias='nfd')
+
+    def _ambiguous_classic_tracks(self):
+        import struct
+        from research.cdj_export.export_compare import pdb_rows
+        from soundbox.cdj_pdb import audit
+        self.extra_track('18')
+        keep=Playlist('Unselected duplicate peer',[],keys=['18'],pid='duplicate-peer')
+        self.lib.playlists.insert(0,keep)
+        self.request['tracks'].reverse();self.request['track_extras'].reverse()
+        cdj_transaction.commit(self.selected([keep,self.playlist]))
+        initial=read_library(self.target,self.token)
+        selected_id=int(next(song.id for song in initial.songs if song.source_id=='17'))
+        peer_id=int(next(song.id for song in initial.songs if song.source_id=='18'))
+        path=self.target/DATABASE_FILES[0];raw=path.read_bytes();edited=bytearray(raw)
+        rows=pdb_rows(raw)[0]
+        self.assertEqual([struct.unpack_from('<I',row,20)[0] for row in rows],[18,17])
+        peer=next(row for row in rows if struct.unpack_from('<I',row,20)[0]==18)
+        self.assertEqual(raw.count(peer),1)
+        struct.pack_into('<I',edited,raw.index(peer)+72,selected_id)
+        # Short entry bodies also occur in other tables. Use audited live row
+        # slots rather than treating a global byte-pattern match as location.
+        report=audit(raw);size=report['page_size'];patched=0
+        entries=next(table for table in report['tables'] if table['type']==8)
+        for page in entries['pages']:
+            if page['flags']&0x40:continue
+            start=page['index']*size
+            for slot in range(page['slots']):
+                group,within=divmod(slot,16);end=start+size-group*36
+                if not struct.unpack_from('<H',raw,end-4)[0]&(1<<within):continue
+                at=start+40+struct.unpack_from('<H',raw,end-6-within*2)[0]
+                if struct.unpack_from('<I',raw,at+4)[0]!=peer_id:continue
+                struct.pack_into('<I',edited,at+4,selected_id);patched+=1
+        self.assertEqual(patched,sum(struct.unpack_from('<I',entry,4)[0]==peer_id for entry in pdb_rows(raw)[8]))
+        self.assertEqual(len(edited),len(raw));self.assertEqual(audit(edited)['issues'],[])
+        path.write_bytes(edited);native=read_library(self.target,self.token)
+        classic=native.catalog['classic_track_rows']
+        self.assertEqual([int(row['id']) for row in classic],[selected_id,selected_id])
+        self.assertEqual([row['source_id'] for row in classic],[18,17])
+        self.assertEqual(len({int(row['id']) for row in native.catalog['track_rows']}),2)
+        return native
+
+    def test_ambiguous_classic_track_ids_refuse_edits_without_losing_a_peer(self):
+        self._ambiguous_classic_tracks()
+        facts={path.relative_to(self.target).as_posix():(path.read_bytes(),path.stat().st_ino,path.stat().st_mtime_ns)
+               for path in self.target.rglob('*') if path.is_file()}
+        next(row for row in self.request['tracks'] if row['id']==17)['title']='Changed selected'
+        next(row for row in self.request['track_extras'] if row['source_id']==17)['information_update_count']+=1
+        captures=[]
+        try:plan=self.selected([self.playlist],capture_calls=captures)
+        except ValueError as exc:self.assertIn('Ambiguous CDJ track identities',str(exc))
+        else:
+            cdj_transaction.commit(plan);after=read_library(self.target,self.token)
+            self.assertEqual(next(song.title for song in after.songs if song.source_id=='17'),'Changed selected')
+            self.assertTrue(any(row['source_id']==18 for row in after.catalog['classic_track_rows']),
+                            'Unselected Classic raw row was silently dropped')
+            self.fail('Catalog planner accepted ambiguous native track IDs')
+        self.assertEqual(captures,[])
+        self.assertEqual({path.relative_to(self.target).as_posix() for path in self.target.rglob('*') if path.is_file()},set(facts))
+        for name,(contents,inode,mtime) in facts.items():
+            current=self.target/name
+            self.assertTrue(current.read_bytes()==contents,'Refused edit changed bytes: '+name)
+            self.assertEqual((current.stat().st_ino,current.stat().st_mtime_ns),(inode,mtime))
+
+    def test_ambiguous_classic_track_ids_refuse_delete_and_settings_before_render(self):
+        native=self._ambiguous_classic_tracks()
+        selected=next(p.id for p in native.playlists if p.title==self.playlist.name)
+        facts={path.relative_to(self.target).as_posix():(path.read_bytes(),path.stat().st_ino,path.stat().st_mtime_ns)
+               for path in self.target.rglob('*') if path.is_file()}
+        with mock.patch('soundbox.cdj_delete.run_renderer',side_effect=AssertionError('Rendered ambiguous Delete')), \
+                mock.patch('soundbox.cdj_export.run_renderer',side_effect=AssertionError('Rendered ambiguous settings')):
+            with self.assertRaisesRegex(ValueError,'Ambiguous CDJ track identities'):
+                cdj_export.plan_playlist_delete(self.target,[selected],token=self.token,volume_uuid=self.volume,
+                    recovery_root=self.recovery,expected_catalog_files=dict(native.files))
+            with self.assertRaisesRegex(ValueError,'Ambiguous CDJ track identities'):
+                cdj_export.plan_settings(self.target,{'device_name':'Changed'},token=self.token,
+                    volume_uuid=self.volume,recovery_root=self.recovery)
+        self.assertEqual({path.relative_to(self.target).as_posix() for path in self.target.rglob('*') if path.is_file()},set(facts))
+        for name,(contents,inode,mtime) in facts.items():
+            current=self.target/name
+            self.assertTrue(current.read_bytes()==contents,'Refused operation changed bytes: '+name)
+            self.assertEqual((current.stat().st_ino,current.stat().st_mtime_ns),(inode,mtime))
+
+    def _ambiguous_classic_playlists(self):
+        import struct
+        from soundbox.cdj_pdb import audit
+        self.extra_track('18')
+        keep=Playlist('Unselected playlist peer',[],keys=['18'],pid='playlist-peer')
+        self.lib.playlists.insert(0,keep)
+        cdj_transaction.commit(self.selected([keep,self.playlist]))
+        initial=read_library(self.target,self.token)
+        selected_id=int(next(row.id for row in initial.playlists if row.title==self.playlist.name))
+        peer_id=int(next(row.id for row in initial.playlists if row.title==keep.name))
+        path=self.target/DATABASE_FILES[0];raw=path.read_bytes();edited=bytearray(raw)
+        report=audit(raw);size=report['page_size'];patched={7:0,8:0}
+        # Only live native playlist/entry slots change. The two distinct raw
+        # playlists now collide, while their independent Plus peers stay valid.
+        for kind,identity_offset in ((7,12),(8,8)):
+            table=next(row for row in report['tables'] if row['type']==kind)
+            for page in table['pages']:
+                if page['flags']&0x40:continue
+                start=page['index']*size
+                for slot in range(page['slots']):
+                    group,within=divmod(slot,16);end=start+size-group*36
+                    if not struct.unpack_from('<H',raw,end-4)[0]&(1<<within):continue
+                    at=start+40+struct.unpack_from('<H',raw,end-6-within*2)[0]
+                    if struct.unpack_from('<I',raw,at+identity_offset)[0]!=peer_id:continue
+                    struct.pack_into('<I',edited,at+identity_offset,selected_id);patched[kind]+=1
+        self.assertEqual(patched,{7:1,8:1})
+        self.assertEqual(len(edited),len(raw));self.assertEqual(audit(edited)['issues'],[])
+        path.write_bytes(edited);native=read_library(self.target,self.token)
+        # Read-only diagnostics retain both raw rows rather than hiding damage.
+        colliding=[row for row in native.catalog['classic_playlists'] if int(row['id'])==selected_id]
+        self.assertEqual({row['title'] for row in colliding},{keep.name,self.playlist.name})
+        self.assertEqual(len(colliding),2)
+        self.assertEqual(len({row['id'] for row in native.catalog['playlists']}),len(native.catalog['playlists']))
+        return native
+
+    def test_ambiguous_classic_playlist_ids_refuse_edits_without_losing_a_peer(self):
+        self._ambiguous_classic_playlists()
+        facts={path.relative_to(self.target).as_posix():(path.read_bytes(),path.stat().st_ino,path.stat().st_mtime_ns)
+               for path in self.target.rglob('*') if path.is_file()}
+        next(row for row in self.request['tracks'] if row['id']==17)['title']='Changed selected'
+        next(row for row in self.request['track_extras'] if row['source_id']==17)['information_update_count']+=1
+        captures=[]
+        try:plan=self.selected([self.playlist],capture_calls=captures)
+        except ValueError as exc:self.assertIn('Ambiguous CDJ playlist identities',str(exc))
+        else:
+            cdj_transaction.commit(plan);after=read_library(self.target,self.token)
+            self.assertTrue(any(row['title']=='Unselected playlist peer' for row in after.catalog['classic_playlists']),
+                            'Unselected Classic playlist was silently dropped')
+            self.fail('Catalog planner accepted ambiguous native playlist IDs')
+        self.assertEqual(captures,[])
+        self.assertEqual({path.relative_to(self.target).as_posix() for path in self.target.rglob('*') if path.is_file()},set(facts))
+        for name,(contents,inode,mtime) in facts.items():
+            current=self.target/name
+            self.assertEqual(current.read_bytes(),contents,'Refused edit changed bytes: '+name)
+            self.assertEqual((current.stat().st_ino,current.stat().st_mtime_ns),(inode,mtime))
+
+    def test_ambiguous_classic_playlist_ids_refuse_delete_and_settings_before_render(self):
+        native=self._ambiguous_classic_playlists()
+        selected=next(row.id for row in native.playlists if row.title==self.playlist.name)
+        facts={path.relative_to(self.target).as_posix():(path.read_bytes(),path.stat().st_ino,path.stat().st_mtime_ns)
+               for path in self.target.rglob('*') if path.is_file()}
+        with mock.patch('soundbox.cdj_delete.run_renderer',side_effect=AssertionError('Rendered ambiguous Delete')), \
+                mock.patch('soundbox.cdj_export.run_renderer',side_effect=AssertionError('Rendered ambiguous settings')):
+            with self.subTest(operation='delete'):
+                with self.assertRaisesRegex(ValueError,'Ambiguous CDJ playlist identit'):
+                    cdj_export.plan_playlist_delete(self.target,[selected],token=self.token,volume_uuid=self.volume,
+                        recovery_root=self.recovery,expected_catalog_files=dict(native.files))
+            with self.subTest(operation='settings'):
+                with self.assertRaisesRegex(ValueError,'Ambiguous CDJ playlist identit'):
+                    cdj_export.plan_settings(self.target,{'device_name':'Changed'},token=self.token,
+                        volume_uuid=self.volume,recovery_root=self.recovery)
+        self.assertEqual({path.relative_to(self.target).as_posix() for path in self.target.rglob('*') if path.is_file()},set(facts))
+        for name,(contents,inode,mtime) in facts.items():
+            current=self.target/name
+            self.assertEqual(current.read_bytes(),contents,'Refused operation changed bytes: '+name)
+            self.assertEqual((current.stat().st_ino,current.stat().st_mtime_ns),(inode,mtime))
 
     def test_standalone_initial_export_has_no_synthetic_playlist_and_is_a_true_noop(self):
         unsafe = Track('outside-library','Unsafe','Fixture',(self.target/'source.wav').as_uri(),source_uuid='fixture')

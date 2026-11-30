@@ -30,6 +30,11 @@ RECEIPTS='native_analysis_receipts'
 CTIME_CONFLICT='Captured media identity changed'
 
 
+def publication_route(path):
+    """Suffix selects only an existing route; its backend proves actual media."""
+    return {'.wav':INITIAL_WAV_PROFILE,'.mp3':cbr.PROFILE}.get(Path(path).suffix.lower())
+
+
 def publication(profile):
     """Explicit write profiles; legacy intents always retain the WAV v1 route."""
     if profile == INITIAL_WAV_PROFILE:
@@ -56,6 +61,12 @@ def prepared_publication(folder, profile):
 
 def digest(record):
     return hashlib.sha256(json.dumps(record,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+
+
+def completion_key(identity):
+    """Legacy local-ID entries carry no source proof and remain uninterpreted."""
+    fields=[identity[key] for key in ('source','library_id','local_id','native_id','uuid')]
+    return 'source-bound:'+digest([*fields,identity.get('profile',INITIAL_WAV_PROFILE)])
 
 
 def publication_record(record):
@@ -222,15 +233,16 @@ class NativeAnalysisController(QObject):
                     or tid in getattr(w.lib,'source_binding_issues',{})):continue
             record=analysis.saved_result(w.settings.get('analysis_results',{}),track)
             if not record:continue
-            suffix=track.path.suffix.lower()
-            profile=cbr.PROFILE if suffix=='.mp3' else INITIAL_WAV_PROFILE
+            profile=publication_route(track.path)
+            if profile is None:continue
             if permissions[profile] is None and self.factory is None:continue
+            identity=dict(source=str(w.lib.source),library_id=w.lib.source_library_id,
+                local_id=tid,native_id=track.native_id,uuid=track.source_uuid)
             effective=local_grid.effective_result(record)
             if (not effective.get('beats') or effective.get('bpm') is None or effective.get('key') is None
-                    or done.get(tid)==digest(record)):continue
+                    or done.get(completion_key({**identity,'profile':profile}))==digest(record)):continue
             if len(queue)>=256:break
-            job=dict(id=str(uuid4()),source=str(w.lib.source),library_id=w.lib.source_library_id,
-                local_id=tid,native_id=track.native_id,uuid=track.source_uuid,record=deepcopy(record),error='')
+            job=dict(id=str(uuid4()),**identity,record=deepcopy(record),error='')
             if profile==cbr.PROFILE:job['profile']=profile
             queue.append(job)
             queued.add(tid)
@@ -274,18 +286,29 @@ class NativeAnalysisController(QObject):
         job=deepcopy(selected);tid=job['local_id'];track=lib.tracks_by_id.get(tid) if lib else None
         if (not w.lib or not self.tags.verified or str(w.lib.source)!=job['source'] or w.lib.source_library_id!=job['library_id']
                 or tid in getattr(w.lib,'source_binding_issues',{}) or track is None
-                or (track.native_id,track.source_uuid)!=(job['native_id'],job['uuid'])
-                or str(track.path)!=job['record']['path']):
+                or (track.track_id,track.native_id,track.source_uuid)!=(tid,job['native_id'],job['uuid'])):
             self.fail('Analysis belongs to a different source identity',job['id']);return
         record=analysis.saved_result(w.settings.get('analysis_results',{}),track)
         folder=self.tags.data_root/'native-analysis-plans'/job['id']
         # A newer local draft can replace an unstarted intent. Once a concrete
-        # plan exists its own receipt must reconcile before admitting new data.
-        if not reconcile_only and record and digest(record)!=digest(job['record']) and not folder.exists():
+        # intention exists its receipt must reconcile first. A proved current
+        # saved result may also follow a relocation within the same profile;
+        # neither a suffix change nor a legacy default grants another backend.
+        try:folder.lstat();unstarted=False
+        except FileNotFoundError:unstarted=True
+        except OSError as exc:self.fail('Analysis preparation needs attention: '+str(exc),job['id']);return
+        same_path=str(track.path)==job['record']['path']
+        route_matches=publication_route(track.path)==job.get('profile',INITIAL_WAV_PROFILE)
+        if (not reconcile_only and record and digest(record)!=digest(job['record']) and unstarted
+                and (same_path or route_matches)):
             old=self.pending;queue=[{**j,'record':deepcopy(record)} if j['id']==job['id'] else j for j in old]
+            try:validate(queue)
+            except (ValueError,WriteProofError) as exc:self.fail(str(exc),job['id']);return
             w.settings[KEY]=queue
             if not w._save_state():w.settings[KEY]=old
             self.schedule();return
+        if not same_path:
+            self.fail('Analysis belongs to a different source identity',job['id']);return
         profile=job.get('profile',INITIAL_WAV_PROFILE);backend=publication(profile)
         authority=backend.load_authority(self.tags.data_root/backend.authority_file,w.lib.source,w.lib.source_library_id)
         if authority is None and self.factory is None:self.fail('Native analysis awaits library acceptance',job['id']);return
@@ -372,7 +395,7 @@ class NativeAnalysisController(QObject):
             prep=getattr(w,'prep_controller',None)
             try:
                 w.settings[KEY]=[j for j in self.pending if j['id']!=job['id']]
-                w.settings[DONE]={**w.settings.get(DONE,{}),tid:digest(job['record'])}
+                w.settings[DONE]={**w.settings.get(DONE,{}),completion_key(job):digest(job['record'])}
                 w.settings[RECEIPTS]=list(dict.fromkeys([*w.settings.get(RECEIPTS,[]),job['id']]))
                 if prep:prep.ack_initial(tid,job['record'])
                 if not w._save_state():raise OSError('Analysis saved; local receipt could not be saved')

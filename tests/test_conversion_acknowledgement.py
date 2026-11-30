@@ -1,15 +1,18 @@
 """Copy-on-write acknowledgement preserves current drafts and rollback owners."""
 from copy import deepcopy
+from dataclasses import asdict
+import json
 from pathlib import Path
 import unittest
 
-from soundbox import analysis,analysis_jobs,media_conversion_jobs as media,prep_edits,shared_imports
+from soundbox import analysis,analysis_jobs,media_conversion_jobs as media,prep_edits,shared_imports,alias_intents,metadata_provenance,source_truth
 from soundbox import wave_conversion as wave
 from soundbox.library import Library,Track
+from soundbox.native_identity import Binding
 
 
-def fixture():
-    path='/synthetic/song.wav';epoch=[1,2,100,3,4]
+def fixture(path='/synthetic/song.wav'):
+    epoch=[1,2,100,3,4]
     record=dict(engine=analysis.ENGINE,path=path,epoch=epoch,size=100,sha256='a'*64,
                 duration=8,bpm=120,key='8A',first_cue=None,beats=[[1,0,120],[2,500,120]])
     record['grid_draft']=dict(origin='manual',base_sha256='a'*64,revision=2,bpm=120,beats=[[1,5,120],[2,505,120]])
@@ -76,6 +79,212 @@ class ConversionAcknowledgement(unittest.TestCase):
         self.assertNotIn('file_bookmark',records['song'])
         self.assertNotIn(analysis.result_key(path),updated['analysis_results'])
         self.assertIn(analysis.result_key(target),updated['analysis_results'])
+
+    def test_registered_relocation_persists_logical_binding_for_fresh_native_readback(self):
+        settings,imported,job,receipt=fixture('/synthetic/song.flac');target='/synthetic/song.wav'
+        uid='00000000-0000-4000-8000-000000000042'
+        binding=Binding('song',job['source'],job['library_id'],'42',uid,job['path'])
+        settings[shared_imports.BINDINGS]=[asdict(binding)]
+        job['native']=[dict(id='42',uuid=uid)]
+        receipt.update(target=target,native=job['native'],original='/recovery/original.wav',
+                       facts=dict(duration=8,sample_rate=44100))
+        before=deepcopy((settings,imported))
+        updated,records=media.acknowledge(settings,imported,job,receipt)
+        saved=json.loads(json.dumps(updated))
+        native=Track('42','Song','',Path(target).as_uri(),source_uuid=uid,source_native_path=target)
+        fresh=Library({'42':native},[],job['source'],source_kind='rekordbox-db',source_library_id=job['library_id'])
+        projected=shared_imports.project(fresh,saved[shared_imports.BINDINGS],unavailable={})
+        self.assertIn('song',projected.tracks_by_id)
+        self.assertEqual(projected.source_binding_issues,{})
+        self.assertEqual(str(projected.tracks_by_id['song'].path),records['song']['path'])
+        self.assertEqual(saved[shared_imports.BINDINGS],[{**asdict(binding),'canonical':target}])
+        self.assertEqual((settings,imported),before)
+
+    def registered_relocation(self):
+        settings,imported,job,receipt=fixture('/synthetic/song.flac')
+        uid='00000000-0000-4000-8000-000000000042'
+        settings[shared_imports.BINDINGS]=[asdict(Binding('song',job['source'],job['library_id'],'42',uid,job['path']))]
+        job['native']=[dict(id='42',uuid=uid)]
+        receipt.update(target='/synthetic/song.wav',native=deepcopy(job['native']),
+                       original='/recovery/original.flac',facts=dict(duration=8,sample_rate=44100))
+        return settings,imported,job,receipt
+
+    def metadata_relocation(self,*,registered=False):
+        settings,imported,job,receipt=self.registered_relocation() if registered else fixture('/synthetic/song.flac')
+        receipt.update(target='/synthetic/song.wav',original='/recovery/original.flac',
+                       facts=dict(duration=8,sample_rate=44100))
+        native_id,uuid=('42',job['native'][0]['uuid']) if registered else ('song','')
+        scope=dict(source=job['source'],kind='rekordbox-db',library_id=job['library_id'])
+        origin=dict(scope=scope,local_id='song',native_id=native_id,uuid=uuid,path=job['path'],
+                    automatic='Original artist',native_artist='Own artist',automatic_title='Original title',
+                    native_title='Own title',title_shield='Own title')
+        origin=metadata_provenance.seed(origin,title='Original title',artist='Original artist',display_artist='Own artist')
+        origin=metadata_provenance.edit(origin,('title','artist'))
+        intent=dict(id='0123456789abcdef0123456789abcdef',source=job['source'],library_id=job['library_id'],
+            local_id='song',native_id=native_id if registered else '',track_uuid=uuid,path=job['path'],
+            field='title',value='Newest deliberate title',request=None,retry=True,error='Preserve this failure',
+            curation=metadata_provenance.snapshot(origin,'title',{'song':'Newest deliberate title'}))
+        settings['pending_metadata_edits']=[intent]
+        settings[alias_intents.ORIGINS]={alias_intents.key(scope,origin):origin}
+        if registered:
+            settings[source_truth.CURATION]=dict(format=source_truth._FORMAT,active=dict(scope=scope,
+                pins={'song':dict(native_id=native_id,uuid=uuid,path=job['path'])},unbound=[],
+                playlist_pins={},unbound_playlists=[]),partitions={})
+        return settings,imported,job,receipt
+
+    def test_conversion_keeps_uncaptured_metadata_and_undo_origin_bound_to_the_new_path(self):
+        for registered in (False,True):
+            with self.subTest(registered=registered):
+                settings,imported,job,receipt=self.metadata_relocation(registered=registered)
+                before=deepcopy((settings,imported));intent=settings['pending_metadata_edits'][0]
+                prior=next(iter(settings[alias_intents.ORIGINS].values()))
+                updated,records=media.acknowledge(settings,imported,job,receipt)
+                self.assertEqual(updated['pending_metadata_edits'],[{**intent,'path':receipt['target']}])
+                expected={**prior,'path':receipt['target']}
+                self.assertEqual(updated[alias_intents.ORIGINS],{alias_intents.key(prior['scope'],expected):expected})
+                self.assertIs(next(iter(updated[alias_intents.ORIGINS].values()))['provenance'],prior['provenance'])
+                if registered:self.assertEqual(updated[source_truth.CURATION]['active']['pins']['song']['path'],receipt['target'])
+                self.assertEqual((settings,imported),before)
+                replay,again=media.acknowledge(updated,records,job,receipt)
+                self.assertEqual((replay,again),(updated,records))
+                self.assertIs(replay['pending_metadata_edits'],updated['pending_metadata_edits'])
+                self.assertIs(replay[alias_intents.ORIGINS],updated[alias_intents.ORIGINS])
+
+    def test_conversion_metadata_preserves_foreign_and_unrelated_owners(self):
+        settings,imported,job,receipt=self.metadata_relocation(registered=True)
+        own=settings['pending_metadata_edits'][0]
+        foreign={**own,'source':'/foreign/master.db','id':'1'*32}
+        unrelated={**own,'local_id':'other','native_id':'43','id':'2'*32,'path':'/synthetic/other.flac'}
+        settings['pending_metadata_edits']=[foreign,own,unrelated]
+        original=next(iter(settings[alias_intents.ORIGINS].values()))
+        foreign_origin={**original,'scope':{**original['scope'],'source':'/foreign/master.db'}}
+        foreign_key=alias_intents.key(foreign_origin['scope'],foreign_origin)
+        settings[alias_intents.ORIGINS][foreign_key]=foreign_origin
+        updated,_records=media.acknowledge(settings,imported,job,receipt)
+        self.assertIs(updated['pending_metadata_edits'][0],foreign)
+        self.assertIs(updated['pending_metadata_edits'][2],unrelated)
+        self.assertIs(updated[alias_intents.ORIGINS][foreign_key],foreign_origin)
+
+    def test_conversion_cannot_rewrite_a_captured_metadata_request_or_conflicting_identity(self):
+        for change in ('request','uuid','path','origin-collision','receipt-without-bindings'):
+            with self.subTest(change=change):
+                settings,imported,job,receipt=self.metadata_relocation(registered=True)
+                intent=settings['pending_metadata_edits'][0]
+                if change=='request':intent['request']={'immutable':'native request must not be rebound'}
+                elif change=='uuid':intent['track_uuid']='00000000-0000-4000-8000-000000000043'
+                elif change=='path':intent['path']='/synthetic/independent.flac'
+                elif change=='origin-collision':
+                    prior=next(iter(settings[alias_intents.ORIGINS].values()))
+                    other={**prior,'path':receipt['target'],'automatic':'Independent history'}
+                    settings[alias_intents.ORIGINS][alias_intents.key(other['scope'],other)]=other
+                else:
+                    settings.pop(shared_imports.BINDINGS)
+                    receipt['native']=[{**receipt['native'][0],'uuid':'different'}]
+                before=deepcopy((settings,imported))
+                with self.assertRaises(ValueError):media.acknowledge(settings,imported,job,receipt)
+                self.assertEqual((settings,imported),before)
+
+    def test_proved_distinct_native_alias_rebinds_only_its_exact_metadata_origin_and_pin(self):
+        settings,imported,job,receipt=self.metadata_relocation(registered=True)
+        raw='/synthetic/native-alias/song.flac';receipt['native_paths']={'42':raw}
+        settings[shared_imports.BINDINGS][0]['native_path']=raw
+        settings[media.METADATA][0]['path']=raw
+        prior=next(iter(settings[alias_intents.ORIGINS].values()));origin={**prior,'path':raw}
+        settings[alias_intents.ORIGINS]={alias_intents.key(origin['scope'],origin):origin}
+        settings[source_truth.CURATION]['active']['pins']['song']['path']=raw
+        before=deepcopy((settings,imported))
+        updated,records=media.acknowledge(settings,imported,job,receipt)
+        self.assertEqual(updated[media.METADATA][0]['path'],receipt['target'])
+        self.assertEqual(updated[shared_imports.BINDINGS][0]['native_path'],'')
+        self.assertEqual(updated[source_truth.CURATION]['active']['pins']['song']['path'],receipt['target'])
+        expected={**origin,'path':receipt['target']}
+        self.assertEqual(updated[alias_intents.ORIGINS],{alias_intents.key(origin['scope'],expected):expected})
+        self.assertEqual((settings,imported),before)
+        self.assertEqual(media.acknowledge(updated,records,job,receipt),(updated,records))
+        # An equal canonical path cannot manufacture the absent raw-row proof.
+        legacy={k:v for k,v in receipt.items() if k!='native_paths'}
+        with self.assertRaisesRegex(ValueError,'unproved path or native alias'):
+            media.acknowledge(settings,imported,job,legacy)
+
+    def test_relocation_waits_only_for_affected_immutable_metadata_and_unfinished_frozen_targets(self):
+        settings,imported,job,receipt=self.metadata_relocation(registered=True)
+        self.assertFalse(media.metadata_relocation_pending(settings,job))
+        row=settings[media.METADATA][0];row['request']={'owned':'immutable'}
+        self.assertTrue(media.metadata_relocation_pending(settings,job))
+        row['local_id']='other';self.assertFalse(media.metadata_relocation_pending(settings,job))
+        row['local_id']='song';row['source']='/other/master.db';self.assertFalse(media.metadata_relocation_pending(settings,job))
+        settings[media.METADATA]=[]
+        scope=dict(source=job['source'],kind='rekordbox-db',library_id=job['library_id'])
+        frozen=dict(local_id='song',native_id='42',uuid=job['native'][0]['uuid'],path=job['path'])
+        descriptor=dict(scope=scope,order=['selected'],unresolved=[],cursor=0,active=None)
+        settings[source_truth.MIGRATION]=descriptor;settings[source_truth.TARGETS]={'selected':frozen}
+        self.assertTrue(media.metadata_relocation_pending(settings,job))
+        before=deepcopy((settings,imported))
+        with self.assertRaisesRegex(ValueError,'captured metadata saves'):media.acknowledge(settings,imported,job,receipt)
+        self.assertEqual((settings,imported),before)
+        descriptor['cursor']=1;self.assertFalse(media.metadata_relocation_pending(settings,job))
+        settings[alias_intents.NEXT]=dict(scope=scope,state='ready',plan={**descriptor,'cursor':0})
+        settings[alias_intents.TARGETS]={'selected':frozen}
+        self.assertTrue(media.metadata_relocation_pending(settings,job))
+        settings[alias_intents.NEXT]['scope']={**scope,'library_id':'456'}
+        self.assertFalse(media.metadata_relocation_pending(settings,job))
+
+    def test_malformed_metadata_dependency_preserves_all_ack_inputs(self):
+        for malformed in (None,{},[None],[{'local_id':[]} ]):
+            with self.subTest(malformed=malformed):
+                settings,imported,job,receipt=self.metadata_relocation(registered=True)
+                settings[media.METADATA]=malformed
+                before=deepcopy((settings,imported))
+                with self.assertRaises(ValueError):media.acknowledge(settings,imported,job,receipt)
+                self.assertEqual((settings,imported),before)
+
+    def test_binding_relocation_replay_preserves_foreign_and_unrelated_owners(self):
+        settings,imported,job,receipt=self.registered_relocation()
+        original=settings[shared_imports.BINDINGS][0]
+        foreign={**original,'source':'/other/master.db','library_id':'456'}
+        unrelated={**original,'local_id':'other','native_id':'43',
+                   'native_uuid':'00000000-0000-4000-8000-000000000043','canonical':'/synthetic/other.wav'}
+        settings[shared_imports.BINDINGS]+=[foreign,unrelated]
+        # The store deduplicates identical physical references.
+        job['native'].append(deepcopy(job['native'][0]))
+        before=deepcopy((settings,imported))
+        updated,records=media.acknowledge(settings,imported,job,receipt)
+        self.assertEqual((settings,imported),before)
+        self.assertIs(updated[shared_imports.BINDINGS][1],foreign)
+        self.assertIs(updated[shared_imports.BINDINGS][2],unrelated)
+        replay,again=media.acknowledge(updated,records,job,receipt)
+        self.assertEqual((replay,again),(updated,records))
+        self.assertIs(replay[shared_imports.BINDINGS][0],updated[shared_imports.BINDINGS][0])
+
+    def test_binding_relocation_refuses_changed_identity_paths_aliases_and_receipts_without_input_mutation(self):
+        for change in ('uuid','native','local','path','alias','receipt','missing-receipt','duplicate-ref',
+                       'duplicate-binding','target-owner','malformed'):
+            with self.subTest(change=change):
+                settings,imported,job,receipt=self.registered_relocation()
+                binding=settings[shared_imports.BINDINGS][0]
+                if change=='uuid':binding['native_uuid']='00000000-0000-4000-8000-000000000043'
+                elif change=='native':binding['native_id']='43'
+                elif change=='local':binding['local_id']='other'
+                elif change=='path':binding['canonical']='/synthetic/third.flac'
+                elif change=='alias':binding['native_path']='/synthetic/alias/song.flac'
+                elif change=='receipt':receipt['native'][0]['uuid']='00000000-0000-4000-8000-000000000043'
+                elif change=='missing-receipt':receipt.pop('native')
+                elif change=='duplicate-ref':job['native'].append({**job['native'][0],'uuid':'different'})
+                elif change=='duplicate-binding':settings[shared_imports.BINDINGS].append(deepcopy(binding))
+                elif change=='target-owner':
+                    settings[shared_imports.BINDINGS].append({**binding,'local_id':'other','native_id':'43',
+                        'native_uuid':'00000000-0000-4000-8000-000000000043','canonical':receipt['target']})
+                else:binding['unexpected']='preserve'
+                before=deepcopy((settings,imported))
+                with self.assertRaises(ValueError):media.acknowledge(settings,imported,job,receipt)
+                self.assertEqual((settings,imported),before)
+
+    def test_same_path_conversion_does_not_reinterpret_saved_binding_or_alias(self):
+        settings,imported,job,receipt=self.registered_relocation()
+        receipt['target']=job['path'];bindings=settings[shared_imports.BINDINGS]
+        bindings[0]['native_path']='/synthetic/alias/song.flac'
+        updated,_records=media.acknowledge(settings,imported,job,receipt)
+        self.assertIs(updated[shared_imports.BINDINGS],bindings)
 
     def test_media_failure_after_analysis_rebind_never_changes_originals(self):
         settings,imported,job,receipt=fixture()

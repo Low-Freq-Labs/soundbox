@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+from types import SimpleNamespace
 
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication
@@ -137,6 +138,23 @@ class MetadataBatch(unittest.TestCase):
         self.assertEqual({row['field']:row['value'] for row in self.controller.pending},{'title':raw,'artist':''})
         self.wait(self.manual_idle)
         self.assertEqual((self.w.lib.tracks_by_id['1'].name,self.w.lib.tracks_by_id['1'].artist),(raw,''))
+
+    def test_conversion_transition_on_later_song_truncates_batch_and_keeps_its_request_uncaptured(self):
+        self.choose_manual_mode('original');original=self.w.lib.tracks_by_id['2'].name
+        blocker=SimpleNamespace(path_change_pending=lambda track_id=None:track_id in (None,'2'))
+        self.w.media_controller=blocker
+        self.assertTrue(self.controller.enqueue('1',{'title':'First song saved'}))
+        self.assertTrue(self.controller.enqueue('2',{'title':'Second song after conversion'}))
+        self.wait(lambda:len(self.controller.pending)==1 and self.controller.pending[0]['local_id']=='2'
+                  and not self.tags.owned and not self.coordinator.pending)
+        pending=self.controller.pending[0]
+        self.assertIsNone(pending['request']);self.assertEqual(pending['error'],'')
+        self.assertEqual(self.applies,1);self.assertEqual(self.w.lib.tracks_by_id['2'].name,original)
+        self.assertIsNone(self.controller._readback_group)
+        blocker.path_change_pending=lambda _track_id=None:False
+        self.controller.schedule();self.wait(self.manual_idle)
+        self.assertEqual(self.applies,2)
+        self.assertEqual(self.w.lib.tracks_by_id['2'].name,'Second song after conversion')
 
     def test_first_keep_artist_edit_ack_and_clear_do_not_clean_or_infer_either_raw_field(self):
         self.choose_manual_mode('original');raw=self.w.lib.tracks_by_id['1'].name

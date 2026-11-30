@@ -173,6 +173,25 @@ The native deck includes the production Metal literal from `native/WaveformShade
 `scripts/check_layout.py` checks short folder guides, links, instruction parity and static dependency directions.
 Source changes do not imply installation; [HANDOFF](HANDOFF.md) records validation and installed identity separately.
 
+`desktop.media_conversion` shares conversion→Locator completion, exact native
+path publication and loaded-owner refresh with registered reimports. Its
+`PathChangeOwnership` reserves possible native path transitions through durable
+ACK, including failed-save/restart reconciliation. Prepared read-only observations
+are bounded to the current source/operation snapshot and repository epoch; they
+decide scheduling only. Captured metadata generations settle before conversion;
+new selected generation/derived publication waits while ordinary per-field FIFO
+gestures retain their ownership. `soundbox.media_conversion_jobs` transfers only
+proved selected bindings, uncaptured metadata, origins and pins. Codec plans and
+receipts preserve per-native-ID raw before-paths; Locator remains independently
+authorized and legacy evidence is not upgraded by inference. Discard/Cancel must
+reconcile physical effects before retiring the import producer.
+
+Tooling `scripts.check_fixtures.OfflineReadSession` reuses the Qt-free CDJ metadata
+reader with descriptor-pinned absolute parents. CDJ fixture validation and merge
+benchmarks capture bounded no-follow regular files and reobserve the complete
+fixed input set before parsing/rendering. Optional recipes are detached too;
+lexical path admission alone cannot protect a later read from a symlink swap.
+
 ## Responsiveness delivery — November4–5
 
 The new source prepares every Settings tab during startup, following Sonny's
@@ -786,8 +805,9 @@ USB presentation reuses the iPod detail-tree factory and playlist styling.
 Rockbox's bounded reader opens only `/Playlists` through no-follow descriptors,
 never referenced media or PIONEER. Generic USBs use the dedicated bounded native
 reader when either native library exists; no live SQL is opened on the USB.
-Native preference controls queue an explicit Save generation through the same
-worker lane. The UI does no removable-device I/O in widget callbacks.
+Native preference gestures queue source/attachment-bound durable intentions
+through the same worker lane, then verify native readback. There is no Save to
+USB button. The UI does no removable-device I/O in widget callbacks.
 A USB playlist drop carries target-bound authorization through preparation into
 commit; replacing selected existing playlists first obtains the named overwrite
 confirmation. The Export dialog selects playlists/folders on
@@ -2127,7 +2147,9 @@ custom icon metadata or re-sign a running app merely to satisfy the helper.
 An explicitly authorized installation is a state-preserving handoff. If SoundBox
 is running, Sonny quits it normally; the agent sends no real-app input or
 termination. Freshly check absence before staging and before the swap. Copy/hash
-the current library, all accepted authorities, art indexes and custom icon facts
+the current library manifest and every referenced `.state-records/` payload,
+materialize its portable logical snapshot under the state lock, and capture
+all accepted authorities, art indexes and custom icon facts
 into private preservation evidence. Stage the tested bundle under a new absent
 name, verify its signature and exact Contents, then move the previous app into one
 temporary rollback directory and install the stage. Restore the old bundle if
@@ -2160,10 +2182,13 @@ artwork as verified new copies when the guarded destination is absent. Normal
 Sync trusts retained manifest inventory and does not look for missing files.
 Existing occupants, symlinks,
 and inaccessible paths are not treated as missing; commit rechecks vacancy and
-rollback is intended to retire only transaction-created copies. The current
-copied-media rollback still has a replacement-ownership gap recorded
-in the [critical ledger](critical-audit-2026-11.md); session/cancellation fixes do
-not establish safe disposal of a foreign replacement at a copied pathname. A fully
+rollback is intended to retire only transaction-created copies. Stock
+acknowledged-copy compensation binds the live verified receipt's exact entity,
+checks fresh catalog references before and after an exclusive claim, and verifies
+the claimed entity before retirement. Foreign replacements or adoptions remain
+preserved with recovery attention. Final claim disposal, legacy evidence and
+broader Rockbox/catalog/artwork rollback boundaries remain in the
+[critical ledger](critical-audit-2026-11.md). A fully
 reconciled stock library with no semantic changes retains its original iTunesDB bytes even when
 the disposable stock shadow is absent.
 
@@ -2207,6 +2232,10 @@ error; the bottom status exposes the cause. Visual prediction is bounded below
 by the current Play/seek frame until its CoreAudio presentation time arrives,
 preventing the initial backward jump without changing steady-state rendering.
 
+
+The following describes the original `desktop.grid_controller` RAM FIFO.
+Ordinary native/import prep now uses the durable `PrepEditController` route
+described above and below; failed durable intentions remain recoverable.
 
 Grid editing uses `desktop.grid_controller` for immediate RAM rows, ordered
 250-ms/one-second grouped nudges and discrete FIFO saves. It shares the tag/cue

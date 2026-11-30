@@ -1,5 +1,10 @@
 # TEST-2 USB execution — November26,2026
 
+This is the dated November26 campaign, including its genuine failures and later
+checkpoint notes. Its grants do not authorize another physical run. November28's
+source candidate, failed full gate and uninstalled signed184 are separate from
+the physical evidence below; [HANDOFF](HANDOFF.md) records current runtime status.
+
 Sonny explicitly authorized destructive testing and reformatting of the scrap
 TEST-2 USB. SoundBox182 was quit normally by Sonny before physical tests. The
 coordinator binds the actual USB hardware/session, whole disk, partition, volume
@@ -72,7 +77,7 @@ stale lease. The reconnect verification itself performs no device writes.
 
 ## Source and installed UI boundaries
 
-The uncommitted Overview **Reformat USB…** footer restores a caller for the
+The then-uncommitted Overview **Reformat USB…** footer restored a caller for the
 existing guarded format dialog/backend. The music menu remains Export, Delete
 playlists and Eject. Detached widget/source checks initially passed42 offscreen
 and4 Cocoa cases. Review then reproduced source-separation races with Library
@@ -82,8 +87,9 @@ owns the device, and resumes queued refresh/startup repair after joined cleanup.
 The footer updates immediately at worker admission/retirement. Final focused
 checks pass27 format/entrypoint,7 import/relink/first-frame and15 shared-fixture
 ordering cases, plus2 final Cocoa footer controls; earlier7 Cocoa entrypoint
-controls also pass. The complete final gate is running separately on1064 frozen
-non-Markdown inputs. One intermediate full run was explicitly interrupted when
+controls also pass. At this intermediate checkpoint, the complete final gate
+was running separately on1064 frozen non-Markdown inputs; its final result is
+recorded below. One intermediate full run was explicitly interrupted when
 the follow-up ownership fix required a new tree; it is not a pass.
 
 The personal format candidate is built, strictly signed/inspected and passes
@@ -94,7 +100,7 @@ comparison or a pass against the1500ms target. Source fingerprint:
 `37d69e572cef6b149bc803d03069ffb8e9a36112420d442d64b01822ae95ebe6`.
 Build provenance truthfully remains dirty personal182/1.0.0 from Git`86351c3`;
 this is a different binary from the previously accepted182, not a restamp.
-That binary is installed and normally running; Sonny confirmed normal appearance
+That binary was installed and normally running at this checkpoint; Sonny confirmed normal appearance
 and explicitly identified his newer column-width resize. Passive proof retains
 that user change and proves canonical curation/other settings,11540 protected
 files and OS preference bytes exact. Derived provider refresh changes15 uploader

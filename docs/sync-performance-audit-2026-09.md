@@ -10,7 +10,7 @@ starting another live planner, or reading device media. Validation uses small,
 synthetic devices. See `HANDOFF.md` for the installed build and remaining live
 acceptance; source tests are not a device throughput benchmark.
 
-Reviewed November3 against release `d08ee91`; the current wrapper was rechecked
+Reviewed November3 against release `d08ee91`; this dated wrapper was rechecked
 November5 against responsiveness build167/runtime `3fb0ff60…`. All run times, counts and installation
 instructions below belong to the dated September campaign. Current source
 acquisition requires an exact digest and a stable captured filesystem epoch;

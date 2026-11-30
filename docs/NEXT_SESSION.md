@@ -1,139 +1,58 @@
-# Source-only background work — November27
-
-Sonny requests a fresh context and at least six hours of independent work while
-he is at a show. Work in small sections without interrupting him. **Signing and
-installation are the very last step, after he returns for Keychain.** Do not
-attempt them early, even if the credentials happen to be available.
+# Next SoundBox session
 
 Read [AGENTS](../AGENTS.md), [HANDOFF](HANDOFF.md), the complete
 [runtime contracts](runtime-contracts.md), [GOTCHAS](GOTCHAS.md) and relevant folder
-guides first. This page is the short execution queue; the exhaustive acceptance
-matrix remains in [the RC checklist](rc-beta-checklist.md).
+guides. Current user edits and fresh guards supersede every historical capture.
 
-## 1. Preserve the completed delivery
+## November30 wrap is active
 
-- [x] Personal182 is installed, opened normally and accepted: “Looks normal.”
-- [x] Runtime fingerprint `734894383c4c2876174ccdcf9751b713f59cfb05a25332fa1e4b89f9de38e90a`;
-  executable `a1028b1f79f87fc7a59bb774a6c0d98e28be759d81aea59d11558b8f1a0b40a3`.
-- [x] Complete6095-case gate passes with zero skips, including78 native cases
-  and inspected render. Signed package/isolated startup and exact live-state
-  preservation pass:3299 tracks,86 playlists, no extra prep/art fetches.
-- [x] Qt6.11.3 fixes the independently reproduced borrowed-thread ownership
-  defect. Keep its regression; do not reopen the completed Qt investigation.
-- [x] Source implementation is committed/pushed as `f1dd845`. The app truthfully
-  keeps its earlier build stamp, Git86351c3/dirty=true; do not restamp it.
-- [x] Previous app, full capture and packaging scratch are retired. Detailed
-  completion receipts are in `~/Library/Logs/Soundbox/rc-device-workflow-20261127/`.
-- [x] Generated host fixtures/completed recovery payloads are retired. Read
-  `rc-test2-perf-20261127/completion-retirement.json`; never replay its helpers.
+Sonny resumed normal development rules and requested full completion before a
+computer restart. The unattended source-only period is over. Wrap authorizes
+validated commit/push and guarded personal installation; no reboot command,
+real-app input/termination, live-source/device test or privileged helper follows.
+Rust remains deferred until the prioritized defects are addressed.
 
-## 2. Rules while Sonny is away
+- [x] Preserve/review the complete inherited worktree and all71 changed
+  non-Markdown paths; no runtime/test/build inputs changed during this wrap.
+- [x] Complete the repository-wide161-item documentation/manifest/license audit,
+  including unchanged files, archive safety scope and pinned-upstream integrity.
+- [x] Bare final `./check.sh --render`:6348 unique cases pass,6269 offscreen plus79
+  Cocoa; zero skips/expected failures. Static/build/fixtures pass; render inspected.
+  The earlier intermittent Qt worker crash did not recur; cause remains unknown.
+- [ ] Commit the validated intended source, build/strictly inspect/isolate a fresh
+  personal candidate. Older signed184 predates the fixes; never restamp it.
+- [ ] Freshly verify actual SoundBox process absence. If running, Sonny must Quit
+  normally. Under the closed lease/area lock capture complete canonical state and
+  referenced records, authority/art/icon/preferences and bounded provider bytes.
+- [ ] Review saved queues, conversion/analysis/alias/migration/deletion/native
+  recovery and legacy disposal history without guessing its source. Preserve
+  originals and current curation; never replay an earlier capture/configuration.
+- [ ] Guard ditto/stage/publication with one previous app; verify signature,
+  closed preservation, normal launch/native startup and exact musical curation.
+- [ ] Record actual delivered identity/acceptance, retire completed scratch and
+  the sole previous app, finish docs/links/parity/diff checks, publish validated
+  commits and verify remote HEAD plus a clean worktree. HANDOFF owns current status.
 
-- Make reversible local source, test and documentation changes autonomously.
-  Generated TEMP fixtures and existing immutable offline inputs are available.
-- Do not operate, quit or relaunch real apps; mutate live AppData/native libraries;
-  activate authorities; upgrade rekordbox; or touch actual USB/iPod contents.
-  TEST-2's earlier destructive grant does not remove the running-app/mount guards.
-- Do not request Keychain, sign packages, install, log into accounts or send
-  messages. Keep new implementation work local until a later validated wrap-up.
-- Keep original music, curation, incomplete recovery and required offline fixtures.
-  No whole-device/media backups. Retire completed generated payloads with receipts.
-- Use ordinary source edits and supported tests. Do not revive private runtime
-  loaders, source overlays, dependency-comparison environments or diagnostic loops.
-  If a tool/review rejects an action, record its reason and move to another safe
-  section; do not retry variants to get around the refusal.
-- A locked screen is a native-graphics hold, not permission to unlock it. Continue
-  source/offscreen work and collect the remaining human steps for his return.
+## After delivery / after restart
 
-## 3. First correctness chunk: CDJ file preservation
+Keep CDJ GAP-001 publication/recovery and broader GAP-002 final-disposal holds
+explicit. A physical USB is unnecessary for private filesystem tests; hardware
+acceptance can wait. No replacing fallback, weaker preservation, removal of exFAT
+support or privileged-helper installation is approved. The USB isolation proposal
+is design-only and needs a product decision before adoption.
 
-Open items: RC-D01/D02 and GAP-001/002 in the
-[write ledger](rc-write-ledger.md). Existing generated reproductions show late
-unrelated files can be overwritten by expected-absent publication or recovery.
+Do not retry narrow Qt crash loops or invent GC/dependency workarounds. A full
+passing run is not proof of its cause; retain the earlier failures and bounded
+ownership review. Reuse passing exact-input evidence until a concrete change or
+unresolved concern requires another check.
 
-- [ ] Read each exact trigger and current production boundary; keep this separate
-  from fixed stock/removal ownership cases.
-- [ ] Add one ordinary generated-files regression at a time, with distinct bytes
-  and an explicit survivor assertion. No real devices or source databases.
-- [ ] Implement only a supported ownership-safe rule; preserve both catalogs,
-  cancellation, journals, readback and unselected rows/media.
-- [ ] Run affected USB integration/recovery coverage. exFAT no-replace rename is
-  unsupported in the observed physical case: never introduce a replacing fallback.
-- [ ] If a new transaction protocol is required, write the bounded design and
-  missing proof, mark this chunk incomplete and continue independent work.
+The confirmed foreign-work queue policy still needs a coherent chosen contract;
+see [the critical audit](critical-audit-2026-11.md). Preserve source/library/local/
+native identities, shared physical paths, immutable requests and ready-row
+exceptions. Broader native fields/analysis/artwork, portable history and
+tag-order-only startup recovery discovery remain independent work. Current
+source fixes grant no broader accepted library/schema/version/firmware authority.
 
-Done means the original red case and adjacent meaningful controls pass, with
-preserved unrelated bytes. A refusal-only path is not a successful export oracle.
-
-## 4. Performance chunk: deletion
-
-RC-D19 remains open. Actual earlier delete measured25.957s planning and164.033s
-execution. The matched cleanup prototype regressed and was withdrawn; current
-transaction baseline SHA starts `b048889`. Do not reinstall that prototype.
-
-- [ ] Profile planning, catalog rendering, preflight, publication and retirement
-  separately on small reproducible generated fixtures.
-- [ ] Find repeated work that can be removed within the same owned operation.
-  Preserve fresh source/mount/parent guards, required hashes and durable writes.
-- [ ] Compare identical inputs before/after; include retained/shared songs,
-  duplicate membership, empty folders, no-op, cancel and recovery.
-- [ ] Keep true song progress and noncopy busy phases; never reintroduce guessed
-  percentages or internal operation totals such as0/4084.
-
-Done means a measured end-to-end gain on matched inputs plus affected recovery
-proof. TEMP/APFS timing is not a claim about USB/FAT32/exFAT hardware throughput.
-
-## 5. Feature and persistence chunks
-
-Use [action inventory](rc-action-inventory.md), [write ledger](rc-write-ledger.md)
-and [current results](rc-beta-results-2026-11-26.md) as the starting queue.
-
-- [ ] Complete missing visible-action/shortcut/settings/background-service rows;
-  identify the actual owner and durable destination of every offered operation.
-- [ ] Audit remaining removal/Restore, relink, manual metadata and queue/ACK
-  boundaries one at a time with generated fixtures; preserve later user choices.
-- [ ] Review USB/iPod/Rockbox/dual export/delete/settings source paths and error
-  ownership without accessing actual hardware. Keep role/mount separation.
-- [ ] Check remaining native Track Info/artwork/smart-rule persistence gaps.
-  Design/test missing protocols on generated data; do not borrow an accepted
-  domain's permission or enable new live-source writes.
-- [ ] Review personal/public composition and first-recipient setup for hardcoded
-  user paths, authority carryover and unwanted state. No credentials/curation in
-  distributions; use disposable first-run directories and provider doubles.
-- [ ] Measure new concrete UI concerns using complete frames and generated
-  libraries. Do not repeat already-passing layout checks without changed inputs.
-
-Finish one finding with a regression and result before expanding to another.
-Keep confirmed defects, design gaps and unperformed native acceptance distinct.
-
-## 6. Validation and handoff per chunk
-
-1. Record the concrete trigger and intended behavior in the appropriate ledger.
-2. Use `./check.sh --list-suites` / `--plan`, then affected quick, integration or
-   recovery coverage. Exact selectors use module paths or dotted class/method
-   names, not pytest `::` syntax.
-3. Keep assertions/fixtures intact: no skips, weakened success oracles or live
-   source substitution. Run relevant lint/types and Cocoa when available.
-4. Record source-only changes separately from the installed734894 app. Update
-   this queue and HANDOFF after each bounded chunk; keep result receipts small.
-5. Once the combined intended source is ready, run the complete bare
-   `./check.sh --render` once. Record any real graphics hold honestly; no false
-   complete result. Do not repeat a passing full gate without changed inputs.
-
-No busy waiting or repeated speculative diagnostics to fill six hours. If a lane
-needs Sonny, record it and continue another independent source/fixture chunk.
-
-## 7. Hold until Sonny returns — final steps
-
-- [ ] Review the source-only result and grouped human/hardware/version checks.
-- [ ] Complete any held native graphics and exact-library acceptance.
-- [ ] Freeze final inputs, build/verify the personal artifact, then request the
-  normal Quit/Keychain interaction only when the final update is concrete.
-- [ ] **Signing/install/relaunch is last.** Preserve fresh state and follow the
-  guarded delivery procedure; never use the old capture or relabel an old binary.
-- [ ] Verify runtime/curation, get appearance acceptance and retire the single
-  temporary rollback/capture. Publish only validated work under the project rule.
-
-Broader version migration, clean-recipient and physical firmware acceptance remain
-unperformed until their own authorized lanes run; the installed update is not a
-claim that the whole beta matrix is complete.
+If a genuine blocker prevents delivery, preserve the tested source and recovery,
+record its exact scope in HANDOFF and leave a restart-safe checkpoint. Never
+publish a failing gate or describe source validation as installed acceptance.

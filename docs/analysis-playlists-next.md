@@ -15,6 +15,10 @@ accepted native domain. The dated native
 references below retain their original scope; they are not current missing-work
 claims or permission to broaden a writer.
 Actual installed provenance and validation are in [HANDOFF](HANDOFF.md).
+This evolving plan was reconciled November28: its dated native captures and
+accepted domains remain bounded, while newer local source work has no installed
+acceptance from those earlier results. The current candidate's failed complete
+gate and remaining shared-library gaps are in HANDOFF.
 
 ## Implemented toolbar and USB behavior
 
@@ -269,7 +273,8 @@ removal; unrelated older local vetoes remain. The acceptance's own temporary
 folder was removed through the accepted writer afterward, preserving Collection,
 cues/analysis and XML. Intelligent/cloud mutations remain separate. New-file
 registration and initial supported WAV analysis later passed independent acceptance
-and are installed; broader analysis replacement/metadata remain gated.
+and are installed; broader analysis replacement and native fields beyond the
+independently accepted Title/Artist domain remain gated.
 
 November3 recovery hardening captures folder-delete descendant ContentIDs/UUIDs
 on the common worker and durably saves retention before writer admission. Failed

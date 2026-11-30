@@ -81,9 +81,10 @@ class BindingDialog(QDialog):
 
 
 class KeyboardPage(QWidget):
-    def __init__(self, keymap, save, parent=None):
+    def __init__(self, keymap, save, parent=None, *, before_capture=None):
         super().__init__(parent)
         self.keymap, self.save = keymap, save
+        self.before_capture = before_capture
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 16, 0, 0)
         head = QHBoxLayout()
@@ -233,6 +234,9 @@ class KeyboardPage(QWidget):
         self._render()
 
     def _capture(self, action, old=""):
+        # The recorder consumes releases before the application router sees
+        # them. Retire existing physical holds before installing that filter.
+        if self.before_capture is not None:self.before_capture()
         dialog = BindingDialog(self.keymap, action, self, old=old)
         if dialog.exec() == QDialog.Accepted:
             if dialog.unbind_requested and old:

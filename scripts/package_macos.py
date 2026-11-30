@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 
-from scripts.build_composition import ROOT, inspect_artifact, source_fingerprint
+from scripts.build_composition import ROOT, inspect_artifact, inspect_payload_paths, source_fingerprint
 
 ASSET_NAME = 'Soundbox-macOS-arm64.pkg'
 PACKAGE_ID = 'com.lowfreqlabs.soundbox.installer'
@@ -125,7 +125,17 @@ def build(app, output):
     inspected = inspect_artifact(app, 'personal')
     if inspected['source_sha256'] != source_fingerprint():
         raise ValueError('Input app fingerprint differs from the current source')
+    private_check=inspected.get('private_state_inventory')
+    if (not isinstance(private_check,dict) or private_check.get('format')!='soundbox-known-private-paths-v1'
+            or type(private_check.get('entries_checked')) is not int or private_check['entries_checked']<1
+            or private_check.get('known_private_state_found') is not False):
+        raise ValueError('Input app lacks its known private-state inventory check')
     original = manifest(app)
+    # Bind privacy admission to the same complete inventory later compared
+    # against staged/expanded payloads, including arrivals after inspection.
+    private_check=inspect_payload_paths(original,'personal')
+    private_check['payload_manifest_sha256']=hashlib.sha256(
+        json.dumps(original,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='soundbox-package-', dir=output.parent) as directory:
         work = Path(directory); payload = work / 'payload'; staged = payload / 'Applications/Soundbox.app'
@@ -169,7 +179,8 @@ def build(app, output):
             app_executable_sha256=digest(app / 'Contents/MacOS/Soundbox'), profile='personal',
             application_signature='locally verified; self-signed beta, not Developer ID',
             installer_signature='unsigned beta; no Apple notarization', install_location='/Applications/Soundbox.app',
-            payload_paths=['Applications/Soundbox.app'], recipient_data_included=False,
+            payload_paths=['Applications/Soundbox.app'],
+            recipient_data_included=private_check['known_private_state_found'],recipient_data_check=private_check,
             preflight_sha256=digest(PREFLIGHT_SOURCE))
         # Hard-link publication is exclusive and stays on the staging volume.
         with candidate.open('rb') as stream:

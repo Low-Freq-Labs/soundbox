@@ -6,7 +6,7 @@ import json
 import tempfile
 
 from .cdj_catalog import current_baseline
-from .cdj_incremental import referenced_files
+from .cdj_incremental import referenced_files,unreferenced_files
 from .cdj_transaction import CdjSession,make_plan,read_manifest,recover
 from .cdj_usb import DATABASE_FILES,digest,read_library,run_renderer
 from .operation_control import checkpoint,OperationCancelled
@@ -116,7 +116,7 @@ def plan_playlist_delete(target,playlist_ids,*,token,volume_uuid,target_role='ge
             if path not in DATABASE_FILES:
                 local=root/'candidate'/path;local.parent.mkdir(parents=True,exist_ok=True);local.write_bytes(raw)
         needed=referenced_files(view)|referenced_files({'track_rows':view.get('classic_track_rows',[])})
-        removed=referenced_files({'track_rows':view.pop('removed_track_rows',[])})-needed
+        removed=unreferenced_files({'track_rows':view.pop('removed_track_rows',[])},needed)
         removed={path for path in removed if previous['files'].get(path,{}).get('owned') is True}
         present={p.relative_to(root/'candidate').as_posix() for p in (root/'candidate').rglob('*') if p.is_file()}
         retained=set(previous['files'])-present-removed

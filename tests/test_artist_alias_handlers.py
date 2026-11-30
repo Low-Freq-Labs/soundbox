@@ -7,6 +7,7 @@ from unittest import mock
 from PySide6.QtWidgets import QDialog
 
 from desktop.app import MainWindow
+from desktop.artistcatalog import ArtistCatalogDialog,_ROLE
 from desktop.suggest import MergeDialog
 from soundbox import alias_intents
 from tests import test_metadata_controller as metadata_fixture
@@ -58,6 +59,49 @@ class ArtistAliasCommands(unittest.TestCase):
         self.assertIs(w.aliases,previous)
         w._populate_tree.assert_not_called();w._reload_current_view.assert_not_called()
         w._flash_status.assert_not_called()
+
+    def _catalog(self):
+        w=self.w
+        w._apply_catalog_action=lambda choice,done:MainWindow._apply_catalog_action(w,choice,done)
+        dialog=ArtistCatalogDialog([('Original Artist',['local-song'],None)],
+            on_action=lambda choice,done:MainWindow._on_catalog_action(w,choice,done))
+        self.addCleanup(dialog.deleteLater);self.addCleanup(dialog.reject)
+        dialog.list.setCurrentItem(dialog.list.topLevelItem(0))
+        return dialog
+
+    def test_catalog_unavailable_native_rename_preserves_row_binding_without_success(self):
+        w=self.w;self.case.controller.factory=None
+        dialog=self._catalog();item=dialog.list.currentItem();before=(w.aliases,w.settings)
+        with mock.patch('desktop.metadata_controller.native.load_authority',return_value=None):
+            dialog._dispatch(dict(kind='rename',artist='Original Artist',new='Canonical',tids=['local-song']))
+        self.assertIs(w.aliases,before[0]);self.assertIs(w.settings,before[1])
+        self.assertFalse(w.saved);self.assertFalse(w.tag_controller.admitted)
+        self.assertEqual(item.text(0),'Original Artist')
+        self.assertEqual(item.data(0,_ROLE)[0],'Original Artist')
+        self.assertIn("wasn't changed",dialog.status.text())
+        self.assertNotIn('picture found',dialog.status.text());self.assertFalse(dialog._busy)
+
+    def test_catalog_failed_alias_save_keeps_native_and_legacy_row_owners(self):
+        w=self.w;original=w.lib
+        for native in (True,False):
+            with self.subTest(native=native):
+                w.lib=original if native else replace(original,source='/synthetic/library.xml',source_kind='rekordbox-xml')
+                w.save_ok=False;before=(w.aliases,w.settings);dialog=self._catalog()
+                dialog._dispatch(dict(kind='rename',artist='Original Artist',new='Canonical',tids=['local-song']))
+                self.assertIs(w.aliases,before[0]);self.assertIs(w.settings,before[1])
+                self.assertEqual(dialog.list.currentItem().text(0),'Original Artist')
+                self.assertEqual(dialog.list.currentItem().data(0,_ROLE)[0],'Original Artist')
+                self.assertIn("wasn't changed",dialog.status.text());self.assertFalse(dialog._busy)
+                w._populate_tree.assert_not_called();w._reload_current_view.assert_not_called()
+
+    def test_catalog_native_rename_reports_pending_after_durable_intention(self):
+        w=self.w;dialog=self._catalog()
+        dialog._dispatch(dict(kind='rename',artist='Original Artist',new='Canonical',tids=['local-song']))
+        self.assertEqual(w.aliases,{'Original Artist':'Canonical'})
+        self.assertIn(alias_intents.NEXT,w.saved[-1]['settings'])
+        self.assertEqual(dialog.list.currentItem().text(0),'Canonical')
+        self.assertIn('pending',dialog.status.text())
+        self.assertNotIn('updated ✓',dialog.status.text());self.assertFalse(self.case.writes)
 
     def test_merge_picker_source_change_rejects_old_choice_but_same_identity_refresh_is_valid(self):
         w=self.w;original=w.lib

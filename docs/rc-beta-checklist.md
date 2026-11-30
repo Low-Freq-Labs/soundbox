@@ -9,8 +9,9 @@ General-user readiness means the installer and runtime work without Sonny's
 username, paths, Keychain, saved curation, credentials or accepted authorities.
 
 Read [HANDOFF](HANDOFF.md) first for the actual source/build/install checkpoint.
-The [next-session queue](NEXT_SESSION.md) breaks autonomous source-only work into
-small sections; signing and installation wait until Sonny returns for Keychain.
+The [next-session queue](NEXT_SESSION.md) separates pending local installation,
+validation blockers and independent acceptance. Current availability and signing/
+install state belong in HANDOFF, not the earlier away-time plan.
 Use this checklist alongside the [native feature inventory](shared-library-audit-2026-11.md),
 [critical findings](critical-audit-2026-11.md), [runtime contracts](runtime-contracts.md)
 and [test workflow](test-release-gate.md). Existing unresolved findings are work,
@@ -49,7 +50,7 @@ The6.8.7 notes describe LINK EXPORT security;6.8.6 fixed a Device Library Plus
 folder-move issue. Do not assume the offered6 update adds CDJ-3000X support.
 [Official6 release notes](https://rekordbox.com/en/support/releasenote/page/4/).
 
-The official current7 download is7.2.20, released November19. Recheck when
+At the November26 review the official7 download was7.2.20, released November19. Recheck when
 execution starts. CDJ-3000X support first appears in7.2.2; Device Library Plus was
 renamed OneLibrary in7.2.5. AlphaTheta's current OneLibrary export guide targets
 7.2.11 or later and requires matching the two USB libraries.
@@ -60,8 +61,8 @@ renamed OneLibrary in7.2.5. AlphaTheta's current OneLibrary export guide targets
 | Lane | Required purpose | Acceptance boundary |
 | --- | --- | --- |
 | A: current6.8.7.0303 | Close current functionality and establish reproducible baseline | Existing Sonny acceptance is exact-library/domain-specific |
-| B: latest6 patch, currently6.8.8 | Repeat writer/native reopen and USB comparisons after patch | New version must be assessed; no old authority restamping |
-| C: latest7, currently7.2.20 | Existing6-library migration plus every write and export | New app/schema/version and recovery acceptance |
+| B: latest6 patch;6.8.8 observed November26 | Repeat writer/native reopen and USB comparisons after patch | Recheck offered version; no old authority restamping |
+| C: latest7;7.2.20 observed November26 | Existing6-library migration plus every write and export | Recheck offered version, app/schema/version and recovery acceptance |
 | D: brand-new6 and7 libraries | Prove setup and every feature without Sonny's history | Independently created identities, empty and populated libraries |
 | E: clean Mac account/recipient | Install, first launch, credentials, updates and full personal workflows | No developer tooling or Sonny state required |
 | F: physical targets | Playback/readback on actual iPod/CDJ/USB/Rockbox used by tester | Generated catalogs never certify firmware behavior |
@@ -270,12 +271,12 @@ of ownership, not interchangeable successful track matches.
 - [ ] USB-015 Full device, unplug, read-only remount, changed volume identity, foreign file arrival and late catalog changes preserve correct recovery and originals.
 - [ ] USB-016 Replace vacancy-check→replacing-rename races with exact ownership/no-replace publication; rollback cannot overwrite a concurrently arriving unrelated file.
 - [ ] USB-017 Delete selected playlists quickly, prune only unreferenced owned media/art/analysis and preserve external playlists, references and user files.
-- [ ] USB-018 Validate Import My Settings and exported settings across supported models without silently substituting another device's defaults.
+- [ ] USB-018 Validate direct USB edits and explicit Save to Global / Load Global across supported models without substituting another device's unknown bytes/defaults. The retained `_import_usb_my_settings` backend has no offered caller; it is not an accepted UI action.
 - [ ] USB-019 Reopen exported USBs in native6.8.7/6.8.8/7 and compare both Device Library and OneLibrary/Device Library Plus after export, overwrite and deletion.
 - [ ] USB-020 Perform physical player checks on actual target firmware: playlist order, artwork, cue/loop/grid/key, waveforms, search/sort, settings and playback near beginning/end.
 - [ ] USB-021 Validate CDJ-3000X/OneLibrary separately from legacy player support; latest desktop rekordbox compatibility does not certify the generated USB library.
 - [ ] USB-022 Verify generic-USB initialization/export/delete never touches stock iTunesDB, iPod_Control or the other logical role's selection/state.
-- [ ] USB-023 Confirm whether a dedicated Reformat USB entry is actually exposed; the initial static inventory finds only an unexposed maintenance backend. If offered, test on a dedicated expendable generic target with exact identity/partition/filesystem confirmation, cancellation/failure and subsequent Configure/export; never run it against stock/dual by label alone. This row does not request a new UI entry.
+- [ ] USB-023 Verify the existing Reformat USB entry in Overview and the generic USB context menu across the remaining acceptance lanes. The initial missing-entry snapshot was superseded by personal182; the Overview flow has recorded user/readback acceptance. Further tests require a dedicated expendable generic target with exact identity/partition/filesystem confirmation, cancellation/failure and subsequent Configure/export; never use stock/dual by label alone. No new UI entry is requested.
 
 ## Stock iPod, Rockbox and dual
 

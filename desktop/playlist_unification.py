@@ -70,6 +70,7 @@ class PlaylistUnificationController(QObject):
             self.timer.start(250);return
         if (w.tag_controller.owned or w._refresh_worker is not None or w._device_operation_owned()
                 or w.playlist_controller.pending or w.shared_import_controller.pending
+                or getattr(getattr(w,'_import_tasks',None),'pending',0)
                 or w.settings.get('pending_prep_edits') or w.native_analysis_controller.pending):
             self.timer.start(500);return
         if w.playlist_controller.reason():

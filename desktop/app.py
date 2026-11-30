@@ -1797,7 +1797,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         track = self.lib.tracks_by_id[cursor.entry.song[0]]
         return track if str(track.path) == self.player_bar._src_path else None
 
-    def _rebind_playback_path(self, track_id, old_path, new_path, *, previous):
+    def _rebind_playback_path(self, track_id, old_path, new_path, *, previous,native_reference=None):
         """Publish only the exact path mutation already accepted by conversion."""
         from .playback_navigation import rebind_path
         if previous[1][0] != track_id or old_path == new_path:
@@ -1806,12 +1806,14 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         for name in ('committed', 'requested'):
             cursor = getattr(navigation, name)
             if cursor is not None:
-                order = rebind_path(cursor.order, self.lib, previous, old_path, new_path)
+                order = rebind_path(cursor.order, self.lib, previous, old_path, new_path,
+                                    native_reference=native_reference)
                 setattr(navigation, name, order.cursor(cursor.index))
                 if name == 'requested' and order is not cursor.order and cursor.entry.song == previous[1]:
                     self.player_bar.rebind_pending_path(track_id, old_path, new_path)
         self._autoplay_context = rebind_path(
-            getattr(self, '_autoplay_context', None), self.lib, previous, old_path, new_path)
+            getattr(self, '_autoplay_context', None), self.lib, previous, old_path, new_path,
+            native_reference=native_reference)
         self._update_player_navigation()
 
     def _browser_playback_order(self):
@@ -1926,6 +1928,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if (not occurrence.order.valid(self.lib, occurrence.index)
                 or song_pin(t) != occurrence.entry.song):
             return False
+        load_request=self.player_bar.reserve_load_request()
         navigation = self._navigation()
         previous = navigation.committed
         sequence = navigation.stage(occurrence)
@@ -1964,6 +1967,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                   self.tag_controller.session_cues(t.track_id)
                   if self.tag_controller.lib is self.lib else getattr(t, "source_cues", None)),
             on_started=started, on_cancelled=cancelled,
+            load_request=load_request,
             force_reload=bool(previous and previous.order.view == occurrence.order.view
                               and previous.entry.song == occurrence.entry.song
                               and previous.entry.token != occurrence.entry.token))
@@ -4187,26 +4191,27 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return
         self._apply_merges(accepts, unmerges)
 
-    def _apply_merges(self, accepts, unmerges):
+    def _apply_merges(self, accepts, unmerges) -> bool:
         """Apply merge-window results: unmerge first, then add aliases, then
         rebuild the registry + views. No-op if nothing changed."""
         if not accepts and not unmerges:
-            return
+            return False
         controller=getattr(self,'metadata_controller',None)
         native=bool(controller is not None and self.lib and self.lib.source_kind=='rekordbox-db')
         if native:
-            if not controller.change_aliases(accepts,unmerges):return
+            if not controller.change_aliases(accepts,unmerges):return False
         else:
             previous=self.aliases;updated=dict(previous)
             for src in unmerges:updated.pop(src,None)
             for variant,target in accepts:updated[variant]=target
             self.aliases=updated
-            if not self._save_state():self.aliases=previous;return
+            if not self._save_state():self.aliases=previous;return False
             self._build_artist_registry()
         if self.lib is not None:
             self._populate_tree(engine.summary(self.lib))
             self._reload_current_view()
         self._flash_status('Artist updates pending' if native else f'Merged {len(accepts)} ✓',8)
+        return True
 
     @_art_ui_action
     @_provider_action("artwork.search")
@@ -4396,26 +4401,42 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         return None  # derived/unsupported views
 
     def _on_tracks_dropped(self, name: str, ids: list[str]):
+        if self._shutting_down or self._state_maintenance:return
         state=self.unification_controller.state()
         if state and state['customs_done']:
             binding=state['nodes'].get('custom:'+name)
             if binding:self._native_append(binding['id'],ids)
             else:self._flash_status('Choose a current native playlist before adding songs',8)
             return
-        bag = self.custom.setdefault(name, [])
+        if name not in self.custom:return
+        bag = list(self.custom[name])
+        repository=self._state_repository
+        epoch=(repository.generation,repository.area.generation)
+        def publish():
+            if (self._state_repository is not repository
+                    or (repository.generation,repository.area.generation)!=epoch):
+                self._flash_status('Library changed; drop the tracks again',8);return
+            updated=list(bag)
+            for identity in ids:
+                if identity not in updated or allow_dupes:updated.append(identity)
+            if updated==bag:return
+            previous=self.custom;self.custom={**previous,name:updated}
+            saved=False
+            try:saved=self._save_state()
+            finally:
+                if not saved:self.custom=previous
+            if not saved:return
+            self._refresh_custom()
+            if getattr(self,'_view_key',None)==f'sb:{name}':self._show_custom(name)
+        # Duplicate confirmation runs a nested event loop. Retain the original
+        # playlist membership and song pins through any queued publication.
+        admit=self._playlist_menu_action(capture_tracks(self,ids),name,publish)
         dupes = [i for i in ids if i in bag]
         # Adding the same song TWICE must be a choice, never an accident:
         # ask once per drop (rekordbox allows duplicates, so we do too — but
         # only on purpose).
         allow_dupes = bool(dupes) and self._confirm_duplicate_add(name, dupes)
-        for i in ids:
-            if i in bag and not allow_dupes:
-                continue
-            bag.append(i)
-        self._refresh_custom()
-        self._save_state()
-        if getattr(self, '_view_key', None) == f'sb:{name}':
-            self._show_custom(name)
+        admit()
 
     def _track_label(self, tid: str) -> str:
         """The track's effective SoundBox title (for dialogs/messages)."""
@@ -4536,20 +4557,32 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
     def _import_dialog(self, playlist: str | None):
         """File picker → import livesets etc. into SoundBox (and optionally
         straight into a SoundBox playlist)."""
+        if self._shutting_down or self._state_maintenance:return
         if getattr(self,'_usb_format_device',''):
             self._flash_status('Wait for USB formatting before importing audio',15);return
         if self.lib is None:
             QMessageBox.information(self, "Open a library first",
                                    "Load your rekordbox library first (↻ on the REKORDBOX header).")
             return
+        captured=source_scope(self.lib);repository=self._state_repository
+        epoch=(repository.generation,repository.area.generation)
+        preferences=shared_imports.import_preferences(self.settings.get('analysis'))
+        local_destination=self._local_import_capture(playlist) if playlist else None
+        if playlist and not self._local_import_current(local_destination,playlist):return
         start = self.settings.get("import_dir") or str(Path.home() / "Downloads")
         exts = " ".join(f"*{e}" for e in sorted(imports.AUDIO_EXTS))
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Import Audio Files", start, f"Audio files ({exts})")
         if not paths:
             return
+        if (self._shutting_down or self._state_maintenance or source_scope(self.lib)!=captured
+                or self._state_repository is not repository
+                or (repository.generation,repository.area.generation)!=epoch):
+            self._flash_status('Library changed while choosing files; choose them again',10);return
+        if playlist and not self._local_import_current(local_destination,playlist):return
         self.settings["import_dir"] = str(Path(paths[0]).parent)
-        self._import_files(paths, playlist)
+        self._import_files(paths,playlist,_source_identity=(captured[0],captured[2]),_preferences=preferences,
+                           _local_destination=local_destination)
 
     def _native_import_files(self, identity, paths):
         row=self._native_node(identity)
@@ -4572,7 +4605,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.shared_import_controller.schedule();return True
 
     def _import_files(self, paths: list[str], playlist: str | None = None, *, _expanded=False,
-                      _native_destination=None, _source_identity=None, _preferences=None):
+                      _native_destination=None, _source_identity=None, _preferences=None,_local_destination=None):
         """Add non-rekordbox audio files to SoundBox, referenced in place.
         Float32 WAV conversion belongs to the recoverable shared-import lane.
         They join the track pool, so they
@@ -4587,6 +4620,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         preferences=shared_imports.import_preferences(self.settings.get('analysis') if _preferences is None else _preferences)
         if _source_identity is not None and _source_identity!=source_identity:
             self._flash_status('Import source changed while expanding the folder; drop it again',10);return
+        local_destination=_local_destination or (self._local_import_capture(playlist) if playlist else None)
+        if playlist and not self._local_import_current(local_destination,playlist):return
         if not _expanded and any(Path(p).expanduser().is_dir() for p in paths):
             from .task_owner import TaskOwner
             from .workers import OneShotTask
@@ -4602,65 +4637,89 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     self._flash_status(f'Couldn’t import folder: {job.result}', 15)
                 else:
                     self._import_files(job.result, playlist, _expanded=True,
-                        _native_destination=_native_destination,_source_identity=source_identity,_preferences=preferences)
+                        _native_destination=_native_destination,_source_identity=source_identity,_preferences=preferences,
+                        _local_destination=local_destination)
             self._import_tasks.adopt(worker, retired)
             self._update_device_action_state()
             worker.start()
             return
-        before_imported = dict(self.imported)
-        before_custom=deepcopy(self.custom)
-        before_jobs=deepcopy(self.settings.get(shared_imports.KEY,[]))
-        before_analysis_jobs=deepcopy(self.settings.get(analysis_jobs.KEY,[]))
-        by_path={str(t.path):tid for tid,t in self.lib.tracks_by_id.items()}
-        by_path.update({str(Path(rec['path']).resolve()):tid for tid,rec in self.imported.items()})
+        fresh_records={}
         ids: list[str] = []
         skipped: list[str] = []
         fresh_ids: list[str] = []
-        for raw in paths:
-            p = Path(raw).expanduser().resolve()
-            if not imports.is_audio(p) or not p.is_file():
-                skipped.append(p.name)
-                continue
-            tid = by_path.get(str(p))
-            if tid is None:
-                tid = imports.new_id()
-                # Admit the whole drop before reading container headers or
-                # creating bookmarks. Those can hydrate cloud files.
-                self.imported[tid] = dict(path=str(p), added=time.strftime('%Y-%m-%d'),
-                    added_ts=time.time(), time=0, size=p.stat().st_size)
-                fresh_ids.append(tid)
-                by_path[str(p)] = tid
-            ids.append(tid)
+        try:
+            by_path={str(t.path):tid for tid,t in self.lib.tracks_by_id.items()}
+            by_path.update({str(Path(rec['path']).resolve()):tid for tid,rec in self.imported.items()})
+            for raw in paths:
+                p = Path(raw).expanduser().resolve()
+                if not imports.is_audio(p) or not p.is_file():
+                    skipped.append(p.name)
+                    continue
+                tid = by_path.get(str(p))
+                if tid is None:
+                    tid = imports.new_id()
+                    # Admit the whole drop before reading container headers or
+                    # creating bookmarks. Those can hydrate cloud files.
+                    fresh_records[tid] = dict(path=str(p), added=time.strftime('%Y-%m-%d'),
+                        added_ts=time.time(), time=0, size=p.stat().st_size)
+                    fresh_ids.append(tid)
+                    by_path[str(p)] = tid
+                ids.append(tid)
+        except OSError as exc:
+            self._flash_status(f'Couldn’t import files: {exc}',15);return
         if ids:
             ids=list(dict.fromkeys(ids))
+            bag=[];allow=False
             if playlist:
                 bag=list(self.custom.get(playlist,[]));duplicates=[tid for tid in ids if tid in bag]
-                allow=bool(duplicates) and self._confirm_duplicate_add(playlist,duplicates)
-                self.custom[playlist]=bag+[tid for tid in ids if allow or tid not in bag]
-            if self.lib.source_kind=='rekordbox-db' and self.lib.source_library_id:
-                tracks=[imports.make_track(tid,self.imported[tid]) if tid in self.imported
-                        else self.lib.tracks_by_id[tid] for tid in ids]
-                tracks=[replace(t,location_uri=t.path.resolve(strict=True).as_uri()) for t in tracks]
-                destination=_native_destination or (dict(kind='custom',name=playlist) if playlist else dict(kind='collection'))
-                try:self.settings[shared_imports.KEY]=shared_imports.admit(before_jobs,self.lib,tracks,destination,
-                    preferences)
-                except (ValueError,TypeError,RuntimeError) as exc:
+                if duplicates:
+                    library=self.lib;repository=self._state_repository
+                    imported_owner=self.imported
+                    epoch=(repository.generation,repository.area.generation)
+                    records={tid:deepcopy(self.imported[tid]) for tid in ids if tid in self.imported}
+                    binding=capture_tracks(self,[tid for tid in ids if tid not in fresh_records])
+                    admit=self._playlist_menu_action(binding,playlist,lambda:True)
+                    allow=self._confirm_duplicate_add(playlist,duplicates)
+                    if (self.lib is not library or self.imported is not imported_owner
+                            or self._state_repository is not repository
+                            or (repository.generation,repository.area.generation)!=epoch
+                            or any(self.imported.get(tid)!=record for tid,record in records.items())
+                            or any(tid in self.imported for tid in fresh_records)):
+                        self._flash_status('Import changed during confirmation; drop the files again',10);return
+                    if not admit():return
+            if playlist and not self._local_import_current(local_destination,playlist):return
+            # Confirmation may have admitted unrelated edits. Stage from those
+            # current owners; unaccepted fresh imports never enter nested saves.
+            before_imported=self.imported;before_custom=self.custom
+            queues={key:(key in self.settings,self.settings.get(key,[]))
+                    for key in (shared_imports.KEY,analysis_jobs.KEY)}
+            saved=False
+            try:
+                self.imported={**before_imported,**fresh_records}
+                if playlist:self.custom={**before_custom,playlist:bag+[tid for tid in ids if allow or tid not in bag]}
+                if self.lib.source_kind=='rekordbox-db' and self.lib.source_library_id:
+                    tracks=[imports.make_track(tid,self.imported[tid]) if tid in self.imported
+                            else self.lib.tracks_by_id[tid] for tid in ids]
+                    tracks=[replace(t,location_uri=t.path.resolve(strict=True).as_uri()) for t in tracks]
+                    destination=_native_destination or (dict(kind='custom',name=playlist) if playlist else dict(kind='collection'))
+                    self.settings[shared_imports.KEY]=shared_imports.admit(queues[shared_imports.KEY][1],self.lib,
+                        tracks,destination,preferences)
+                musical_analysis=preferences['automatic'] and (preferences['bpm'] or preferences['key'])
+                if fresh_ids and (musical_analysis or self.lib.source_kind=='rekordbox-db' and self.lib.source_library_id):
+                    local_preferences=preferences if musical_analysis else {**preferences,'bpm':False,'key':False}
+                    self.settings[analysis_jobs.KEY]=analysis_jobs.admit(queues[analysis_jobs.KEY][1],self.lib,
+                        [imports.make_track(tid,self.imported[tid]) for tid in fresh_ids],local_preferences,
+                        automatic=bool(musical_analysis))
+                saved=self._save_state()
+            except (OSError,ValueError,TypeError,RuntimeError) as exc:
+                self._flash_status(str(exc),15);return
+            finally:
+                if not saved:
                     self.imported=before_imported;self.custom=before_custom
-                    self._flash_status(str(exc),15);return
-            musical_analysis = preferences['automatic'] and (preferences['bpm'] or preferences['key'])
-            if fresh_ids and (musical_analysis or self.lib.source_kind=='rekordbox-db' and self.lib.source_library_id):
-                local_preferences = preferences if musical_analysis else {**preferences,'bpm':False,'key':False}
-                try:self.settings[analysis_jobs.KEY]=analysis_jobs.admit(before_analysis_jobs,self.lib,
-                    [imports.make_track(tid,self.imported[tid]) for tid in fresh_ids],local_preferences,
-                    automatic=bool(musical_analysis))
-                except ValueError as exc:
-                    self.imported=before_imported;self.custom=before_custom;self.settings[shared_imports.KEY]=before_jobs
-                    self._flash_status(str(exc),15);return
-            if not self._save_state():
-                self.imported = before_imported
-                self.custom=before_custom;self.settings[shared_imports.KEY]=before_jobs
-                self.settings[analysis_jobs.KEY]=before_analysis_jobs
-                return
+                    for key,(existed,value) in queues.items():
+                        if existed:self.settings[key]=value
+                        else:self.settings.pop(key,None)
+            if not saved:return
             imports.inject(self.lib, self.imported, repair_missing=False)
             self._build_artist_registry()  # imported names join the deriver
             self._refresh_custom()         # Collection count includes them now
@@ -4686,8 +4745,12 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 self.table.scrollToTop()
             if fresh_ids:
                 QTimer.singleShot(0,self,self._resume_analysis_jobs)
-            if fresh_ids:
-                self._probe_import_metadata(fresh_ids)
+            accepted=set(ids) if not playlist or allow else set(ids)-set(bag)
+            # An explicit re-import can refresh positive legacy cache values;
+            # ordinary library refresh retains its complete-record fast path.
+            metadata_ids=[tid for tid in ids if tid in accepted and tid in self.imported]
+            if metadata_ids:
+                self._probe_import_metadata(metadata_ids)
             self._arm_waveform_rechecks()
             if self.providers.allows("artwork.search"):
                 QTimer.singleShot(3000, self._maybe_autostart_art_fill)  # NEW tracks only
@@ -4713,7 +4776,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             for tid, rec in expected.items():
                 if worker.cancellation.is_set():
                     break
-                result[tid] = imports.probe(Path(rec['path']))
+                result[tid] = imports.observe_probe(Path(rec['path']))
             return result
         worker = OneShotTask(probe, log_label='Imported audio metadata')
         def retired(job):
@@ -4722,18 +4785,31 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             if isinstance(job.result, Exception):
                 self._flash_status(f'Couldn’t read imported audio: {job.result}', 15)
                 return
-            for tid, rec in job.result.items():
-                current = self.imported.get(tid)
+            previous=self.imported;staged=dict(previous);changed=[];deferred=False
+            for tid, observed in job.result.items():
+                current = previous.get(tid)
                 if current is None or current.get('path') != expected[tid]['path']:
                     continue
+                if observed is None or not observed.current():
+                    deferred=True;continue
+                rec=observed.record
                 # Keep the original admission time/order and any newer edits.
+                updated=dict(current)
                 for key in ('time', 'size', file_locations.BOOKMARK_KEY):
                     if key in rec:
-                        current[key] = rec[key]
+                        updated[key] = rec[key]
+                if updated!=current:staged[tid]=updated;changed.append(tid)
+            if deferred:self._flash_status('Audio changed or became unavailable; import again to refresh its details',15)
+            if not changed:return
+            self.imported=staged;saved=False
+            try:saved=self._save_state()
+            finally:
+                if not saved:self.imported=previous
+            if not saved:return
+            for tid in changed:
                 if self.lib is not None and (existing:=self.lib.tracks_by_id.get(tid)) is not None and existing.imported:
-                    self.lib.tracks_by_id[tid] = imports.make_track(tid, current)
-            self._save_state()
-            self._invalidate_rows(list(job.result))
+                    self.lib.tracks_by_id[tid] = imports.make_track(tid, staged[tid])
+            self._invalidate_rows(changed)
             self._reload_current_view()
         self._import_tasks.adopt(worker, retired)
         self._update_device_action_state()
@@ -8925,9 +9001,16 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
     def _remove_from_custom(self, name: str, ids: list[str]):
         """Custom SoundBox playlists are ours — remove for real."""
         drop = set(ids)
-        self.custom[name] = [i for i in self.custom.get(name, []) if i not in drop]
+        previous=self.custom
+        self.custom={**previous,name:[i for i in previous.get(name,[]) if i not in drop]}
+        saved=False
+        try:
+            saved=self._save_state()
+        finally:
+            if not saved:self.custom=previous
+        if not saved:return
         self._refresh_custom()
-        self._after_track_edit(f"Removed {len(ids)} ✓")
+        self._after_track_edit(f"Removed {len(ids)} ✓",persist=False)
 
     def _after_track_edit(self, msg: str, *, persist=True,refresh_devices=True):
         """Persist + re-render after a delete/remove/restore: counts, current
@@ -9144,7 +9227,25 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if not groups:
             self._flash_status("No avatar art ✓", 6)
             return
-        dlg = ArtistCatalogDialog(groups, on_action=self._on_catalog_action,
+        repository=self._state_repository
+        epoch=(repository.generation,repository.area.generation)
+        art_owner=self.art_cache.scope_owner
+        bindings={tuple(tids):capture_tracks(self,tids) for _artist,tids,_image in groups}
+        # A previously admitted source read can publish inside this modal loop.
+        # Its old rows retain no permission over the replacement source or art.
+        def apply(choice,done):
+            binding=bindings.get(tuple(choice['tids']))
+            if (self._shutting_down or self._state_maintenance
+                    or self._state_repository is not repository
+                    or (repository.generation,repository.area.generation)!=epoch
+                    or self.art_cache.scope_owner is not art_owner or binding is None
+                    or not binding.matches(self)
+                    or any(engine.effective_pair(self.lib.tracks_by_id[tid],self.overrides,self.titles,
+                                                library=self.lib)[1]!=choice['artist'] for tid in choice['tids'])):
+                message='Artist group changed; reopen Artist pictures'
+                self._flash_status(message,8);done(False,None,message);return
+            self._on_catalog_action(choice,done)
+        dlg = ArtistCatalogDialog(groups, on_action=apply,
                                   parent=self, allow_url=self.providers.allows("artwork.url"),
                                   rename_bindings=self._keyboard_router.keymap.bindings("browser.rename"))
         try:
@@ -9283,19 +9384,25 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         try:
             self._apply_catalog_action(c, done)
         except (OSError, ValueError) as exc:
-            LOG.error("Artist artwork was not saved: %s", exc)
-            QMessageBox.warning(self, "Artwork wasn't saved", str(exc))
+            LOG.error("Artist catalog change was not saved: %s", exc)
+            title="Artist name wasn't saved" if c.get('kind')=='rename' else "Artwork wasn't saved"
+            QMessageBox.warning(self, title, str(exc))
             done(False, None)
 
     def _apply_catalog_action(self, c: dict, done):
-        """Apply one catalog change and call done(ok, image_path) on the main
+        """Apply one catalog change and call done(ok, image_path, message='') on the main
         thread so the (still-open) dialog updates its row in place."""
         c = deepcopy(c)
+        if self._shutting_down or self._state_maintenance:
+            done(False,None);return
         tids = tuple(c["tids"])
         if c["kind"] == "rename":
             # Same plane as a merge: alias old → new, canonical everywhere.
-            self._apply_merges([(c["artist"], c["new"])], [])
-            done(True, None)
+            accepted=self._apply_merges([(c["artist"], c["new"])], [])
+            if not accepted:done(False,None);return
+            native=bool(getattr(self,'metadata_controller',None) is not None and self.lib
+                        and self.lib.source_kind=='rekordbox-db')
+            done(True,None,'Artist updates pending' if native else 'Artist name saved ✓')
             return
         if c["kind"] == "delete":
             # Block, not forget: these avatars are unwanted AND unfindable —

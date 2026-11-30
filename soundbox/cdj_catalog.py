@@ -41,9 +41,19 @@ def current_baseline(native, previous, db_id):
             for path,raw in native.files:
                 target=root/path;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(raw)
             view=run_renderer('inspect',root)
-    result=deepcopy(previous) if previous else dict(schema=1,db_id=db_id,selection=[],files={},
-        track_inputs={},playlist_hints={},view={'playlists':[],'track_rows':[]},library_managed=False)
-    old=result['view']
+    # Each firmware has its own namespace. Within one catalog, a duplicate ID
+    # can hide an unrelated track or playlist behind the selected-ID exemption.
+    for key,kind,label in (('track_rows','track','Device Library Plus'),
+            ('classic_track_rows','track','Device Library'),
+            ('playlists','playlist','Device Library Plus'),('classic_playlists','playlist','Device Library')):
+        identities=[int(row['id']) for row in view.get(key,[])]
+        if len(identities)!=len(set(identities)):
+            raise ValueError(f'Ambiguous CDJ {kind} identities in '+label)
+    # Historical rows are comparison inputs only. The fresh view already owns
+    # its copy; copying the old view here would discard that copy at publication.
+    old=previous['view'] if previous else dict(playlists=[],track_rows=[])
+    result=deepcopy({key:value for key,value in previous.items() if key!='view'}) if previous else dict(
+        schema=1,db_id=db_id,selection=[],files={},track_inputs={},playlist_hints={},library_managed=False)
     if result['db_id'] != db_id:
         # A different desktop library is also a normal exporter. Its old
         # bindings become foreign, while its physical files stay untouched.

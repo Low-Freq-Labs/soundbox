@@ -7,11 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import threading
-import time
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import QObject
+from PySide6.QtCore import QObject,QEventLoop,QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -62,8 +61,22 @@ class BackgroundConversion(unittest.TestCase):
     def cleanup(self):
         self.controller.stop();self.window.tag_controller.owner.drain();self.window.deleteLater();self.app.processEvents()
     def wait(self,predicate,*,timeout=30):
-        end=time.monotonic()+timeout
-        while not predicate() and time.monotonic()<end:QTest.qWait(10)
+        # Native event-loop waiting lets the Python source worker run; repeated
+        # QTest.qWait calls can starve cold imports/conversion and ACK delivery.
+        loop=QEventLoop();poll=QTimer();limit=QTimer();failure=None
+        def check():
+            nonlocal failure
+            try:
+                if predicate():loop.quit()
+            except Exception as exc:
+                failure=exc;loop.quit()
+        poll.setInterval(10);poll.timeout.connect(check)
+        limit.setSingleShot(True);limit.timeout.connect(loop.quit)
+        poll.start();limit.start(int(timeout*1000))
+        try:
+            if not predicate():loop.exec()
+        finally:poll.stop();limit.stop()
+        if failure is not None:raise failure
         self.assertTrue(predicate(),repr(self.controller.pending))
 
     def cache_compatible_audio(self):
@@ -326,3 +339,490 @@ class BackgroundConversion(unittest.TestCase):
             (str(w.lib.source),w.lib.source_kind,w.lib.source_library_id),
             (tid,tid,'',str(path),str(path),'')))
         self.assertEqual(json.loads(w.state.read_text())['imported'][tid]['path'],str(target))
+
+    def registered_flac_binding(self,*,refuse_ack=False,alias=False):
+        import numpy as np
+        import soundfile as sf
+        from soundbox import rekordbox_locator_store as locator,shared_imports
+        from soundbox.native_identity import Binding
+        from soundbox.rekordbox_write import _connect
+        from soundbox.state_repository import StateRepository
+        path=self.audio.with_name('registered.flac')
+        sf.write(path,np.zeros((44100,2)),44100,subtype='PCM_24')
+        raw=str(path)
+        if alias:
+            directory=self.root/'native-alias';directory.symlink_to(path.parent,target_is_directory=True)
+            raw=str(directory/path.name)
+        conn=_connect(self.source/'master.db')
+        try:
+            columns={r[1] for r in conn.execute('PRAGMA table_info(djmdContent)')}
+            for name in ('FileNameL','rb_file_id','usn','rb_local_synced','rb_local_usn','updated_at'):
+                if name not in columns:conn.execute('ALTER TABLE djmdContent ADD COLUMN '+name+' TEXT')
+            conn.execute("UPDATE djmdContent SET FolderPath=?,FileType=5,FileNameL=?,rb_local_synced=0 WHERE ID='1'",
+                         (raw,path.name))
+            schema=tags._schema(conn)
+        finally:conn.close()
+        self.writer=store.ConversionStore(store.ConversionAuthority(str(self.source/'master.db'),
+            '123',schema,'0'*64,True),self.root/'data')
+        authority=locator.LocatorAuthority(str(self.source/'master.db'),'123',schema,'1'*64,('1',))
+        (self.root/'data/rekordbox-media-locator-authority.json').write_text(json.dumps(
+            dict(format=locator.AUTHORITY_FORMAT,**asdict(authority))))
+        w=self.window;tid='sb-registered';track=replace(w.lib.tracks_by_id['1'],track_id=tid,
+            source_native_id='1',location_uri=path.as_uri(),source_native_path=raw if alias else '')
+        w.lib.tracks_by_id={tid:track}
+        binding=asdict(Binding(tid,str(w.lib.source),'123','1',UUID,str(path),raw if alias else ''))
+        w.settings[shared_imports.BINDINGS]=[binding]
+        w.imported[tid]=dict(path=str(path),size=path.stat().st_size,file_bookmark='old',added='keep')
+        repository=StateRepository(w.state);refused=[]
+        def save():
+            if refuse_ack and not refused and w.settings[shared_imports.BINDINGS][0]['canonical']!=str(path):
+                refused.append(True);return False
+            repository.save(dict(settings=w.settings,imported=w.imported));return True
+        w._save_state=save;self.assertTrue(w._save_state())
+        return path,binding,repository,refused
+
+    def seed_pending_metadata(self,binding):
+        from soundbox import alias_intents,metadata_provenance,source_truth
+        w=self.window;tid=binding['local_id'];raw=binding['native_path'] or binding['canonical']
+        scope=dict(source=binding['source'],kind='rekordbox-db',library_id=binding['library_id'])
+        origin=dict(scope=scope,local_id=tid,native_id=binding['native_id'],uuid=binding['native_uuid'],path=raw,
+            automatic='Original artist',native_artist='',automatic_title='Original title',native_title='Song',title_shield='')
+        origin=metadata_provenance.seed(origin,title='Song',artist='',display_artist='Original artist')
+        origin=metadata_provenance.edit(origin,('title','artist'))
+        w.settings[alias_intents.ORIGINS]={alias_intents.key(scope,origin):origin}
+        w.settings[jobs.METADATA]=[dict(id='1'*32,source=scope['source'],library_id=scope['library_id'],local_id=tid,
+            native_id=binding['native_id'],track_uuid=binding['native_uuid'],path=raw,field='title',value='Newest title',
+            request=None,retry=False,error='',curation=metadata_provenance.snapshot(origin,'title',{tid:'Newest title'}))]
+        w.settings[source_truth.CURATION]=dict(format=source_truth._FORMAT,active=dict(scope=scope,
+            pins={tid:dict(native_id=binding['native_id'],uuid=binding['native_uuid'],path=raw)},unbound=[],
+            playlist_pins={},unbound_playlists=[]),partitions={})
+        self.assertTrue(w._save_state())
+        return origin
+
+    def generation_controller(self):
+        from desktop.metadata_controller import MetadataController
+        w=self.window;w.media_controller=self.controller
+        w.titles={};w.overrides={};w.aliases={};w._title_junk=lambda:None
+        w._build_artist_registry=mock.Mock();w._invalidate_rows=mock.Mock()
+        self.enterContext(mock.patch.object(MetadataController,'schedule'))
+        controller=MetadataController(w,store_factory=lambda _:None);w.metadata_controller=controller
+        self.addCleanup(controller.stop)
+        return controller
+
+    def check_generation_during_conversion(self,*,policy=False):
+        from soundbox import alias_intents,source_truth
+        self.registered_flac_binding();w=self.window;metadata=self.generation_controller()
+        def gesture():
+            return metadata.change_title_policy({'title_words':['Unused Policy Marker']}) if policy else metadata.change_alias('Unused Artist','Another Artist')
+        entered=threading.Event();release=threading.Event();self.addCleanup(release.set);convert=self.writer.convert
+        def held(*args,**kwargs):
+            entered.set()
+            if not release.wait(10):raise AssertionError('Held conversion was not released')
+            return convert(*args,**kwargs)
+        with mock.patch.object(self.writer,'convert',side_effect=held):
+            self.controller.discover();self.wait(entered.is_set)
+            settings=w.settings;aliases=w.aliases
+            try:
+                self.assertFalse(gesture())
+                self.assertIs(w.settings,settings);self.assertIs(w.aliases,aliases)
+                self.assertNotIn(alias_intents.NEXT,w.settings)
+            finally:release.set()
+            self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+        self.assertTrue(gesture())
+        metadata._resume_alias_build()
+        self.wait(lambda:w.settings[alias_intents.NEXT]['state']=='ready' and not metadata.tasks.pending)
+        self.assertTrue(metadata._promote_alias())
+        self.assertEqual(w.settings[source_truth.MIGRATION]['order'],[])
+        self.assertEqual(w.settings[source_truth.MIGRATION]['unresolved'],[])
+        self.assertFalse(metadata.pending)
+
+    def test_held_conversion_refuses_new_alias_generation_before_admission_then_retry_drains(self):
+        self.check_generation_during_conversion()
+
+    def test_held_conversion_refuses_new_cleanup_policy_before_admission_then_retry_drains(self):
+        self.check_generation_during_conversion(policy=True)
+
+    def test_failed_conversion_ack_retains_generation_and_native_dispatch_fences_but_accepts_newer_fifo_edit(self):
+        from soundbox import alias_intents
+        path,binding,repository,_refused=self.registered_flac_binding(refuse_ack=True)
+        w=self.window;metadata=self.generation_controller()
+        self.controller.discover()
+        self.wait(lambda:self.controller.pending and self.controller.pending[0]['error'] and not w.tag_controller.owned)
+        before=w.settings;aliases=w.aliases
+        self.assertFalse(metadata.change_alias('Unused Artist','Other Artist'))
+        self.assertIs(w.settings,before);self.assertIs(w.aliases,aliases);self.assertNotIn(alias_intents.NEXT,w.settings)
+        self.assertTrue(metadata.enqueue(binding['local_id'],{'title':'Newest title during ACK retry'}))
+        pending=deepcopy(metadata.pending)
+        metadata.pump()
+        self.assertEqual(metadata.pending,pending)
+        self.assertIsNone(metadata.pending[0]['request']);self.assertFalse(w.tag_controller.owned)
+        job=self.controller.pending[0];w.settings[jobs.KEY]=[{**job,'error':''}];self.assertTrue(w._save_state())
+        self.controller.schedule();self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+        self.assertEqual(metadata.pending,[{**pending[0],'path':str(path.with_suffix('.wav'))}])
+        self.assertEqual(repository.load()['settings'][jobs.METADATA],metadata.pending)
+
+    def test_unstarted_failed_policy_observation_prepares_before_artist_gestures(self):
+        from uuid import uuid4
+        path,binding,_repository,_refused=self.registered_flac_binding()
+        w=self.window;metadata=self.generation_controller()
+        w.settings[jobs.KEY]=[dict(id=str(uuid4()),source=str(w.lib.source),library_id='123',path=str(path),
+            ids=[binding['local_id']],native=[dict(id='1',uuid=UUID)],error='Unsupported policy before any file change')]
+        self.assertTrue(w._save_state())
+        self.controller.schedule()
+        self.wait(lambda:self.controller.path_changes.observed is not None and not w.tag_controller.owned)
+        self.assertTrue(metadata.change_alias('Unused Artist','Other Artist'))
+
+    def test_transition_observation_covers_more_than_256_failed_jobs_in_one_prepared_snapshot(self):
+        from uuid import uuid4
+        self.registered_flac_binding();w=self.window;metadata=self.generation_controller()
+        w.settings[jobs.KEY]=[dict(id=str(uuid4()),source=str(w.lib.source),library_id='123',
+            path=str(self.audio.parent/f'unstarted-{n}.flac'),ids=[f'local-{n}'],native=[dict(id='1',uuid=UUID)],
+            error='Unsupported before any file change') for n in range(257)]
+        self.assertTrue(w._save_state());self.controller.schedule()
+        self.wait(lambda:self.controller.path_changes.observed is not None and not w.tag_controller.owned)
+        self.assertFalse(self.controller.path_changes.observed[2])
+        self.assertTrue(metadata.change_alias('Unused Artist','Other Artist'))
+
+    def test_readonly_transition_observation_waits_through_maintenance_publication_and_shutdown(self):
+        from uuid import uuid4
+        path,binding,_repository,_refused=self.registered_flac_binding()
+        w=self.window
+        w.settings[jobs.KEY]=[dict(id=str(uuid4()),source=str(w.lib.source),library_id='123',path=str(path),
+            ids=[binding['local_id']],native=[dict(id='1',uuid=UUID)],error='No physical transition')]
+        for flag in ('_state_maintenance','_state_publication','_shutting_down'):
+            with self.subTest(flag=flag),mock.patch.object(w.tag_controller,'run_media_job') as admission:
+                setattr(w,flag,True)
+                try:
+                    self.assertTrue(self.controller.path_change_pending())
+                    self.controller._prepare_path_observation();admission.assert_not_called()
+                finally:setattr(w,flag,False)
+        self.controller._prepare_path_observation()
+        self.wait(lambda:self.controller.path_changes.observed is not None and not w.tag_controller.owned)
+        self.assertFalse(self.controller.path_change_pending())
+
+    def test_staged_ack_queue_removal_keeps_its_transition_reservation_until_save_returns(self):
+        from soundbox import shared_imports,alias_intents
+        path,binding,_repository,_refused=self.registered_flac_binding()
+        w=self.window;metadata=self.generation_controller();save=w._save_state;attempts=[]
+        def reentrant_save():
+            if w.settings[shared_imports.BINDINGS][0]['canonical']==str(path.with_suffix('.wav')) and not attempts:
+                self.assertFalse(w.settings[jobs.KEY])
+                attempts.append(metadata.change_alias('Unused Artist','Other Artist'))
+                self.assertNotIn(alias_intents.NEXT,w.settings)
+            return save()
+        w._save_state=reentrant_save
+        self.controller.discover();self.wait(lambda:bool(attempts) and not self.controller.pending and not w.tag_controller.owned)
+        self.assertEqual(attempts,[False])
+
+    def test_inflight_derived_worker_keeps_dirty_row_until_native_path_transition_ack(self):
+        from soundbox import alias_intents,metadata as names,metadata_provenance
+        path,binding,_repository,_refused=self.registered_flac_binding()
+        w=self.window;metadata=self.generation_controller();tid=binding['local_id']
+        w.lib.tracks_by_id[tid].name='Artist - Song (Original Mix)'
+        context=tuple(names.freeze_registry(names.build_registry(['Artist'],['Artist'],{})) for _ in range(2))
+        derived=threading.Event();release_derived=threading.Event();converting=threading.Event();release_conversion=threading.Event()
+        self.addCleanup(release_derived.set);self.addCleanup(release_conversion.set)
+        derive=metadata_provenance.derive;convert=self.writer.convert
+        def held_derive(*args,**kwargs):
+            result=derive(*args,**kwargs);derived.set()
+            if not release_derived.wait(10):raise AssertionError('Held derivation not released')
+            return result
+        def held_conversion(*args,**kwargs):
+            converting.set()
+            if not release_conversion.wait(10):raise AssertionError('Held conversion not released')
+            return convert(*args,**kwargs)
+        with mock.patch.object(metadata_provenance,'derive',side_effect=held_derive),mock.patch.object(self.writer,'convert',side_effect=held_conversion):
+            self.assertTrue(metadata.publish_derived(w.lib,changed_ids=[tid],context=context))
+            self.assertTrue(metadata._resume_derived());self.wait(derived.is_set)
+            self.controller.discover();self.wait(converting.is_set)
+            release_derived.set();self.wait(lambda:not metadata.tasks.pending)
+            self.assertNotIn(alias_intents.NEXT,w.settings);self.assertIn(tid,metadata._derived_dirty)
+            release_conversion.set();self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+        self.assertTrue(metadata._resume_derived());self.wait(lambda:not metadata.tasks.pending)
+        self.assertTrue(w.settings[alias_intents.TARGETS])
+        self.assertTrue(all(row['path']==str(path.with_suffix('.wav')) for row in w.settings[alias_intents.TARGETS].values()))
+
+    def test_actual_storage_obstruction_retains_latest_metadata_and_restart_replays_unacknowledged_locator(self):
+        from soundbox import shared_imports,rekordbox_locator_store as locator
+        from soundbox.rekordbox_write import _connect
+        from soundbox.state_repository import StateRepository
+        path,binding,repository,_refused=self.registered_flac_binding(alias=True)
+        self.seed_pending_metadata(binding);w=self.window;errors=[]
+        def save():
+            try:repository.save(dict(settings=w.settings,imported=w.imported));return True
+            except OSError as error:errors.append(str(error));return False
+        w._save_state=save;entered=threading.Event();release=threading.Event();self.addCleanup(release.set)
+        convert=self.writer.convert
+        def held(*args,**kwargs):
+            entered.set()
+            if not release.wait(10):raise AssertionError('Held conversion not released')
+            return convert(*args,**kwargs)
+        with mock.patch.object(self.writer,'convert',side_effect=held):
+            self.controller.discover();self.wait(entered.is_set)
+            w.settings[jobs.METADATA][0]['value']='Latest durable title before storage failure'
+            self.assertTrue(w._save_state());before=repository.load();manifest=w.state.read_bytes()
+            obstruction=repository.area.journal;obstruction.write_bytes(b'Generated non-directory state obstruction')
+            release.set();self.wait(lambda:self.controller.pending and self.controller.pending[0]['error'] and not w.tag_controller.owned)
+        self.assertTrue(errors);self.assertEqual(w.state.read_bytes(),manifest)
+        self.assertTrue(path.with_suffix('.wav').is_file());self.assertFalse(path.exists())
+        self.assertEqual(obstruction.read_bytes(),b'Generated non-directory state obstruction')
+        obstruction.unlink()  # Remove only the generated failure, then reopen durable state.
+        reopened=StateRepository(w.state);saved=reopened.load();self.assertEqual(saved,before)
+        w.settings=saved['settings'];w.imported=saved['imported']
+        conn=_connect(self.source/'master.db',readonly=True)
+        try:row=locator.encoded_row(conn,'djmdContent','1')
+        finally:conn.close()
+        fresh=Library({'1':Track('1',row['Title'],'',Path(row['FolderPath']).as_uri(),source_uuid=UUID)},[],
+            str(w.lib.source),source_kind='rekordbox-db',source_library_id='123')
+        unavailable={};w.lib=shared_imports.project(fresh,w.settings[shared_imports.BINDINGS],unavailable=unavailable)
+        self.assertIn(binding['local_id'],unavailable)
+        w.tag_controller.lib=w.lib;self.controller.stop()
+        self.controller=MediaConversionController(w,factory=lambda _:store.ConversionStore(self.writer.authority,self.root/'data'))
+        self.controller.schedule();self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+        final=reopened.load();target=str(path.with_suffix('.wav'))
+        self.assertEqual(final['settings'][jobs.METADATA][0]['path'],target)
+        self.assertEqual(final['settings'][jobs.METADATA][0]['value'],'Latest durable title before storage failure')
+        self.assertEqual(final['settings'][shared_imports.BINDINGS][0]['canonical'],target)
+        self.assertEqual(str(w.lib.tracks_by_id[binding['local_id']].path),target)
+
+    def test_loaded_player_refresh_rejects_later_track_wrong_path_and_replaced_native_identity(self):
+        from desktop.media_conversion import refresh_conversion_player
+        from uuid import uuid4
+        path,binding,_repository,_refused=self.registered_flac_binding()
+        w=self.window;tid=binding['local_id'];target=path.with_suffix('.wav')
+        job=dict(source=str(w.lib.source),library_id='123',path=str(path),ids=[tid],native=[dict(id='1',uuid=UUID)])
+        receipt=dict(path=str(path),target=str(target));track=w.lib.tracks_by_id[tid]
+        w.lib.tracks_by_id[tid]=replace(track,location_uri=target.as_uri(),source_native_path=str(target))
+        for changed in ('track','path','uuid','source'):
+            with self.subTest(changed=changed):
+                w.player_bar=SimpleNamespace(current_track=lambda:'later-song' if changed=='track' else tid,
+                    _src_path='/independent/new.wav' if changed=='path' else str(path),refresh_audio_detail=mock.Mock())
+                current=w.lib.tracks_by_id[tid]
+                if changed=='uuid':w.lib.tracks_by_id[tid]=replace(current,source_uuid=str(uuid4()))
+                source=w.lib.source
+                if changed=='source':w.lib.source=str(self.root/'different.db')
+                prior=w.player_bar._src_path
+                refresh_conversion_player(w,job,receipt)
+                self.assertEqual(w.player_bar._src_path,prior);w.player_bar.refresh_audio_detail.assert_not_called()
+                w.lib.source=source;w.lib.tracks_by_id[tid]=current
+
+    def test_registered_distinct_raw_alias_keeps_metadata_origins_and_native_music_through_conversion_and_replay(self):
+        from soundbox import alias_intents,source_truth,rekordbox_locator_store as locator
+        from soundbox.rekordbox_write import _connect,_state
+        path,binding,repository,_refused=self.registered_flac_binding(alias=True)
+        original=path.read_bytes();w=self.window;origin=self.seed_pending_metadata(binding)
+        pending=deepcopy(w.settings[jobs.METADATA]);target=path.with_suffix('.wav')
+        conn=_connect(self.source/'master.db',readonly=True)
+        try:before=_state(conn);row_before=locator.encoded_row(conn,'djmdContent','1')
+        finally:conn.close()
+        xml=self.writer.database.with_name('masterPlaylists6.xml').read_bytes()
+        self.controller.discover()
+        self.wait(lambda:not self.controller.pending and not w.tag_controller.owned and bool(w.settings.get(jobs.DONE)))
+        saved=repository.load();settings=saved['settings']
+        self.assertEqual(settings[jobs.METADATA],[{**pending[0],'path':str(target)}])
+        relocated={**origin,'path':str(target)}
+        self.assertEqual(settings[alias_intents.ORIGINS],{alias_intents.key(origin['scope'],relocated):relocated})
+        self.assertEqual(settings[source_truth.CURATION]['active']['pins'][binding['local_id']]['path'],str(target))
+        self.assertEqual(str(w.lib.tracks_by_id[binding['local_id']].path),str(target))
+        self.assertEqual(w.lib.tracks_by_id[binding['local_id']].source_native_path,str(target))
+        operation=settings[jobs.DONE][str(path)]['operation_id']
+        result=store.ConversionStore(self.writer.authority,self.root/'data').convert(path,operation,native=[dict(id='1',uuid=UUID)])
+        self.assertEqual(result['native_paths'],{'1':binding['native_path']})
+        self.assertEqual(Path(result['original']).read_bytes(),original)
+        authority=locator.load_authority(self.root/'data/rekordbox-media-locator-authority.json',w.lib.source,'123')
+        self.assertIsNotNone(authority)
+        locator.LocatorStore(authority,self.root/'data').relocate_conversion(result)
+        conn=_connect(self.source/'master.db',readonly=True)
+        try:after=_state(conn);row_after=locator.encoded_row(conn,'djmdContent','1')
+        finally:conn.close()
+        self.assertEqual(row_after['FolderPath'],str(target));self.assertEqual(row_after['UUID'],UUID)
+        self.assertEqual({k:v for k,v in row_before.items() if k not in locator.FIELDS},
+                         {k:v for k,v in row_after.items() if k not in locator.FIELDS})
+        self.assertEqual({k:v for k,v in before['tables'].items() if k not in ('djmdContent','agentRegistry')},
+                         {k:v for k,v in after['tables'].items() if k not in ('djmdContent','agentRegistry')})
+        self.assertEqual(self.writer.database.with_name('masterPlaylists6.xml').read_bytes(),xml)
+
+    def test_registered_codec_ack_preserves_logical_identity_on_fresh_native_readback(self):
+        from soundbox import shared_imports,rekordbox_locator_store as locator
+        from soundbox.rekordbox_write import _connect
+        path,binding,repository,_refused=self.registered_flac_binding()
+        stages=[];convert=self.writer.convert;relocate=locator.LocatorStore.relocate_conversion
+        def converted(*args,**kwargs):
+            stages.append('conversion-start')
+            try:result=convert(*args,**kwargs)
+            except Exception as exc:stages.append(repr(exc));raise
+            stages.append('conversion-done');return result
+        def relocated(owner,receipt):
+            stages.append('locator-start')
+            try:result=relocate(owner,receipt)
+            except Exception as exc:stages.append(repr(exc));raise
+            stages.append('locator-done');return result
+        with mock.patch.object(self.writer,'convert',side_effect=converted), \
+                mock.patch.object(locator.LocatorStore,'relocate_conversion',relocated):
+            self.controller.discover()
+            try:self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned
+                and bool(self.window.settings.get(jobs.DONE)))
+            except AssertionError:
+                self.fail(repr(dict(stages=stages,busy=self.window.tag_controller.busy,
+                    verified=self.window.tag_controller.verified,active=self.controller.active,
+                    notice=self.window._flash_status.call_args,pending=self.controller.pending)))
+        saved=repository.load();target=path.with_suffix('.wav')
+        self.assertEqual(saved['settings'][shared_imports.BINDINGS],[{**binding,'canonical':str(target)}])
+        conn=_connect(self.source/'master.db',readonly=True)
+        try:row=locator.encoded_row(conn,'djmdContent','1')
+        finally:conn.close()
+        fresh=Library({'1':Track('1',row['Title'],'',Path(row['FolderPath']).as_uri(),source_uuid=row['UUID'])},[],
+            str(self.source/'master.db'),source_kind='rekordbox-db',source_library_id='123')
+        projected=shared_imports.project(fresh,saved['settings'][shared_imports.BINDINGS],unavailable={})
+        self.assertEqual(projected.source_binding_issues,{})
+        self.assertEqual(str(projected.tracks_by_id[binding['local_id']].path),saved['imported'][binding['local_id']]['path'])
+        self.assertEqual(row['FileType'],11);self.assertEqual(row['UUID'],UUID)
+        self.assertTrue(target.is_file());self.assertFalse(path.exists())
+
+    def test_registered_reimport_finishes_locator_before_ack_and_next_registration(self):
+        self.check_registered_reimport(alias=False)
+
+    def test_registered_alias_reimport_finishes_locator_before_ack_and_next_registration(self):
+        self.check_registered_reimport(alias=True)
+
+    def reimport_controller(self,binding):
+        from desktop.shared_imports import SharedImportController
+        from soundbox import shared_imports
+        w=self.window
+        config=dict(format=store.AUTHORITY_FORMAT,**asdict(self.writer.authority))
+        (self.root/'data/rekordbox-media-conversion-authority.json').write_text(json.dumps(config))
+        class Registration:
+            def convert_imports(self,*_args,**_kwargs):return []
+            def prepare(self,*_args,**_kwargs):raise RuntimeError('Registration preparation reached after media ACK')
+        controller=SharedImportController(w,registration_factory=lambda _:Registration())
+        w.shared_import_controller=controller;self.addCleanup(controller.stop)
+        w.settings[shared_imports.KEY]=shared_imports.admit([],w.lib,[w.lib.tracks_by_id[binding['local_id']]],dict(kind='collection'),{})
+        self.assertTrue(w._save_state())
+        self.enterContext(mock.patch('desktop.shared_imports.assert_rekordbox_closed',return_value=None))
+        return controller
+
+    def test_failed_reimport_media_ack_cannot_discard_its_native_transition_even_from_another_source(self):
+        from soundbox import shared_imports
+        path,binding,repository,refused=self.registered_flac_binding(refuse_ack=True,alias=True)
+        self.seed_pending_metadata(binding);w=self.window;controller=self.reimport_controller(binding)
+        controller.schedule();self.wait(lambda:controller.pending and controller.pending[0]['error'] and not w.tag_controller.owned)
+        self.assertEqual(refused,[True]);before=repository.load();queue=deepcopy(controller.pending)
+        with mock.patch('desktop.shared_imports.QMessageBox.question') as question:
+            controller.discard();question.assert_not_called()
+            original=w.lib;w.lib=replace(w.lib,source=str(self.root/'other.db'),source_library_id='456')
+            try:controller.discard();question.assert_not_called()
+            finally:w.lib=original
+        self.assertEqual(controller.pending,queue);self.assertEqual(repository.load(),before)
+        controller.retry()
+        self.wait(lambda:w.settings[shared_imports.BINDINGS][0]['canonical']==str(path.with_suffix('.wav')) and not w.tag_controller.owned)
+        self.assertEqual(repository.load()['settings'][jobs.METADATA][0]['path'],str(path.with_suffix('.wav')))
+
+    def test_finished_unretired_reimport_worker_retains_discard_barrier_through_joined_ack(self):
+        from soundbox import shared_imports
+        path,binding,repository,_refused=self.registered_flac_binding(alias=True)
+        w=self.window;controller=self.reimport_controller(binding);before=repository.load()
+        controller.pump();worker=next(iter(w.tag_controller.owner._workers))
+        self.assertTrue(worker.wait(30000));self.assertTrue(worker.isFinished())
+        self.assertTrue(w.tag_controller.owned)
+        self.assertTrue(path.with_suffix('.wav').is_file());self.assertFalse(path.exists())
+        with mock.patch('desktop.shared_imports.QMessageBox.question') as question:
+            controller.discard();question.assert_not_called()
+        self.assertEqual(repository.load(),before)
+        self.wait(lambda:w.settings[shared_imports.BINDINGS][0]['canonical']==str(path.with_suffix('.wav')) and not w.tag_controller.owned)
+
+    def test_reimport_restart_reconciles_existing_conversion_before_unavailable_binding_guard(self):
+        from desktop.shared_imports import SharedImportController
+        from soundbox import shared_imports,rekordbox_locator_store as locator
+        from soundbox.rekordbox_write import _connect
+        path,binding,repository,_refused=self.registered_flac_binding(refuse_ack=True,alias=True)
+        self.seed_pending_metadata(binding);w=self.window;old=self.reimport_controller(binding)
+        old.schedule();self.wait(lambda:old.pending and old.pending[0]['error'] and not w.tag_controller.owned)
+        old.stop();saved=repository.load();w.settings=saved['settings'];w.imported=saved['imported']
+        conn=_connect(self.source/'master.db',readonly=True)
+        try:row=locator.encoded_row(conn,'djmdContent','1')
+        finally:conn.close()
+        fresh=Library({'1':Track('1',row['Title'],'',Path(row['FolderPath']).as_uri(),source_uuid=UUID)},[],
+            str(w.lib.source),source_kind='rekordbox-db',source_library_id='123')
+        unavailable={};w.lib=shared_imports.project(fresh,w.settings[shared_imports.BINDINGS],unavailable=unavailable)
+        self.assertIn(binding['local_id'],unavailable);w.tag_controller.lib=w.lib
+        controller=SharedImportController(w,registration_factory=old.registration_factory)
+        w.shared_import_controller=controller;self.addCleanup(controller.stop)
+        controller.retry();target=str(path.with_suffix('.wav'))
+        self.wait(lambda:w.settings[shared_imports.BINDINGS][0]['canonical']==target and not w.tag_controller.owned)
+        self.assertEqual(repository.load()['settings'][jobs.METADATA][0]['path'],target)
+        self.assertEqual(str(w.lib.tracks_by_id[binding['local_id']].path),target)
+
+    def check_registered_reimport(self,*,alias):
+        from desktop.shared_imports import SharedImportController
+        from soundbox import shared_imports,rekordbox_locator_store as locator
+        from soundbox.rekordbox_write import _connect
+        path,binding,repository,_refused=self.registered_flac_binding(alias=alias)
+        w=self.window;tid=binding['local_id'];target=path.with_suffix('.wav');observed=[]
+        self.seed_pending_metadata(binding)
+        config=dict(format=store.AUTHORITY_FORMAT,**asdict(self.writer.authority))
+        (self.root/'data/rekordbox-media-conversion-authority.json').write_text(json.dumps(config))
+        class Registration:
+            def convert_imports(self,*_args,**_kwargs):return []
+            def prepare(inner,tracks,**_kwargs):
+                conn=_connect(self.source/'master.db',readonly=True)
+                try:row=locator.encoded_row(conn,'djmdContent','1')
+                finally:conn.close()
+                observed.append((tracks[0]['path'],row['FolderPath'],str(w.lib.tracks_by_id[tid].path),
+                                 repository.load()['settings'][shared_imports.BINDINGS][0]['canonical']))
+                raise RuntimeError('Compatible registered reimport reached')
+        controller=SharedImportController(w,registration_factory=lambda _:Registration())
+        self.addCleanup(controller.stop)
+        w.settings[shared_imports.KEY]=shared_imports.admit([],w.lib,[w.lib.tracks_by_id[tid]],dict(kind='collection'),{})
+        self.assertTrue(w._save_state())
+        with mock.patch('desktop.shared_imports.assert_rekordbox_closed',return_value=None):
+            controller.schedule();self.wait(lambda:bool(observed) and not w.tag_controller.owned)
+        self.assertEqual(observed,[(str(target),)*4])
+        self.assertTrue(target.is_file());self.assertFalse(path.exists())
+        self.assertEqual(repository.load()['imported'][tid]['path'],str(target))
+        self.assertEqual(repository.load()['settings'][jobs.METADATA][0]['path'],str(target))
+
+    def test_refused_registered_codec_ack_keeps_old_canonical_binding_and_pending_receipt(self):
+        from soundbox import shared_imports,alias_intents
+        path,binding,repository,refused=self.registered_flac_binding(refuse_ack=True,alias=True)
+        self.seed_pending_metadata(binding)
+        metadata_owner=self.window.settings[jobs.METADATA];origin_owner=self.window.settings[alias_intents.ORIGINS]
+        self.controller.discover();self.wait(lambda:self.controller.pending and self.controller.pending[0]['error']
+            and not self.window.tag_controller.owned)
+        self.assertEqual(refused,[True]);saved=repository.load()
+        self.assertEqual(saved['settings'][shared_imports.BINDINGS],[binding])
+        self.assertEqual(saved['imported'][binding['local_id']]['path'],str(path))
+        self.assertEqual(self.window.settings[shared_imports.BINDINGS],[binding])
+        self.assertIs(self.window.settings[jobs.METADATA],metadata_owner)
+        self.assertIs(self.window.settings[alias_intents.ORIGINS],origin_owner)
+        pending=self.controller.pending[0]
+        self.assertEqual(saved['settings'][jobs.KEY],[pending])
+        self.assertIn('local receipt could not be saved',pending['error'])
+        self.assertTrue(path.with_suffix('.wav').is_file())
+        self.assertTrue((self.root/'data/media-conversion-originals'/pending['id']/'receipt.json').is_file())
+        self.window.settings[jobs.KEY]=[{**pending,'error':''}];self.assertTrue(self.window._save_state())
+        self.controller.schedule()
+        self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
+        self.assertEqual(repository.load()['settings'][jobs.METADATA],[{**metadata_owner[0],'path':str(path.with_suffix('.wav'))}])
+
+    def test_captured_metadata_settles_before_path_changing_conversion_without_rewriting_its_request(self):
+        from uuid import uuid4
+        path,binding,repository,_refused=self.registered_flac_binding()
+        self.seed_pending_metadata(binding);w=self.window
+        request={'immutable':'owned by the metadata controller'}
+        w.settings[jobs.METADATA][0]['request']=request
+        pending=dict(id=str(uuid4()),source=str(w.lib.source),library_id='123',path=str(path),
+            ids=[binding['local_id']],native=[dict(id='1',uuid=UUID)],error='')
+        w.settings[jobs.KEY]=[pending];self.assertTrue(w._save_state())
+        w.metadata_controller=SimpleNamespace(schedule=mock.Mock())
+        original=path.read_bytes();database=(self.source/'master.db').read_bytes()
+        with mock.patch.object(self.writer,'convert',wraps=self.writer.convert) as convert:
+            self.controller.pump();convert.assert_not_called()
+        self.assertIs(w.settings[jobs.METADATA][0]['request'],request)
+        self.assertEqual(path.read_bytes(),original);self.assertEqual((self.source/'master.db').read_bytes(),database)
+        self.assertEqual(repository.load()['settings'][jobs.KEY],[pending])
+        w.metadata_controller.schedule.assert_called_once()
+        # The ordinary metadata owner finishes its immutable work; conversion
+        # then resumes the same durable identity through the existing idle lane.
+        w.settings[jobs.METADATA]=[];self.assertTrue(w._save_state());self.controller.schedule()
+        self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+        self.assertEqual(w.settings[jobs.DONE][str(path)]['operation_id'],pending['id'])

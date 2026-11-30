@@ -23,7 +23,8 @@ retain their existing contracts. Regression coverage includes a stale window
 rectangle and first/reopened Cocoa surfaces after hidden width/catalog changes;
 the native test checks actual NSView and NSWindow frames, not only QWidget grabs.
 Ordinary isolated Cocoa opening did not reproduce the exact user clipping.
-Installed acceptance remains necessary.
+Installed acceptance remained necessary at that checkpoint; later outcomes below
+retain their own scope and HANDOFF records the superseding runtime.
 
 The first installed candidate's deferred wrap-up presentation changes were: footer progress and
 Cancel precede both variable counts and phase text; the explicit existing Apple

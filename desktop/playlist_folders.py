@@ -12,6 +12,48 @@ from .trees import COLLECTION_ROLE, CUSTOM_ROLE, CUSTOM_FOLDER_ROLE, NATIVE_TREE
 
 
 class PlaylistFoldersMixin:
+    def _local_edit_capture(self):
+        repository=getattr(self,'_state_repository',None)
+        epoch=(repository.generation,repository.area.generation) if repository is not None else None
+        controller=getattr(self,'unification_controller',None)
+        state=controller.state() if controller is not None else None
+        return self.lib,source_scope(self.lib),repository,epoch,bool(state and state['customs_done'])
+
+    def _local_edit_current(self,captured):
+        library,source,repository,epoch,adopted=self._local_edit_capture()
+        if (getattr(self,'_shutting_down',False) or getattr(self,'_state_maintenance',False)
+                or adopted or captured[4] or library is not captured[0] or source!=captured[1]
+                or repository is not captured[2] or epoch!=captured[3]):
+            self._flash_status('Library changed; reopen the playlist action',8);return False
+        return True
+
+    def _local_edit_action(self,callback):
+        captured=self._local_edit_capture()
+        def invoke():
+            if self._local_edit_current(captured):return callback()
+            return False
+        return invoke
+
+    def _local_import_capture(self,name):
+        if name not in self.custom:return None
+        if not hasattr(self,'_local_import_tokens'):self._local_import_tokens:dict[str,object]={}
+        token=self._local_import_tokens.setdefault(name,object())
+        # Membership edits replace lists; only durable removal/rename ends this
+        # destination's lineage. Logical source permits compatible readbacks.
+        return name,token,*self._local_edit_capture()[1:]
+
+    def _local_import_current(self,captured,name):
+        if captured is not None:
+            destination,token,source,repository,epoch,adopted=captured
+            _library,current_source,current_repository,current_epoch,current_adopted=self._local_edit_capture()
+            if (not self._shutting_down and not self._state_maintenance
+                    and not adopted and not current_adopted and name==destination and name in self.custom
+                    and getattr(self,'_local_import_tokens',{}).get(name) is token
+                    and current_source==source and current_repository is repository and current_epoch==epoch):
+                return True
+        self._flash_status('That playlist changed while importing; choose it again',8)
+        return False
+
     def _local_playlist_tree(self):
         return folders.reconcile(self.custom, self.settings.get('custom_playlist_tree'))
 
@@ -28,6 +70,7 @@ class PlaylistFoldersMixin:
                 or getattr(self,'_shutting_down',False)):
             if not getattr(self,'_shutting_down',False):self._flash_status('Finishing the current save; try the playlist edit again',8)
             return False
+        if not self._local_edit_current(self._local_edit_capture()):return False
         previous = self.custom
         existed = 'custom_playlist_tree' in self.settings
         old_tree = self.settings.get('custom_playlist_tree')
@@ -62,6 +105,10 @@ class PlaylistFoldersMixin:
             if had_columns:self.settings[column_key]=old_columns
             else:self.settings.pop(column_key,None)
             return False
+        # Expire asynchronous destination captures only after canonical success;
+        # a refused rename/delete leaves its pending folder import valid.
+        tokens=getattr(self,'_local_import_tokens',{})
+        for name in previous.keys()-self.custom.keys():tokens.pop(name,None)
         self._refresh_custom()
         if select:
             for item in self.sb_tree.findItems('', Qt.MatchContains | Qt.MatchRecursive):
@@ -110,10 +157,13 @@ class PlaylistFoldersMixin:
     def _new_local_playlist(self, parent=None):
         if self.lib is None:
             QMessageBox.information(self, 'Open a library first', 'Load your music library first.'); return
+        captured=self._local_edit_capture()
+        if not self._local_edit_current(captured):return
         parent = self._local_parent() if parent is None else parent
         value, ok = QInputDialog.getText(self, 'New SoundBox Playlist', 'Name:')
         value = value.strip()
         if not ok or not value:return
+        if not self._local_edit_current(captured):return
         try:
             folders.name(value)
             if self._custom_name_taken(value):raise ValueError('That playlist name is already used')
@@ -122,10 +172,13 @@ class PlaylistFoldersMixin:
         except (ValueError, KeyError) as exc:QMessageBox.information(self, 'Could not create playlist', str(exc))
 
     def _new_local_folder(self, parent=None):
+        captured=self._local_edit_capture()
+        if not self._local_edit_current(captured):return
         parent = self._local_parent() if parent is None else parent
         value, ok = QInputDialog.getText(self, 'New SoundBox Folder', 'Name:')
         value = value.strip()
         if not ok or not value:return
+        if not self._local_edit_current(captured):return
         try:
             nodes = self._local_playlist_tree(); key = str(uuid4())
             folders.children(nodes, parent).append(dict(folder=key, name=value, children=[]))
@@ -134,6 +187,8 @@ class PlaylistFoldersMixin:
         except (ValueError, KeyError) as exc:QMessageBox.information(self, 'Could not create folder', str(exc))
 
     def _rename_local_node(self, kind, key, value=None):
+        captured=self._local_edit_capture()
+        if not self._local_edit_current(captured):return
         nodes = self._local_playlist_tree()
         try:_siblings, _index, node = folders.locate(nodes, kind, key)
         except KeyError:
@@ -143,7 +198,8 @@ class PlaylistFoldersMixin:
             role=CUSTOM_FOLDER_ROLE if kind=='folder' else CUSTOM_ROLE
             item=next((i for i in self.sb_tree.findItems('',Qt.MatchContains|Qt.MatchRecursive)
                        if i.data(0,role)==key),None)
-            return self.sb_tree.rename_inline(item,old,lambda text:self._rename_local_node(kind,key,text))
+            return self.sb_tree.rename_inline(item,old,lambda text:
+                self._rename_local_node(kind,key,text) if self._local_edit_current(captured) else None)
         value = value.strip()
         if not value or value == old:return
         try:
@@ -160,9 +216,8 @@ class PlaylistFoldersMixin:
         except ValueError as exc:QMessageBox.information(self, 'Could not rename '+kind, str(exc))
 
     def _delete_local_node(self, kind, key):
-        scope = source_scope(self.lib)
-        unified = self.unification_controller.state()
-        unified = bool(unified and unified['customs_done'])
+        captured=self._local_edit_capture()
+        if not self._local_edit_current(captured):return
         try:
             nodes = self._local_playlist_tree(); _siblings, _index, node = folders.locate(nodes, kind, key)
         except KeyError:
@@ -174,11 +229,7 @@ class PlaylistFoldersMixin:
         if QMessageBox.question(self, 'Delete '+kind,
                 f'Delete SoundBox {kind} “{label}”{detail}?\nSongs remain in Collection and audio files are preserved.',
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:return
-        current_unified = self.unification_controller.state()
-        current_unified = bool(current_unified and current_unified['customs_done'])
-        if (source_scope(self.lib) != scope or unified != current_unified
-                or self._shutting_down or self._state_maintenance):
-            self._flash_status('The library changed; reopen Delete '+kind);return
+        if not self._local_edit_current(captured):return
         current = self._local_playlist_tree()
         try:siblings, index, reviewed = folders.locate(current, kind, key)
         except KeyError:
@@ -210,8 +261,8 @@ class PlaylistFoldersMixin:
 
     def _new_soundbox_item_menu(self):
         menu = QMenu(self); parent = self._local_parent()
-        menu.addAction('New Playlist', lambda:self._new_local_playlist(parent))
-        menu.addAction('New Folder', lambda:self._new_local_folder(parent))
+        menu.addAction('New Playlist', self._local_edit_action(lambda:self._new_local_playlist(parent)))
+        menu.addAction('New Folder', self._local_edit_action(lambda:self._new_local_folder(parent)))
         exec_transient_menu(menu, QCursor.pos())
 
     def _soundbox_context_menu(self, pos):
@@ -230,8 +281,8 @@ class PlaylistFoldersMixin:
         kind = 'folder' if key else 'playlist'
         key = key or (item.data(0, CUSTOM_ROLE) if item else None)
         menu = QMenu(self)
-        menu.addAction('New Playlist', lambda:self._new_local_playlist(parent))
-        menu.addAction('New Folder', lambda:self._new_local_folder(parent))
-        rename = menu.addAction('Rename', lambda:self._rename_local_node(kind, key)); rename.setEnabled(bool(key))
-        delete = menu.addAction('Delete', lambda:self._delete_local_node(kind, key)); delete.setEnabled(bool(key))
+        menu.addAction('New Playlist', self._local_edit_action(lambda:self._new_local_playlist(parent)))
+        menu.addAction('New Folder', self._local_edit_action(lambda:self._new_local_folder(parent)))
+        rename = menu.addAction('Rename', self._local_edit_action(lambda:self._rename_local_node(kind, key))); rename.setEnabled(bool(key))
+        delete = menu.addAction('Delete', self._local_edit_action(lambda:self._delete_local_node(kind, key))); delete.setEnabled(bool(key))
         return menu

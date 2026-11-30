@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+from uuid import uuid4
 
 from tests.support.native_library import source_fixture
 from tests.support.audio import wave
@@ -59,6 +60,41 @@ class LocatorWrites(unittest.TestCase):
         with mock.patch.object(self.writer.lease,'_connect') as connection,self.assertRaises(ConflictError):self.writer.apply(plan)
         connection.assert_not_called();self.assertEqual(self.snapshot(),before)
         with self.assertRaises(Exception):locator.LocatorAuthority(str(self.source/'master.db'),'123',self.authority.schema_sha256,'0'*64)
+
+    def conversion_receipt(self):
+        return dict(operation_id=str(uuid4()),path='/canonical/original.flac',target=str(self.target),
+            native=[dict(id='1',uuid='uuid-one')],native_paths={'1':'/never/open.wav'},original=str(self.original),
+            before_sha256=locator._sha(self.original),after_sha256=locator._sha(self.target))
+
+    def test_conversion_uses_exact_per_id_raw_before_path_and_checks_it_on_replay(self):
+        receipt=self.conversion_receipt();before=self.snapshot();xml=self.writer.xml.read_bytes()
+        self.writer.relocate_conversion(receipt);after=self.snapshot()
+        self.assertEqual(locator.LocatorStore(self.authority,self.root/'data').relocate_conversion(receipt),receipt)
+        self.assertEqual(self.snapshot(),after)
+        self.assertEqual({k:v for k,v in before['tables'].items() if k not in ('djmdContent','agentRegistry')},
+                         {k:v for k,v in after['tables'].items() if k not in ('djmdContent','agentRegistry')})
+        self.assertEqual(self.writer.xml.read_bytes(),xml)
+        changed={**receipt,'native_paths':{'1':'/different/raw-alias.flac'}}
+        with self.assertRaisesRegex(ConflictError,'exact conversion native paths'):self.writer.relocate_conversion(changed)
+        self.assertEqual(self.snapshot(),after)
+
+    def test_legacy_conversion_receipt_retains_exact_canonical_before_path_without_guessing_aliases(self):
+        receipt=self.conversion_receipt();receipt.pop('native_paths');before=self.snapshot()
+        with self.assertRaisesRegex(ConflictError,'track identity'):self.writer.relocate_conversion(receipt)
+        self.assertEqual(self.snapshot(),before)
+        # Failed preparation retains evidence under its operation ID. A separate
+        # legacy request with the exact actual raw path retains its old API.
+        receipt.update(operation_id=str(uuid4()),path='/never/open.wav')
+        self.assertEqual(self.writer.relocate_conversion(receipt),receipt)
+
+    def test_conversion_refuses_malformed_or_incomplete_raw_path_maps_before_sql(self):
+        before=self.snapshot()
+        for paths in ({},{'1':'relative.flac'},{'1':'/bad\0name'},{'1':'/never/open.wav','2':'/unselected.flac'},[]):
+            with self.subTest(paths=paths):
+                receipt=self.conversion_receipt();receipt['native_paths']=paths
+                with mock.patch.object(self.writer,'prepare') as prepare,self.assertRaises(WriteProofError):
+                    self.writer.relocate_conversion(receipt)
+                prepare.assert_not_called();self.assertEqual(self.snapshot(),before)
 
     def test_changed_source_row_is_preserved_and_sql_cannot_touch_musical_fields(self):
         plan=self.writer.prepare(self.tracks);conn=_connect(self.source/'master.db')

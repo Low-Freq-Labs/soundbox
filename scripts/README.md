@@ -10,7 +10,7 @@ Maintained build checks, fixture validation, isolated probes and explicit resear
 - `build_assets.py` / `build_notices.py`: default white icon and installed runtime dependency notices.
 - `build_composition.py` / `app_provenance.py`: package membership, source fingerprint and signed identity.
 - `package_macos.py` / `installer_preflight.c`: app-only native beta installer; [build and upgrade](../docs/macos-installer.md).
-- `benchmark_startup.py`: disposable snapshot browsing; not live-library or physical-device acceptance.
+- `benchmark_startup.py` / `benchmark_cdj_*.py` / `benchmark_graveyard_disposals.py`: disposable startup/transaction/catalog/history timing, including pure Python reconciliation; not live-library or device acceptance.
 - `prove_*`: scoped research tools; historical receipts do not authorize source publication.
 
 Run from the root with `PYTHONPATH=. ./.venv/bin/python scripts/NAME.py`.

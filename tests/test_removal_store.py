@@ -89,6 +89,29 @@ class RemovalStore(unittest.TestCase):
             self.assertEqual(conn.execute('SELECT count(*) FROM djmdCue').fetchone(),(0,))
         finally:conn.close()
 
+    def test_disposal_history_captures_distinct_raw_alias_and_canonical_path_and_rejects_changed_fact(self):
+        alias=self.root/'native-alias';alias.symlink_to(self.root,target_is_directory=True)
+        raw=str(alias/self.audio.name);conn=_connect(self.source/'master.db')
+        try:conn.execute("UPDATE djmdContent SET FolderPath=? WHERE ID='1'",(raw,))
+        finally:conn.close()
+        self.entry['path']=raw;before=self.state();music=self.audio.read_bytes()
+        review=self.prepare();selected=review['plan']['selections'][0]
+        self.assertEqual(selected['native_path'],raw);self.assertEqual(selected['path'],str(self.audio))
+        folder=Path(review['folder']);path=folder/'plan.json';original=path.read_bytes()
+        changed=json.loads(original);changed['selections'][0]['native_path']=str(self.root/'different.wav')
+        store.atomic_bytes(path,store._json(changed))
+        with self.assertRaisesRegex(RecoveryRequired,'history native-path'):self.writer._load(folder)
+        self.assertEqual(self.state(),before);self.assertEqual(self.audio.read_bytes(),music)
+        store.atomic_bytes(path,original)
+        self.assertEqual(self.writer._load(folder)['selections'],review['plan']['selections'])
+
+    def test_legacy_plan_without_optional_history_raw_path_keeps_existing_recovery_contract(self):
+        review=self.prepare();folder=Path(review['folder'])
+        review['plan']['selections'][0].pop('native_path')
+        store.atomic_bytes(folder/'plan.json',store._json(review['plan']));review['sha256']=store._sha(folder/'plan.json')
+        self.assertEqual(self.apply(review)['outcome'],'committed')
+        self.assertFalse(self.audio.exists());self.assertTrue((self.trash/self.audio.name).is_file())
+
     def test_atomic_disposal_commits_without_trash_enumeration_permission(self):
         from soundbox.mac_trash import move_confirmed,fallback_name
         self.writer.trash=lambda p:move_confirmed(p,self.trash)
@@ -312,10 +335,10 @@ class RemovalStore(unittest.TestCase):
     def _fresh_writer(self):
         return store.RemovalStore(self.authority,self.root/'appdata',trash=fake_trash(self.trash),trash_root=self.trash)
 
-    def _lose_process(self,review,phase,*,legacy_parents=False):
+    def _lose_process(self,review,phase,*,legacy_parents=False,rollback_at=None):
         request=self.root/'cold-removal.json'
         request.write_text(json.dumps(dict(authority=asdict(self.authority),root=str(self.root/'appdata'),
-            trash=str(self.trash),review=review,legacy_parents=legacy_parents)))
+            trash=str(self.trash),review=review,legacy_parents=legacy_parents,rollback_at=rollback_at)))
         child='''import json,os,sys
 from pathlib import Path
 from soundbox import rekordbox_removal_store as s,rekordbox_cue_store as c
@@ -330,6 +353,7 @@ if data['legacy_parents']:
  s._recovery_parent=lambda *_:None
 def fault(phase):
  if phase==sys.argv[2]:os._exit(73)
+ if phase==data['rollback_at']:raise OSError('start generated rollback')
 s._fault=fault;p=data['review'];w.apply(p['folder'],p['sha256'],s.confirmation(p['plan']))
 '''
         result=subprocess.run([sys.executable,'-c',child,str(request),phase],
@@ -379,6 +403,133 @@ s._fault=fault;p=data['review'];w.apply(p['folder'],p['sha256'],s.confirmation(p
         self.assertEqual(self._fresh_writer().recover()['outcome'],'rolled-back')
         self.assertEqual(store._entity(self.resource.stat()),original_entity);self.assertEqual(external.read_bytes(),original)
         self.assertFalse(claim.exists());self.assertFalse(self.writer.journal.exists())
+
+    def test_equal_byte_foreign_resource_without_original_claim_cannot_acknowledge_recovery(self):
+        review=self.prepare();before=self.state();original=self.resource.read_bytes()
+        self.enterContext(self.resource.open('rb'))
+        self._lose_process(review,'resource-0')
+        self.resource.write_bytes(original);foreign=store._entity(self.resource.stat())
+        with self.assertRaisesRegex(RecoveryRequired,'resource.*occupant|resource.*changed'):
+            self._fresh_writer().recover()
+        self.assertEqual(store._entity(self.resource.stat()),foreign)
+        self.assertFalse(self.audio.exists());self.assertEqual(self.state(),before)
+        self.assertEqual((Path(review['folder'])/'resources/0').read_bytes(),original)
+        self.assertTrue(self.writer.journal.exists())
+        retained=self.root/'equal-byte-foreign-resource';self.resource.rename(retained)
+        self.assertEqual(self._fresh_writer().recover()['outcome'],'rolled-back')
+        self.assertEqual(self.resource.read_bytes(),original)
+        self.assertEqual(store._entity(retained.stat()),foreign)
+        self.assertFalse(self.writer.journal.exists())
+
+    def test_cold_resource_restore_resumes_its_recorded_stage(self):
+        review=self.prepare();before=self.state();original=self.resource.read_bytes()
+        self._lose_process(review,'resource-restore-recorded',rollback_at='resource-0')
+        self.assertFalse(self.resource.exists());self.assertTrue(self.audio.exists())
+        resource=review['plan']['resources'][0]
+        marker_path,stage=self.writer._resource_restore_names(Path(review['folder']),resource,review['plan'])
+        marker=json.loads(marker_path.read_bytes());staged=self.resource.parent/stage
+        self.assertEqual(list(store._entity(staged.stat())),marker['token']['entity'])
+        self.assertEqual(staged.read_bytes(),original)
+        self.assertEqual(self._fresh_writer().recover()['outcome'],'rolled-back')
+        self.assertEqual(self.resource.read_bytes(),original)
+        self.assertEqual(list(store._entity(self.resource.stat())),marker['token']['entity'])
+        self.assertFalse(staged.exists());self.assertFalse(self.writer.journal.exists())
+        self.assertEqual(self.state(),before)
+
+    def test_cold_published_resource_restore_rejects_equal_byte_replacement(self):
+        review=self.prepare();before=self.state();original=self.resource.read_bytes()
+        self._lose_process(review,'resource-restore-published',rollback_at='resource-0')
+        restored=self.root/'retained-restored-resource';self.resource.rename(restored)
+        self.resource.write_bytes(original);foreign=store._entity(self.resource.stat())
+        with self.assertRaises(RecoveryRequired):self._fresh_writer().recover()
+        self.assertEqual(store._entity(self.resource.stat()),foreign)
+        self.assertEqual(restored.read_bytes(),original);self.assertEqual(self.state(),before)
+        self.assertTrue(self.writer.journal.exists())
+        external=self.root/'retained-foreign-resource';self.resource.rename(external);restored.rename(self.resource)
+        self.assertEqual(self._fresh_writer().recover()['outcome'],'rolled-back')
+        self.assertEqual(store._entity(external.stat()),foreign)
+        self.assertEqual(self.resource.read_bytes(),original);self.assertFalse(self.writer.journal.exists())
+
+    def test_resource_restore_marker_tampering_preserves_the_recorded_stage(self):
+        review=self.prepare();original=self.resource.read_bytes()
+        self._lose_process(review,'resource-restore-recorded',rollback_at='resource-0')
+        resource=review['plan']['resources'][0]
+        marker_path,stage=self.writer._resource_restore_names(Path(review['folder']),resource,review['plan'])
+        raw=marker_path.read_bytes();marker=json.loads(raw);staged=self.resource.parent/stage
+        for change in ('source','parent','token','operation_id'):
+            with self.subTest(change=change):
+                changed=json.loads(raw)
+                if change=='source':changed[change]=str(self.root/'unrelated')
+                elif change=='parent':changed[change][1]+=1
+                elif change=='token':changed[change]['entity'][1]+=1
+                else:changed[change]='00000000-0000-4000-8000-000000000000'
+                marker_path.write_text(json.dumps(changed))
+                with self.assertRaises(RecoveryRequired):self._fresh_writer().recover()
+                self.assertFalse(self.resource.exists());self.assertTrue(self.writer.journal.exists())
+                self.assertEqual(staged.read_bytes(),original)
+                self.assertEqual(list(store._entity(staged.stat())),marker['token']['entity'])
+        marker_path.write_bytes(raw)
+        self.assertEqual(self._fresh_writer().recover()['outcome'],'rolled-back')
+        self.assertFalse(staged.exists());self.assertEqual(self.resource.read_bytes(),original)
+
+    def test_resource_marker_late_storage_failure_retains_its_stage_for_fresh_recovery(self):
+        review=self.prepare();original=self.resource.read_bytes();actual=store.atomic_bytes;failed=[]
+        def publish_then_fail(path,raw):
+            result=actual(path,raw)
+            if path.name.startswith('resource-restore-') and not failed:
+                failed.append(True);raise OSError('marker directory flush failed after publication')
+            return result
+        def fault(phase):
+            if phase=='resource-0':raise OSError('start rollback')
+        with mock.patch.object(store,'atomic_bytes',side_effect=publish_then_fail), \
+                mock.patch.object(store,'_fault',side_effect=fault), \
+                self.assertRaisesRegex(OSError,'marker directory flush'):
+            self.apply(review)
+        resource=review['plan']['resources'][0]
+        marker_path,stage=self.writer._resource_restore_names(Path(review['folder']),resource,review['plan'])
+        self.assertEqual(failed,[True]);self.assertTrue(marker_path.is_file())
+        self.assertEqual((self.resource.parent/stage).read_bytes(),original)
+        self.assertTrue(self.writer.journal.exists());self.assertFalse(self.resource.exists())
+        self.assertEqual(self._fresh_writer().recover()['outcome'],'rolled-back')
+        self.assertEqual(self.resource.read_bytes(),original)
+        self.assertFalse((self.resource.parent/stage).exists());self.assertFalse(self.writer.journal.exists())
+
+    def test_unrecorded_resource_restore_stage_stops_before_any_audio_recovery(self):
+        review=self.prepare();before=self.state();original=self.resource.read_bytes()
+        self._lose_process(review,'resource-0')
+        resource=review['plan']['resources'][0]
+        marker_path,stage=self.writer._resource_restore_names(Path(review['folder']),resource,review['plan'])
+        staged=self.resource.parent/stage;staged.write_bytes(b'unrelated staging-name occupant')
+        with self.assertRaisesRegex(RecoveryRequired,'Unrecorded native resource'):
+            self._fresh_writer().recover()
+        self.assertEqual(staged.read_bytes(),b'unrelated staging-name occupant')
+        self.assertFalse(self.audio.exists());self.assertFalse(self.resource.exists())
+        self.assertFalse(marker_path.exists());self.assertTrue(self.writer.journal.exists())
+        self.assertEqual(self.state(),before)
+        self.assertEqual(Path(resource['backup']).read_bytes(),original)
+        retained=self.root/'retained-unrecorded-stage';staged.rename(retained)
+        self.assertEqual(self._fresh_writer().recover()['outcome'],'rolled-back')
+        self.assertEqual(retained.read_bytes(),b'unrelated staging-name occupant')
+        self.assertEqual(self.resource.read_bytes(),original)
+
+    def test_changed_backup_after_preflight_cannot_publish_different_resource_bytes(self):
+        review=self.prepare();before=self.state();original=self.resource.read_bytes()
+        self._lose_process(review,'resource-0')
+        backup=Path(review['plan']['resources'][0]['backup']);actual=store._restore_audio
+        def restore_then_change(*args,**kwargs):
+            result=actual(*args,**kwargs)
+            backup.write_bytes(b'late different resource backup bytes')
+            return result
+        with mock.patch.object(store,'_restore_audio',side_effect=restore_then_change), \
+                self.assertRaisesRegex(RecoveryRequired,'resource.*changed|resource.*differs'):
+            self._fresh_writer().recover()
+        self.assertFalse(self.resource.exists());self.assertTrue(self.writer.journal.exists())
+        self.assertEqual(self.state(),before);self.assertTrue(self.audio.exists())
+        self.assertFalse(list(Path(review['folder']).glob('resource-restore-*.json')))
+        self.assertFalse(list(self.resource.parent.glob('*.restoring')))
+        backup.write_bytes(original)
+        self.assertEqual(self._fresh_writer().recover()['outcome'],'rolled-back')
+        self.assertEqual(self.resource.read_bytes(),original);self.assertFalse(self.writer.journal.exists())
 
     def test_legacy_unknown_parent_retains_cold_trash_and_actionable_journal(self):
         review=self.prepare();before=self.state();original=self.audio.read_bytes()

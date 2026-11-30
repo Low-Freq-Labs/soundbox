@@ -1,6 +1,6 @@
 # Shared library, analysis and player corrections
 
-Current-status review November25,2026; exact installed provenance and validation
+Status reconciled November28,2026; exact installed provenance and validation
 are recorded in HANDOFF. The November8 personal169 checkpoint, responsiveness
 build167/runtime `3fb0ff60…`, whole-app build165/runtime `7ffde716…`, build163,
 source release `4a3d29a` and build160/runtime `7bbe8577…` are prior delivery evidence.
@@ -10,11 +10,15 @@ the requested player/Graveyard controls are now installed. The full shared-prima
 broader codec/replacement/gain/metadata gates. [HANDOFF](HANDOFF.md) records the
 current binary and newest user state; dated research checkpoints below describe
 their original boundaries, not current production availability.
+At the November28,2026 checkpoint, personal182 was installed and signed184 was
+a separate uninstalled candidate with a failed complete gate. Dated passing
+gates below do not validate that candidate. [HANDOFF](HANDOFF.md) alone records
+current installation and gate status.
 
 Later exact-library v5 Title/Artist saves and preserved backfill were independently
 accepted; scheduling pause does not revoke that authority. Other native Track Info
 fields, artwork, broader analysis/replacement and gain remain separate work.
-The current metadata source candidate batches a bounded prefix of existing
+The November25 metadata candidate introduced batching of a bounded prefix of existing
 field operations, retaining independent durable requests, verified native
 baselines and recovery receipts while sharing one complete fresh readback and
 canonical ACK. Exact-source Clean/Keep choices control display, native intentions

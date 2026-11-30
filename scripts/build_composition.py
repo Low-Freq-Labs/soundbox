@@ -190,6 +190,46 @@ def verify_startup_scripts(archive, *, root: Path = ROOT) -> dict:
     return {'order': scripts, 'verified': verified}
 
 
+def inspect_payload_paths(paths,profile: str) -> dict:
+    """Check known private/development names in one captured relative inventory."""
+    forbidden = {"tests", "research", "mypy", "ast_serialize", "soundbox-ipod-ref", "soundbox-cdj-ref",
+                 "library.json", ".sc_creds.json", ".state-records", ".state-transaction",
+                 ".state-retired", "graveyard-identities", "rekordbox_recovery",
+                 "native-removal-plans", "native-analysis-plans", "media-conversion-originals",
+                 "wave-conversion-originals", "cdj-recovery", "libcache.json", "browsercache.json",
+                 "media-format-cache.json"}
+    # Generic names are private only in the bundle's AppData-shaped roots;
+    # dependency modules and nested distributable assets keep their own names.
+    private_roots={"art", "connections", "backups", "track_analysis", "stock_artwork",
+                   "rockbox_media", "rockbox_artwork", "stock_ipod_state", "stock_catalog_state",
+                   "stock_source_observations", "art_review_scan"}
+    entries_checked=0
+    for relative in paths:
+        path=Path(relative);parts=path.parts
+        if path.is_absolute() or not parts or '..' in parts:
+            raise ValueError('Artifact inventory paths must be relative to the bundle')
+        folded=tuple(part.casefold() for part in parts)
+        entries_checked+=1
+        if not runtime_asset(str(path)):
+            raise ValueError(f'Unused virtual-keyboard artifact leaked: {path}')
+        if forbidden.intersection(folded):
+            raise ValueError(f"Developer/personal artifact leaked: {path}")
+        if (any(part.startswith('rekordbox-') and part.endswith('-authority.json') for part in folded)
+                or len(folded)>=3 and folded[:2] in (('contents','resources'),('contents','frameworks'))
+                and folded[2] in private_roots):
+            raise ValueError(f'Private state artifact leaked: {path}')
+        if (path.name == '__main__.py' and path.parent.name == 'pyrekordbox'
+                or any(parts[index:index + 3] == ('sqlalchemy', 'dialects', backend)
+                       for backend in ('mssql', 'mysql', 'oracle', 'postgresql')
+                       for index in range(len(parts) - 2))):
+            raise ValueError(f"Unused dependency artifact leaked: {path}")
+        if profile == "public" and any(
+                part in PERSONAL_PACKAGES or part.startswith("yt_dlp-") for part in folded):
+            raise ValueError(f"Personal package leaked: {path}")
+    return dict(format='soundbox-known-private-paths-v1',entries_checked=entries_checked,
+                known_private_state_found=False)
+
+
 def inspect_artifact(app: Path, profile: str) -> dict:
     """Inspect actual PYZ modules/files, rather than trusting hidden menus."""
     from PyInstaller.archive.readers import CArchiveReader
@@ -215,25 +255,13 @@ def inspect_artifact(app: Path, profile: str) -> dict:
                             for m in modules) for package in PERSONAL_PACKAGES}
     if any(value != (profile == "personal") for value in present.values()):
         raise ValueError(f"Incorrect provider package contents: {present}")
+    for module in modules:
+        package=module.partition('.')[0]
+        if package.casefold() in PERSONAL_PACKAGES and package not in PERSONAL_PACKAGES:
+            raise ValueError(f'Noncanonical provider package module leaked: {module}')
     if "soundbox.providers" not in modules or "soundbox.artwork" not in modules:
         raise ValueError("Shared provider/storage core missing")
-    forbidden = {"tests", "research", "mypy", "ast_serialize", "soundbox-ipod-ref", "soundbox-cdj-ref",
-                 "library.json", ".sc_creds.json"}
-    for path in app.rglob("*"):
-        parts = path.relative_to(app).parts
-        if not runtime_asset(str(path.relative_to(app))):
-            raise ValueError(f'Unused virtual-keyboard artifact leaked: {path}')
-        if forbidden.intersection(parts):
-            raise ValueError(f"Developer/personal artifact leaked: {path}")
-        if (path.name == '__main__.py' and path.parent.name == 'pyrekordbox'
-                or any(parts[index:index + 3] == ('sqlalchemy', 'dialects', backend)
-                       for backend in ('mssql', 'mysql', 'oracle', 'postgresql')
-                       for index in range(len(parts) - 2))):
-            raise ValueError(f"Unused dependency artifact leaked: {path}")
-        if profile == "public" and any(
-                part in PERSONAL_PACKAGES or part.startswith("yt_dlp-")
-                for part in path.relative_to(app).parts):
-            raise ValueError(f"Personal package leaked: {path}")
+    private_inventory=inspect_payload_paths((path.relative_to(app) for path in app.rglob('*')),profile)
     with (app / "Contents" / "Info.plist").open("rb") as handle:
         info = plistlib.load(handle)
     if info.get("SoundboxBuildProfile") != profile:
@@ -249,7 +277,8 @@ def inspect_artifact(app: Path, profile: str) -> dict:
             "verified_runtime_modules": verified_runtime,
             "startup_scripts": startup_scripts,
             "personal_packages": present, "source_sha256": manifest["source_sha256"],
-            "runtime_notices": notices}
+            "runtime_notices": notices,
+            "private_state_inventory": private_inventory}
 
 
 def main() -> None:

@@ -1,10 +1,12 @@
 """Browser menus retain the clicked song through nested Qt publication."""
 from dataclasses import replace
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import QCoreApplication, QEvent, QItemSelectionModel, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QItemSelectionModel, QTimer, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QLineEdit,
                                QMainWindow, QStackedWidget)
@@ -276,6 +278,140 @@ class BrowserContextTargets(unittest.TestCase):
         w._view_key = 'sb:Set'
         self.table_menu(action='Remove from Playlist', during=lambda: w.custom['Set'].append('C'))
         w._remove_from_custom.assert_not_called()
+
+    def test_local_playlist_remove_save_failure_preserves_membership_until_durable_retry(self):
+        from soundbox.state_repository import StateRepository,read_state
+        w=self.window
+        area=tempfile.TemporaryDirectory();self.addCleanup(area.cleanup)
+        w._data_file=Path(area.name)/'library.json';w._state_repository=StateRepository(w._data_file)
+        w.custom={'Set':['A','B','A'],'Other':['C']}
+        w.overrides={};w.titles={};w.hidden=set();w.hidden_dates={};w.removals={}
+        w.playlist_additions={};w.aliases={};w._last_xml='';w.settings={}
+        w._state_publication=False;w._settings_dirty_keys=set();w._state_committer=None
+        for name in ('_save_state','_after_track_edit','_remove_from_custom'):
+            setattr(w,name,getattr(MainWindow,name).__get__(w))
+        for name in ('_refresh_custom','_apply_settings_to_lib','_populate_tree','_reload_current_view',
+                     '_refresh_devices','_refresh_graveyard'):
+            setattr(w,name,mock.Mock())
+        w._view_key='sb:Set';self.assertTrue(w._save_state())
+        prior=w.custom;selected=w.custom['Set'];other=w.custom['Other'];before=read_state(w._data_file)
+        with mock.patch.object(w._state_repository,'save',side_effect=OSError('generated local playlist storage failure')):
+            self.table_menu(clicked='A',action='Remove from Playlist')
+        self.assertIs(w.custom,prior);self.assertIs(w.custom['Set'],selected);self.assertIs(w.custom['Other'],other)
+        self.assertEqual(w.custom,{'Set':['A','B','A'],'Other':['C']})
+        self.assertEqual(read_state(w._data_file),before)
+        w._refresh_custom.assert_not_called();w._apply_settings_to_lib.assert_not_called()
+        w._refresh_devices.assert_not_called();w._refresh_graveyard.assert_not_called()
+        self.assertFalse(any('Removed' in call.args[0] for call in w._flash_status.call_args_list))
+        self.assertTrue(any('NOT saved' in call.args[0] for call in w._flash_status.call_args_list))
+        def publish():
+            self.assertEqual(read_state(w._data_file)['custom'],{'Set':['B'],'Other':['C']})
+        w._refresh_custom.side_effect=publish
+        with mock.patch.object(w._state_repository,'save',wraps=w._state_repository.save) as save:
+            self.table_menu(clicked='A',action='Remove from Playlist')
+        save.assert_called_once();w._refresh_custom.assert_called_once_with()
+        self.assertEqual(w.custom,{'Set':['B'],'Other':['C']});self.assertIs(w.custom['Other'],other)
+        self.assertEqual(w.hidden,set());self.assertEqual(set(w.lib.tracks_by_id),{'A','B','C'})
+
+    def test_local_remove_menu_cannot_apply_after_terminal_native_adoption(self):
+        w=self.window;w.custom={'Set':['A','B']};w._view_key='sb:Set';state=[None]
+        w.unification_controller=SimpleNamespace(state=lambda:state[0])
+        def adopt():
+            state[0]=dict(customs_done=True,nodes={'custom:Set':dict(id='42',uuid='adopted')})
+        self.table_menu(clicked='A',action='Remove from Playlist',during=adopt)
+        w._remove_from_custom.assert_not_called();self.assertEqual(w.custom['Set'],['A','B'])
+
+    def _local_add_storage(self):
+        from soundbox.state_repository import StateRepository
+        w=self.window;area=tempfile.TemporaryDirectory();self.addCleanup(area.cleanup)
+        w._data_file=Path(area.name)/'library.json';w._state_repository=StateRepository(w._data_file)
+        w.custom={'Set':['A'],'Other':['C']};w.settings={};w.overrides={};w.titles={}
+        w.hidden=set();w.hidden_dates={};w.removals={};w.playlist_additions={};w.aliases={};w._last_xml=''
+        w._state_publication=False;w._settings_dirty_keys=set();w._state_committer=None
+        w.unification_controller=SimpleNamespace(state=lambda:None,schedule=mock.Mock())
+        for name in ('_save_state','_on_tracks_dropped','_confirm_duplicate_add','_track_label'):
+            setattr(w,name,getattr(MainWindow,name).__get__(w))
+        w._title_junk=lambda:[];w._refresh_custom=mock.Mock();w._show_custom=mock.Mock()
+        self.assertTrue(w._save_state())
+        return w
+
+    def test_local_add_menu_retains_exact_owners_on_save_failure_then_publishes_after_retry(self):
+        from soundbox.state_repository import read_state
+        w=self._local_add_storage();prior=w.custom;bag=prior['Set'];other=prior['Other']
+        before=read_state(w._data_file);w.stack.setCurrentWidget(w.artists_view)
+        def add():self.artist_menu(w._artists_browser._tracks['B'],action='Add to Playlist',submenu=True)
+        with mock.patch.object(w._state_repository,'save',side_effect=OSError('generated add storage failure')):
+            add()
+        self.assertIs(w.custom,prior);self.assertIs(w.custom['Set'],bag);self.assertIs(w.custom['Other'],other)
+        self.assertEqual(read_state(w._data_file),before);self.assertEqual(w.custom['Set'],['A'])
+        w._refresh_custom.assert_not_called();w._show_custom.assert_not_called()
+        self.assertIn('NOT saved',w._flash_status.call_args.args[0])
+        def publish():self.assertEqual(read_state(w._data_file)['custom'],{'Set':['A','B'],'Other':['C']})
+        w._refresh_custom.side_effect=publish
+        with mock.patch.object(w._state_repository,'save',wraps=w._state_repository.save) as save:add()
+        save.assert_called_once();w._refresh_custom.assert_called_once_with();self.assertIs(w.custom['Other'],other)
+
+    def _duplicate_add_during(self,change):
+        from desktop.duplicate_dialog import DuplicateAddDialog
+        w=self.window;failures=[]
+        class Dialog(DuplicateAddDialog):
+            def __init__(self,*args,**kwargs):
+                super().__init__(*args,**kwargs);QTimer.singleShot(0,self,self.change_then_accept)
+            def change_then_accept(self):
+                try:
+                    self_case.assertIs(QApplication.activeModalWidget(),self);change()
+                except BaseException as exc:failures.append(exc)
+                finally:self.accept()
+        self_case=self
+        with mock.patch('desktop.duplicate_dialog.DuplicateAddDialog',Dialog):w._on_tracks_dropped('Set',['A','B'])
+        if failures:raise failures[0]
+
+    def test_local_add_duplicate_modal_preserves_newer_membership_and_terminal_adoption(self):
+        from soundbox.state_repository import read_state
+        w=self._local_add_storage();before=read_state(w._data_file)
+        def newer():w.custom['Set'].append('C')
+        self._duplicate_add_during(newer)
+        self.assertEqual(w.custom['Set'],['A','C']);self.assertEqual(read_state(w._data_file),before)
+        w._refresh_custom.assert_not_called()
+        state=dict(customs_done=True,nodes={'custom:Set':dict(id='42',uuid='native')})
+        def adopt():w.unification_controller.state=lambda:state
+        self._duplicate_add_during(adopt)
+        self.assertEqual(w.custom['Set'],['A','C']);self.assertEqual(read_state(w._data_file),before)
+        w._refresh_custom.assert_not_called()
+
+    def test_local_add_duplicate_modal_preserves_replaced_song_and_restore_epoch(self):
+        from soundbox.state_repository import read_state
+        w=self._local_add_storage();before=read_state(w._data_file)
+        self._duplicate_add_during(lambda:w.lib.tracks_by_id.update(B=replace(w.lib.tracks_by_id['B'],source_uuid='new-B')))
+        self.assertEqual(w.custom['Set'],['A']);self.assertEqual(read_state(w._data_file),before)
+        w._refresh_custom.assert_not_called()
+        self._duplicate_add_during(lambda:setattr(w._state_repository.area,'generation',w._state_repository.area.generation+1))
+        self.assertEqual(w.custom['Set'],['A']);self.assertEqual(read_state(w._data_file),before)
+        w._refresh_custom.assert_not_called()
+
+    def test_local_add_duplicate_skip_is_noop_and_deliberate_add_is_durable_before_view(self):
+        from soundbox.state_repository import read_state
+        w=self._local_add_storage();w._view_key='sb:Set';prior=w.custom
+        with mock.patch.object(w,'_confirm_duplicate_add',return_value=False), \
+                mock.patch.object(w._state_repository,'save',wraps=w._state_repository.save) as save:
+            w._on_tracks_dropped('Set',['A'])
+        save.assert_not_called();self.assertIs(w.custom,prior);w._refresh_custom.assert_not_called()
+        def publish(name):
+            self.assertEqual(name,'Set');self.assertEqual(read_state(w._data_file)['custom']['Set'],['A','A','B'])
+        w._show_custom.side_effect=publish
+        self._duplicate_add_during(lambda:None)
+        self.assertEqual(w.custom['Set'],['A','A','B']);w._show_custom.assert_called_once_with('Set')
+
+    def test_local_add_shutdown_maintenance_and_absent_playlist_do_not_prompt_or_save(self):
+        w=self._local_add_storage()
+        with mock.patch.object(w,'_confirm_duplicate_add') as prompt, \
+                mock.patch.object(w._state_repository,'save') as save:
+            for flag in ('_shutting_down','_state_maintenance'):
+                setattr(w,flag,True)
+                try:w._on_tracks_dropped('Set',['A','B'])
+                finally:setattr(w,flag,False)
+            w._on_tracks_dropped('Absent',['A'])
+        prompt.assert_not_called();save.assert_not_called();self.assertNotIn('Absent',w.custom)
 
     def test_admitted_action_returns_its_existing_callback_result(self):
         from desktop.track_menu import capture_tracks
