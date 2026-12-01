@@ -16,14 +16,22 @@ source identity, recovery and normal-Quit drains remain independent of immediate
 presentation. [Player contracts](PLAYER.md) and [runtime contracts](runtime-contracts.md)
 define those boundaries.
 
-The November30 prelaunch review holds the update for actual saved-state
-compatibility: ignoring520 unscoped historical disposal receipts changes Graveyard
-from16 to538 row occurrences. Original committed-operation evidence now proves
-their source ownership, but18 selected entries lack raw native-path proof; no
-attribution or migration has been applied. The
-[compatibility finding](critical-audit-2026-11.md#actual-install-graveyard-compatibility-hold--november30)
-records the evidence and remaining boundary. Current install/gate status and the
-restart decision belong in [HANDOFF](HANDOFF.md).
+Personal186 closes the November30 saved-state compatibility delivery: explicit
+adoption added520 display receipts without changing original history/missing raw
+paths, and current fresh/cached/unverified Graveyard views agree on16 rows.
+Guarded installation, runtime preservation and accepted cleanup are complete.
+Maintaining that saved presentation after later identity changes remains the
+next source fix; it requires coordinated verified/canonical/cache publication.
+[HANDOFF](HANDOFF.md) owns exact installed identity and delivery evidence.
+
+The [beta release checklist](rc-beta-checklist.md) is the single next-work queue:
+saved-history renewal, data-preservation blockers, full functionality within
+chosen features, version/recipient acceptance and exact artifact handoff. All28
+screenshot fields and offered-operation families are mapped there. Sonny's
+installed RB is now6.8.8.0308; prior6.8.7 writer acceptance is historical. Finish6
+before testing7. The friend uses USB/CDJ; full iPod readiness stays in local
+acceptance. SB-exported artwork display has Sonny's positive CDJ report; desktop
+native-cover publishing is a separate remaining feature.
 
 The November23 follow-up separates requested Play/Pause from decoder snapshots,
 keeps exact seek/cue targets through decoder retry, and binds browser navigation

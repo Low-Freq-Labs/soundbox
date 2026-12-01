@@ -181,6 +181,9 @@ def native_available() -> bool:
         lib = ctypes.CDLL(str(path))
         lib.sb_deck_abi_version.restype = ctypes.c_uint32
         lib.sb_deck_is_supported.restype = ctypes.c_int
+        # ABI9 additions remain binary-compatible for older consumers, but
+        # this facade requires the coherent snapshot instead of torn getters.
+        lib.sb_deck_display_stats
         return (
             lib.sb_deck_abi_version() == _NATIVE_ABI_VERSION
             and bool(lib.sb_deck_is_supported())
@@ -191,6 +194,12 @@ def native_available() -> bool:
 
 def _bind(path: Path):
     lib = ctypes.CDLL(str(path))
+    try:
+        display_stats = lib.sb_deck_display_stats
+    except AttributeError as exc:
+        raise RuntimeError(
+            "Native Soundbox deck lacks coherent presentation statistics; "
+            "rebuild the native library to match this application") from exc
     handle = ctypes.c_void_p
     lib.sb_deck_abi_version.restype = ctypes.c_uint32
     lib.sb_deck_is_supported.restype = ctypes.c_int
@@ -435,6 +444,11 @@ def _bind(path: Path):
     lib.sb_deck_display_average_fps.restype = ctypes.c_double
     lib.sb_deck_display_max_gap_ms.argtypes = [handle]
     lib.sb_deck_display_max_gap_ms.restype = ctypes.c_double
+    display_stats.argtypes = [
+        handle, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    display_stats.restype = ctypes.c_int
     lib.sb_deck_presentation_error_mean_ms.argtypes = [handle]
     lib.sb_deck_presentation_error_mean_ms.restype = ctypes.c_double
     lib.sb_deck_presentation_error_stddev_ms.argtypes = [handle]
@@ -842,12 +856,14 @@ class NativeDeckBackend(QObject):
         )
 
     def diagnostic_display_stats(self) -> tuple[int, float, float]:
-        """Actual drawable presentations, mean FPS, and largest real gap."""
-        return (
-            int(self._lib.sb_deck_display_callback_count(self._handle)),
-            float(self._lib.sb_deck_display_average_fps(self._handle)),
-            float(self._lib.sb_deck_display_max_gap_ms(self._handle)),
-        )
+        """One coherent actual-presentation count, mean FPS and largest gap."""
+        count = ctypes.c_uint64()
+        fps = ctypes.c_double()
+        gap = ctypes.c_double()
+        if not self._handle or not self._lib.sb_deck_display_stats(
+                self._handle, ctypes.byref(count), ctypes.byref(fps), ctypes.byref(gap)):
+            return (0, 0.0, 0.0)
+        return (count.value, fps.value, gap.value)
 
     def diagnostic_presentation_error(self) -> tuple[float, float, float]:
         """Mean, stddev, and worst |presentedTime - target| in ms.

@@ -6,6 +6,11 @@ remove them after verified, accepted delivery. Older evidence descriptions below
 do not require retaining those payloads. Keep small receipts, required offline
 fixtures and recovery needed by unfinished operations.
 
+Native acceptance described below is specific to its recorded library, version
+and domain. Sonny subsequently installed rekordbox6.8.8.0308 on November30;
+older6.8.7 acceptance does not certify it or authorize restamping old authorities.
+See [HANDOFF](HANDOFF.md) for that boundary and the deferred fresh-version checks.
+
 ## Device playlist frames
 
 - USB and stock iPod Playlists use the same three-column frame. Do not register
@@ -771,6 +776,39 @@ test, after unchanged source-identity and native/manual provenance guards.
   Reject foreign scope/unrequested IDs before hashing history, but keep full
   current-candidate validation/key checks; malformed identity types must refuse
   safely. Do not cache results across mutable source/state owners.
+- Legacy display adoption uses `graveyard_legacy`, never the removal writer's
+  ordinary ACK or `_load` (old full recovery pairs may already be retired).
+  Its distinct receipt retains and digests the original logical key/value,
+  independently checks original plan/result/confirmation/source-file identity,
+  and grants no native authority. Verified absent rows need no invented curation
+  pin, but any reappearing native-ID/UUID alias defeats that match. Bindings left
+  behind by an intentional native removal can themselves project an unavailable
+  import: explain only exact unique terminal source/local/native/UUID/canonical/
+  raw identity, checking the current imported record for newer relinks too. An
+  exact terminal Trash output may identify the same disposed import. Preserve
+  issues/bindings; unknown, conflicting or unidentified issue aliases stay visible.
+  Missing raw-native paths cannot match present native songs. Unregistered
+  imports use exact local/canonical identity, their own captured spelling or a
+  same-operation kept-file alias proved by a consistent full unselected native
+  reference. Never infer that alias from current filesystem resolution or an
+  archive; never fill the selected import's missing native_path with it. Original
+  plan/result device IDs remain historical across reboot. The pure API is explicit;
+  no automatic startup migration or live-state publication follows from it.
+- Startup constructs Settings before the fresh native read, with verification
+  false. Canonical adoption alone therefore does not preserve its first frame.
+  Explicit migration also prepares `graveyard.prepare_presentation` from agreeing
+  observed/cached history views. Only its exact dependency-bound saved view may
+  paint during that unverified interval; keep native verification false. The
+  ordinary verified matcher ignores that presentation receipt. Assert real
+  MainWindow construction before processing events on synthetic native-scoped
+  state, rather than the benchmark's sanitized cache-kind library.
+- The saved history presentation has no ordinary runtime renewal owner yet.
+  Later identity/history changes can correctly invalidate it and expose old
+  disposed rows during the next unverified startup. Coordinate verified source,
+  durable history/binding/import ACKs and exact cache generation with crash-safe
+  canonical publication; never regenerate from an unverified cache or weaken the
+  dependency proof. The [November30 finding](critical-audit-2026-11.md#saved-history-presentation-maintenance--november30)
+  remains separate from the accepted current16-row installed view.
 - Count storage with stat/inode identity, without audio decode/hydration. Exact
   old native rows can recover paths; `track <ID>` and title matches cannot.
 - Different native IDs can reference the same file. VOLATIVE’s removed93738342

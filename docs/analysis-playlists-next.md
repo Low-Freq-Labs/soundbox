@@ -15,10 +15,11 @@ accepted native domain. The dated native
 references below retain their original scope; they are not current missing-work
 claims or permission to broaden a writer.
 Actual installed provenance and validation are in [HANDOFF](HANDOFF.md).
-This evolving plan was reconciled November28: its dated native captures and
-accepted domains remain bounded, while newer local source work has no installed
-acceptance from those earlier results. The current candidate's failed complete
-gate and remaining shared-library gaps are in HANDOFF.
+Its dated native captures and accepted domains remain bounded; earlier6.8.7.0303
+acceptance does not certify the subsequent6.8.8.0308 update. HANDOFF owns the
+current installed delivery and passing gate, separately from the failed historical
+candidate gates. Remaining shared-library implementation and native-version
+acceptance gaps stay in the [beta checklist](rc-beta-checklist.md).
 
 ## Implemented toolbar and USB behavior
 

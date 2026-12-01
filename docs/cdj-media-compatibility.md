@@ -13,6 +13,9 @@ The supported automatic workflow is installed; do not infer universal format
 coverage or physical-CDJ acceptance. One32kHz MP3 remains timing-unproven and
 unchanged. The November1 audit's88 cloud-deferred files and unavailable paths were
 unchecked at that checkpoint; those counts are historical, not a fresh live scan.
+Native acceptance/activation below retains its recorded6.8.7.0303 scope. The
+subsequent6.8.8.0308 update requires fresh version/domain and recovery acceptance;
+existing conversion originals and unfinished jobs stay preserved throughout.
 
 ## Common player profile
 

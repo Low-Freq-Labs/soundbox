@@ -12,11 +12,59 @@ import hashlib
 from .analysis import identity,result_key
 from .rekordbox_db import _camelot, _copy_stable_snapshot
 from .rekordbox_write import _connect, _identity, _rows, _digest, _cell
+from . import graveyard_legacy
 
 
 RECOVERED_FORMAT='soundbox-graveyard-identities-v1'
 DISPOSAL_KEY='graveyard_disposals'
 DISPOSAL_FORMAT='soundbox-graveyard-disposal-v1'
+PRESENTATION_KEY='graveyard_presentation'
+_PRESENTATION_FORMAT='soundbox-graveyard-presentation-v1'
+
+
+def _presentation_dependencies(library,settings,imported):
+    from . import source_truth,shared_imports
+    if not isinstance(imported,dict):raise ValueError('Current imported identity is unavailable')
+    return _digest(dict(scope=source_truth.scope(library),history=settings.get(DISPOSAL_KEY,{}),
+        bindings=settings.get(shared_imports.BINDINGS,[]),
+        imported={key:row.get('path') if isinstance(row,dict) else None for key,row in imported.items()},
+        tracks=[(key,t.track_id,t.native_id,t.source_uuid,str(t.path),t.source_native_path,t.imported)
+                for key,t in sorted(library.tracks_by_id.items())],issues=library.source_binding_issues))
+
+
+def prepare_presentation(observed,cached,settings,track_ids,*,imported):
+    """Prepare the accepted saved view after an independently fresh source read.
+
+    The caller owns that read and canonical publication. Cached identities must
+    produce exactly the same history view; this receipt never verifies a source
+    or authorizes Restore/Delete/native work. It only preserves instant paint.
+    """
+    from . import source_truth
+    scope=source_truth.scope(observed)
+    if scope!=source_truth.scope(cached):raise ValueError('Presentation sources differ')
+    accepted=disposed_ids(observed,settings,track_ids,verified=True,imported=imported)
+    if accepted!=disposed_ids(cached,settings,track_ids,verified=True,imported=imported):
+        raise ValueError('Cached history differs from the fresh source view')
+    record=dict(format=_PRESENTATION_FORMAT,scope=scope,
+        dependencies_sha256=_presentation_dependencies(cached,settings,imported),suppressed=sorted(accepted))
+    return {**record,'proof_sha256':_digest(record)}
+
+
+def _presentation_ids(library,settings,imported):
+    """An exact saved presentation is not a fresh native-absence observation."""
+    from . import source_truth
+    record=settings.get(PRESENTATION_KEY)
+    try:
+        if (not isinstance(record,dict) or set(record)!={'format','scope','dependencies_sha256','suppressed','proof_sha256'}
+                or record['format']!=_PRESENTATION_FORMAT or record['scope']!=source_truth.scope(library)
+                or not isinstance(record['suppressed'],list)
+                or any(type(local) is not str or not local for local in record['suppressed'])
+                or record['suppressed']!=sorted(set(record['suppressed']))
+                or record['proof_sha256']!=_digest({k:v for k,v in record.items() if k!='proof_sha256'})
+                or record['dependencies_sha256']!=_presentation_dependencies(library,settings,imported)):
+            return None
+    except (ValueError,TypeError,KeyError):return None
+    return set(record['suppressed'])
 
 
 def _disposal_record(record):
@@ -59,12 +107,13 @@ def remember_disposal(existing,record):
     return {**existing,key:deepcopy(record)}
 
 
-def disposed_ids(library,settings,track_ids,*,verified=False):
+def disposed_ids(library,settings,track_ids,*,verified=False,imported=None):
     """Read-only history matching; no audio resolution or source authority.
 
-    Native aliases retain distinct raw/canonical facts. An absent row can use
-    only its current scope's preserved curation pin. Unknown legacy receipts
-    remain history and cannot veto a known source's unrelated logical ID.
+    Native aliases retain distinct raw/canonical facts. Ordinary absent-row
+    receipts need current-scope curation pins; explicit legacy adoption has its
+    separate verified-absence proof. Unadopted legacy receipts remain history
+    and cannot veto a known source's unrelated logical ID.
     """
     from . import source_truth
     if library is None or library.source_kind!='rekordbox-db':return set()
@@ -74,7 +123,10 @@ def disposed_ids(library,settings,track_ids,*,verified=False):
     if not isinstance(records,dict):return set()
     wanted=set(track_ids)
     if not wanted:return set()
-    result=set();native_ids=None
+    if not verified:
+        prepared=_presentation_ids(library,settings,imported)
+        if prepared is not None:return wanted&prepared
+    result=set();native_ids=None;legacy_identities=None;legacy_issues=None
     current_scope=(scope['source'],scope['kind'],scope['library_id'])
     header=settings.get(source_truth.CURATION,{})
     active=(header.get('active',{}) if isinstance(header,dict) and header.get('format')==source_truth._FORMAT else {})
@@ -82,6 +134,18 @@ def disposed_ids(library,settings,track_ids,*,verified=False):
     if not isinstance(pins,dict):pins={}
     for key,record in records.items():
         if not isinstance(record,dict):continue
+        if record.get('format')==graveyard_legacy.FORMAT:
+            if (record.get('source'),record.get('source_kind'),record.get('library_id'))!=current_scope:continue
+            local=record.get('local_id')
+            if type(local) is not str or local not in wanted:continue
+            if legacy_identities is None:
+                legacy_identities=({t.native_id for t in library.tracks_by_id.values()},
+                                   {t.source_uuid for t in library.tracks_by_id.values() if t.source_uuid})
+                legacy_issues=graveyard_legacy.issue_bindings(library,settings)
+            if graveyard_legacy.matches(record,key,records,library,verified=verified,
+                                        identities=legacy_identities,issues=legacy_issues,imported=imported):
+                result.add(local)
+            continue
         if record.get('format')==DISPOSAL_FORMAT:
             # Foreign/unrequested rows grant no suppression and need no hash
             # proof. Fully verify every remaining current candidate freshly.

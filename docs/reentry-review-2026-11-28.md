@@ -5,9 +5,13 @@ a [staged Rust rebuild](rust-migration.md). This record separates current source
 checks, generated reproductions, static review and installed identity. No runtime
 implementation changed during the initial review/baseline phase. Sonny then asked
 to deal with the defects first; bounded source fixes and independent reviews
-are complete locally, ahead of Rust implementation. Full validation remains
-blocked by a native test-worker crash and USB ownership defects remain open. No commit/push, installation, real-app
-control, live-library test, physical-device test or new authority activation ran.
+were completed locally, ahead of Rust implementation. At that checkpoint full
+validation remained blocked by a native test-worker crash, and USB ownership
+defects remained open. No commit/push, installation, real-app control, live-library
+test, physical-device test or new authority activation ran during this review.
+Later complete passing gates and personal186 installation are recorded in
+[HANDOFF](HANDOFF.md); they do not establish the old crash's cause or close USB
+ownership defects. The later6.8.8.0308 update needs fresh native-version acceptance.
 
 ## Scope and source
 
@@ -201,9 +205,13 @@ fixes invalidate its match to current source without altering the signed package
 This is a known-path inspection, not
 arbitrary secret/content classification or installed functional acceptance.
 
-## Next implementation sequence
+## Historical next implementation sequence
 
-Preserve current installed/candidate identities. Sonny's later instruction makes
+These were the review's next steps, not a current rollback/candidate inventory.
+Use [NEXT_SESSION](NEXT_SESSION.md) for the active sequence and HANDOFF for the
+installed app and completed candidate/rollback retirement.
+
+The review required preserving its then-current installed/candidate identities. Sonny's later instruction makes
 defect repair the active work, with Rust implementation deferred. Preserve the
 validated bounded source repairs and open USB/native worker holds. Resolve the
 crash before claiming a passing final-tree gate or publication; retain source,

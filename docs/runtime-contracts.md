@@ -3,6 +3,12 @@
 Detailed first-party safety and lifecycle requirements. Read with [AGENTS.md](../AGENTS.md)
 and the [current handoff](HANDOFF.md). Dated examples never grant new actions.
 
+Native acceptance/activation statements below retain their recorded library,
+schema and application version. In particular, historical6.8.7.0303 proofs do not
+certify the subsequently installed6.8.8.0308. Fresh per-domain compatibility,
+recovery and native reopen acceptance precede new-version writes; never restamp
+old authorities or replay old pilots to manufacture that acceptance.
+
 ## Independent USB and iPod targets — explicit November24 requirement
 
 A compatible stock/dual iPod exposes its ordinary USB target alongside the iPod
@@ -69,6 +75,31 @@ Successful Eject of the visible device selects the next surviving sidebar entry,
 or the preceding entry if none follows. Ejecting either iPod role removes both;
 with no devices left, select Collection. Navigation away during Eject and the
 current page of an unrelated device remain owned by the user.
+
+## Offered-feature completeness — explicit November30 requirement
+
+SoundBox deliberately exposes a smaller product than rekordbox. Within each
+chosen feature family, complete the applicable user operations so normal use
+does not require opening rekordbox to finish a missing edit, category action,
+ordering operation or rule change. Audit actual RB behavior before claiming
+parity; a column menu establishes visibility, not editability. Every actually
+editable field in Sonny's28-entry metadata screenshot needs a SoundBox editor
+or the appropriate dedicated operation. Audio/file facts stay truthful, and
+path changes retain controlled relink/conversion semantics.
+
+Inventory single/bulk edits, clear/reset, create/rename/delete/move/reorder and
+assignment operations where applicable. An enabled control, local overlay or
+export override does not complete native persistence. Keep missing implementation
+separate from implementation awaiting generated/native/device acceptance, and
+retain failure/retry/restart/source/Restore/Quit ownership. The
+[field/operation matrix](shared-library-audit-2026-11.md#november30-field-and-operation-completeness)
+and [beta checklist](rc-beta-checklist.md) own the inventory and proof.
+
+The first friend uses USB/CDJ; full iPod/stock/Rockbox readiness remains required
+with separate local evidence. Recipient OS/RB versions must be discovered, not
+assumed. Complete the current6 acceptance before the planned7 test. A native
+application update does not extend old exact-version writer acceptance or permit
+authority restamping; normal native reopen is a user-operated acceptance step.
 
 ## Whole-app responsiveness without QOL tradeoffs — November20
 
@@ -903,6 +934,41 @@ repository can answer the question.
   paths; old active plans retain their exact target facts. A historical ACK
   lacking raw identity stays pending for reconciliation, without another deletion
   or false completion. This grants no new removal/Restore or source authority.
+
+  Explicit legacy display adoption is separate from ordinary removal ACKs.
+  `graveyard_legacy.adopt` accepts original immutable plan/result bytes and an
+  explicitly supplied exact source/library/file identity. It verifies supported
+  historical authority metadata, raw plan hash, committed result, original
+  selection confirmation and exact saved path/Trash/kept facts. The file identity
+  stays historical; reboot-changed kernel device numbers never renew a native
+  write guard. Preserve the old
+  key/value and bind it into a distinct compact display receipt; never synthesize
+  curation pins. Missing raw-native paths remain missing. Verified absent rows
+  may match that terminal proof only when no local/native/UUID alias reappears.
+  Unknown or conflicting binding issues retain reconciliation visibility. An
+  intentionally absent bound import may use its exact unique saved binding
+  matching the terminal native/UUID/canonical/raw facts, with the current imported
+  map also checked for newer relinks. Only exact original path/alias or terminal
+  Trash output may explain its retained imported path. Unrelated issues need
+  independently known disjoint identities. Keep issues and bindings unchanged.
+  Present native rows still require exact captured
+  raw identity; an unregistered import has its separate exact local/canonical
+  match. A kept import may also use an original same-operation retained-file
+  alias whose full unselected active native row proves that exact spelling;
+  preserve the selected import's missing raw field and grant no native alias
+  match. Conflicting disposition or ambiguous retained proof refuses adoption.
+  Before publishing an upgrade, `graveyard.prepare_presentation` compares the
+  independently observed native model with the saved cached model. Their exact
+  suppressed sets must agree. Its separate saved-display receipt binds source,
+  complete track identities/paths/issues, history, bindings and imported paths;
+  it preserves only that unchanged instant-paint view while verification is
+  pending. Changed dependencies or unknown receipts refuse it. The verified
+  matcher ignores it entirely. It neither marks cached absence fresh nor grants
+  source/Restore/Delete authority; first Settings construction must already have
+  the complete accepted row set without waiting for a callback.
+  This pure API does not read originals, provision authority, run on
+  startup or publish a migration. A caller must freshly review current state,
+  preserve newer edits and durably save before presenting adopted history.
 
   Removal resource rollback accepts original or explicitly recorded restored
   entities, never a foreign equal-byte leaf. Before a new resource publishes,

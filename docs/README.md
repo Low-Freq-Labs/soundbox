@@ -8,7 +8,7 @@
 - [Release gate](test-release-gate.md) · [Public/personal boundaries](release-boundaries.md)
 - [First launch](first-launch.md): library selection, cleanup/artwork choices and curation rules.
 - [macOS installer](macos-installer.md): app-only beta installation, upgrades and signing scope.
-- [Personal beta RC checklist](rc-beta-checklist.md): full-feature shakedown plan, RB6/7 matrix and clean-user acceptance.
+- [Beta release checklist](rc-beta-checklist.md): single execution queue, all28 fields/feature operations, RB6/7, device and clean-user acceptance.
 - [RC execution](rc-beta-results-2026-11-26.md): dated results, confirmed blockers and action/write inventories.
 - [Physical USB execution](usb-physical-results-2026-11-26.md): authorized TEST-2 evidence and separate manual/firmware boundaries.
 - [RC write ledger](rc-write-ledger.md): ownership/proof; [USB isolation proposal](usb-write-isolation-design.md): unaccepted architecture option.

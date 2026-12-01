@@ -1,4 +1,16 @@
-# SoundBox full personal beta RC checklist
+# SoundBox full personal beta release checklist
+
+This is the single execution checklist for the first private beta. Reconciled
+November30,2026 with the installed186 handoff, source/action/write audits, the
+6.8.8 update and Sonny's field/operation/device requirements. Supporting audits
+retain reproductions and dated evidence; they do not form separate competing
+release queues. An additional finding must receive a checklist ID or explicit
+mapping to an existing item before it can be considered accounted for.
+
+**Next context:** read HANDOFF, then start with GAP-012 (saved-history renewal)
+and VER-001/004 (the already-installed6.8.8 baseline). Prioritize GAP-001/002
+data preservation before feature completion. No beta implementation or new
+native/device experiment is requested by this checklist-consolidation wrap-up.
 
 Requested November26,2026. Execution began after personal180 delivery; see the
 [dated results](rc-beta-results-2026-11-26.md). Unchecked work remains unproved.
@@ -19,6 +31,43 @@ even if a complete automated gate passes. Do not rerun old private repair helper
 
 ## Outcome, scope and evidence
 
+### November30 scope clarification and version change
+
+The first friend will use USB/CDJ and has no iPod. Keep the complete personal
+feature set and finish iPod/stock/Rockbox readiness with separate local evidence;
+the friend's USB test cannot certify iPod firmware. Their exact macOS and
+rekordbox versions remain unknown (Sonny expects macOS26 or27). Discover and
+record actual versions rather than assume either is supported.
+
+Sonny updated rekordbox6 before the earlier6 baseline was closed. Read-only
+Info.plist inspection now confirms **6.8.8.0308** at
+`/Applications/rekordbox 6/rekordbox.app`. Preserve prior6.8.7 results as historical
+evidence; continue from6.8.8 without requiring a downgrade. First native open,
+selected library/schema/companion changes, pending-job compatibility and each
+writer's acceptance remain unverified. Do not restamp old authorities. Close the
+current6 lane before Sonny performs the planned7 migration/test.
+
+Sonny requires complete functionality within SoundBox's chosen feature families.
+Every field in his28-entry rekordbox column-menu screenshot must have an explicit
+disposition: actual version-specific RB editability, SB editor or dedicated
+operation, native persistence, and applicable export/readback. The column menu
+alone proves visibility, not editability. Missing controls do not remove an
+otherwise editable field from scope. Technical facts must remain truthful; path
+changes use relink/conversion semantics rather than arbitrary text overwrites.
+See the [field and operation audit](shared-library-audit-2026-11.md#november30-field-and-operation-completeness).
+
+For each offered family, inventory create/edit/rename/delete/move/reorder,
+assign/unassign and single/bulk operations where applicable, plus clear/reset,
+failure/retry/restart and source-switch behavior. Track missing implementations
+separately from implemented operations awaiting acceptance. A normal offered
+workflow must not require reopening rekordbox to finish an omitted operation;
+manual native reopen remains an acceptance step. This does not add unrelated
+rekordbox product families that Sonny deliberately left out.
+
+- [ ] RC-009 Complete the screenshot field matrix against actual6.8.8, including manual Key, Lyricist, Message and Publish Track Information; distinguish metadata editors, dedicated operations and verified read-only facts.
+- [ ] RC-010 Complete the operation matrix for every offered family, including category/tag management, smart-rule editing and cue properties; record any genuine RB limitations before promising unsupported category/loop operations.
+- [ ] RC-011 Close every missing implementation and required native/USB/device acceptance row; a local override, enabled control or synthetic test alone cannot close functionality.
+
 Every checkbox is open unless checked with a dated result and exact build/input
 identity. A supported feature is complete only when its real persistence target
 is correct after normal quit/reopen. A local overlay, exporter-only correction,
@@ -26,7 +75,11 @@ rejected unsupported write or copied-DB test alone does not establish native
 rekordbox acceptance. Test refusals too; they do not substitute for implementing
 an existing offered capability.
 
-Use these result states: PASS, FAIL, NOT RUN, BLOCKED with reason. Record whether
+Use these result states: PASS, FAIL, NOT RUN, BLOCKED with reason. Also distinguish
+**missing implementation**, **implemented with scoped evidence**, and
+**acceptance pending**. An unchecked release item can contain already-fixed
+subcases; inspect the disposition below before changing code or repeating tests.
+Record whether
 evidence is pure/generated, copied database, packaged app, manual native reopen,
 live network or physical hardware. No status carries automatically between versions,
 libraries, source identities or build candidates. New fixes get focused meaningful
@@ -41,10 +94,29 @@ the complete bare gate once. Do not broaden fixture permissions to make tests pa
 - [ ] RC-006 Separate existing implemented functions, existing functions with persistence gaps, and entirely new product ideas; finish the first two before the private beta.
 - [ ] RC-007 Agree performance budgets from repeatable baseline measurements before optimization; keep correctness and complete first-frame readiness as independent gates.
 - [ ] RC-008 Keep actual app input, rekordbox upgrades/reopens and destructive/device steps user-operated and explicitly scoped; planning is not permission to erase or replay devices.
+- [ ] RC-012 Reconcile every open row and deferred review lead in the supporting audits to a checklist ID, with exact source/build/version, implementation status, required evidence and remaining work. Preserve source-fixed subcases rather than reproducing historical defects as if still unfixed.
+
+### Reconciled evidence already available
+
+| Evidence | Actual status and remaining boundary |
+| --- | --- |
+| Personal186 local delivery | Installed and user-accepted, with complete6375-case gate, package/isolation, guarded migration/install and preservation evidence in HANDOFF. This closes that local delivery; the future beta RC still needs its own frozen-tree gate and artifact. |
+| Legacy Graveyard migration |520 display receipts added while preserving originals/missing raw paths; current fresh/cached/unverified16-row views agree. Runtime renewal after later identity changes is missing (GAP-012); no replay of retired migration helpers. |
+| Rekordbox update | Installed6.8.8.0308 verified from application Info.plist. Native6.8.8 domains, migrated/current library and old pending work are not yet accepted (VER-001/004/005/010). |
+| CDJ hardware | November27 user report: CDJ-3000 layout, waveforms and loaded cues work. November30 user report: SB-exported artwork displays correctly on CDJs. Model/build/firmware/filesystem for the latter were not supplied; do not merge the reports into an invented exact artifact/device matrix. |
+| Physical TEST-2 | Dated generated FAT32/exFAT export, settings, shared-song/delete, cancellation/reconnect and failure tests exist. Known late-arrival CDJ loss cases remain failures; physical media tests are distinct from player firmware and real-library acceptance. |
+| Existing source fixes | Folder confirmation, scoped Fix Links refusal/durability, independent conversion/locator startup recovery, import/modal/save failures, local Restore, artwork menu ownership and several playback controls have regression coverage. The GAP dispositions below retain unclosed sibling/feature/native boundaries. |
+| Installer | App-only packaging, scanner, preflight and update-check implementation exist. Actual clean-account quarantined download, first install and update remain unperformed acceptance. |
+
+See [dated RC results](rc-beta-results-2026-11-26.md),
+[physical evidence](usb-physical-results-2026-11-26.md) and HANDOFF for exact
+receipts. This table does not certify a new candidate or automatically close
+all variants of an item.
 
 ## Test order and version matrix
 
-Sonny's installed app reports `6.8.7.0303` from its Info.plist. On November26,
+The November26 baseline reported `6.8.7.0303` from its Info.plist; the installed
+version is now **6.8.8.0308**, observed November30. On November26,
 AlphaTheta lists6.8.8, released November19, as a PRO DJ LINK security update.
 The6.8.7 notes describe LINK EXPORT security;6.8.6 fixed a Device Library Plus
 folder-move issue. Do not assume the offered6 update adds CDJ-3000X support.
@@ -60,19 +132,19 @@ renamed OneLibrary in7.2.5. AlphaTheta's current OneLibrary export guide targets
 
 | Lane | Required purpose | Acceptance boundary |
 | --- | --- | --- |
-| A: current6.8.7.0303 | Close current functionality and establish reproducible baseline | Existing Sonny acceptance is exact-library/domain-specific |
-| B: latest6 patch;6.8.8 observed November26 | Repeat writer/native reopen and USB comparisons after patch | Recheck offered version; no old authority restamping |
+| A: prior6.8.7.0303 | Retain the pre-update functionality and acceptance evidence | Historical exact-library/domain scope; lane was not fully closed before update |
+| B: installed6.8.8.0308, verified November30 | Establish current6 baseline, repeat writer/native reopen and USB comparisons | First native open/schema/profile acceptance pending; no old authority restamping |
 | C: latest7;7.2.20 observed November26 | Existing6-library migration plus every write and export | Recheck offered version, app/schema/version and recovery acceptance |
 | D: brand-new6 and7 libraries | Prove setup and every feature without Sonny's history | Independently created identities, empty and populated libraries |
 | E: clean Mac account/recipient | Install, first launch, credentials, updates and full personal workflows | No developer tooling or Sonny state required |
-| F: physical targets | Playback/readback on actual iPod/CDJ/USB/Rockbox used by tester | Generated catalogs never certify firmware behavior |
+| F: physical targets | Friend: USB/CDJ; local: full iPod/stock/Rockbox/dual readiness | Generated catalogs never certify firmware behavior; friend has no iPod |
 
-- [ ] VER-001 Finish and preserve lane A results before upgrading; record the actual installed version, selected database location and relevant companion formats.
+- [ ] VER-001 Preserve lane A evidence and establish the current6.8.8 baseline; record actual installed version, selected database location and relevant companion formats. The update preceded lane A closure; never claim the old lane complete.
 - [ ] VER-002 Establish a user-owned rollback/export backup before native version migration; keep this distinct from SoundBox's bounded transaction recovery and no whole-iPod-backup policy.
 - [ ] VER-003 Use dedicated acceptance libraries/media with distinguishable names and IDs; avoid destructive experiments on the curated production collection.
-- [ ] VER-004 Install6.8.8 normally, observe its first native open, and record schema/row/companion/version differences before any SoundBox writes.
+- [ ] VER-004 Record6.8.8 first native open and schema/row/companion/version differences before SoundBox writes. Installation is user-reported and Info.plist6.8.8.0308 verified November30; remaining acceptance is open.
 - [ ] VER-005 Repeat every writer domain on6.8.8, including crash/retry and native reopen, rather than testing only database reads.
-- [ ] VER-006 Export the same controlled library with6.8.7,6.8.8 and SoundBox; compare both catalogs, analysis, artwork, order and settings on disposable targets.
+- [ ] VER-006 Compare preserved6.8.7 reference exports where available with fresh controlled6.8.8 and SoundBox exports: both catalogs, analysis, artwork, order and settings on disposable targets. Do not reinstall/downgrade or invent missing old-version evidence.
 - [ ] VER-007 Install7 only after the6 baseline is closed; observe the actual migration and whether6/7 share or copy the selected library. Do not assume isolation or downgrade safety.
 - [ ] VER-008 Test7 on both a migrated6 library and a natively created7 library; compare identities, clocks, row states, XML and companion data.
 - [ ] VER-009 Handle6 and7 installed together: current installed-version discovery refuses mixed versions; bind compatibility to the selected native source without guessing or requiring one app to be uninstalled.
@@ -82,19 +154,89 @@ renamed OneLibrary in7.2.5. AlphaTheta's current OneLibrary export guide targets
 
 ## Current native-write completion map
 
+### Every screenshot field
+
+All28 names are accounted for below. Verify actual RB6.8.8 editability and
+allowed/blank states before implementing or declaring a field read-only by
+design; a visible RB column is not proof of editing permission. Each editable
+field needs its own real editor/dedicated operation, native save, failure/retry,
+restart/native reopen and applicable USB representation. The current source
+findings are evidence, not6.8.8 acceptance.
+
+| Screenshot field | Current route / remaining task | Checklist mapping |
+| --- | --- | --- |
+| Track Title | Inline/Info and native protocol exist; fresh version/provenance/reopen proof | META-001–018, VER-005 |
+| Artist | Inline/Info and native related-row protocol exist; fresh version/provenance/reopen proof | META-001–018, VER-005 |
+| Art | Exported CDJ display user-confirmed; desktop native publisher/lifecycle missing | ART-018–032 |
+| BPM | Dedicated loaded-track grid editor; Track Info read-only; broader profiles open | PREP-003–007 |
+| Key | Independent manual correction editor/native profile missing | META-019 |
+| Time | Source/audio fact; verify truthful display rather than arbitrary duration edits | RC-009, UI-004/008/009 |
+| Format | Source/file fact; conversion is a separate operation | RC-009, PREP-013 |
+| Bitrate | Source/audio fact; verify source/native/export display | RC-009, PREP-005–007 |
+| Genre | Info control exists; native save currently rejects it | META-014–018 |
+| Date Added | Verify actual editability and distinct native date meaning | META-021 |
+| Album | Info control exists; native field/related-row save missing | META-014–018 |
+| Year | Info control exists; native save missing | META-014–018 |
+| Release Date | Info control exists; native save and allowed partial/blank states open | META-014–018 |
+| Comments | Info control exists; native save missing | META-014–018 |
+| DJ Play Count | Info control exists; native save missing | META-014–018 |
+| Rating | Info control exists; native save missing | META-014–018 |
+| Label | Info control exists; native field/related-row save missing | META-014–018 |
+| Color | Info control exists; native save missing | META-014–018 |
+| Message | Display-only DeliveryComment; verify RB editing and finish its native semantics | META-020 |
+| Hot Cue Auto Load | Info control exists; native save/allowed-state parity missing; distinct from My Settings | META-014–018, USB-018 |
+| Publish Track Information | Display-only DeliveryControl; complete verified native editor/semantics | META-020 |
+| Size | Source/audio fact; accurate original/converted identities | RC-009, PREP-013 |
+| Date Created | Verify actual editability and distinct native date meaning | META-021 |
+| Sample Rate | Source/audio fact; compare actual/native/converted facts | RC-009, PREP-005–007/013 |
+| Bit Depth | Source/audio fact; compare actual/native/converted facts | RC-009, PREP-005–007/013 |
+| Location | Dedicated controlled relink/locator flow; not free text | PREP-013–018 |
+| My Tag | Dedicated assignment/management; complete category/move/deletion operations | ORG-001–004/016 |
+| Lyricist | Reader/column exists; Info editor/allowed edits/native protocol missing | META-020 |
+
+Production Track Info currently sends all changed native fields to a controller
+that accepts only Title/Artist. The ten extra enabled controls therefore refuse,
+including a mixed Title+Album save; their non-native fallback is local/export-only.
+Do not mark META-014 complete from the presence of these controls.
+
+### Every offered feature family
+
+Inventory every applicable operation, single/bulk behavior and clear/reset.
+These rows retain the intentionally chosen product scope while completing it;
+verified RB limitations must remain explicit.
+
+| Family | Required completion | Checklist mapping |
+| --- | --- | --- |
+| Metadata/cleanup/artist aliases | Edit/reset, Clean/Keep, credits, merge/unmerge and native persistence without losing later manual choices | META, WRITE, ART-025 |
+| My Tags | Assign/unassign, leaf/category management, rename/order/move where RB permits, historical/synced delete | ORG-001–004/016 |
+| Ordinary playlists/folders | Create/rename/delete, nested moves/sibling order, append/remove and exact duplicate occurrence order | ORG-007–015 |
+| Smart playlists | Create, existing-rule edit, name/move/order/delete and lossless exclusion semantics | ORG-005/006/009/014 |
+| Hot/Memory cues | Add/edit/move/delete, names/colors, preserve imported loop data; inventory actual loop-operation scope | PREP-001/002/004, UI-010 |
+| Grid/BPM/key/analysis | Manual correction/reset/lock behavior, reanalysis and all offered codec/profile persistence | META-019, PREP-003–009 |
+| Artwork/artist pictures | Discover/choose/fetch/remove/review/undo/defaults/exclusions, native covers and independent device derivatives | ART |
+| Import/conversion/Fix Links | File/folder/multi-import, exact registration/dependencies, original-preserving conversion and usable safe relink | PREP-010–018, GAP-004/005 |
+| Collection/Graveyard | Distinct hide/remove/delete scopes, honest saves, source-bound history, lossless native Restore and maintained startup presentation | PREP-019–023, STATE-003/006/011, GAP-002/008/012 |
+| USB/CDJ | Configure/export/overwrite/delete/eject, folder selection, all offered settings/browse/search controls, correct catalogs/readback and safe recovery | USB, GAP-001/014 |
+| Stock iPod/Rockbox/dual | Export/Sync/delete/order/artwork/playback and supported codec/firmware/recovery operations; local readiness remains required | IPOD |
+| Playback/browser/shortcuts | Every enabled transport/layout/gesture/action, complete first frames, duplicate navigation and concurrent work | UI |
+| Settings/accounts/backup/updates | Every registered setting and connection action, portable saves/restores, privacy and clean-user install/update | STATE, INSTALL, ART-003/025, RC-001 |
+
+### Native implementation versus acceptance
+
 "Existing accepted scope" below means the implementation has a separately
-accepted domain for Sonny's current library. It is not blanket6/7 or another
-user's library support. Read the linked inventory for exact envelope restrictions.
+accepted domain for Sonny's prior6.8.7 exact library/profile. It is not6.8.8,
+blanket6/7 or another user's library acceptance. Read the linked inventory for
+exact envelope restrictions and the November30 field/operation additions.
 
 | Function family | Starting point | Required RC closure |
 | --- | --- | --- |
 | Title/Artist, cleanup, aliases, reset | Exact-library v5; new grouped readback/ACK candidate | Whole fresh-library workload, all manual provenance,6 patch/7/recipient acceptance |
-| Broader Track Info | Native protocols missing for several offered fields | Complete album/genre/year/date/comments/count/rating/label/color/autoload persistence |
+| Broader Track Info | Native protocols missing for several offered fields | Complete album/genre/year/date/comments/count/rating/label/color/autoload, manual Key, Lyricist and verified editable Message/Publish controls |
 | Curated track cover | Local cache/export works; native ImagePath/image publisher missing | Native counterpart and image lifecycle, preserving originals and manual priority |
-| My Tags | Assignment/create/rename/order and narrow local deletion accepted | Historical/synced envelopes, all queue/admission/recovery and native reopen |
+| My Tags | Assignment/leaf create/rename/order and narrow local deletion accepted | Category management and cross-category moves where RB permits, historical/synced envelopes, queue/admission/recovery and native reopen |
 | Smart playlists | Tag ANY creation and separately admitted name/order/move/delete | Existing-rule edits, older/synced deletions and exclusion representation |
 | Ordinary playlists/folders | CRUD, membership, node order/moves, exact occurrence order | Every destructive confirmation, duplicate case and late callback |
-| Hot/Memory cues | DB-only and initial-analysis ordering scopes | Synced deletion, cue-first/later-analysis preservation and codec/version matrix |
+| Hot/Memory cues | DB-only add/delete and initial-analysis ordering scopes | Cue name/color/move editing, synced deletion, cue-first/later-analysis preservation and codec/version matrix; inventory loop operation scope |
 | Grid/manual BPM | Independently admitted profiles | Lock/codec/companion coverage and native/device persistence |
 | Analysis/key/waveform | Initial narrow WAV/CBR MP3 profiles | Existing-analysis replacement, wider supported codecs and gain where offered |
 | Import/registration/conversion/relink | Separate stores and authority domains | Identity rebinding, failure/restart and source-switch gaps |
@@ -140,6 +282,7 @@ hiding the wait. See [measured limits](performance-audit.md).
 - [ ] WRITE-021 Publish before/after performance evidence on identical inputs and hardware, including failures and residual cost; never call pure planning a thousands-of-writes benchmark.
 - [ ] WRITE-022 Retain compact receipts after completion; retire copied databases, full state snapshots, captures and duplicate packages after their acceptance purpose ends.
 - [ ] WRITE-023 Compare complete schema/table/opaque-column state and DB/XML/analysis consistency against an independent expected mutation for each writer, including clock/counter/tombstone sequence and every unselected row.
+- [ ] WRITE-024 Measure complete usable startup on fixed cold/warm inputs against the existing1500ms proxy target and agreed interaction budgets. Personal186's observed3.637s warm launch is not a target pass or matched improvement; optimize justified costs while preserving complete first frames and exact state.
 
 ## Rekordbox6: titles, artists and Track Info
 
@@ -161,6 +304,9 @@ hiding the wait. See [measured limits](performance-audit.md).
 - [ ] META-016 Reopen Track Info after save and restart both apps; compare native values and related rows, not only SoundBox's display overlay.
 - [ ] META-017 Test stale dialogs after selection/source/Restore change, concurrent inline edits and save failure; show success only after durable acceptance.
 - [ ] META-018 Validate album/cloud/streaming row-state restrictions separately; existing field support must not be inferred from generic SQL access.
+- [ ] META-019 Implement independent manual musical-key correction; initial analysis-derived KeyID does not supply the missing editor or native profile.
+- [ ] META-020 Complete Lyricist and verified editable Message/Publish Track Information controls with their own native semantics; keep publish metadata independent of SoundBox's automatic-network opt-in.
+- [ ] META-021 Verify Date Added/Date Created meaning and actual RB editability; resolve the reader's shared DateCreated mapping only against independent version-specific evidence.
 
 ## Rekordbox6: tags, playlists and folders
 
@@ -179,6 +325,7 @@ hiding the wait. See [measured limits](performance-audit.md).
 - [ ] ORG-013 Close legacy-adoption races: a delayed folder expansion or old open menu cannot create a hidden local-only organization after native adoption.
 - [ ] ORG-014 Resolve retained smart-membership exclusion migration inputs explicitly; never silently substitute a broader tag removal.
 - [ ] ORG-015 Verify selected/exported playlist changes become pending exactly once and accepted completion preserves later edits.
+- [ ] ORG-016 Complete category management and cross-category tag movement where RB permits them. Current leaf rename/reorder does not supply category editing; current native order explicitly rejects cross-category moves.
 
 ## Rekordbox6: cues, grid, analysis, import and deletion
 
@@ -205,6 +352,7 @@ hiding the wait. See [measured limits](performance-audit.md).
 - [ ] PREP-021 Complete lossless native Restore where offered: identity, playlists/tags/cues/analysis/art/history and audio return without adopting a foreign row or file.
 - [ ] PREP-022 Partition Graveyard history by exact source identity; full backup/restore includes necessary historical identity records in a different empty destination.
 - [ ] PREP-023 Inject save/Trash/rename failure: no success toast or dependent prep after failure; rollback never overwrites newly arrived unrelated audio.
+- [ ] PREP-024 Complete cue name/color/position editing rather than treating the current add/delete-only planner as full cue support. Verify slot/loop operations against the chosen Hot/Memory feature scope and preserve existing imported loop data.
 
 ## Artwork accuracy, scraping performance and persistence
 
@@ -246,18 +394,19 @@ of ownership, not interchangeable successful track matches.
 - [ ] ART-029 Compare artwork/cache/preference counts across app update; unchanged art does not trigger a full rescan or mass fetch.
 - [ ] ART-030 Inventory and complete curated native rekordbox cover publishing, including ImagePath/related metadata, bounded file lifecycle and normal native reopen; exporter-only art is insufficient for a native-cover claim.
 - [ ] ART-031 Verify track/artist art and provenance in canonical backup/restore; never embed service credentials in backup, logs or exported metadata.
-- [ ] ART-032 Measure stock fixed-size model thumbnails, CDJ derivatives and Rockbox art independently; verify exact pixels/encoding/offsets/links and physical quick loading.
+- [ ] ART-032 Measure stock fixed-size model thumbnails, CDJ derivatives and Rockbox art independently; verify exact pixels/encoding/offsets/links and physical quick loading. November30: Sonny confirms SB-exported artwork displays correctly on CDJs; [scoped user result](usb-physical-results-2026-11-26.md#separate-user-reported-cdj-artwork-result--november30). Other profiles/measurements remain separate.
 - [ ] ART-033 Add deterministic network-server/provider fixtures and meaningful end-to-end GUI/controller tests for uncovered boundaries, then run a small consented live-service corpus with reviewed matches.
 - [ ] ART-034 Determine whether an unrelated theme/column preference save incorrectly invalidates an accepted manual artwork request through the ordinary repository generation; preserve intended restore/source fences without discarding compatible work.
 - [ ] ART-035 Define and test turning automatic artwork OFF during an active automatic pass: stop new automatic admissions and handle in-flight work predictably while preserving independently requested manual work.
 - [ ] ART-036 Profile existing per-song pacing (`ArtFillWorker.DELAY = 1.6`) and bounded provider operations separately from useful download time; optimize justified redundancy/concurrency without blindly removing rate control.
+- [ ] ART-037 Verify stock artwork capacity and actionable refusal at the current256,000,000-byte per-ithmb limit. Multi-file segmentation beyond the cap is future implementation; complete it if the supported pilot workload requires it, without presenting refusal as successful large-library export.
 
 ## Generic USB/CDJ and iPod-as-USB
 
 - [ ] USB-001 Treat iPod USB exactly like a generic USB: actual volume name/type, explicit Export/Delete, independent choices and never automatic Sync/idle catalog comparison.
 - [ ] USB-002 New unconfigured USB offers Configure; Not now is quiet for that attachment, reconnect offers again, and existing catalogs open unchanged.
 - [ ] USB-003 Export-dialog behavior: exactly one target auto-selected;2+ require user selection; support explicit multiple selections and changing/removing targets while open.
-- [ ] USB-004 Device/Songs/Playlists tabs show the selected tab's actual content after eject/replug/type changes; playlist frame/order matches familiar stock layout.
+- [ ] USB-004 Every applicable role-specific tab shows its actual content after eject/replug/type changes: USB Overview/Playlists/Category/Sort/Column/Color/My Settings, and stock Songs where offered. Playlist frame/order matches familiar stock layout.
 - [ ] USB-005 Selected-device eject navigates to a surviving neighbor; shared stock/USB roles retain physical busy/mount ownership and cannot eject a replacement at the same path.
 - [ ] USB-006 Export fresh small and thousands-track playlists to FAT32 and exFAT; compare actual both-catalog members/order/metadata and analysis paths, not just media files.
 - [ ] USB-007 Complete the explicitly deferred fresh90-song SONNY.AIF export to SONNY USB; use its retained partial-media proof and only a fresh specifically scoped reset if needed.
@@ -272,11 +421,14 @@ of ownership, not interchangeable successful track matches.
 - [ ] USB-016 Replace vacancy-check→replacing-rename races with exact ownership/no-replace publication; rollback cannot overwrite a concurrently arriving unrelated file.
 - [ ] USB-017 Delete selected playlists quickly, prune only unreferenced owned media/art/analysis and preserve external playlists, references and user files.
 - [ ] USB-018 Validate direct USB edits and explicit Save to Global / Load Global across supported models without substituting another device's unknown bytes/defaults. The retained `_import_usb_my_settings` backend has no offered caller; it is not an accepted UI action.
-- [ ] USB-019 Reopen exported USBs in native6.8.7/6.8.8/7 and compare both Device Library and OneLibrary/Device Library Plus after export, overwrite and deletion.
+- [ ] USB-019 Reopen exported USBs in current6.8.8 and later7, comparing both Device Library and OneLibrary/Device Library Plus after export, overwrite and deletion. Use retained6.8.7 reference evidence where available; do not reinstall/downgrade to reconstruct it.
 - [ ] USB-020 Perform physical player checks on actual target firmware: playlist order, artwork, cue/loop/grid/key, waveforms, search/sort, settings and playback near beginning/end.
 - [ ] USB-021 Validate CDJ-3000X/OneLibrary separately from legacy player support; latest desktop rekordbox compatibility does not certify the generated USB library.
 - [ ] USB-022 Verify generic-USB initialization/export/delete never touches stock iTunesDB, iPod_Control or the other logical role's selection/state.
 - [ ] USB-023 Verify the existing Reformat USB entry in Overview and the generic USB context menu across the remaining acceptance lanes. The initial missing-entry snapshot was superseded by personal182; the Overview flow has recorded user/readback acceptance. Further tests require a dedicated expendable generic target with exact identity/partition/filesystem confirmation, cancellation/failure and subsequent Configure/export; never use stock/dual by label alone. No new UI entry is requested.
+- [ ] USB-024 Reconcile the recorded FAT32 empty-to-allocated `write_verified_range` identity failure against current source; add positive generated FAT32 write/readback and exact-entity controls before changing pre/post-allocation identity semantics. A private reproduction is not an integrated fix.
+- [ ] USB-025 Recheck the engine/legacy CLI absent export-root creation-to-first-pin race; prove exclusive creation/first ownership and preserve an arriving foreign root. Keep desktop pre-existing-root guards and unprivileged filesystem support distinct.
+- [ ] USB-026 Compare current quiet-settings admission/ACK/reset ownership against the recorded equal-baseline/older-ACK draft prototype; prove newer drafts and global promotion survive success/failure/Restore/source/mount changes. Existing partial guards do not establish either an unfixed whole-family defect or complete closure.
 
 ## Stock iPod, Rockbox and dual
 
@@ -286,16 +438,18 @@ of ownership, not interchangeable successful track matches.
 - [ ] IPOD-004 Already-linked playlist selected for Export uses incremental Sync; new-playlist Export batches exact linked pending work in one captured operation.
 - [ ] IPOD-005 Unchanged playlists and known unchanged rejected sources are not repeatedly hydrated/read; inspect long-set and WAV header fallback paths with byte/open telemetry.
 - [ ] IPOD-006 Validate each advertised source codec per destination; stock omissions and Rockbox-supported WAVs remain separate truthful profiles.
-- [ ] IPOD-007 Never duplicate identical song exports after repeat Sync, shared membership, interrupted retry or different logical aliases.
+- [ ] IPOD-007 Repeat Sync, shared membership, interrupted retry and proven aliases of the same source identity must reuse media appropriately. Preserve distinct canonical-source identities/curation even when their audio bytes match; do not merge different files by digest alone.
 - [ ] IPOD-008 Manual Turn Up-style cover survives export/Sync/reconnect; model-specific artwork has correct dimensions/encoding/offsets and fast physical display.
 - [ ] IPOD-009 Delete one/many playlists quickly without retained-pixel compaction or unrelated media backup; shared music/artwork stays referenced correctly.
 - [ ] IPOD-010 Preserve foreign files/catalog references during failure compensation; an acknowledged copied file is not always safe to unlink after an external catalog adopts it.
 - [ ] IPOD-011 Test Play Counts/playback sidecars, external iTunes changes, disconnect/remount, late source edits and no-op shadow acceptance without false pending status.
-- [ ] IPOD-012 Validate cancellation and recovery before/after inner stock commit and outer dual failure; restore/reconcile disposable shadow truth without destructive guesswork.
-- [ ] IPOD-013 Rockbox selected export/append adoption/order/artwork/config/playlist paths/reconnect/delete behave as offered on actual firmware.
+- [ ] IPOD-012 Validate cancellation and recovery before/after inner stock commit and outer dual failure; restore/reconcile disposable shadow truth without destructive guesswork. Measure bounded reconciliation after late inner rollback so stale shadow cannot certify a later no-op/Sync.
+- [ ] IPOD-013 Rockbox selected export/append adoption/order/artwork/playlist paths/reconnect/delete behave as offered on actual firmware. Preserve user-owned config.cfg and database_*.tcd; Sync does not configure firmware or require database auto-update.
 - [ ] IPOD-014 Dual stock/Rockbox single-copy operations preserve both destinations, independent codec/art policy and exact one physical ownership lane.
 - [ ] IPOD-015 No full iPod backups or idle whole-media scans; bounded current-operation recovery retires only after verified success/rollback.
 - [ ] IPOD-016 Verify physical iPod playback and artwork after eject/reconnect/reboot, including very large capacity libraries and free-space/art-slot limits.
+- [ ] IPOD-017 Resolve advertised stock codec support versus new-copy admission, including AAC/ALAC/AIFF where offered; separately settle retained dual promotion. Record unsupported/unoffered formats truthfully rather than treating device hardware capability as implemented writer support.
+- [ ] IPOD-018 Reconcile zero-explicit-link artwork lookup for modern624-byte MHIT records against current production; verify correct artwork identity/fallback and preserve foreign/shared image references. The recorded private39-case candidate is not an integrated fix or firmware acceptance.
 
 ## Playback, waveform, browsing and daily workflow
 
@@ -306,7 +460,7 @@ of ownership, not interchangeable successful track matches.
 - [ ] UI-005 Load/Info/context actions operate on the visible active view and current source, including filtered Artists and USB rows.
 - [ ] UI-006 Late USB load cannot replace a newer Collection load; late decoder/manifest/errors cannot alter a newer track or Play/Pause/Stop/seek/cue intent.
 - [ ] UI-007 Test every enabled player layout (current UI:1 Player), enabled audio devices, device loss, Bluetooth/sample-rate changes and app activation/deactivation. Verify disabled layout choices remain unavailable; unoffered multi-deck layouts are a separate product decision.
-- [ ] UI-008 Play/Pause/Stop, seeking/scrub, first-beat positioning, loops, previous/next and EOF/autoplay work with duplicate occurrences and source changes.
+- [ ] UI-008 Play/Pause/Stop, seeking/scrub, first-beat positioning, loop behavior where offered, previous/next and EOF/autoplay work with duplicate occurrences and source changes. Existing loop data must survive even when an editor is unoffered.
 - [ ] UI-009 Verify very short remaining tails, exact EOF and sub-start-threshold clips end once rather than waiting silently; include immediate seek/retry controls.
 - [ ] UI-010 Hot/Memory/Session CUE momentary holds release on key-up, modal entry, source change, deactivation and shortcut recorder; no stuck playback/cue.
 - [ ] UI-011 Test every editable shortcut/modifier conflict, press/release ordering and macOS accent-entry behavior; right/middle waveform clicks cannot act as left seek/zoom gestures.
@@ -314,6 +468,8 @@ of ownership, not interchangeable successful track matches.
 - [ ] UI-013 Continue browsing, playing and editing during thousands of metadata/artwork/analysis writes and device transfers; record worst input/paint/audio gaps.
 - [ ] UI-014 Review all dialogs for meaningful error/retry/cancel and stale selection safety; routine completion remains quiet and errors never imply an unsaved success.
 - [ ] UI-015 Normal Quit with every active worker drains or retains actionable durable recovery, terminates helpers and does not lose later preferences.
+- [ ] UI-016 Reconcile deferred same-device USB scroll restoration against newer user gestures; same `_view_key` alone cannot authorize overriding later scroll. Separately measure `_remember_view` tree walks and whole device-state copies while preserving selection/scroll/drafts and complete first frames.
+- [ ] UI-017 Measure peak/resident memory and worker retirement across long sets, rapid repeated loads and analysis while browsing/playing; establish a realistic memory budget and preserve the newest complete load without accumulating obsolete PCM/waveforms/results.
 
 ## State, backup/restore and account isolation
 
@@ -327,6 +483,8 @@ of ownership, not interchangeable successful track matches.
 - [ ] STATE-008 Test application update, OS restart, network-volume loss, permissions/full disk and shutdown while saves finish; no false success or auto-reset of existing curation.
 - [ ] STATE-009 Account credentials stay in the recipient's Keychain; logs/backup/package never contain tokens, private likes metadata or Sonny's personal data.
 - [ ] STATE-010 Exercise encrypted backup password/cancel/wrong-password/corrupt-archive paths, versioned restore and manual backup location selection without partial overwrite or credentials in diagnostic output.
+- [ ] STATE-011 Maintain the exact saved Graveyard presentation after verified source changes and durable history/binding/import ACKs. Coordinate receipt/cache publication and crash recovery through the canonical lane with source/repository/Restore/newer-intention fences; cover unrelated additions, source round trips, failure/retry and Quit. Never regenerate authority from unverified cache (GAP-012).
+- [ ] STATE-012 Reconcile the recorded engine-only StateRepository post-publication stale-identity defensive race. Reproduce exact scope on owned temporary state and preserve fresh identity at publication/return; do not claim an ordinary app bypass where the app-instance lock already excludes it.
 
 ## Clean-user portability, installer and updates
 
@@ -349,6 +507,7 @@ of ownership, not interchangeable successful track matches.
 - [ ] INSTALL-017 Confirm uninstall/reinstall leaves user data recoverable, and a new account cannot read/use another account's library authority or credentials.
 - [ ] INSTALL-018 Give the friend build ID, download/open/update steps, expected first-run work, a concise feature test script and a privacy-conscious way to return failures/logs.
 - [ ] INSTALL-019 Test a different username/home, spaces/non-ASCII paths, standard account, missing network share, renamed external drive and denied removable-volume access; actionable choices replace developer-path assumptions.
+- [ ] INSTALL-020 Complete the actual private-recipient dependency/service/license and renderer-source distribution review in release-boundaries before packaging/sharing. Keep personal-beta signing scope explicit; do not imply a general public/notarized release from one accepted friend artifact.
 
 ## Confirmed defects to reconcile before RC
 
@@ -368,6 +527,31 @@ No existing full-gate pass by itself closes them.
 - [ ] GAP-009 Late USB playback choice, held cue release inside shortcut recorder, short-tail playback and analysis completion memo source identity.
 - [ ] GAP-010 Right/middle waveform action; each other undelivered row in the current ledger gets explicit disposition rather than disappearing from the plan.
 - [ ] GAP-011 Any previously private prototype/candidate is reviewed against current production and validated afresh; old scripts/results are not current fix authority.
+- [ ] GAP-012 Implement runtime renewal of the saved Graveyard presentation, coordinated with verified inputs, canonical ACKs and crash-safe cache publication; current186 receipt is valid but later unrelated identity changes can invalidate it (STATE-011).
+- [ ] GAP-013 Verify and complete startup recovery discovery with only the tag-order authority present; general tag recovery or conversion/locator-only coverage does not prove this path.
+- [ ] GAP-014 Fix legacy XML CLI conflict outcomes: preserved foreign audio/playlist conflicts currently return success and an M3U can reference wrong existing bytes. Correct truthful failure/identity validation without changing the separate native CDJ UI contract.
+- [ ] GAP-015 Retain the unexplained bounded deferred-cue timeout, earlier Qt signal, November30 BLUE cadence-budget miss and later heap-corruption worker exit as separate unresolved evidence. The unchanged focused BLUE pass and independently fixed presentation-counter race do not establish those causes. Sonny deferred the blocked low-level crash investigation while the original wrap-up completes. No narrow crash loops, arbitrary longer waits, oracle weakening or speculative GC/dependency workaround; required full validation remains intact.
+
+### Current dispositions within the historical gap families
+
+These are November30 source/evidence dispositions, not blanket6.8.8 or beta
+acceptance. An unchecked family remains open for the stated work; already-fixed
+subcases are not a request to reimplement them.
+
+| Item | Implemented/scoped evidence | Still required |
+| --- | --- | --- |
+| GAP-001 | Stock copied-path replacement/adoption guards and CDJ lexical/case/reference fixes have regressions | Two CDJ late-arrival publication/recovery P1s, final claim disposal and broader rollback siblings; portable positive FAT32/exFAT proof |
+| GAP-002 | Scoped audio/resource no-replace restoration, original-parent/entity checks, restore markers and exact byte capture have regressions | Final original/XML claim retirement and broader legacy ownership; do not call the entire family fixed |
+| GAP-003 | Ordinary-folder confirmed subtree/membership/identity envelope is source-covered | Reconcile smart/historical envelopes and fresh native-version acceptance |
+| GAP-004 | Size/incomplete-inventory refusal, stale-result fences and durable local save/rollback are source-covered | Usable exact-file acceptance and native Locator integration; prior-audio hash has no production producer, so safe refusal alone is unfinished functionality |
+| GAP-005 | Independent conversion/locator recovery discovery and later binding/provenance/ACK fixes are source-covered | Foreign-source queue policy, technical-field/format boundaries and fresh native acceptance |
+| GAP-006 | Detached imports, chooser/menu/adoption/modal fences, probe save rollback and failed-producer Quit retention are source-covered | Complete actual caller/dependency lifecycle matrix and native/recipient acceptance; preserve current failed jobs |
+| GAP-007 | Local Restore/playlist save rollback, artist rename outcome propagation and source-bound artwork modal actions are source-covered | Reconcile other hide/save callers; complete native functionality and remaining acceptance |
+| GAP-008 | Restore drains accepted import tasks through retirement/join; source-covered | Portable historical identities/proof validation, lossless native Restore and cross-source history (PREP-021/022, STATE-003/006) |
+| GAP-009 | Late USB load, held-cue recorder/release and source-bound analysis memo have scoped source fixes | Native short-tail/EOF startup-threshold behavior remains an implementation gap (UI-009); full relevant Cocoa/installed/native/version acceptance; separate GAP-015 uncertainty |
+| GAP-010 | Secondary waveform-button rejection has actual-event source regressions | Remaining native/Cocoa/installed acceptance plus RC-012 mapping of every other open audit row |
+| GAP-011 | Prior rejected CDJ/cleanup/decoder experiments are not production fixes | Fresh source comparison and appropriate proof before any reuse; preserve rejected positive-oracle failures |
+| GAP-012–015 | Current saved presentation/source evidence recorded; independent presentation-counter race has source fix/regressions | Explicit tasks above; blocked low-level crash investigation deferred at Sonny's request, causal findings remain open; no native source authority changes |
 
 ## Testing changes and release exit criteria
 
@@ -395,20 +579,27 @@ tests are reused only when they exercise the actual production assembly.
 
 ## Next-context start and execution order
 
-1. Read HANDOFF and this checklist; inspect dirty worktree and current agents.
-   Finish only any explicitly recorded prior-delivery blocker before new work.
-2. Establish the lane A baseline and the complete write/action coverage ledger.
+1. Read HANDOFF and this checklist; inspect current worktree and agents. The186
+   delivery/migration/cleanup is complete. Start the source-only saved-history
+   maintenance fix (GAP-012/STATE-011), preserving current curation and authority.
+2. Establish the already-installed6.8.8 baseline (VER-001/004) before any native
+   writes and complete the action/write coverage ledger (RC-001/012).
    Reproduce current P1/confirmed failures on owned fixtures; close data-loss and
    wrong-target defects first, then durable-success/recovery and queue deadlocks.
 3. Finish existing-feature native persistence gaps and exact-library fresh-user
    admission. Benchmark/optimize every write family with the same correctness
    oracles. Run artwork accuracy and performance as a full parallel workstream.
-4. Complete current6 native reopen/device acceptance. Have Sonny perform6.8.8
-   update, then revalidate. Only then migrate/test7 and its fresh-library lane.
+4. Complete the already-established6.8.8 baseline's native
+   reopen/device acceptance, retaining the incomplete prior6.8.7 lane honestly.
+   Only then have Sonny migrate/test7 and its fresh-library lane.
 5. Run the full personal clean-account first-install/update/credentials workflows,
    actual devices and realistic concurrent daily-workflow soak.
 6. Freeze, complete final gate, build/package, guarded install/relaunch and exact
    artifact handoff to the friend. Publish only the intended reviewed artifact.
+
+Rust implementation, unrelated product expansion and the broader public release
+remain deferred. A source-only baseline/fix can proceed without a native write;
+request one concrete manual native/device step only when its acceptance is ready.
 
 For each acceptance session ask Sonny for one concrete native/device step with
 its expected outcome. His availability enables thorough testing; it does not

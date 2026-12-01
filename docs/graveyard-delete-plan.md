@@ -6,6 +6,10 @@ the current validated delivery and preserved state. Sonny confirmed the November
 Current delivery is recorded in HANDOFF; exact disposal counts and operation receipts
 remain in the shared recovery domain. No agent has disposed of real source audio or
 run removal SQL as an implementation test. Sonny chooses and confirms targets.
+Those native acceptance/activation results retain their recorded6.8.7.0303
+scope; the later6.8.8.0308 update requires fresh domain/version validation.
+Saved-history presentation renewal and lossless native Restore remain open in
+the [beta checklist](rc-beta-checklist.md), independently of current installation.
 
 ## Confirmation and source contract
 

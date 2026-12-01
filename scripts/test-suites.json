@@ -19,6 +19,7 @@
         "test_collection_removal_controller",
         "test_conversion_acknowledgement",
         "test_graveyard",
+        "test_graveyard_legacy",
         "test_graveyard_readiness",
         "test_graveyard_ui",
         "test_import_analysis_flow",
@@ -331,6 +332,7 @@
       "description": "Native playback, decoding, seek/transport, cue triggers and keyboard gestures.",
       "quick": [
         "test_native_buffers",
+        "test_native_presentation_stats",
         "test_mp3_timing",
         "test_keyboard",
         "test_native_deck.TerminalSnapshotOrdering",

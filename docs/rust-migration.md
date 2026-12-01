@@ -8,7 +8,8 @@ been implemented or accepted by this document. Current checks and installation
 remain in [HANDOFF](HANDOFF.md).
 
 Sonny's subsequent instruction is **defects first**. This plan remains the chosen
-direction; implementation starts after the active defect pass and its validation.
+direction; implementation stays behind prioritized defects and the private-beta
+completion/acceptance work. No Rust rewrite is required for the first tester.
 
 ## Existing foundations and target
 
@@ -25,6 +26,14 @@ Catalog ambiguity, stale identities, native SQL semantics and filesystem races
 still require explicit contracts and tests. The new duplicate-playlist finding
 already crosses Python admission and Rust merging. A language change alone does
 not close it or the existing expected-absent publication/recovery failures.
+
+The duplicate track/playlist-ID guards subsequently shipped in personal186's
+Python write admission; generated preservation controls and the installed
+identity are recorded separately in HANDOFF. The Rust graph-validation slice
+below remains a migration proposal, not a claim that those original triggers
+are still unguarded. CDJ late-arrival publication/recovery remains open. Native
+profiles also require fresh6.8.8 acceptance after Sonny's November30 update;
+porting older6.8.7 behavior cannot grant that acceptance.
 
 ## Sequence and acceptance
 

@@ -535,7 +535,7 @@ class SettingsPageMixin:
 
         ids=set(self.hidden)|{tid for bag in self.removals.values() for tid in bag}
         disposed=graveyard.disposed_ids(self.lib,self.settings,ids,
-            verified=getattr(getattr(self,'tag_controller',None),'verified',False))
+            verified=getattr(getattr(self,'tag_controller',None),'verified',False),imported=getattr(self,'imported',{}))
         rows=[]
         for tid in sorted(self.hidden):
             if tid in disposed:continue

@@ -5,8 +5,9 @@ workspaces have no source discovery or publish-to-source API. Separate
 one-plan source pilots are described below. Ordinary core registration and initial
 full WAV/narrow CBR MP3 analysis now have separate accepted authorities and desktop
 integration; these research workspaces never provision or load those permissions.
-The accepted domains remain supported; current binary/source and exact-library
-authority provenance is in HANDOFF. Responsiveness build167/runtime3fb0ff60…,
+Each accepted domain remains bound to its exact library/schema/native version;
+a native application update does not extend earlier writer acceptance. Current
+binary/source and authority provenance is in HANDOFF. Responsiveness build167/runtime3fb0ff60…,
 whole-app build165/runtime7ffde716…
 and build160/source release `4a3d29a`/runtime `7bbe8577…` are prior delivery evidence. Existing
 Tag/Cue/Grid/Playlist permissions do not authorize registration or analysis writes.

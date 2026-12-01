@@ -112,6 +112,51 @@ class RemovalStore(unittest.TestCase):
         self.assertEqual(self.apply(review)['outcome'],'committed')
         self.assertFalse(self.audio.exists());self.assertTrue((self.trash/self.audio.name).is_file())
 
+    def test_original_terminal_operation_can_adopt_legacy_display_without_source_replay(self):
+        from soundbox import graveyard,graveyard_legacy
+        from soundbox.library import Library
+        review=self.prepare();folder=Path(review['folder']);plan=review['plan']
+        # Original active-row plans predate the optional raw selection field;
+        # their immutable native target already carries that independent fact.
+        plan['selections'][0].pop('native_path')
+        store.atomic_bytes(folder/'plan.json',store._json(plan));review['sha256']=store._sha(folder/'plan.json')
+        result=self.apply(review);selected=plan['selections'][0]
+        old=dict(operation_id=result['operation_id'],path=selected['path'],trash=result['trash'][selected['path']],
+            kept=selected.get('keep_file',False),plan_sha256=review['sha256'])
+        scope=dict(source=str(self.writer.database),kind='rekordbox-db',library_id='123')
+        before=self.state();trash=(self.trash/self.audio.name).read_bytes()
+        plan_bytes=(folder/'plan.json').read_bytes();result_bytes=(folder/'result.json').read_bytes()
+        with mock.patch.object(Path,'open',side_effect=AssertionError('No recovery/source/audio IO during adoption')):
+            adopted=graveyard_legacy.adopt({'1':old},scope,list(self.writer.file_id),plan_bytes,result_bytes)
+        library=Library({},[],self.writer.database,source_kind='rekordbox-db',source_library_id='123')
+        self.assertEqual(graveyard.disposed_ids(library,{graveyard.DISPOSAL_KEY:adopted},{'1'},verified=True),{'1'})
+        self.assertEqual(adopted['1'],old);self.assertEqual(self.state(),before)
+        self.assertEqual((self.trash/self.audio.name).read_bytes(),trash)
+
+    def test_original_shared_file_proof_preserves_imported_alias_without_fabricating_native_path(self):
+        from soundbox import graveyard,graveyard_legacy
+        from soundbox.library import Library,Track
+        alias=self.root/'import-alias';alias.symlink_to(self.root,target_is_directory=True)
+        spelling=str(alias/self.audio.name);conn=_connect(self.source/'master.db')
+        try:conn.execute("UPDATE djmdContent SET FolderPath=? WHERE ID='1'",(spelling,))
+        finally:conn.close()
+        entry={**self.entry,'id':'sb-import','native_id':'sb-import','native':dict(uuid=''),'path':spelling}
+        review=self.writer.prepare([entry]);folder=Path(review['folder']);plan=review['plan']
+        selected=plan['selections'][0]
+        self.assertTrue(selected['keep_file']);self.assertFalse(selected['native_active'])
+        selected.pop('native_path');store.atomic_bytes(folder/'plan.json',store._json(plan))
+        review['sha256']=store._sha(folder/'plan.json');before=self.state();audio=self.audio.read_bytes()
+        result=self.apply(review);old=dict(operation_id=result['operation_id'],path=selected['path'],trash='',
+            kept=True,plan_sha256=review['sha256'])
+        adopted=graveyard_legacy.adopt({'sb-import':old},dict(source=str(self.writer.database),kind='rekordbox-db',
+            library_id='123'),list(self.writer.file_id),(folder/'plan.json').read_bytes(),(folder/'result.json').read_bytes())
+        record=next(v for v in adopted.values() if v.get('format')==graveyard_legacy.FORMAT)
+        self.assertIsNone(record['native_path']);self.assertEqual(record['import_aliases'],[spelling])
+        track=Track('sb-import','Import','',Path(spelling).as_uri(),imported=True)
+        library=Library({'sb-import':track},[],self.writer.database,source_kind='rekordbox-db',source_library_id='123')
+        self.assertEqual(graveyard.disposed_ids(library,{graveyard.DISPOSAL_KEY:adopted},{'sb-import'},verified=True),{'sb-import'})
+        self.assertEqual(self.state(),before);self.assertEqual(self.audio.read_bytes(),audio)
+
     def test_atomic_disposal_commits_without_trash_enumeration_permission(self):
         from soundbox.mac_trash import move_confirmed,fallback_name
         self.writer.trash=lambda p:move_confirmed(p,self.trash)

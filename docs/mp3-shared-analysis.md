@@ -1,7 +1,7 @@
 # MP3 shared-analysis follow-up
 
-Started November 2, 2026 at Sonny's request. **The independently accepted CBR
-profile remains supported; current installed identity and exact-library authority
+Started November 2, 2026 at Sonny's request. **The implementation retains its
+independent CBR profile; current installed identity and exact-library authority
 status are recorded in [HANDOFF](HANDOFF.md).** Personal build169, responsiveness build167/
 runtime `3fb0ff60…`, whole-app build165/runtime `7ffde716…`, build163,
 source release `4a3d29a` and build160 are prior delivery evidence. The cleanup
@@ -13,6 +13,8 @@ and48kHz MP3 publication remain gated. The separate WAV v1 scope is unchanged.
 Current runtime provenance stays in [HANDOFF](HANDOFF.md).
 Historical closed-app work instructions below grant no current permission to
 control the app, repeat a pilot or add generated songs.
+The native acceptance below is for its recorded6.8.7.0303 profile. It does not
+certify the later6.8.8.0308 update; fresh domain/version acceptance remains required.
 The November23 accepted-delivery cleanup retired completed diagnostic DB/state,
 generated-media and capture payloads from the Logs locations below. Their retained-
 copy descriptions are historical, not a current replay inventory. Small receipts,

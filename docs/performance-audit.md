@@ -5,11 +5,15 @@ captures/copies follow the current retention rules; preserve compact receipts,
 required fixtures and unfinished recovery. Historical approvals are not current
 source/device/app-control permissions. Current installation is in [HANDOFF](HANDOFF.md).
 
-November28 review: all measurements and validation totals below keep their dated
-scope. The earlier candidate is not installed and predates the new defect fixes.
-Its failed gate, later green inherited baseline and repaired-tree final validation
-have separate scopes; focused passes and benchmark equality are not release proof.
-Current blockers, installed182 and candidate identities are tracked in HANDOFF.
+All measurements and validation totals below keep their dated scope. At the
+November28 checkpoint the candidate was uninstalled and182 was current; those
+states are historical. Its failed gate, later green inherited baseline and
+repaired-tree final validation have separate scopes. HANDOFF owns the superseding
+installed identity; focused passes and benchmark equality are not release proof.
+The [beta checklist](rc-beta-checklist.md) owns remaining performance work.
+The existing1500ms complete-startup proxy target has no fresh passing result;
+component improvements and warm launch observations cannot substitute for it.
+Earlier6.8.7 writer timings do not establish6.8.8 native acceptance.
 
 ## CDJ fresh candidate map reuse — November28 source-only
 

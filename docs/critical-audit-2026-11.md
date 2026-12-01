@@ -20,6 +20,58 @@ See [HANDOFF](HANDOFF.md) for the operational
 blocker and [the dated source record](background-source-2026-11-27.md) for the
 overlapping fifty work chunks; those chunks are not fifty delivered fixes.
 
+The November30 personal186 migration/install later closes the saved-state hold
+recorded below; HANDOFF owns its actual identity and validation. Sonny subsequently
+installed rekordbox6.8.8.0308. Earlier6.8.7 native-domain acceptance remains dated
+evidence, not certification or permission for the updated version. Fresh6.8.8
+source/profile/recovery and normal native-reopen acceptance are deferred to the
+next context. The [field/operation completeness audit](shared-library-audit-2026-11.md#november30-field-and-operation-completeness)
+and [beta checklist](rc-beta-checklist.md) retain the full offered-feature scope,
+including local iPod readiness alongside the friend's USB/CDJ test lane.
+
+## Wrap-validation hold — November30
+
+The first fresh bare `./check.sh --render` completed all6296 offscreen cases with
+zero skips/expected failures, then failed one Cocoa BLUE92 cadence assertion:
+20.833291ms maximum gap exceeded18.333333ms. The unchanged exact focused case
+passed once in2.969s. That diagnostic does not turn the failed full gate green.
+
+The unchanged bare repeat's offscreen worker0 then exited with SIGTRAP and no
+result report. Its OS crash record explicitly reports libmalloc free-block
+memory corruption; the detecting allocation is `QString::fromLatin1` during
+QListView/QComboBox layout/polish.358 progress dots place the next assigned case
+near `DeviceNavigationPublication.test_sidebar_playlist_mouse_drag_keeps_device_navigation_and_selection`,
+whose MainWindow construction prepares the global MySettingsEditor. This is
+detection context, not proof of which earlier allocation/write caused corruption
+or that the test's drag code ran. Other workers were still finishing at this
+recording checkpoint; the repeat has no complete-gate success.
+
+A bounded read-only lifecycle/code/crash assessment establishes no causal owner
+bug or repair. Neither event is equated with the earlier worker signals or cue
+deadline. No crash loops, test/oracle/timeout changes, dependency changes or GC
+workaround were performed. Small receipts are under
+`wrapup-20261130-beta-checklist/` in the private SoundBox log root, including
+`gate-attempt1.json`, `blue-focused-diagnostic.json` and
+`qt-malloc-crash-assessment.json`; no full crash copy was retained there.
+[HANDOFF](HANDOFF.md) owns the operational hold and installed186's separate dated
+evidence; [GAP-015](rc-beta-checklist.md#confirmed-defects-to-reconcile-before-rc)
+retains the unresolved validation finding. No publication success is claimed at
+that interrupted checkpoint.
+
+The subsequent source fix serializes generation/latest-frame/statistics admission
+and reset in `native/PresentedFrameState.h`, and provides one detached C/Python
+count/FPS/gap snapshot. Six deterministic accumulator/binding tests cover callback
+interleaving, reset cutoff, generation/order/invalid timestamps, snapshots and
+old-library capability refusal. This proves an independent measurement defect;
+it does not attribute the original BLUE miss or heap corruption to that race.
+The existing timing thresholds and test inventory remain intact.
+
+Sonny requested skipping the blocked low-level crash investigation and completing
+the original checklist wrap-up in a fresh session. The investigation is deferred,
+with its evidence and GAP-015 open. No further low-level diagnostic work or
+security-control change is part of this continuation. The fresh complete gate,
+source publication and any new package/install identity are owned by HANDOFF.
+
 ## Reentry review — November28
 
 The [reentry review](reentry-review-2026-11-28.md) reproduced duplicate Classic
@@ -75,6 +127,79 @@ keeping that installed182 copy and finishing a clean published source checkpoint
 before restart. No installation or migration was performed. Current operational
 status belongs solely in [HANDOFF](HANDOFF.md). This finding records no accepted
 repair design or migration.
+
+Post-restart source work introduces explicit `graveyard_legacy.adopt` and a distinct
+compact display-only receipt, retaining the original key/value history. Original
+plan bytes, supported historical authority metadata, terminal result, confirmation,
+source/library/original-file identity and path/Trash/kept facts must agree. Missing
+raw-native facts stay missing; verified absence yields to reappearing local/native/
+UUID identity and unexplained bindings. Native rows still need exact raw proof.
+Unregistered imports match their exact captured identity. For one kept import,
+the same original operation's retained canonical-file entry and full unselected
+active native reference independently prove its saved alias; that fact does not
+become a missing selected native path or native matching permission.
+
+Fresh closed-state metadata projection proves all520 original operations/receipts,
+retains all old values and reproduces the exact16 visible rows on the cached source
+model and after the ordinary saved-binding/import projection. The first strict
+projection exposed17 rows until that original kept-file proof was accounted for.
+The production assembly then exposed an intentionally absent bound import; a
+blanket issue veto had blocked every absent-history match. The exact original
+terminal identity plus unique saved binding and current imported path now explain
+only that disposal. New relinks, replacements and unidentified aliases refuse;
+the issue/binding remain unchanged. All18 missing native paths remain absent. No current
+native DB/XML, audio or Trash contents were read; no state migration or install
+ran. Kernel device numbers changed after reboot, so original file identity remains
+historical rather than a renewed current write guard. Small receipts are in
+`graveyard-adoption-20261130/` under the SoundBox log root. At that source-only
+checkpoint, fresh native absence, canonical publication, first-frame behavior and
+installed acceptance remained open.
+
+Later the same day Sonny authorized completing the upgrade. A separate saved-view
+receipt now compares independently observed native and cached suppression, binding
+all display dependencies without marking cache data verified. A real synthetic
+MainWindow constructor test proves the native-scoped first Settings frame before
+callbacks. The final6375-case bare gate, package/isolation and actual closed-state
+migration/install pass. Personal186 normally runs with the exact16-row current
+view, all original receipts and the unchanged failed conversion. Postlaunch
+canonical/settings/provider/artwork and native DB/companion checks pass; only three
+derived caches refresh. Completed rollback/capture payloads were retired after
+accepted verification. Current identity and bounded evidence are in HANDOFF and
+`graveyard-upgrade-20261130/` under the private SoundBox log root. This closes the
+actual saved-state install hold, not the independent maintenance finding below.
+
+## Saved-history presentation maintenance — November30
+
+**Confirmed separate P2 follow-up; not a failed current-install proof.** The
+installed186 receipt remains valid for its current refreshed cache and16-row view.
+The presentation signature correctly refuses changed identity dependencies, but
+there is no runtime caller renewing it after later changes.
+
+Pure synthetic reproduction: create an adopted disposed `local` row, prepare its
+presentation from agreeing verified/cached models, then add either an unrelated
+native Track, an unrelated imported path or an unrelated valid disposal receipt.
+For each change, `disposed_ids(..., verified=False)` no longer suppresses `local`,
+while `verified=True` still suppresses it. The complete identity/history/import
+signature changed as designed. No live state, source, media or app was involved.
+
+`graveyard.prepare_presentation` currently has only API/test callers. Normal
+`MainWindow._on_refresh_done` / `_cache_library` publishes newer cached identities;
+removal ACKs and ordinary import/binding commits change durable history/input
+owners. Neither coordinates a replacement presentation receipt. A later startup
+can expose old rows and their local Restore action until fresh verification.
+Collection exclusions remain intact; filtering performs no automatic restoration
+or deletion. The accepted actual-install cleanup need not retain full snapshots
+for this separate source task.
+
+Add a Graveyard presentation owner coordinated with verified source publication,
+durable history/binding/import ACKs and exact cache publication generation. Capture
+detached verified inputs, use the canonical state lane, preserve newer intentions
+and source/repository/restore ownership through joined delivery, and coordinate
+crash recovery for both publications. Updating only after the cache callback leaves
+a restart window. Do not loosen receipt validation, label unverified cache fresh,
+invent curation pins or introduce native write authority. Regressions must cover
+later edits, stale/failed publication, restart, source round trips, restore and
+Quit through actual production assembly. This remains ahead of Rust implementation.
 
 ## RC ownership recheck — November26
 
@@ -959,6 +1084,24 @@ later implemented outcomes are explicitly identified below.
   Exclusive creation closes the reproduced injection; creation-to-first-pin
   authority still needs review. Proof:
   `critical-browsing-ux-audit-20261117/rockbox-new-root-admission-race-proof-20261118.json`.
+
+November30 source-only reconciliation of the November18 proposals above:
+`UsbDevicePages.set_snapshot` now resets each settings editor on a different
+device and retains same-device drafts, so the original equal-baseline A→B
+prototype is not evidence that those reset guards are still absent. Current
+`dual_ipod` also retains an inner exception's `recovery required` outcome in
+its failure set; do not reopen the original nested-outcome downgrade from this
+diary alone. This read-only reconciliation adds no fresh test or hardware credit.
+The independent late-failure disposable-shadow retry cost remains recorded above.
+
+The dormant `_import_usb_my_settings` has no offered UI caller; its older late
+promotion/availability findings do not require introducing that action. Current
+`DeviceSession` still creates a requested export root with `exist_ok=True`
+before first identity pin, and `write_verified_range` still compares the landed
+entry with a prewrite inode. Those source observations retain the original raw
+root-creation and empty-FAT-allocation boundaries for separate generated proofs.
+Modern zero-explicit-link MHIT artwork preservation also retains its distinct
+profile/acceptance work; ordinary explicit-link success does not certify it.
 
 ## Reproduced follow-ups for later updates — November17
 

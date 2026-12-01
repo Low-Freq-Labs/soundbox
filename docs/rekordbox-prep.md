@@ -1,5 +1,11 @@
 # Rekordbox prep editing — approved plan and milestone gates
 
+Version boundary: Sonny installed rekordbox6.8.8.0308 on November30 after the
+personal186 delivery. The6.8.7.0303 references and accepted authorities below are
+historical exact-library/domain evidence; they do not certify6.8.8. Fresh source,
+schema, companion, recovery and native-reopen checks are pending. Finish that6
+baseline before7; never restamp old authorities. [HANDOFF](HANDOFF.md) owns status.
+
 Native sibling ordering, its independent acceptance flag, playlist-only icon
 preferences and bounded native commands are documented in
 [native-playlist-order.md](native-playlist-order.md). Artists is a virtual

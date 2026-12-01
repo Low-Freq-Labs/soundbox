@@ -635,7 +635,8 @@ local-install route requires affected/Cocoa plus strict package/isolated/guarded
 preservation/runtime evidence, and cannot become a full-release/publication claim.
 No package, Keychain signing, installation or real-app control has occurred yet.
 
-That statement closes the pre-build checkpoint. Later79-case Cocoa acceptance,
-signed candidate checks, factual Qt-notice refresh and the still-pending local
-installation are recorded in [the current handoff](HANDOFF.md). Its current
-identity and blockers supersede intermediate statuses above.
+That statement closes the historical pre-build checkpoint. Later79-case Cocoa
+acceptance, signed candidate checks, factual Qt-notice refresh and the completed
+personal186 installation/verification have their own evidence in
+[HANDOFF](HANDOFF.md). Its current identity, version boundaries and open beta work
+supersede intermediate pending/failed delivery statuses above without erasing them.

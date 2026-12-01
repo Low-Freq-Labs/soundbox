@@ -13,6 +13,13 @@ installed rekordbox version changed in those checkpoints. [HANDOFF](HANDOFF.md)
 and [next-session work](NEXT_SESSION.md) own the current source/candidate/install
 status. Historical lane results below do not replace later acceptance.
 
+November30 reconciliation: personal186 later completed the guarded legacy
+Graveyard migration/install; Sonny then updated RB to6.8.8.0308 and confirmed
+SB-exported artwork displays on CDJs. The [beta release checklist](rc-beta-checklist.md)
+is now the single execution queue with source-fixed versus open dispositions.
+The then-next upgrade/install statements below remain historical, not current
+instructions or fresh6.8.8 acceptance.
+
 ## Lane A baseline
 
 Repository HEAD at start: `86351c3`; installed runtime code:
@@ -52,7 +59,7 @@ signature, startup, paired-readback, preservation and cleanup receipts remain
 under `~/Library/Logs/Soundbox/friend-ready-20261125/delivery/`.
 The built installer was not published or tested through actual macOS Installer.
 
-## Current checklist dispositions
+## November26 checklist dispositions
 
 | Item | Status | Evidence and remaining boundary |
 | --- | --- | --- |

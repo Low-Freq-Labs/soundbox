@@ -1,5 +1,10 @@
 # SoundBox player
 
+Player behavior below is distinct from native write acceptance. Sonny installed
+rekordbox6.8.8.0308 after personal186 acceptance; prior6.8.7 cue/grid/analysis
+profiles do not certify that update. Fresh exact-version/domain and native-reopen
+checks remain pending in [HANDOFF](HANDOFF.md) and the [beta checklist](rc-beta-checklist.md).
+
 Sonny's November17 requirement protects the current fast local-song load and
 first complete waveform above other player work. Measure native source readiness
 and full waveform visibility separately; partial first paint does not count.
@@ -1537,6 +1542,11 @@ measurements. The compact-cache and source-clock contracts above take precedence
 - A display-link target is a submission deadline, not proof that its drawable
   reached the screen. Presentation diagnostics and waveform grabs use
   `MTLDrawable.presentedTime`; zero-time dropped drawables are ignored.
+  `PresentedFrameState` serializes generation/latest-frame admission, diagnostic
+  counters and reset under one mutex. Count/FPS/max-gap reads use one detached
+  snapshot; delayed handlers for presentations before reset cannot enter its new
+  measurement window. This protects measurement consistency, not display-rate
+  guarantees or permission to relax cadence thresholds.
   Latency is one frame, and a grab holds the newest fresh presented or already
   committed source frame so an in-flight drawable cannot land and then rewind.
   Moving and held frames share the same one-physical-pixel spatial footprint.

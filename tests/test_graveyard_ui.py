@@ -20,6 +20,53 @@ from soundbox.state_repository import read_state
 from desktop.removal import KEY,DONE,REVIEW
 
 
+class GraveyardStartupPresentation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
+
+    def test_native_scoped_saved_view_is_complete_before_first_frame_without_source_verification(self):
+        from desktop.app import MainWindow
+        from soundbox import graveyard_legacy,libcache
+        from soundbox.rekordbox_removal_store import confirmation
+        from soundbox.state_repository import StateRepository
+        from desktop.settings_page import _GRAVE_ROLE
+        from test_graveyard_legacy import evidence,encoded
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder).resolve();state=root/'state';state.mkdir()
+            source=root/'source/master.db';audio=root/'missing-song.wav'
+            plan,result,old=evidence();plan['authority']['database']=str(source)
+            plan['selections'][0].update(path=str(audio),native_path=str(audio))
+            plan['targets'][0]['path']=str(audio);plan['audio'][0]['path']=str(audio)
+            raw=encoded(plan);result.update(source=str(source),plan_sha256=hashlib.sha256(raw).hexdigest(),
+                selection_sha256=confirmation(plan),trash={str(audio):str(root/'trash/song.wav')})
+            old.update(path=str(audio),trash=result['trash'][str(audio)],plan_sha256=result['plan_sha256'])
+            scope=dict(source=str(source),kind='rekordbox-db',library_id='123')
+            history=graveyard_legacy.adopt({'local':old},scope,[1,2],raw,encoded(result))
+            library=Library({'2':Track('2','Other','',(root/'missing-other.wav').as_uri(),
+                source_native_id='2',source_uuid='00000000-0000-4000-8000-000000000002')},[],source,
+                source_kind='rekordbox-db',source_library_id='123')
+            settings=dict(rekordbox_db_path=str(source));settings[DONE]=history
+            settings[graveyard.PRESENTATION_KEY]=graveyard.prepare_presentation(
+                library,library,settings,{'local','visible'},imported={})
+            repository=StateRepository(state/'library.json');repository.load()
+            repository.save(dict(hidden_tracks={'local':'2026-11-30','visible':'2026-11-30'},settings=settings,imported={}))
+            libcache.dump(library,state/'libcache.json')
+            with mock.patch.object(MainWindow,'_refresh_devices'), \
+                    mock.patch('soundbox.rekordbox_db.db_available',return_value=False), \
+                    mock.patch('soundbox.rekordbox_db.load_live',side_effect=AssertionError('No real source read')):
+                window=MainWindow(isolated_dir=state)
+                try:
+                    # Assert directly after construction: no events, fresh read,
+                    # settings click or later callback can repair this frame.
+                    self.assertFalse(window.tag_controller.verified)
+                    self.assertEqual(window.lib.source_kind,'rekordbox-db')
+                    self.assertEqual(window.graveyard_controller.ids(),{'visible'})
+                    self.assertEqual(window._grave.topLevelItemCount(),1)
+                    self.assertEqual(window._grave.topLevelItem(0).data(0,_GRAVE_ROLE),('del','visible',None))
+                finally:
+                    window.shutdown();window.close();window.deleteLater();self.app.processEvents()
+
+
 class GraveyardUI(unittest.TestCase):
     @classmethod
     def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])

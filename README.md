@@ -2,7 +2,7 @@
 
 Native macOS music-library app: rekordbox → USB, stock iPod and Rockbox, with a CoreAudio/Metal player.
 
-- [Start and build](docs/getting-started.md) · [Current handoff](docs/HANDOFF.md)
+- [Start and build](docs/getting-started.md) · [Current handoff](docs/HANDOFF.md) · [Beta checklist](docs/rc-beta-checklist.md)
 - [Developer instructions](AGENTS.md) · [Architecture](docs/ARCHITECTURE.md) · [Layout/retention](docs/PROJECT_LAYOUT.md)
 - [Desktop](desktop/README.md): pages, browser, player and task ownership.
 - [Engine](soundbox/README.md): library, source transactions, analysis and exporters.

@@ -6,7 +6,8 @@ Public keeps the rekordbox card and does not import or show SoundCloud code.
 
 ## Setup
 
-1. Keep the existing SoundCloud application's website and registered redirect URI.
+1. Use your own registered SoundCloud application credentials and public profile;
+   keep that application's website and registered redirect URI unchanged.
 2. Open **Settings → Connections → SoundCloud → Connect**.
 3. Enter the app's Client ID, Client Secret, and your public profile URL (for
    example, `https://soundcloud.com/your-name`), then click **Save**.
@@ -20,6 +21,10 @@ This flow does not use `/me`, private account access, or the website's session.
 For application registration and access requirements, see SoundCloud’s
 [registration guide](https://developers.soundcloud.com/docs/api/register-app) and
 [OAuth guide](https://developers.soundcloud.com/docs/api/guide).
+
+The installer carries no Sonny-specific registration credentials, tokens or
+profile/likes state. Each recipient sets up their own optional connection;
+packaging and offline mocks do not establish their account/service acceptance.
 
 **Edit…** reopens the credentials and profile fields; Cancel preserves the
 existing connection. Saving reuses a valid application token when the credentials
@@ -117,9 +122,10 @@ same-account cached likes, exactly one shared launch refresh/cancellation/comple
 receive-bound metadata cancellation, general-search
 fallback and mixed manual results. Legacy OAuth callback/PKCE tests remain.
 Hermetic UI renders never use live Keychain, account sessions or devices.
-Real Keychain consent, application-token exchange and the user's actual public-likes scan
-are checked through the installed application; automated mocks do
-not certify those external steps. Current installation status: [HANDOFF](HANDOFF.md).
+Real Keychain consent, application-token exchange and the user's actual public-likes
+scan require separate installed-application acceptance; automated mocks do not
+certify those external steps or another recipient's connection. Current
+installation status: [HANDOFF](HANDOFF.md).
 
 Artist/edition matching shares the metadata credit parser. Named editions use
 their creator as effective artist, Unicode accent forms agree, and original or

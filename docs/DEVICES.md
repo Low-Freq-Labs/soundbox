@@ -1,5 +1,11 @@
 # SoundBox device layouts
 
+The [beta checklist](rc-beta-checklist.md) owns the complete remaining device
+work and acceptance. Sonny's current desktop rekordbox is6.8.8.0308; earlier
+6.8.7 source-writer acceptance does not certify the updated version. Existing
+device/export behavior below retains its own source, mount, format and firmware
+guards; version-specific native and recipient acceptance remain separate.
+
 Device, song and playlist labels use **iTunes**, **Rockbox**, or
 **iTunes/Rockbox** for their database availability. Internal stock/dual profile
 identities and the separate generic-USB Export contract remain unchanged.
@@ -559,8 +565,9 @@ is discarded in memory without inspecting the payload. FAT-style case variants,
 lexical aliases, and symlink redirects into the tree fail closed. Consequently,
 rekordbox changes below `/PIONEER` cannot independently surface **Sync needed**.
 The dedicated CDJ exporter above has its own scoped contract. The legacy filesystem
-erase backend still requires explicit whole-volume confirmation; the native USB
-music menu exposes neither erase nor format. The separate guarded formatting
+erase backend still requires explicit whole-volume confirmation. Generic CDJ USBs
+instead expose the separately confirmed Reformat USB action described above;
+their menu does not expose filesystem-device Erase. The guarded formatting
 backend continues to refuse physical stock and dual iPods.
 
 Normal dual-iPod Export/Sync and playlist drops authorize their guarded plan
@@ -850,9 +857,10 @@ firmware-omission list.
 
 Curated SoundBox JPEGs are also the stock-art source of truth. Video RGB565
 formats1028(100×100)/1029(200×200) and Classic1055(128×128)/1060(320×320)/
-1061(small thumbnail) have separate derivative profiles. The observed Classic
-small-thumbnail variant uses a55-pixel canvas and56-pixel stride (6160bytes);
-it is not silently treated as a56×56 image. Preserve opaque existing image
+1061(small thumbnail) have separate derivative profiles. The ordinary Classic
+1061 profile is56×56 (6272bytes); its independently recognized alternate uses a
+55-pixel canvas and56-pixel stride (6160bytes). Preserve the observed profile
+rather than silently treating the two as identical. Preserve opaque existing image
 headers/children when updating incremental art. A background worker pre-renders
 the attached compatible profile
 into a content-addressed AppData cache only with a stock-capable iPod attached,

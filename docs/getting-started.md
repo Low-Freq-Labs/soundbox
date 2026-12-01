@@ -4,8 +4,10 @@ SoundBox is a macOS desktop app for browsing/preparing a rekordbox library and e
 
 ## Installer
 
-The first-tester installer is an Apple Silicon macOS package; installation and
-updates replace the app without copying anyone else's library or settings. See
+Packaging tooling produces an Apple Silicon macOS installer; clean-recipient
+install/update acceptance and first-tester delivery remain gated by the
+[beta checklist](rc-beta-checklist.md). Installation and updates replace the app
+without copying anyone else's library or settings. See
 [installer/signing scope](macos-installer.md). A new installation uses three short
 [setup pages](first-launch.md): choose the library, choose cleanup or original
 metadata, and independently opt into automatic artwork. Native writing on another

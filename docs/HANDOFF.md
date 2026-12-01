@@ -1,130 +1,144 @@
-# SoundBox restart checkpoint — November30,2026
+# SoundBox — beta checklist checkpoint, November30,2026
 
-## Current scope and source
+## Source publication and next context
 
-Sonny resumed normal development rules and requested a full wrap before restarting
-the computer. After the actual-state compatibility review, he explicitly chose:
-**keep the current installed app and finish a clean published restart checkpoint**.
-This checkpoint delivers validated source/documentation and preserves the held
-candidate; it does not claim a completed runtime upgrade. No reboot command or
-real-app input, termination or launch occurred. Defects remain ahead of the
-accepted [staged Rust rebuild](rust-migration.md).
+Sonny requested checklist consolidation and a full wrap-up, with beta
+implementation to begin in a new context when ready. The
+[beta release checklist](rc-beta-checklist.md) is the single execution queue:
+269 identified items, all28 screenshot fields, offered-feature operations,
+source-fixed/open defect dispositions, performance, native/version/recipient and
+device acceptance, installer and final artifact gates. Supporting audits own
+reproductions/evidence. [NEXT_SESSION](NEXT_SESSION.md) gives the exact entrypoint.
 
-Branch `main`; validated runtime source commit:
-`afb27e9272f064988c0a8a926a44331d274c1fb0`.
-The closing commit changes documentation only. All71 intended non-Markdown paths
-have an explicit reviewer; the inherited worktree was preserved. Tested runtime
-fingerprint remains
-`7fd4fe2e3dd6b38e6ca69e08ec54326af54338714348e896aaaf60c0b65434e3`.
-Repository publication and installed identity are separate; never restamp an older
-binary to match a later documentation commit.
+Current branch is `main`; this source checkpoint follows
+`ce9f4a43cd6102ebee55ebbf1a32f1419ec78984`. The complete source gate passes and
+the checkpoint is committed/pushed; the compact publication receipt identifies
+its exact revision and remote verification. Sonny explicitly retained installed186.
+No beta implementation, new native authority, source/device test or friend
+artifact release was performed in the consolidation pass.
 
-## Validation and review
+## Installed app identity and accepted delivery
 
-The November30 bare `./check.sh --render` exits0: **6348 unique tests**,6269
-complete offscreen cases in755.066s and79 Cocoa cases in80.360s. Every discovered
-case ran once; zero skips/expected failures and exact reconciled inventories.
-Pyflakes,169-file engine types, native deck/process/identity builds,13 Rust tests,
-243-file pinned vendor integrity and all immutable offline fixtures pass.
-The sandboxed12-song/zero-device render was inspected. All56 dependency pins
-match Python3.14.4; `pip check` passes. Runtime/test/build inputs stayed exact.
+Personal186 remains installed at `/Applications/Soundbox.app`. Sonny confirms
+normal appearance. Its prior guarded migration/install, normal CoreAudio/Metal
+startup and actual runtime preservation are accepted; last observed startup
+loaded3299 tracks/86 playlists. No real-app input/termination was automated.
 
-The earlier Qt worker SIGTRAP/SIGBUS did not recur; its cause remains
-unestablished. No speculative Qt/dependency/GC workaround or narrow diagnostic
-retry loop was introduced. November28 failures and focused results remain dated
-in [the reentry review](reentry-review-2026-11-28.md), not the latest gate result.
+The bundle truthfully retains its build-time revision
+`ce9f4a43cd6102ebee55ebbf1a32f1419ec78984` with dirty=true. Do not restamp it as a
+new checkpoint. Runtime fingerprint:
+`51f9d71ef7ce0b23f533c95f7d551e3cd95ab0b7628d87f9fdd6c6cc0bfe5554`.
+Executable SHA256:
+`78cca2b3ae1ccb344977943051765433f79d3e580c41131d1bfd26f6ac646f03`.
 
-All161 documentation/manifest/license items have per-file review basis, hashes,
-findings/corrections and limits. Current first-party contents were read fully;
-28 archives received historical/safety-context review; pinned upstream material
-received integrity/scope checks. All107 authored/archive and25 pinned-upstream
-Markdown files received local path/anchor checks: zero authored errors and58
-explicitly enumerated omitted upstream targets. Folder navigation, instruction
-parity and the final diff were checked. These depths do not imply external-link,
-legal/service, physical hardware or universal-correctness certification.
+The initial consolidation independently verified the installed signature,257
+runtime modules, startup scripts, known-private-path inspection and then-current
+source fingerprint/executable parity. The subsequent presentation-statistics fix
+changes native runtime and its Python diagnostic binding; installed186 does not
+contain it. Its original identity above remains valid. Sonny explicitly chose to
+keep186 installed and finish this source checkpoint. No new package, installation
+or installed acceptance is claimed for the diagnostic fix.
 
-Compact evidence: `~/Library/Logs/Soundbox/wrap-restart-20261130/`.
-`final-gate.json`, `complete-diff-review-index.json`, `documentation-review.json`
-and `final-local-doc-links.json` own those scopes; `closure.json` owns actual Git,
-remote, worktree and cleanup results. Earlier repair receipts remain in
-`reentry-review-20261128/`.
+## Preserved migration and current version boundary
 
-## Installed app and held candidate
+The explicit legacy upgrade added520 source-bound display receipts while keeping
+original history,18 missing raw native paths and the exact16-row Graveyard view.
+History has1044 entries. Fresh native/cached/unverified views agreed at delivery;
+the refreshed next-startup cache retained that view. Display receipts grant no
+source verification or write authority. At accepted186 startup, the complete
+canonical/settings/provider/artwork state,11561 protected files and15940 checked
+original/conversion/recovery inventory entries remained exact except three
+permitted derived-cache refreshes. Native DB/WAL/journal/XML were unchanged at
+that pre-update acceptance. The failed compressed-format conversion remains
+saved and idle; never clear it merely to empty the queue.
 
-**Installed personal182 is unchanged.** `/Applications/Soundbox.app`:
-Git86351c3/dirty=true, fingerprint
-`734894383c4c2876174ccdcf9751b713f59cfb05a25332fa1e4b89f9de38e90a`,
-executable SHA256
-`a1028b1f79f87fc7a59bb774a6c0d98e28be759d81aea59d11558b8f1a0b40a3`.
-Fresh ordinary deep signature, signed Contents and saved icon checks pass.
-Under a fresh closed application lease, all11561 protected files and103881
-AppData inventory entries matched the captured baseline exactly, including
-canonical state/referenced records, curation/art/authorities/provider/preferences
-and original-conversion/recovery inventory. No stage, previous app, replacement,
-normal relaunch, source/device write or authority activation occurred.
-`unchanged-installed-state.json` records this bounded closed-state proof.
+Sonny subsequently updated rekordbox. Read-only application Info.plist inspection
+confirms **6.8.8.0308** at `/Applications/rekordbox 6/rekordbox.app`. No current
+native-library inspection, native reopen, schema/companion comparison or authority
+activation was performed afterward. Prior6.8.7 acceptance is historical; establish
+VER-001/004/005/010 before native writes. Do not restamp authorities or require a
+downgrade. Complete6 before the planned7 test.
 
-**Held clean personal185:** `dist/personal/Soundbox.app`, source commitafb27e9,
-fingerprint7fd4fe2e… above, executable
-`0e99cb2b8fb46c60fc415319450df03b598081e4f9934d57bad275ba5f8b576c`.
-Strict signature/composition and256 first-party module/code checks pass;
-2667 payload entries pass known-private-path admission. Isolated native deck,
-process guard, SQL/ORM and AES checks pass. Complete3299-row synthetic desktop
-readiness passes with unattached device surfaces/backends absent. The warm process
-launch was3.603s; the earlier184 observation was3.680s. This is not a controlled
-speed comparison or a1500ms-budget pass. Its window was inspected.
-The obsolete184 candidate was retired after185 verification.185 is not approved
-for an unchanged-behavior upgrade until the following compatibility hold is resolved.
+The friend uses USB/CDJ and has no iPod; full iPod/stock/Rockbox readiness remains
+in local acceptance. Their exact OS/RB versions are TBD. Sonny confirms exported
+artwork displays on CDJs; that positive user result is recorded separately from
+the unfinished desktop native-cover publisher and full firmware matrix.
 
-## Actual-install compatibility hold
+## Validation and documentation review
 
-The captured saved state has524 disposal receipts:520 older unattributed records
-and four explicit source-bound absence records. All520 old IDs remain hidden but
-have no active curation pins.185 correctly refuses broad raw-key suppression;
-on this captured source, Graveyard would expand from16 to538 row occurrences
-(536 distinct IDs). Collection exclusions themselves remain unchanged. Preserving
-bytes alone does not preserve the visible history or its explicit-action surface.
+The accepted186 delivery passed the complete6375-case bare gate, strict package/
+isolation and inspected render. Its first attempt missed an unchanged bounded
+cue deadline; a diagnostic and subsequent complete run passed without changing
+code/oracles/timeouts. Cause is unestablished; the older Qt signal did not recur.
+GAP-015 retains those limits without speculative workarounds.
 
-Five original immutable plans and terminal committed results match all520 old
-receipts by exact operation/source/library/file identity, raw plan SHA256,
-selection confirmation, canonical path, Trash result and kept flag.502 selected
-rows also have raw native-path proof in their plan/target;18 non-active rows lack
-it (16 with UUIDs, two imported). Historical archive/path coincidences alone
-cannot supply missing disposal ownership or synthesize curation pins. No history
-attribution, pin migration, restoration or native SQL was applied. The retained
-failed conversion job stays idle with its existing error; it is not this blocker.
-See [the critical audit](critical-audit-2026-11.md#actual-install-graveyard-compatibility-hold--november30).
+The first consolidation bare gate passed6296 offscreen tests and inspected render,
+then ran all79 Cocoa cases with one BLUE zoom92 cadence failure:20.833291ms gap
+exceeded18.333333ms. The same unchanged focused case passes in2.969s. Its cause
+remains unestablished. The unchanged full repeat then lost an offscreen worker to
+heap corruption before its report; it did not pass. The independent frame-counter
+race was subsequently fixed using one presentation/reset transaction and coherent
+diagnostic snapshot, with six deterministic accumulator/binding regressions. That
+fix does not establish the cause of either earlier failure. No oracle, timing
+threshold or dependency was changed.
 
-Retain only the compact `legacy-upgrade-facts.json`,
-`supplemental-removal-proof.json` and compatibility receipts for that unfinished
-review. Original native recovery remains protected in primary AppData. The full
-temporary capture was retired after the fresh unchanged-state proof. Its old
-config/marker cannot be replayed; future migration/install needs fresh evidence,
-exact ownership, current user data and a newly reviewed configuration.
+The resumed bare `./check.sh --render` passes all6381 unique cases:6302 offscreen
+in798.193s and79 Cocoa in80.364s, with zero skips/expected failures and exact
+inventory reconciliation. The12-song, zero-device render was inspected. Lint,
+170-file engine types, native/CDJ builds,13 Rust cases, pinned vendor integrity
+and required offline fixtures pass. All1081 frozen source/test/build inputs
+remain byte-exact; current source fingerprint is
+`1e7ab85bba83c5358a147e6066de00dbcdc8fe1769ebc0f608865dc744573785`.
+Independent source review finds no blocking defect in the diagnostic fix. This
+passing gate does not establish the cause of the earlier failures, or provide
+future beta RC or6.8.8/native/device acceptance.
+The observed186 warm startup3.637s remains an unpassed1500ms proxy budget and is
+not a matched performance comparison.
 
-## Other open boundaries
+Repository-wide review covers160 inventory files:88 current first-party
+full-content reviews,28 archive historical-scope/hazard reviews,39 pinned
+upstream integrity checks,2 pinned license-text checks and3 complete lockfile
+parses. All files have per-file basis/depth/hash/findings/limits, including
+unchanged docs.243 vendor sources remain pinned. Local links/anchors, instruction
+parity, static imports and whitespace checks pass. The continuation reuses153
+exact unchanged file reviews and reviews the final deltas in7 documents; it does
+not claim a second full reread. No complete external-link, legal, upstream
+semantic or hardware certification is claimed.
 
-- CDJ GAP-001 publication/recovery still replace late foreign arrivals; broader
-  GAP-002 final-claim/legacy disposal families remain open. Their generated probes
-  are outside the release inventory; a green gate does not close them. See
-  [the write ledger](rc-write-ledger.md).
-- Private FAT32/exFAT images suffice for current filesystem proofs. Physical
-  USB/player acceptance can wait. The [write-isolation proposal](usb-write-isolation-design.md)
-  is unaccepted/unimplemented; no weaker preservation, dropped exFAT support,
-  administrator helper or root service was approved.
-- Conversion/Locator/metadata/origin/pin ACK, cancellation/restart, raw-alias
-  playback and narrow native-analysis route/renewal fixes are source-validated.
-  Broader native FileSize/technical/profile acceptance remains guarded.
-- Foreign-source queue policy, portable history, broader shared fields/artwork/
-  analysis, tag-order-only recovery discovery and recipient/version/firmware
-  acceptance retain their independent holds. [NEXT_SESSION](NEXT_SESSION.md)
-  orders the restart work; no broad source/profile authority follows.
+Sonny requested skipping the blocked low-level crash investigation and completing
+the remaining original wrap-up. That diagnostic work is deferred; GAP-015 remains
+open. No security control is disabled, and required validation is not skipped.
+Beta implementation still begins in the next context when Sonny is ready.
+
+Compact receipts: `~/Library/Logs/Soundbox/wrapup-20261130-beta-checklist/`:
+`documentation-review.json`, per-lane reviews, `checklist-final.json`,
+`checklist-review.json`, `installed-parity.json` and `gate-attempt1.json`.
+Continuation inputs/results belong in
+`~/Library/Logs/Soundbox/wrapup-resume-20261130/`: `final-gate.json`,
+`documentation-review.json`, `checklist-final.json`, independent review receipts,
+`installed-status.json` and `publication.json`. Its1081-file hash inventory retains
+no source/library payload. No new state capture, package or installation was
+performed for the explicitly source-only completion.
+
+## Next work
+
+Begin GAP-012/STATE-011: renew the saved Graveyard presentation after later
+verified identity changes, coordinating canonical ACKs/cache publication/crash
+recovery. The current receipt is valid, but no runtime renewal caller exists.
+Do not regenerate from unverified cache, invent pins or widen native permissions.
+Then follow the checklist's6.8.8 baseline, GAP-001/002 preservation blockers,
+full-feature/native persistence, portability/performance and beta acceptance order.
+The USB isolation proposal remains design-only; no weaker preservation, dropped
+exFAT support or privileged helper is approved. Rust/public expansion stays
+behind beta. Detailed remaining findings all map into the central checklist.
 
 ## Protected retention
 
-Keep the single signed185 candidate, active `.venv`, native/CDJ/check outputs and
-required offline fixtures. Completed temporary install copies, disposable renders
-and duplicate packaging intermediates were retired with exact manifests and
-compact receipts; no previous installed app bundle was created. Live curation,
-original audio/conversions and unfinished recovery stay protected. Never restore
-an older capture over newer user edits or treat a retired payload as replay input.
+Prior delivery receipts remain under
+`~/Library/Logs/Soundbox/graveyard-upgrade-20261130/`. Completed migration/install
+configs, markers and full captures are retired and must not be replayed. Previous182,
+obsolete185, duplicate distributions, packaging scratch and completed diagnostics
+were removed after acceptance:1,321,987,233 logical bytes, not physical APFS gain.
+No previous app or held candidate remains. Preserve live curation, originals/
+conversions, unfinished recovery, `.venv`, active build/check outputs and immutable
+fixtures. This wrap-up retains small receipts; no new rollback archive is created.

@@ -1,5 +1,14 @@
 # Shared library, analysis and player corrections
 
+November30 scope: personal186 is installed and accepted; Sonny then installed
+rekordbox6.8.8.0308. Earlier6.8.7 exact-library/domain acceptance below does not
+certify the update or authorize old-authority restamping. Fresh6.8.8 checks and
+the remaining beta work are deferred to the next context; finish6 before7.
+The [field/operation audit](shared-library-audit-2026-11.md#november30-field-and-operation-completeness)
+and [RC checklist](rc-beta-checklist.md) require actual editable-field parity and
+complete operations within offered feature families. The first friend's hands-on
+lane is USB/CDJ; full iPod readiness remains required locally.
+
 Status reconciled November28,2026; exact installed provenance and validation
 are recorded in HANDOFF. The November8 personal169 checkpoint, responsiveness
 build167/runtime `3fb0ff60…`, whole-app build165/runtime `7ffde716…`, build163,

@@ -14,6 +14,12 @@ until its independent compatibility acceptance is complete. A successful SQLite
 copy test is not native rekordbox acceptance. Keep original still allows explicit
 manual edits and aliases within their independently supported write domains.
 
+General-user native enrollment remains unfinished beta work: selecting Clean or
+Keep never installs Sonny's authority files or substitutes for the recipient's
+exact-library/version acceptance. Sonny's November30 update to6.8.8.0308 also
+needs fresh acceptance; prior6.8.7 evidence does not certify it. See the
+[beta checklist](rc-beta-checklist.md) before treating onboarding as tester-ready.
+
 Artwork is an independent, initially unchecked option. No automatic cover search
 starts before the saved setup choices. Turning it off leaves explicit Fetch and
 Choose artwork actions available. Settings → General → Find missing covers

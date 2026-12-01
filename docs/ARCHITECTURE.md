@@ -5,6 +5,12 @@
 Folder [guides](README.md) provide short entry points; dated sections below retain
 their original observations. Full diagnostic captures cited there may be retired;
 [HANDOFF](HANDOFF.md) governs current artifacts and retention, not those old paths.
+Native activation/reference statements below describe independently accepted
+library/version profiles, principally6.8.7.0303. An installed native-app update
+does not extend those proofs: use HANDOFF's current version and revalidate each
+domain rather than restamping an authority. The
+[beta checklist](rc-beta-checklist.md) owns full functionality within offered
+feature families and recipient acceptance; this architecture is not a beta pass.
 `desktop.playback_navigation` captures immutable source/song/visible-occurrence
 cursors. Requested loads advance immediately through pending fades, but autoplay
 and committed navigation change only after the accepted load starts. Source/song
@@ -436,6 +442,12 @@ storage observations in its worker after source materialization and verification
 independently of tab visits. Opening the tab reuses that source-bound snapshot or
 its truthful loading/error state; stale-source completions are discarded. It
 never reads audio payloads for storage or info.
+Explicit legacy display adoption retains original disposal records and adds only
+proved source-bound display receipts. An exact dependency-bound saved presentation
+can preserve the unverified startup view; it grants no native absence or edit
+authority. Runtime renewal after later identity/history changes is still missing,
+so the [saved-history finding](critical-audit-2026-11.md#saved-history-presentation-maintenance--november30)
+remains open. Cache and presentation publication need coordinated durable ownership.
 Source/library-bound historical native rows retain exact provenance outside the
 active Collection; a numeric label alone never authorizes a file path. The i
 button uses this archive for native-deleted selections. Totals deduplicate inode
@@ -1138,6 +1150,12 @@ sharpness. Actual
 drive cadence diagnostics and the grab handoff. Presentation latency is one
 frame, and the newest committed source frame is held atomically so mouse-down
 cannot rewind or change waveform thickness.
+`PresentedFrameState.h` owns the complete presentation admission/statistics/reset
+transaction. Its mutex keeps callback completion from publishing an older partial
+counter set, and reset excludes already presented drawables arriving late. The
+additive C diagnostic getter returns count/FPS/max-gap from one detached snapshot;
+legacy getters remain available. Shader, timing targets and cadence oracles are
+independent of this synchronization fix.
 For temporal R&D, an explicit developer-only frame trace preallocates a bounded
 shared Metal buffer and blits the final drawable crop after encoding. Its CSV
 ledger correlates display-link callback/target times, source frame, drawable
@@ -2127,9 +2145,11 @@ checks packaged startup without testing real sources/devices.
 
 Python 3.14, venv at `.venv/`. `build_app.sh` uses the stable local
 `Soundbox Self-Signed` identity when present so macOS can retain TCC grants
-across rebuilds; it falls back to ad-hoc signing. The app is not Apple-notarized,
-so first launch may still require right-click → Open. Notarization is a public
-distribution concern (see the ROADMAP public distribution gate). Before signing,
+across rebuilds; it falls back to ad-hoc signing. The app is not Apple-notarized.
+The [installer guide](macos-installer.md) owns the manual Privacy & Security
+opening flow and exact beta signing limits. Recipient installation/update
+acceptance and distribution review remain required for the first private tester.
+Before signing,
 the build stamps the project
 version, Git revision, commit-count build number, and clean/dirty source state
 into `Info.plist`; `scripts/app_provenance.py /Applications/Soundbox.app`

@@ -5,6 +5,11 @@ resuming the installer/update work deferred November9. This scope preserves the
 shared/provider boundary and excludes his library, photos, credentials and native
 authorities. Build tooling is not independent dependency/service clearance or
 acceptance for another user's native library. Those checks remain separate.
+The first private friend handoff retains dependency/service, renderer notices and
+corresponding-source review gates; references to public distribution below do not
+waive those gates for the personal beta. The full personal feature set remains
+required, including local iPod readiness when the recipient tests only USB/CDJ.
+Historical exact-library6.8.7 activation does not certify the later6.8.8 update.
 
 Allocation requested October26,2026; the November8 checkpoint used accepted
 personal build169 and its separately validated public package. Those dated checks

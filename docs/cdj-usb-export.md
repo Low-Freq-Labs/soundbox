@@ -1,5 +1,12 @@
 # Native CDJ USB export
 
+Current version boundary: Sonny installed rekordbox6.8.8.0308 after accepting
+personal186. Earlier6.8.7 source/native-export comparisons below remain dated
+evidence, not6.8.8 certification. Fresh native6 acceptance precedes7. The friend's
+first hands-on lane is USB/CDJ; local iPod readiness remains required. The
+[beta checklist](rc-beta-checklist.md) owns exact recipient/firmware and offered
+field/operation completion; the installed app identity remains in HANDOFF.
+
 The November8 cleanup was accepted as personal build169, including both Track Info
 tabs prepared before presentation. That checkpoint and dated build167 USB evidence
 below retain their original scope; [HANDOFF](HANDOFF.md) records current source,

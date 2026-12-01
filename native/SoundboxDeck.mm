@@ -2,6 +2,7 @@
 #include "CloudReadiness.h"
 #include "DecodeWake.h"
 #include "WaveformShader.h"
+#include "PresentedFrameState.h"
 #import "SoundboxDeck.h"
 
 #import <AppKit/AppKit.h>
@@ -224,26 +225,7 @@ struct BeatPosition {
     uint8_t beat;
 };
 
-struct PresentedFrameState {
-    std::mutex mutex;
-    uint64_t generation = 0;
-    CFTimeInterval latestTime = 0.0;
-    uint64_t latestFrame = 0;
-    CFTimeInterval scheduledTarget = 0.0;
-    uint64_t scheduledFrame = 0;
-    std::atomic<uint64_t> count{0};
-    std::atomic<uint64_t> firstTimeNs{0};
-    std::atomic<uint64_t> lastTimeNs{0};
-    std::atomic<uint64_t> maxGapNs{0};
-    // Position is predicted for the target presentation timestamp, but a
-    // variable-refresh display may put the drawable on screen at a different
-    // instant. At 1536 px/s a 4 ms error is about twelve Retina pixels of
-    // positional jitter, so measure the spread before trusting the target.
-    std::atomic<uint64_t> errorCount{0};
-    std::atomic<int64_t> errorSumUs{0};
-    std::atomic<int64_t> errorSumSqUs{0};
-    std::atomic<int64_t> errorMaxAbsUs{0};
-};
+using PresentedFrameState = SBPresentedFrameState<>;
 
 struct FrameTraceRecord {
     uint32_t sequence = 0;
@@ -845,64 +827,47 @@ public:
     }
 
     uint64_t displayCallbackCount() const {
-        return presentedFrames_->count.load(std::memory_order_acquire);
+        return displayStatistics().count;
+    }
+
+    SBPresentationStatistics displayStatistics() const {
+        return presentedFrames_->statisticsSnapshot();
     }
 
     double displayAverageFps() const {
-        const uint64_t count =
-            presentedFrames_->count.load(std::memory_order_acquire);
-        const uint64_t first =
-            presentedFrames_->firstTimeNs.load(std::memory_order_acquire);
-        const uint64_t last =
-            presentedFrames_->lastTimeNs.load(std::memory_order_acquire);
-        return count > 1 && last > first
-            ? (count - 1) * 1e9 / static_cast<double>(last - first)
-            : 0.0;
+        return displayStatistics().averageFps();
     }
 
     double displayMaxGapMs() const {
-        return presentedFrames_->maxGapNs.load(
-            std::memory_order_acquire) / 1e6;
+        return displayStatistics().maxGapNs / 1e6;
     }
 
     double presentationErrorMeanMs() const {
-        const uint64_t n = presentedFrames_->errorCount.load(
-            std::memory_order_acquire);
+        const auto statistics = displayStatistics();
+        const uint64_t n = statistics.errorCount;
         if (n == 0) {
             return 0.0;
         }
-        return presentedFrames_->errorSumUs.load(
-            std::memory_order_acquire) / static_cast<double>(n) / 1000.0;
+        return statistics.errorSumUs / static_cast<double>(n) / 1000.0;
     }
 
     double presentationErrorStdDevMs() const {
-        const uint64_t n = presentedFrames_->errorCount.load(
-            std::memory_order_acquire);
+        const auto statistics = displayStatistics();
+        const uint64_t n = statistics.errorCount;
         if (n < 2) {
             return 0.0;
         }
-        const double mean = presentedFrames_->errorSumUs.load(
-            std::memory_order_acquire) / static_cast<double>(n);
-        const double meanSquare = presentedFrames_->errorSumSqUs.load(
-            std::memory_order_acquire) / static_cast<double>(n);
+        const double mean = statistics.errorSumUs / static_cast<double>(n);
+        const double meanSquare = statistics.errorSumSqUs / static_cast<double>(n);
         return std::sqrt(std::max(0.0, meanSquare - mean * mean)) / 1000.0;
     }
 
     double presentationErrorMaxMs() const {
-        return presentedFrames_->errorMaxAbsUs.load(
-            std::memory_order_acquire) / 1000.0;
+        return displayStatistics().errorMaxAbsUs / 1000.0;
     }
 
     void resetDisplayStats() {
-        presentedFrames_->count.store(0, std::memory_order_release);
-        presentedFrames_->firstTimeNs.store(0, std::memory_order_release);
-        presentedFrames_->lastTimeNs.store(0, std::memory_order_release);
-        presentedFrames_->maxGapNs.store(0, std::memory_order_release);
-        presentedFrames_->errorCount.store(0, std::memory_order_release);
-        presentedFrames_->errorSumUs.store(0, std::memory_order_release);
-        presentedFrames_->errorSumSqUs.store(0, std::memory_order_release);
-        presentedFrames_->errorMaxAbsUs.store(
-            0, std::memory_order_release);
+        presentedFrames_->resetStatistics(CACurrentMediaTime());
     }
 
     bool beginFrameTrace(uint32_t maxFrames, uint32_t cropWidthPixels,
@@ -2990,54 +2955,11 @@ public:
                     frameTrace->completed.notify_all();
                 }
             }
-            if (actualTime <= 0.0) {
-                return;  // Metal documents zero for a dropped drawable.
-            }
-            {
-                std::lock_guard<std::mutex> lock(presented->mutex);
-                if (presented->generation != submittedGeneration) {
-                    return;
-                }
-                if (actualTime < presented->latestTime) {
-                    return;
-                }
-                presented->latestTime = actualTime;
-                presented->latestFrame = submittedFrame;
-            }
-            const uint64_t actualNs = static_cast<uint64_t>(
-                std::llround(actualTime * 1e9));
-            uint64_t expectedFirst = 0;
-            presented->firstTimeNs.compare_exchange_strong(
-                expectedFirst, actualNs, std::memory_order_acq_rel);
-            const uint64_t previous = presented->lastTimeNs.exchange(
-                actualNs, std::memory_order_acq_rel);
-            if (previous && actualNs > previous) {
-                const uint64_t gap = actualNs - previous;
-                uint64_t current = presented->maxGapNs.load(
-                    std::memory_order_acquire);
-                while (gap > current
-                        && !presented->maxGapNs.compare_exchange_weak(
-                            current, gap, std::memory_order_acq_rel)) {
-                }
-            }
-            presented->count.fetch_add(1, std::memory_order_acq_rel);
-            if (submittedTarget > 0.0) {
-                const int64_t errorUs = static_cast<int64_t>(std::llround(
-                    (actualTime - submittedTarget) * 1e6));
-                presented->errorCount.fetch_add(
-                    1, std::memory_order_acq_rel);
-                presented->errorSumUs.fetch_add(
-                    errorUs, std::memory_order_acq_rel);
-                presented->errorSumSqUs.fetch_add(
-                    errorUs * errorUs, std::memory_order_acq_rel);
-                const int64_t magnitude = std::abs(errorUs);
-                int64_t peak = presented->errorMaxAbsUs.load(
-                    std::memory_order_acquire);
-                while (magnitude > peak
-                        && !presented->errorMaxAbsUs.compare_exchange_weak(
-                            peak, magnitude, std::memory_order_acq_rel)) {
-                }
-            }
+            // Zero-time dropped drawables, stale generations and older
+            // presentations are rejected by the shared accumulator. Admission,
+            // latest-frame evidence and every diagnostic counter publish together.
+            presented->recordPresentation(submittedGeneration, submittedFrame,
+                                           actualTime, submittedTarget);
         }];
         [commands presentDrawable:update.drawable];
         [commands commit];
@@ -4647,6 +4569,18 @@ double sb_deck_display_max_gap_ms(SBDeckRef deck) {
     return deck
         ? static_cast<SBDeck *>(deck)->displayMaxGapMs()
         : 0.0;
+}
+
+int sb_deck_display_stats(SBDeckRef deck, uint64_t *count,
+                          double *average_fps, double *max_gap_ms) {
+    if (!deck || !count || !average_fps || !max_gap_ms) {
+        return 0;
+    }
+    const auto statistics = static_cast<SBDeck *>(deck)->displayStatistics();
+    *count = statistics.count;
+    *average_fps = statistics.averageFps();
+    *max_gap_ms = statistics.maxGapNs / 1e6;
+    return 1;
 }
 
 double sb_deck_presentation_error_mean_ms(SBDeckRef deck) {

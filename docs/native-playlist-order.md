@@ -3,6 +3,10 @@
 November2 source/reference base, reconciled November23 with the separately
 accepted smart/node/creation profiles and November21 membership dragging. Current installed-build provenance belongs
 to [HANDOFF.md](HANDOFF.md); the native reference and acceptance sequence is below.
+The recorded native activations bind6.8.7.0303 and their exact library/domain;
+they do not certify the subsequent6.8.8.0308 update or another recipient. Current
+version acceptance and remaining offered-operation gaps belong in the
+[beta checklist](rc-beta-checklist.md).
 
 ## Ordering
 

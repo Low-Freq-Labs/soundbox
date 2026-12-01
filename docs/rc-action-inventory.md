@@ -7,6 +7,10 @@ or acceptance pass. No app, live state, library, media, network or device was
 accessed by this audit. Source registration does not prove native persistence.
 Use the [checklist](rc-beta-checklist.md), [native inventory](shared-library-audit-2026-11.md)
 and [critical findings](critical-audit-2026-11.md) for independent acceptance.
+The beta release checklist is the single execution queue; these tables retain
+registration/ownership evidence. Its November30 matrices add missing fields and
+operations beyond this original visible-action snapshot. Prior6.8.7 native
+acceptance does not certify the now-installed6.8.8.0308.
 
 ## Visible actions and gesture owners
 

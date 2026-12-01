@@ -2,7 +2,7 @@
 
 Qt-free library, source protocols, analysis and device exporters.
 
-- `library.py` / `engine.py`: source-neutral models/composition; `imports.py` carries transient metadata observations; `graveyard.py` binds read-only disposal history to source/song facts.
+- `library.py` / `engine.py`: source-neutral models/composition; `imports.py` carries transient metadata observations; `graveyard.py` matches disposal history and `graveyard_legacy.py` explicitly proves legacy display adoption.
 - `state_repository.py` / `state_records.py` / `state_io.py`: canonical state, records and atomic publication; `artwork_identity.py` binds cover ownership and guarded saved-owner adoption.
 - `native_transaction.py`, `cache_io.py`, `ipod_policy.py`: shared mechanics; domain rules stay separate. `artwork_observation.py` observes current cover choices without granting writer authority.
 - `rekordbox_*.py`: independently authorized native edit domains; `rekordbox_installations.py` observes installed versions without granting permission. Membership replay composes accepted commands; companion snapshots grant no second write authority.

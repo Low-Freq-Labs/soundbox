@@ -1,10 +1,14 @@
 # Shared-library completeness audit — November12,2026
 
-Implementation audit begun November12; inventory reconciled November28.
+Implementation audit begun November12; inventory reconciled November28 with a
+November30 field/operation audit below.
 This is not a source-approval or native-acceptance receipt. [HANDOFF](HANDOFF.md)
 records the installed app separately from changing source. Dated checkpoints
 below retain their then-current open/pending status; the current inventory here
 supersedes those status statements without widening any accepted profile.
+The [beta release checklist](rc-beta-checklist.md) is the single execution queue;
+this audit supplies detailed source/evidence findings for its field/operation
+matrices. Add new work to that checklist rather than a separate release backlog.
 At the November28,2026 checkpoint, personal182 was installed and signed184 was
 an uninstalled candidate predating the new defect fixes. Its earlier gate failure
 and the later green inherited baseline are dated evidence. [HANDOFF](HANDOFF.md)
@@ -155,6 +159,112 @@ Device ownership and application preferences remain application-specific.
 | Collection removal and Graveyard | Confirmed native-and-disk Graveyard has its own accepted scope. A dormant native-only backend/controller reuses accepted Collection-removal SQL/XML and preserves all audio/analysis/artwork without inspecting them. Isolated recovery/ACK/restart tests pass, but lossless native Restore is still unproven and production admission stays disabled; ordinary Collection removal continues to hide locally. |
 | Source switching | Source/library/native-ID/UUID curation partitions and atomic selection staging are implemented in source. Foreign pending metadata generations reject new gestures; modal acceptance also binds native/local paths. Missing or replaced identities remain retained for review. |
 | Restart/retry/export/quit | Every durable domain must share recovery dispatch, writer ownership, fair admission, actionable retry and source-bound quit/export draining. No local acknowledgement may drop a committed native intention after storage failure. |
+
+## November30 field and operation completeness
+
+Sonny requires all actually editable fields in his28-entry RB column menu to be
+editable through SoundBox, and complete operations within the feature families
+already chosen for SoundBox. The column menu establishes visibility only. Verify
+field permissions, clear states and operation limits in the actual native
+version; do not invent a metadata editor for an audio fact or expand into
+unselected rekordbox product families. The official [RB6 manual, pp25–30](https://cdn.rekordbox.com/files/20221004201925/rekordbox6.6.5_manual_EN.pdf#page=25)
+documents metadata/artwork editing and category renaming, but is an older6
+reference, not6.8.8 acceptance or proof of every field/operation.
+
+Sonny subsequently reported updating RB to6.8.8. Read-only application Info.plist
+inspection confirms **6.8.8.0308**. All prior exact-library6.8.7 native acceptance
+is historical; no new source writes, authority activation, native reopen or
+device acceptance participated in this audit. Current schema/companion/queue
+compatibility and each writer require revalidation. Finish6 before testing7.
+
+### Screenshot field matrix
+
+This describes production source, not native6.8.8 acceptance. "Extra controls"
+below are editable in Track Info but rejected by the native save dispatcher;
+only non-native fallback stores them as local/export overrides.
+
+| Field | SoundBox route and remaining completion |
+| --- | --- |
+| Track Title | Inline/Track Info; durable native queue/protocol exists. Revalidate exact6.8.8 scope. |
+| Artist | Inline/Track Info; native related-row/provenance protocol exists. Revalidate exact6.8.8 scope. |
+| Art | Choose/fetch/remove local covers and export derivatives; native ImagePath/image publisher and lifecycle missing. |
+| BPM | Track Info read-only; loaded-track grid editor has its own restricted native profile. Broader lock/codec/companion acceptance open. |
+| Key | Read-only; manual correction/editor/native profile missing. Initial analysis-derived KeyID is a different operation. |
+| Time | Read-only source/audio fact. |
+| Format | Read-only source/file fact; conversion remains a separate operation. |
+| Bitrate | Read-only source/audio fact. |
+| Genre | Extra control; native field/related-row protocol missing. |
+| Date Added | Read-only; verify actual RB editability and date meaning independently. |
+| Album | Extra control; native field/related-row protocol missing. |
+| Year | Extra control; native protocol missing. |
+| Release Date | Extra ISO-date control; native protocol and RB blank/partial-date semantics need completion. |
+| Comments | Extra control; native protocol missing. |
+| DJ Play Count | Extra integer control; native protocol missing. |
+| Rating | Extra0–5-star control; native protocol missing. |
+| Label | Extra control; native field/related-row protocol missing. |
+| Color | Extra0–8 control; native protocol missing. |
+| Message | Display-only DeliveryComment; verify actual RB editability and implement its native semantics when editable. |
+| Hot Cue Auto Load | Extra On/Off control; native protocol and allowed-state parity open. Distinct from USB My Settings. |
+| Publish Track Information | Display-only DeliveryControl; complete verified native editor/semantics. Not permission to enable automatic network work. |
+| Size | Read-only source/audio fact. |
+| Date Created | Read-only DateCreated; verify actual RB editability and date meaning independently. |
+| Sample Rate | Read-only source/audio fact. |
+| Bit Depth | Read-only source/audio fact. |
+| Location | Read-only summary; controlled Fix Links/locator workflow owns path changes. |
+| My Tag | Read-only summary here; dedicated tag assignment/management UI. Category/move/deletion gaps below. |
+| Lyricist | Read/browser column exists; missing from Track Info form/allowed edits and no native editor protocol found. |
+
+Sonny additionally confirms on November30 that artwork exported from SoundBox
+displays correctly on CDJs. This is positive user-observed physical evidence for
+that export path, recorded in [USB results](usb-physical-results-2026-11-26.md#separate-user-reported-cdj-artwork-result--november30).
+The native artwork gap above concerns publishing the chosen cover back into the
+desktop rekordbox library, independently of the working CDJ export/display.
+
+Production evidence: [Track Info form/save](../desktop/track_info.py),
+[allowed extra fields/export mapping](../soundbox/track_info.py), and
+[`MetadataController.enqueue`](../desktop/metadata_controller.py).
+The form enables ten extra fields, but native saves dispatch the whole change
+dictionary to a controller accepting only Title/Artist. A mixed Title+Album save
+therefore refuses as a whole. The existing footer describes local/export saving;
+it must eventually explain the completed native persistence truthfully.
+Browser inline editing is limited to Title/Artist in [model](../desktop/model.py).
+
+The [native reader](../soundbox/rekordbox_db.py) uses `created_at` for actual
+library-add sorting but populates both displayed `date_added` and
+`info.dateCreated` from DateCreated. This is a source observation, not a proven
+user defect; compare independent6.8.8 values before changing it.
+
+### Offered-feature operation matrix
+
+| Family | Implemented operations | Missing implementation or independent acceptance |
+| --- | --- | --- |
+| My Tags | Assign/unassign, create in existing category, leaf rename, within-category order, limited local delete | No category management UI; cross-category move explicitly rejected. Category rename is documented by RB; verify create/delete/order/move limits before implementing. Historical/synced deletion remains open. |
+| Ordinary playlists/folders | CRUD, nested placement/sibling order, membership and exact duplicate-preserving occurrence order | Existing operations need fresh6.8.8/native reopen, recipient and failure/recovery evidence; they are not all missing implementations. |
+| Smart playlists | Tag ANY/OR creation, rename/move/order and limited delete | Existing-rule editor missing; older/synced deletion and lossless smart exclusions remain open. |
+| Hot/Memory cues | Single-cue add/delete, audition/jump, display imported labels/loops | No cue name/color/move editor; planner accepts add/delete only and creates blank-label/default-color single cues. Synced deletion and cue-first/later-analysis preservation open. Inventory existing loop controls/data preservation before deciding loop-operation scope. |
+| Grid/BPM | Origin/phase, double/half/reset and manual BPM | Restricted profile/codec/lock/companion domains need broader completion and6.8.8/native/device acceptance. |
+| Analysis/key | Local decoder/analysis, narrow initial native WAV/CBR MP3 | Existing-analysis replacement and broader native codecs incomplete; manual Key is a separate missing operation. |
+| Artwork | Local discovery/manual cover choices, source-scoped curation/export derivatives | Native cover publication/lifecycle missing. Artist fallback is not native track artwork. |
+| Import/relink/conversion | Separate registration/locator/conversion transactions with identity/ACK fixes | Stale technical fields, foreign-source queue policy and fresh native acceptance remain. Do not reopen already-fixed partial-import/recovery triggers without new evidence. |
+| Removal/Graveyard | Local hide/unhide and separate confirmed native-and-disk disposal | Lossless native Restore incomplete; native-only removal stays disabled. Saved-history renewal and portable/source-bound history remain separate. |
+| USB/CDJ and iPod/stock/Rockbox | Existing explicit export/Sync, managed delete, device preferences and playback routes | Continue the full device checklist and ownership/recovery holds. Friend tests USB/CDJ only; local iPod evidence remains required for later use. No device coverage is supplied by this source audit. |
+
+Evidence entry points: [tag UI](../desktop/prep_tags.py),
+[tag order's parent restriction](../soundbox/rekordbox_tag_order.py),
+[playlist menus/planners](../desktop/rekordbox_playlists.py),
+[cue session](../desktop/cue_session.py), [cue planner](../soundbox/rekordbox_cues.py),
+[analysis admission](../soundbox/native_analysis_plan.py),
+[removal admission](../desktop/removal.py), and
+[local Restore](../desktop/settings_page.py). The
+[action inventory](rc-action-inventory.md) maps the remaining visible services,
+Settings, playback and device controls; its dynamic/manual coverage is unfinished.
+
+Close each applicable operation with single/bulk, clear/reset, native persistence,
+USB representation, no-op/failure/retry/restart, source-switch and recipient/version
+evidence. Distinguish implementation, generated proof, manual native reopen and
+physical firmware results. A visible column/control or local-only save is not
+feature completion. Manual native acceptance can require opening RB; normal
+offered workflows must not require it to finish an omitted SoundBox operation.
 
 ## November13 offline source follow-up
 

@@ -7,6 +7,12 @@ identify existing coverage, not fresh passes unless explicitly recorded below.
 Source validation, installed delivery, independent native reopening and physical
 firmware acceptance remain separate evidence.
 
+The [beta release checklist](rc-beta-checklist.md) is the single execution queue;
+this ledger owns detailed write-boundary evidence. November30's explicit legacy
+display adoption and installed186 migration are in HANDOFF, separately from the
+initial family inventory below. The current6.8.8.0308 native domains require fresh
+acceptance; prior6.8.7 profiles are historical and must not be restamped.
+
 November27 source-only recipient inspection finding: generated authority files,
 scoped art and account metadata could pass the artifact scanner. Known private
 paths are now rejected in both profiles, with positive dependency/assets controls

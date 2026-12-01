@@ -224,6 +224,8 @@ double sb_deck_pixels_per_second(SBDeckRef deck);
 uint64_t sb_deck_display_callback_count(SBDeckRef deck);
 double sb_deck_display_average_fps(SBDeckRef deck);
 double sb_deck_display_max_gap_ms(SBDeckRef deck);
+int sb_deck_display_stats(SBDeckRef deck, uint64_t *count,
+                          double *average_fps, double *max_gap_ms);
 double sb_deck_presentation_error_mean_ms(SBDeckRef deck);
 double sb_deck_presentation_error_stddev_ms(SBDeckRef deck);
 double sb_deck_presentation_error_max_ms(SBDeckRef deck);

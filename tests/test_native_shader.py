@@ -1043,7 +1043,9 @@ class NativeWaveformShader(unittest.TestCase):
         )[0]
         self.assertIn("addPresentedHandler", draw)
         self.assertIn("drawable.presentedTime", draw)
-        self.assertIn("actualTime <= 0.0", draw)
+        self.assertIn("presented->recordPresentation(submittedGeneration, submittedFrame,", draw)
+        accumulator = (Path(__file__).parents[1] / "native" / "PresentedFrameState.h").read_text()
+        self.assertIn("actualTime <= 0.0", accumulator)
         self.assertIn("preferredFrameLatency = 1.0f", native)
 
     def test_staged_waveform_buffers_have_one_atomic_visible_commit(self):

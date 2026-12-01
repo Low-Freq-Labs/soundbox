@@ -20,6 +20,16 @@ device or real-app input/termination belongs to this campaign.
 
 ## Physical backend evidence
 
+### Separate user-reported CDJ artwork result — November30
+
+Sonny confirms artwork exported from SoundBox displays correctly on CDJs.
+Record this as successful user-observed physical CDJ artwork display. The export
+build, player model/firmware and USB filesystem were not supplied; this report is
+separate from the generated TEST-2 campaign below. It confirms the tested export
+path, not desktop rekordbox ImagePath/artwork publication or all player profiles.
+
+### November26 generated TEST-2 campaign
+
 | Exercise | FAT32 | exFAT | Oracle / limit |
 | --- | --- | --- | --- |
 | Production physical formatting | PASS | PASS | Requested full-capacity single first MBR partition; fresh hardware/volume readback. Production exFAT formatting also restores the temporary two-partition test layout to one full-capacity partition. |
