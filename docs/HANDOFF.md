@@ -8,10 +8,13 @@ installation, foreground app control or device work belongs to this wrap-up.
 The completed pilot's UI delegation has ended. Get a fresh explicit go-ahead
 before any further real-app input/termination or native/source/device experiment.
 
-The working branch is `main`, based on published checkpoint
-`86f0cbf379ef3bd57141acd2beb7c73243c09447`. This wrap-up publishes the later source
-fixes and bounded pilot protocols; its final commit/remote evidence belongs in
+The working branch is `main`. Published source/runtime checkpoint
+`28531a5ebc58fb1cd6c20740189ef22d88b18461` contains the later source fixes and
+bounded pilot protocols; its commit/remote evidence is in
 `~/Library/Logs/Soundbox/wrapup-20261202-source/publication.json`.
+The subsequent December2 readiness update changes only this handoff and
+NEXT_SESSION; its publication is recorded as `publication-readiness.json` in that
+same private root. Source/test/build inputs and the existing full gate stay exact.
 [The beta checklist](rc-beta-checklist.md) remains the single release queue;
 [NEXT_SESSION](NEXT_SESSION.md) gives the first next task. This is not beta release
 closure, general6.8.8 enrollment or a newly installed app.
@@ -123,6 +126,13 @@ hardware certification are not claimed; per-file depths/limits remain explicit.
 
 ## Next session and protected boundaries
 
+Sonny wants sustained autonomous local implementation in the next session, with
+small tested sections and progress updates instead of routine requests to keep
+going. NEXT_SESSION supplies the first concrete slice, relevant code/tests and
+the execution policy. Prepare a concrete proposal for any newly required live
+scope while continuing independent authorized source work. This does not renew
+the completed pilot's app-control delegation or change native/device authority.
+
 Start with desktop editor/queue/raw-CAS/readback/ACK integration (META-014–020),
 using generated libraries and existing recovery tests. Bind each field's raw
 value and display codec, preserve newer same-field and unrelated drafts, and
@@ -148,3 +158,35 @@ original audio/conversions, immutable offline fixtures and unfinished recovery.
 Keep the saved failed compressed-format conversion idle; never clear/retry it
 merely to empty a queue. Keep `.venv` and active native/CDJ/check outputs. Completed
 payload cleanup retains only compact receipts; no new rollback archive is created.
+
+## December2 cleanup and development readiness
+
+The needed-only cleanup retired189 audited generated targets totaling
+12,784,923,254 logical bytes, including the old malloc recording, duplicate export
+outputs, an aborted partial capture and compiler/type/bytecode caches. The earlier
+leftover personal186 packaging copy (251,206,962 logical bytes) is also retired.
+These are file-byte totals, not measured physical APFS gains. The original OS
+crash reports and compact cause-unestablished GAP-015 evidence remain; no skipped
+investigation or source/device operation was performed for cleanup.
+
+All34 protected metadata scopes, eight binary/audio/report hashes,1115 tested
+source/test/build inputs,161 reviewed document hashes and56 installed dependency
+pins matched after cleanup. Required offline fixture preflight,243 pinned vendor
+files and latest full6757 report reconciliation pass. The full suite was not
+rerun for artifact deletion. Source/runtime fingerprint remains unchanged.
+Compact audits, retirement and verification are under
+`~/Library/Logs/Soundbox/cleanup-20261202-needed-only/`.
+
+Readiness checks confirm retained Cargo/rustc1.99 and offline locked dependency
+resolution for the production CDJ and fixture-adapter workspaces. Source binaries,
+native outputs, required fixtures, .venv and current full reports remain ready.
+Future builds regenerate retired compiler caches; no old payload restoration is
+needed. Current frozen implementation proof can be reused while only these
+handoff documents change; changed implementation needs its own affected checks
+and the complete final gate before publication.
+
+Publication transport: the earlier source push used the existing GitHub CLI
+keyring credential over HTTPS because the SSH agent had no identity. Origin's
+SSH configuration was preserved. Use the same authenticated repository with
+per-command Git credential options when needed; do not print tokens, replace
+global credentials or require SSH reconfiguration merely to publish.
