@@ -6,6 +6,7 @@ Current retention supersedes old archive instructions; preserve live curation, o
 Start with [HANDOFF](../HANDOFF.md), [ROADMAP](../ROADMAP.md), [PLAYER](../PLAYER.md) and [ARCHITECTURE](../ARCHITECTURE.md).
 
 - [Handoff checkpoints through November28](handoff-through-2026-11-28.md) · [Before Graveyard](handoff-2026-11-01-before-graveyard.md)
+- [November30–December1 source and native-pilot checkpoints](handoff-2026-12-01-before-source-wrap.md)
 - November17: [Broad QOL](handoff-2026-11-17-before-broad-qol.md) · [Process readback](handoff-2026-11-17-before-process-readback.md) · [Stock Sync](handoff-2026-11-17-before-stock-sync.md)
 - November17 installations: [Stock Sync](handoff-2026-11-17-before-stock-sync-install.md) · [Immediate cue](handoff-2026-11-17-before-immediate-cue-install.md)
 - November18: [Cancel/Delete](handoff-2026-11-18-before-cancel-delete-install.md) · [Export snapshot](handoff-2026-11-18-before-export-snapshot.md) · [Shared-art Sync](handoff-2026-11-18-before-shared-art-sync-install.md)

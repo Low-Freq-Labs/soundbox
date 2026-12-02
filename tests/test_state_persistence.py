@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import subprocess
+import sys
 import unittest
 from unittest import mock
 import zipfile
@@ -20,7 +22,7 @@ def snapshot(root):
             and '.state-transaction' not in p.parts}
 
 
-def fixture(root, name):
+def fixture(root, name, *, history=False):
     root.mkdir(parents=True)
     (root / 'library.json').write_text(json.dumps({'custom': {name: ['1']}}))
     (root / 'art').mkdir()
@@ -29,17 +31,23 @@ def fixture(root, name):
     (root / 'art' / '1.jpg').write_bytes(name.encode())
     (root / 'backups').mkdir()
     (root / 'backups' / 'library-old.json').write_text('{}')
+    if history:
+        from soundbox import graveyard_history
+        from tests.test_graveyard_history import document
+        value=document(local=name)
+        path=root/graveyard_history.DIRECTORY/graveyard_history.filename(value['source'],value['library_id'])
+        path.parent.mkdir();path.write_bytes(graveyard_history.encode(value))
     return root
 
 
 class RestoreTransactions(unittest.TestCase):
     def test_every_rename_boundary_rolls_back_exact_bytes(self):
-        # library, history, artwork: old-away and new-in for each publication.
-        for failure_at in range(1, 7):
+        # Library, rotating history, artwork and historical song identities.
+        for failure_at in range(1, 9):
             with self.subTest(boundary=failure_at), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
-                live = fixture(root / 'live', 'old')
-                src = fixture(root / 'source', 'new')
+                live = fixture(root / 'live', 'old',history=True)
+                src = fixture(root / 'source', 'new',history=True)
                 before = snapshot(live)
                 original = os.replace
                 count = 0
@@ -63,11 +71,11 @@ class RestoreTransactions(unittest.TestCase):
     def test_interrupted_publication_recovers_on_new_owner(self):
         class Crash(BaseException):
             pass
-        for failure_at in range(1, 7):
+        for failure_at in range(1, 9):
             with self.subTest(boundary=failure_at), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
-                live = fixture(root / 'live', 'old')
-                src = fixture(root / 'source', 'new')
+                live = fixture(root / 'live', 'old',history=True)
+                src = fixture(root / 'source', 'new',history=True)
                 before = snapshot(live)
                 original = os.replace
                 count = 0
@@ -88,6 +96,45 @@ class RestoreTransactions(unittest.TestCase):
                         backup.restore_backup(live, src)
                 StateArea(live).recover()
                 self.assertEqual(snapshot(live), before)
+
+    def test_process_loss_recovers_library_and_historical_identity_directory_together(self):
+        from soundbox import graveyard_history
+        child='''
+import os,sys,tempfile
+from pathlib import Path
+from soundbox import backup,state_io
+tempfile.tempdir=sys.argv[3]
+original=state_io.os.replace
+count=0
+def publish(source,destination):
+    global count
+    result=original(source,destination)
+    source,destination=Path(source),Path(destination)
+    if ((source.parent.name=='.state-transaction' and source.name.startswith('new-'))
+        or (destination.parent.name=='.state-transaction' and destination.name.startswith('old-'))):
+        count+=1
+        if str(count)==sys.argv[4]:os._exit(73)
+    if destination.name=='.state-retired' and sys.argv[4]=='committed':os._exit(73)
+    return result
+state_io.os.replace=publish
+backup.restore_backup(sys.argv[1],sys.argv[2])
+'''
+        for boundary in (*map(str,range(1,9)),'committed'):
+            with self.subTest(boundary=boundary),tempfile.TemporaryDirectory() as folder:
+                root=Path(folder).resolve();live=fixture(root/'live','old',history=True)
+                selected=fixture(root/'selected','new',history=True);scratch=root/'scratch';scratch.mkdir()
+                before=snapshot(live)
+                result=subprocess.run([sys.executable,'-c',child,str(live),str(selected),str(scratch),boundary],
+                    capture_output=True,text=True,timeout=20)
+                self.assertEqual(result.returncode,73,result.stderr)
+                StateArea(live).recover()
+                if boundary=='committed':
+                    self.assertEqual(json.loads((live/'library.json').read_bytes())['custom'],{'new':['1']})
+                    rows=next(iter(graveyard_history.directory(live/graveyard_history.DIRECTORY).values()))[1]['tracks']
+                    self.assertEqual(set(rows),{'old','new'})
+                else:self.assertEqual(snapshot(live),before)
+                self.assertFalse((live/'.state-transaction').exists())
+                self.assertFalse((live/'.state-retired').exists())
 
     def test_failed_rollback_retains_recovery_and_blocks_more_writes(self):
         with tempfile.TemporaryDirectory() as td:

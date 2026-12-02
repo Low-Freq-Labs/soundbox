@@ -84,13 +84,27 @@ class PathChangeOwnership:
         return True
 
 
-def finish_conversion_locator(receipt,library,data_root):
+def finish_conversion_locator(receipt,library,data_root,*,readback=None):
     """Join the separately authorized locator save before any canonical ACK."""
     if receipt.get('native') and receipt.get('target',receipt['path'])!=receipt['path']:
         from soundbox.rekordbox_locator_store import LocatorStore,load_authority as locator_authority
         authority=locator_authority(data_root/'rekordbox-media-locator-authority.json',library.source,library.source_library_id)
         if authority is None:raise WriteProofError('Converted file is safe; its database update needs matching permission')
         LocatorStore(authority,data_root).relocate_conversion(receipt)
+    if readback is not None and receipt.get('target',receipt['path'])!=receipt['path']:
+        fresh=readback(library)
+        if (fresh.source_kind!='rekordbox-db'
+                or (str(fresh.source),fresh.source_library_id)!=(str(library.source),library.source_library_id)):
+            raise WriteProofError('Converted file is safe; its library readback needs reconciliation')
+        refs={(row['id'],row['uuid']) for row in receipt.get('native',[])}
+        target=receipt['target']
+        for track in fresh.tracks_by_id.values():
+            if ((track.native_id,track.source_uuid) in refs and str(track.path)==target
+                    and (track.source_native_path or str(track.path))==target):
+                # Preserve the observed locator transition's explicit raw scalar
+                # even when the fresh DB-only reader uses an implicit equal path.
+                track.source_native_path=target
+        return {**receipt,'library':fresh}
     return receipt
 
 
@@ -225,6 +239,11 @@ class MediaConversionController(QObject):
     @property
     def pending(self):return self.window.settings.get(jobs.KEY,[])
 
+    @property
+    def selected_pending(self):
+        from .source_jobs import selected
+        return selected(self.pending,self.window.lib)
+
     def converting(self,tid):return tid in self.active
 
     def path_change_pending(self,track_id=None):
@@ -325,12 +344,17 @@ class MediaConversionController(QObject):
             self.cache=task.result;self._cache_identity=identity
             self._publish_facts()
             queue=deepcopy(self.pending);jobs.validate(queue);known={j['path'] for j in queue}
+            from .source_jobs import foreign_conversion_paths,conversion_paths
+            try:foreign=foreign_conversion_paths(w.settings,identity)
+            except (ValueError,WriteProofError,KeyError,TypeError) as exc:
+                w._flash_status('Saved conversion ownership needs attention — '+str(exc),10);return
             for job in queue:
-                if (job['error'] and self.cache.get(job['path'],{}).get('facts',{}).get('status')=='compatible'
+                if ((job['source'],job['library_id'])==identity and job['error']
+                        and self.cache.get(job['path'],{}).get('facts',{}).get('status')=='compatible'
                         and (self.tags.data_root/'media-conversion-originals'/job['id']/'receipt.json').is_file()):
                     job['error']=''
             for path,entry in self.cache.items():
-                if entry['facts']['status']!='convert' or path in known:continue
+                if entry['facts']['status']!='convert' or path in known or conversion_paths(path)&foreign:continue
                 ids=[t['id'] for t in entry['tracks']];native=[t['native'] for t in entry['tracks'] if t['native']]
                 queue.append(dict(id=str(uuid4()),source=str(lib.source),library_id=lib.source_library_id,
                                   path=path,ids=ids,native=native,error=''));known.add(path)
@@ -349,17 +373,29 @@ class MediaConversionController(QObject):
         if self.closing or w._shutting_down or not self.pending:return
         try:jobs.validate(self.pending)
         except ValueError as exc:w._flash_status(str(exc),10);return
-        job=next((j for j in self.pending if not j['error']),None)
-        if job is None:return
+        if not self.selected_pending:return
         lib=w.lib
         if (not lib or not self.tags.verified or w._state_maintenance or w._refresh_worker is not None
-                or w._device_operation_owned() or (str(lib.source),lib.source_library_id)!=(job['source'],job['library_id'])):
+                or getattr(w,'_state_publication',False) or self.tags.state_commit_owned
+                or getattr(getattr(w,'_state_committer',None),'pending',False)
+                or self.tags.source_job_owned or w._device_operation_owned()):
             self.schedule();return
+        from .source_jobs import foreign_conversion_paths,conversion_paths,scope
+        try:foreign=foreign_conversion_paths(w.settings,scope(w.lib))
+        except (ValueError,WriteProofError,KeyError,TypeError) as exc:
+            w._flash_status('Saved conversion ownership needs attention — '+str(exc),10);return
+        for blocked in self.selected_pending:
+            if not blocked['error'] and conversion_paths(blocked['path'])&foreign:
+                self.fail(blocked,'Audio conversion overlaps another library’s saved work; intentions retained for review')
+        job=next((j for j in self.selected_pending if not j['error']),None)
+        if job is None:return
         hidden=set(w.hidden)|{tid for bag in w.removals.values() for tid in bag}
         resume_only=not any(tid in lib.tracks_by_id and tid not in hidden for tid in job['ids'])
         # Do not race completed detection/prep publication. New clicks still
         # capture and save their RAM intents while this one source job runs.
-        if any(j.get('track_id') in job['ids'] and j.get('state')!='failed' for j in w.settings.get('analysis_jobs',[])):
+        if any((j.get('source'),j.get('library_id'))==(job['source'],job['library_id'])
+               and j.get('track_id') in job['ids'] and j.get('state')!='failed'
+               for j in w.settings.get('analysis_jobs',[])):
             self.schedule();return
         if Path(job['path']).suffix.lower()!='.wav':
             try:
@@ -384,7 +420,7 @@ class MediaConversionController(QObject):
                     folder=getattr(store,'_folder',lambda _op:None)(job['id'])
                     transition[0]=bool(folder is not None and folder.exists())
                 if result.get('unstarted'):return result
-                return finish_conversion_locator(result,lib,self.tags.data_root)
+                return finish_conversion_locator(result,lib,self.tags.data_root,readback=self.tags.readback_library)
             except WriteProofError as exc:
                 if str(exc)=='Close rekordbox and its background agent before editing':return dict(waiting=True)
                 raise
@@ -401,7 +437,8 @@ class MediaConversionController(QObject):
                 updated,imported=(dict(w.settings),w.imported) if result.get('unstarted') else jobs.acknowledge(w.settings,w.imported,job,result)
                 updated[jobs.KEY]=[j for j in updated.get(jobs.KEY,[]) if j['id']!=job['id']]
                 w.settings.clear();w.settings.update(updated);w.imported=imported
-                if not w._save_state():raise OSError('Converted file is safe; its local receipt could not be saved. Retry to finish')
+                from .state_commit import save_verified_state
+                if not save_verified_state(w,result.get('library')):raise OSError('Converted file is safe; its local receipt could not be saved. Retry to finish')
             except (OSError,ValueError) as exc:
                 w.settings.clear();w.settings.update(previous);w.imported=old_imported;self.fail(job,str(exc));return
             self.path_changes.settle(job)
@@ -432,6 +469,8 @@ class MediaConversionController(QObject):
                 if target!=job['path']:
                     w._analysis_queue=[entry for entry in w._analysis_queue if entry[1].track_id not in ids]
                     w._resume_analysis_jobs()
+                publish=getattr(w,'_on_refresh_done',None)
+                if 'library' in result and callable(publish):publish(result['library'],prepared_native_ids=())
                 self.schedule()
         self.active=set(job['ids'])
         self.path_changes.reserve(job)

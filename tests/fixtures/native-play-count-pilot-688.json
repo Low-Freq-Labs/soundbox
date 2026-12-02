@@ -1,0 +1,34 @@
+{
+  "provenance": "Native6.8.8.0308 generated bare local pilot manual DJ Play Count save; only raw integer/revision/counter/clock facts. No library identity, paths, authority or curation.",
+  "cases": [
+    {
+      "field": "play_count",
+      "counter_before": 383246,
+      "counter_after": 383248,
+      "target_before": {
+        "DJPlayCount": 0,
+        "TrackInfoUpdated": "22",
+        "rb_local_usn": 383246,
+        "updated_at": "2026-12-02 02:45:43.103 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "DJPlayCount": 1,
+        "TrackInfoUpdated": "23",
+        "rb_local_usn": 383248,
+        "updated_at": "2026-12-02 02:51:10.646 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      }
+    }
+  ]
+}

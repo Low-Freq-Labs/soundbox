@@ -19,6 +19,7 @@ from uuid import UUID
 from fractions import Fraction
 
 from .analysis import identity, result_key, validate_result
+from .imports import AUDIO_SHA256_KEY
 from .media_probe import read_media_header
 from .source_acquisition import SourceContract, acquire_source
 from .state_io import atomic_bytes, sync_dir
@@ -349,6 +350,7 @@ def acknowledge(settings, imported, receipts):
             raise ValueError('Imported WAVE size changed before acknowledgement')
         rec = deepcopy(rec);records[tid] = rec
         rec['size'] = receipt['size']
+        rec[AUDIO_SHA256_KEY] = receipt['after_sha256']
         key = result_key(path)
         if key in results:
             if not copied_results:

@@ -66,12 +66,17 @@ class PlaylistUnificationController(QObject):
         # terminal; future imports use their explicit ordinary import gestures.
         # No clean library/source selection creates migration state or jobs.
         if value is None or value['customs_done'] or value['error']:return
+        from .native_analysis import validate as validate_native
+        from soundbox.rekordbox_write import WriteProofError
+        try:validate_native(w.native_analysis_controller.pending)
+        except (ValueError,WriteProofError,KeyError,TypeError,AttributeError) as exc:
+            w._flash_status('Saved analysis needs attention — '+str(exc),20);return
         if time.monotonic()<getattr(w,'_background_library_not_before',0):
             self.timer.start(250);return
         if (w.tag_controller.owned or w._refresh_worker is not None or w._device_operation_owned()
                 or w.playlist_controller.pending or w.shared_import_controller.pending
                 or getattr(getattr(w,'_import_tasks',None),'pending',0)
-                or w.settings.get('pending_prep_edits') or w.native_analysis_controller.pending):
+                or w.settings.get('pending_prep_edits') or w.native_analysis_controller.selected_pending):
             self.timer.start(500);return
         if w.playlist_controller.reason():
             if value:self.timer.start(2000)

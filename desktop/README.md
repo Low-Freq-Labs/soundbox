@@ -11,8 +11,8 @@ PySide6 presentation and application orchestration; the engine stays Qt-free.
 - `metadata_controller.py` / `metadata_batch.py`: paired edits, policy/merge generations, import-dependency recovery/Quit proof and sparse refresh; bounded writes share fresh readback before durable acknowledgement.
 - `native_publication.py`: metadata snapshot compatibility and prepared import reuse; structural changes retain full loading.
 - `prepared_browser.py`: detached visibility, organization and registry inputs for sparse Collection/Artists acknowledgements.
-- `state_commit.py` / `quit_saves.py`: ordered deltas, UI preferences and verified failed-queue retention; admission is not durability.
-- `inline_drafts.py`: exact song/field-bound drafts, outside-click completion, editable-cell Tab navigation and explicit recovery for changed targets.
+- `state_commit.py` / `quit_saves.py`: ordered ACK/checkpoint pairs and saved queue custody; `source_jobs.py` binds selected-library scheduling/departure/retention, and `graveyard_presentation.py` pairs verified refresh snapshots with display proof. Admission is not durability.
+- `inline_drafts.py` owns exact song/field-bound drafts; `import_locations.py` binds missing-file selection/confirmation to observed audio and durable local publication.
 - `task_owner.py` owns workers through finished/join; `artwork_requests.py` prepares selected images before guarded GUI publication; `image_decode.py` keeps Qt decoder I/O native.
 - `keyboard.py` / `keyboard_page.py`: shared actions and recorder hold handoff; `settings_page.py` binds Graveyard menus to source/state/song ownership, and `theme.py` owns appearance roles.
 - Export workers consume immutable captures; `device_playlists.py` shares the stock/USB frame; `usb_device_view.py` hydrates preference tabs on demand, and `stock_device_view.py` reuses complete unchanged captures. My Tags dismisses before outside browser input proceeds.

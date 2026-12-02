@@ -36,6 +36,43 @@ class Ids(unittest.TestCase):
 
 
 class Probe(unittest.TestCase):
+    def test_explicit_import_records_stable_audio_digest_without_changing_header_only_probe(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'original.wav'
+            _write_wav(path)
+            expected = hashlib.sha256(path.read_bytes()).hexdigest()
+            observation = imports.observe_import(path)
+            self.assertIsNotNone(observation)
+            self.assertEqual(observation.record[imports.AUDIO_SHA256_KEY], expected)
+            self.assertTrue(observation.current())
+            with mock.patch.object(imports, '_payload_digest', side_effect=AssertionError('Startup hashed audio')):
+                self.assertNotIn(imports.AUDIO_SHA256_KEY, imports.observe_probe(path).record)
+                record = dict(path=str(path), time=0, size=0)
+                self.assertEqual(imports.refresh_metadata({'sb-original': record}), 1)
+            self.assertNotIn(imports.AUDIO_SHA256_KEY, record)
+
+    def test_explicit_import_refuses_replacement_between_header_and_hash(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'original.wav'
+            _write_wav(path)
+            digest = imports._payload_digest
+            def replace(candidate, size, **options):
+                other = Path(td) / 'other.wav'
+                _write_wav(other)
+                other.replace(path)
+                return digest(candidate, size, **options)
+            with mock.patch.object(imports, '_payload_digest', side_effect=replace):
+                self.assertIsNone(imports.observe_import(path))
+
+    def test_explicit_import_hash_failure_and_cancellation_publish_no_observation(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'original.wav'
+            _write_wav(path)
+            with mock.patch.object(imports, '_payload_digest', side_effect=OSError('fixture unreadable')):
+                self.assertIsNone(imports.observe_import(path))
+            with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+                imports.observe_import(path, should_cancel=lambda: True)
+
     def test_reads_duration_and_size(self):
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "set.wav"

@@ -170,6 +170,43 @@ class NativeAnalysisQueue(unittest.TestCase):
             local_id=tid,native_id=track.native_id,uuid=track.source_uuid,
             profile=native.cbr.PROFILE if track.path.suffix.lower()=='.mp3' else native.INITIAL_WAV_PROFILE))
 
+    def test_foreign_pending_reused_local_id_parks_unchanged_and_both_libraries_resume(self):
+        w=self.window;first=w.lib;w.tag_controller.busy=True;self.controller.discover()
+        original=deepcopy(self.controller.pending[0])
+        w.lib=replace(first,source=Path('/other/master.db'),source_library_id='987')
+        w.tag_controller.lib=w.lib
+        self.assertFalse(self.controller.pending_track('sb-one'))
+        self.controller.discover();validate(self.controller.pending)
+        self.assertEqual(len(self.controller.pending),2)
+        second=deepcopy(self.controller.selected_pending[0])
+        self.assertNotEqual(original['id'],second['id'])
+        w.tag_controller.busy=False;self.controller.pump()
+        self.wait(lambda:len(self.calls)==1 and not w.tag_controller.owned)
+        self.assertEqual(self.calls,[second]);self.assertEqual(self.controller.pending,[original])
+        self.controller.pump();self.assertEqual(self.controller.pending,[original])
+        self.assertEqual(w.tag_controller.analysis_update_status,'')
+        # Restart from serialized intentions and return to the original source.
+        self.controller.stop();w.settings=json.loads(json.dumps(self.persisted[-1]))
+        self.controller=NativeAnalysisController(w,factory=self.controller.factory)
+        w.native_analysis_controller=self.controller;w.lib=first;w.tag_controller.lib=first
+        self.controller.pump();self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+        self.assertEqual(self.calls,[second,original])
+
+    def test_discovery_and_retry_preserve_foreign_errors_and_operation_identity(self):
+        w=self.window;w.tag_controller.busy=True;self.controller.discover()
+        old={**self.controller.pending[0],'error':native.CTIME_CONFLICT}
+        w.settings[KEY]=[old];w.lib=replace(w.lib,source_library_id='other-at-same-path')
+        self.controller.discover();current=self.controller.selected_pending[0]
+        w.settings[KEY]=[old,{**current,'error':'Current failure'}]
+        self.save_ok=False;before=deepcopy(w.settings[KEY]);self.controller.retry()
+        self.assertEqual(w.settings[KEY],before)
+        self.save_ok=True;self.controller.retry()
+        self.assertEqual(w.settings[KEY][0],old)
+        self.assertEqual(w.settings[KEY][1],{**current,'error':''})
+        self.assertNotIn('ctime_rechecked',w.settings[KEY][0])
+        with self.assertRaises(ValueError):validate([old,{**current,'id':old['id']}])
+        with self.assertRaises(ValueError):validate([old,{**old,'id':current['id']}])
+
     def test_same_identity_fresh_unanalysed_readback_reuses_its_completion_without_a_save(self):
         w=self.window;first=replace(w.lib,tracks_by_id=dict(w.lib.tracks_by_id))
         self.controller.discover();self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
@@ -273,7 +310,9 @@ class NativeAnalysisQueue(unittest.TestCase):
                 elif change=='local':w.lib.tracks_by_id['sb-one']=replace(track,track_id='different-local')
                 before=deepcopy(old);self.controller.pump()
                 self.assertEqual(self.controller.pending[0]['record'],before['record'])
-                self.assertTrue(self.controller.pending[0]['error']);self.assertEqual(self.calls,[])
+                if change=='source':self.assertEqual(self.controller.pending,[before])
+                else:self.assertTrue(self.controller.pending[0]['error'])
+                self.assertEqual(self.calls,[])
                 if change=='intent':self.assertEqual((folder/'intent.json').read_bytes(),b'captured independent intention')
 
     def test_failed_relocated_renewal_retains_durable_intent_and_restart_retries_it(self):
@@ -307,6 +346,9 @@ class NativeAnalysisQueue(unittest.TestCase):
         from soundbox.native_identity import Binding
         from soundbox.rekordbox_write import _connect,_LINK_COLUMNS
         from soundbox.state_repository import StateRepository
+        from pyrekordbox.db6 import tables
+        from sqlalchemy.dialects.sqlite import dialect
+        from sqlalchemy.schema import CreateTable
         root=Path(self.area.name).resolve();source=root/'source';fixture=fixtures.fixture(source)
         (source/'share').mkdir(mode=0o700);data=root/'appdata';data.mkdir()
         path=root/'registered.flac';sf.write(path,np.zeros((44100*32,2)),44100,subtype='PCM_16')
@@ -314,6 +356,18 @@ class NativeAnalysisQueue(unittest.TestCase):
         try:
             conn.execute('CREATE TABLE djmdSongMyTag ('+','.join('"'+c+'" TEXT' for c in _LINK_COLUMNS)+')')
             conn.execute('CREATE TABLE djmdMyTag(ID TEXT PRIMARY KEY,UUID TEXT,Attribute INTEGER,rb_local_deleted INTEGER)')
+            # The conversion's fresh production reader visits the full native
+            # schema. Extend this generated analysis DB before authority capture;
+            # preserve its adversarial/opaque rows and all actual readback guards.
+            for table in tables.Base.metadata.sorted_tables:
+                present={row[1] for row in conn.execute('PRAGMA table_info("'+table.name+'")')}
+                if not present:
+                    conn.execute(str(CreateTable(table).compile(dialect=dialect())))
+                else:
+                    for column in table.columns:
+                        if column.name not in present:
+                            conn.execute('ALTER TABLE "'+table.name+'" ADD COLUMN "'+column.name+'" '+str(column.type))
+            conn.execute("UPDATE djmdPlaylist SET Attribute=0,Seq=1,ParentID='root',rb_local_deleted=0 WHERE ID='playlist'")
             conn.execute('UPDATE djmdContent SET FolderPath=?,FileNameL=?,FileType=5,FileSize=?,rb_file_id=? WHERE ID=?',
                 (str(path),path.name,path.stat().st_size,str(path.stat().st_ino),'123'))
             schema=tags._schema(conn)

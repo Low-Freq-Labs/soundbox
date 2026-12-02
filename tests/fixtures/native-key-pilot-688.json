@@ -1,0 +1,67 @@
+{
+  "provenance": "Native6.8.8.0308 generated bare-local pilot manual key selections: none to 8A (Am), then 8A to 9A (Em). Native catalog unchanged. Key IDs are anonymized 700/701, not global musical IDs; tests generate independent full catalog rows including aliases and history. Only selected scalar/revision/counter/clock facts.",
+  "display_map": {
+    "Am / 8A": "700",
+    "Em / 9A": "701"
+  },
+  "cases": [
+    {
+      "field": "key",
+      "counter_before": 383277,
+      "counter_after": 383279,
+      "target_before": {
+        "KeyID": "0",
+        "TrackInfoUpdated": "35",
+        "rb_local_usn": 383277,
+        "updated_at": "2026-12-02 04:02:40.537 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "KeyID": "700",
+        "TrackInfoUpdated": "36",
+        "rb_local_usn": 383279,
+        "updated_at": "2026-12-02 04:09:21.822 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      }
+    },
+    {
+      "field": "key",
+      "counter_before": 383279,
+      "counter_after": 383281,
+      "target_before": {
+        "KeyID": "700",
+        "TrackInfoUpdated": "36",
+        "rb_local_usn": 383279,
+        "updated_at": "2026-12-02 04:09:21.822 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "KeyID": "701",
+        "TrackInfoUpdated": "37",
+        "rb_local_usn": 383281,
+        "updated_at": "2026-12-02 04:20:28.465 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      }
+    }
+  ]
+}

@@ -1,24 +1,27 @@
 """Source-bound read-only Graveyard metadata prepared before tab navigation."""
 from copy import deepcopy
+from pathlib import Path
 import json
 import os
 import stat
 
 from PySide6.QtCore import QObject,QTimer,Signal
 
-from soundbox import graveyard,shared_imports
+from soundbox import graveyard,graveyard_history,shared_imports
 from soundbox.state_io import atomic_bytes
 from .task_owner import TaskOwner
 from .workers import OneShotTask
 from .devices import human
 
 
-_MAX_ARCHIVE_BYTES = 4 * 1024 * 1024
+_MAX_ARCHIVE_BYTES = graveyard_history.MAX_BYTES
 
 
 def _retain_archive(area, relative, document):
     """Skip an identical history publication after a fresh locked byte read."""
-    payload = json.dumps(document, allow_nan=False).encode()
+    if Path(relative).parts!=(graveyard_history.DIRECTORY,Path(relative).name):
+        raise ValueError('Historical identity archive must use its exact scope location')
+    payload = graveyard_history.encode(document,name=Path(relative).name)
     if len(payload) > _MAX_ARCHIVE_BYTES:
         raise ValueError('Graveyard identity archive exceeds its bound')
     with area.lock:
@@ -105,9 +108,8 @@ class GraveyardController(QObject):
         self._notice='Checking storage…';self.status(self._notice)
         def work():
             remembered={};path=graveyard.archive_path(w.tag_controller.data_root,source,library_id)
-            if path.exists():
-                if path.is_symlink() or path.stat().st_size>4*1024*1024:raise ValueError('Graveyard identity archive is invalid')
-                data=json.loads(path.read_bytes())
+            if path.exists() or path.is_symlink():
+                _,data=graveyard_history.read(path)
                 if (data.get('format')!=graveyard.RECOVERED_FORMAT or data.get('source')!=str(source)
                         or data.get('library_id')!=library_id):raise ValueError('Graveyard identity archive belongs to another library')
                 remembered=data['tracks']

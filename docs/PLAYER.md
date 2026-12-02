@@ -36,6 +36,24 @@ Newer Pause, Stop, seek, cue or source commands supersede older continuations.
 Native polling fences its remaining snapshot after reentrant signals/commands,
 so an old source cannot publish errors, position or state onto its replacement.
 
+Native startup retains the ordinary4096-frame threshold while decoding can
+continue. A clean decoder EOF admits a shorter tail, including an exact-EOF
+zero-frame callback; a decoder error does not grant that readiness. Startup and
+terminal publication share a command epoch, so old work cannot clear a newer
+Play/Pause, seek or source request. Header publication preserves a seek admitted
+while opening. Each accepted Play/seek rearms the Qt terminal edge even when the
+next observed snapshot is already terminal. Positive sub-millisecond clips use
+raw frame duration for readiness and expose at least1ms through the integer
+duration interface; zero still means an unavailable timeline.
+
+Gain commands are published separately from callback-owned envelope progress.
+The callback takes one nonblocking stable command observation per block; a
+coalesced hard mute followed by a ramp still starts muted. Clean EOF stops the
+transport and leaves the decoder parked, while silent output callbacks finish
+the active envelope and its exact completion token. No callback takes a command
+mutex, reads files or allocates. These source contracts still require actual
+CoreAudio/installed validation; HANDOFF records the current evidence.
+
 `playback_navigation.py` owns source/song pins and occurrence cursors. Requested
 navigation advances while a load fade is pending; only its accepted load commits
 the supplying order/highlight. Cancellation retains the previous committed song.

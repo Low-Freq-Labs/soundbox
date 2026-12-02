@@ -207,6 +207,104 @@ class FullLibraryWireFacts(unittest.TestCase):
         self.assertEqual(asdict(receiver.finish()), asdict(original))
 
 
+class NativeReaderResponseFences(unittest.TestCase):
+    def reader(self, boundary, response):
+        from soundbox import native_reader_process as reader
+
+        class Channel:
+            def send(self, message):self.message = message
+
+            def receive(self):
+                message = self.message
+                if message[0] == boundary:
+                    return response(message[2]), 100
+                sequence = message[3] if message[0] == 'input' else 0
+                return ('ack', reader.VERSION, message[2], sequence), 100
+
+        class Worker:
+            available = True
+
+            def __init__(self):self.channel = Channel();self.invalidations = []
+            def start(self):return ('ready', reader.MODE, reader.VERSION, library_codec.SCHEMA)
+            def invalidate(self, error):
+                self.available = False
+                self.invalidations.append(error)
+
+        worker = Worker()
+        return reader.NativeReaderProcess(Path('/synthetic/state'), process=worker), worker
+
+    def previous(self):
+        return Library({'1': Track('1', 'Preserved title', '', 'file:///synthetic/song.wav')},
+                       [], '/synthetic/master.db', source_kind='rekordbox-db', source_library_id='123')
+
+    def test_truncated_error_invalidates_helper_at_every_exchange_boundary(self):
+        for boundary in ('begin', 'input', 'read'):
+            with self.subTest(boundary=boundary):
+                reader, worker = self.reader(boundary, lambda nonce: ('error', 1, nonce))
+                previous = self.previous();before = deepcopy(asdict(previous))
+                with self.assertRaises(ProtocolError):reader.read_metadata(previous)
+                self.assertFalse(reader.available)
+                self.assertEqual(len(worker.invalidations), 1)
+                self.assertEqual(asdict(previous), before)
+
+    def test_malformed_error_shape_and_identity_never_leave_helper_admitted(self):
+        responses = (
+            lambda nonce: ('error',),
+            lambda nonce: ('error', 1),
+            lambda nonce: ('error', 1, nonce, None),
+            lambda nonce: ('error', 1, nonce, 'message', 'extra'),
+            lambda nonce: ('error', True, nonce, 'message'),
+            lambda nonce: ('error', 1, 'different-request', 'message'),
+        )
+        for response in responses:
+            with self.subTest(response=response):
+                reader, worker = self.reader('begin', response)
+                with self.assertRaisesRegex(ProtocolError, 'Invalid native reader failure response'):
+                    reader.read_preview('/synthetic/master.db')
+                self.assertFalse(reader.available)
+                self.assertEqual(len(worker.invalidations), 1)
+
+    def test_valid_remote_error_keeps_its_message_and_invalidates_helper(self):
+        reader, worker = self.reader('begin', lambda nonce: ('error', 1, nonce, 'Generated reader failure'))
+        with self.assertRaisesRegex(ProtocolError, 'Could not read the native library: Generated reader failure'):
+            reader.read_preview('/synthetic/master.db')
+        self.assertFalse(reader.available)
+        self.assertEqual(len(worker.invalidations), 1)
+
+    def test_truncated_error_from_owned_actor_invalidates_before_join_and_preserves_library(self):
+        import sys
+        from soundbox.native_reader_process import MODE
+        from soundbox.worker_process import WorkerProcess
+
+        actor = '''import sys
+from soundbox import library_codec
+from soundbox.native_reader_process import MODE, VERSION
+from soundbox.worker_protocol import PipeChannel, ProtocolError
+channel = PipeChannel(int(sys.argv[-2]), int(sys.argv[-1]))
+channel.send(('ready', MODE, VERSION, library_codec.SCHEMA))
+message, _ = channel.receive()
+channel.send(('error', VERSION, message[2]))
+try:
+    if channel.receive()[0] == ('stop',):channel.send(('stopped', MODE))
+except ProtocolError:
+    pass
+channel.close()
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            worker = WorkerProcess(MODE, Path(folder), command=(sys.executable, '-c', actor))
+            reader = NativeReaderProcess(Path(folder), process=worker)
+            self.addCleanup(reader.close)
+            previous = self.previous();before = deepcopy(asdict(previous))
+            with self.assertRaises(ProtocolError):reader.read_metadata(previous)
+            child = worker.process
+            self.assertIsNotNone(child)
+            self.assertFalse(reader.available)
+            self.assertIs(worker.process, child)
+            self.assertEqual(asdict(previous), before)
+            reader.close()
+            self.assertEqual(child.returncode, 0)
+
+
 class NativeReaderRequestFences(unittest.TestCase):
     def test_invalid_rpc_counts_sequences_nonce_and_executable_operations_never_open_a_source(self):
         from soundbox import native_reader_worker

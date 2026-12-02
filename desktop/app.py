@@ -22,6 +22,7 @@ See AGENTS.md and the domain documentation for the exact safety contracts.
 from __future__ import annotations
 
 from copy import deepcopy
+from collections import Counter
 
 import logging
 import json
@@ -582,6 +583,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.prep_controller = PrepEditController(self)
         self.metadata_controller = MetadataController(self)
         self.graveyard_controller = GraveyardController(self)
+        from .graveyard_presentation import GraveyardPresentation
+        self.graveyard_presentation=GraveyardPresentation(self)
         self.removal_controller = RemovalController(self)
         self.media_controller = MediaConversionController(self)
         from .playlist_unification import PlaylistUnificationController
@@ -958,8 +961,23 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self.open_library(self._last_xml, initial=True)
         self._sync_rekordbox_connection()
 
-    def _save_state(self, *, invalidate_views=True) -> bool:
+    def _save_verified_state(self,library):
+        return self._save_state(verified_library=library)
+
+    def _save_unverified_state(self):
+        return self._save_state(renew_presentation=False)
+
+    def _defer_state_delivery(self,callback):
+        tags=getattr(self,'tag_controller',None)
+        if tags is None or not (self._state_publication or tags.busy or tags.checking or tags.state_commit_owned):return False
+        from .state_commit import StateCommitter
+        if self._state_committer is None:self._state_committer=StateCommitter(self)
+        return self._state_committer.defer_delivery(callback)
+
+    def _save_state(self, *, invalidate_views=True,verified_library=None,renew_presentation=True) -> bool:
         """Durably publish canonical SoundBox state before acknowledging edits."""
+        presentation=getattr(self,'graveyard_presentation',None)
+        if presentation is not None and presentation.active:presentation.finish_pair()
         timer = getattr(self, "_settings_save_timer", None)
         if timer is not None:
             timer.stop()
@@ -971,7 +989,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 if getattr(self,'_settings_dirty_keys',None):self._flush_settings_preferences()
                 if committer is not None and committer.pending:committer.defer_save()
                 return False
-            self._state_repository.save({
+            changes={
                 "custom": self.custom,
                 "imported": self.imported,
                 "artist_overrides": self.overrides,
@@ -984,10 +1002,31 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 "artist_aliases": self.aliases,
                 "last_xml": self._last_xml,
                 "settings": self.settings,
-            })
-            getattr(self,'_settings_dirty_keys',set()).clear()
+            }
             committer=getattr(self,'_state_committer',None)
-            if committer is not None:committer.preferences_saved()
+            from soundbox import graveyard
+            tags=getattr(self,'tag_controller',None)
+            current_library=getattr(self,'lib',None)
+            if (renew_presentation and verified_library is None and current_library is not None and current_library.source_kind=='rekordbox-db'
+                    and getattr(self,'_rekordbox_source_verified',False) and tags is not None and tags.verified
+                    and not (tags.busy or tags.checking or tags.state_commit_owned)):
+                verified_library=current_library
+            paired=(renew_presentation and verified_library is not None
+                    and bool(self.settings.get(graveyard.DISPOSAL_KEY)))
+            if paired:
+                from .state_commit import StateCommitter
+                if committer is None:self._state_committer=committer=StateCommitter(self)
+                preference_revision=committer.preference_revision
+                dirty_before={key:deepcopy(self.settings.get(key)) for key in getattr(self,'_settings_dirty_keys',())}
+                committer.save_verified(changes,verified_library,getattr(self,'_cache_process',None))
+                dirty=getattr(self,'_settings_dirty_keys',set())
+                for key in tuple(dirty):
+                    if key in dirty_before and self.settings.get(key)==dirty_before[key]:dirty.discard(key)
+                if committer.preference_revision==preference_revision:committer.preferences_saved()
+            else:
+                self._state_repository.save(changes)
+                getattr(self,'_settings_dirty_keys',set()).clear()
+                if committer is not None:committer.preferences_saved()
             self.setWindowTitle("Soundbox")
             controller=getattr(self,'unification_controller',None)
             if controller:controller.schedule()
@@ -1007,6 +1046,18 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         from .state_commit import StateCommitter
         if self._state_committer is None:self._state_committer=StateCommitter(self)
         try:return self._state_committer.submit(replacements,removals,committed,failed)
+        except (OSError,ValueError,TypeError) as exc:
+            failed(exc);return True
+
+    def _commit_verified_metadata_state(self,library,replacements,removals,committed,failed):
+        """Persist a native ACK with its independently verified resulting model."""
+        from .state_commit import StateCommitter
+        from soundbox import graveyard
+        if library.source_kind!='rekordbox-db' or not self.settings.get(graveyard.DISPOSAL_KEY):
+            return self._commit_metadata_state(replacements,removals,committed,failed)
+        if self._state_committer is None:self._state_committer=StateCommitter(self)
+        try:return self._state_committer.submit(replacements,removals,committed,failed,
+            verified=(library,getattr(self,'_cache_process',None)))
         except (OSError,ValueError,TypeError) as exc:
             failed(exc);return True
 
@@ -3270,11 +3321,20 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         return bar
 
     # ---------- open / load ----------
-    def _accept_source_curation(self, library, *, bootstrap=False, force_save=False, native_changed_ids=()):
+    def _accept_source_curation(self, library, *, bootstrap=False, force_save=False, native_changed_ids=(),verified=False):
         """Commit source identity and curation together before publishing a view."""
+        from .source_jobs import ownership,departure_reason
+        if self.lib is not None and ownership(self.lib)!=ownership(library):
+            reason=departure_reason(self)
+            if reason:
+                self._flash_status(reason,10);return False
         controller=getattr(self,'metadata_controller',None)
+        from .state_commit import save_verified_state
+        def save():
+            if verified:return save_verified_state(self,library)
+            return getattr(self,'_save_unverified_state',self._save_state)()
         if controller is None:
-            return self._save_state() if force_save else True
+            return save() if force_save else True
         try:
             token=controller.stage_source_scope(library,previous=self.lib,bootstrap=bootstrap)
         except (ValueError,TypeError,KeyError) as exc:
@@ -3288,7 +3348,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._flash_status('Saved curation needs reconciliation — '+str(exc),20)
             return False
         changed=refresh_token is not None or any(getattr(self,attr)!=value for attr,value in token.items())
-        if (force_save or changed) and not self._save_state():
+        if (force_save or changed) and not save():
             if refresh_token is not None:controller.rollback_source_scope(refresh_token)
             controller.rollback_source_scope(token)
             return False
@@ -3321,6 +3381,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         target = str(Path(path).expanduser().resolve())
         if current == target:
             return ''
+        from .source_jobs import departure_reason
+        reason=departure_reason(self)
+        if reason:return reason
         metadata_controller=getattr(self,'metadata_controller',None)
         if metadata_controller and getattr(metadata_controller,'planning_pending',False):
             return 'Finish metadata preparation before leaving this library'
@@ -3377,7 +3440,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return False
         previous_path = self._last_xml
         self._last_xml = path
-        if not self._accept_source_curation(library, force_save=True):
+        if not self._accept_source_curation(library, force_save=True,verified=True):
             self._last_xml = previous_path
             self._flash_status('Library selection could not be saved; the previous library is retained', 10)
             return False
@@ -3660,12 +3723,19 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         service = getattr(self, '_cache_process', None)
         if service is None or not service.available:
             return  # Disposable caches never choose a blocking GUI fallback.
+        presentation=getattr(self,'graveyard_presentation',None)
+        if getattr(self,'_state_publication',False) or presentation is not None and presentation.tasks.pending:
+            self._libcache_pending=lib
+            return
         key = getattr(self, '_browser_cache_key', None)
         inputs=(getattr(self,'_browser_cache_inputs',None)
                 if getattr(self,'_display_input_generation',None)==self._cache_gen
                 and getattr(self,'_browser_cache_inputs',None) is getattr(self,'_display_inputs',None)
                 else None)
         rows = {tid: dict(row) for tid, row in self._row_cache.items()}
+        if presentation is not None and presentation.handles(lib):
+            presentation.request(lib,inputs,rows,key=key)
+            return
         def save():
             service.write(lib, inputs, rows, key=key)
         w = OneShotTask(save,
@@ -3942,6 +4012,15 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
     @preserve_inline_drafts
     def _on_refresh_done(self, lib, *, metadata_changed_ids=(), selection_path=None,prepared_native_ids=None,
                          projected_bindings_owner=None,projected_scope=None):
+        presentation=getattr(self,'graveyard_presentation',None)
+        if presentation is not None and (presentation.active or
+                getattr(getattr(self,'_state_committer',None),'direct_active',False)):
+            # Keep the admitted model stable through disk publication, not just
+            # its GUI callback. Deliver this complete readback after the pair joins.
+            presentation.defer_refresh(lib,dict(metadata_changed_ids=metadata_changed_ids,
+                selection_path=selection_path,prepared_native_ids=prepared_native_ids,
+                projected_bindings_owner=projected_bindings_owner,projected_scope=projected_scope))
+            return True
         try:
             if projected_scope is not None:
                 if (projected_bindings_owner is None
@@ -3977,7 +4056,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 self.settings.pop('rekordbox_db_path',None)
             else:
                 self.settings['rekordbox_db_path'] = selection_path
-        if not self._accept_source_curation(lib,native_changed_ids=changed_ids,
+        if not self._accept_source_curation(lib,native_changed_ids=changed_ids,verified=True,
                                             force_save=selection_path is not None):
             self.settings = previous_settings
             self._rekordbox_source_verified=False
@@ -4581,7 +4660,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._flash_status('Library changed while choosing files; choose them again',10);return
         if playlist and not self._local_import_current(local_destination,playlist):return
         self.settings["import_dir"] = str(Path(paths[0]).parent)
-        self._import_files(paths,playlist,_source_identity=(captured[0],captured[2]),_preferences=preferences,
+        self._import_files(paths,playlist,_source_identity=captured,_preferences=preferences,
                            _local_destination=local_destination)
 
     def _native_import_files(self, identity, paths):
@@ -4616,12 +4695,16 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._flash_status('Wait for USB formatting before importing audio',15);return
         if self.lib is None or self._shutting_down or self._state_maintenance:
             return
-        source_identity=(str(self.lib.source),self.lib.source_library_id)
+        source_identity=source_scope(self.lib)
         preferences=shared_imports.import_preferences(self.settings.get('analysis') if _preferences is None else _preferences)
         if _source_identity is not None and _source_identity!=source_identity:
             self._flash_status('Import source changed while expanding the folder; drop it again',10);return
         local_destination=_local_destination or (self._local_import_capture(playlist) if playlist else None)
         if playlist and not self._local_import_current(local_destination,playlist):return
+        captured_paths=tuple(paths)
+        if self._defer_state_delivery(lambda:self._import_files(captured_paths,playlist,
+                _expanded=_expanded,_native_destination=_native_destination,_source_identity=source_identity,
+                _preferences=preferences,_local_destination=local_destination)):return
         if not _expanded and any(Path(p).expanduser().is_dir() for p in paths):
             from .task_owner import TaskOwner
             from .workers import OneShotTask
@@ -4764,27 +4847,33 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 + "\n".join(f"  •  {n}" for n in skipped[:8])
                 + (f"\n  …and {len(skipped) - 8} more" if len(skipped) > 8 else ""))
 
-    def _probe_import_metadata(self, track_ids):
-        from .task_owner import TaskOwner
-        from .workers import OneShotTask
+    def _import_task_owner(self):
         if not hasattr(self, '_import_tasks'):
             self._import_tasks = TaskOwner(self)
             self._import_tasks.drained.connect(self._update_device_action_state)
+        return self._import_tasks
+
+    def _probe_import_metadata(self, track_ids):
+        from .workers import OneShotTask
+        owner = self._import_task_owner()
         expected = {tid:dict(self.imported[tid]) for tid in track_ids}
+        source_identity=source_scope(self.lib) if self.lib is not None else None
         def probe():
             result = {}
             for tid, rec in expected.items():
                 if worker.cancellation.is_set():
                     break
-                result[tid] = imports.observe_probe(Path(rec['path']))
+                result[tid] = imports.observe_import(Path(rec['path']), should_cancel=worker.cancellation.is_set)
             return result
         worker = OneShotTask(probe, log_label='Imported audio metadata')
         def retired(job):
             if self._shutting_down or job.cancellation.is_set():
                 return
+            if self.lib is None or source_scope(self.lib)!=source_identity:return
             if isinstance(job.result, Exception):
                 self._flash_status(f'Couldn’t read imported audio: {job.result}', 15)
                 return
+            if self._defer_state_delivery(lambda:retired(job)):return
             previous=self.imported;staged=dict(previous);changed=[];deferred=False
             for tid, observed in job.result.items():
                 current = previous.get(tid)
@@ -4795,7 +4884,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 rec=observed.record
                 # Keep the original admission time/order and any newer edits.
                 updated=dict(current)
-                for key in ('time', 'size', file_locations.BOOKMARK_KEY):
+                for key in ('time', 'size', file_locations.BOOKMARK_KEY, imports.AUDIO_SHA256_KEY):
                     if key in rec:
                         updated[key] = rec[key]
                 if updated!=current:staged[tid]=updated;changed.append(tid)
@@ -4811,7 +4900,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     self.lib.tracks_by_id[tid] = imports.make_track(tid, staged[tid])
             self._invalidate_rows(changed)
             self._reload_current_view()
-        self._import_tasks.adopt(worker, retired)
+        owner.adopt(worker, retired)
         self._update_device_action_state()
         worker.start()
 
@@ -4914,7 +5003,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             if folder:
                 self._fix_links([Path(folder)])
 
-    def _apply_relinks(self, found: dict, *, expected=None):
+    def _locate_import_file(self, track_id):
+        from .import_locations import locate_selected
+        locate_selected(self, track_id)
+
+    def _apply_relinks(self, found: dict, *, expected=None, observations=None):
         """Publish verified direct-import locations only after their durable save."""
         if not found:return 0
         if (not isinstance(found,imports.RelinkSearch) or not found.complete
@@ -4925,19 +5018,53 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             try:
                 if imports.relink_file_epoch(p)!=found.proofs.get(tid):continue
             except OSError:continue
+            observed = (observations or {}).get(tid)
+            if observed is not None and (not observed.current() or observed.path != p
+                                         or observed.epoch != found.proofs.get(tid)):continue
             rec=deepcopy(previous[tid]);rec['path']=str(p)
-            bookmark=file_locations.create_bookmark(p)
+            if observed is not None:
+                for key in ('time','size',imports.AUDIO_SHA256_KEY):
+                    rec[key]=observed.record[key]
+            bookmark=(observed.record.get(file_locations.BOOKMARK_KEY) if observed is not None
+                      else file_locations.create_bookmark(p))
             if bookmark:rec[file_locations.BOOKMARK_KEY]=bookmark
             else:rec.pop(file_locations.BOOKMARK_KEY,None)
             staged[tid]=rec;accepted+=1;selected.append((tid,p))
         if not accepted:return 0
         try:
             if (not self._relink_scope_current(expected)
-                    or any(imports.relink_file_epoch(path)!=found.proofs[tid] for tid,path in selected)):return 0
+                    or any(imports.relink_file_epoch(path)!=found.proofs[tid]
+                           or tid in (observations or {}) and not observations[tid].current()
+                           for tid,path in selected)):return 0
         except OSError:return 0
+        from soundbox import import_relink
+        old_settings=dict(self.settings);staged_settings=self.settings
+        try:
+            destinations={tid:str(path) for tid,path in selected}
+            retained={tid:str(track.path) for tid,track in self.lib.tracks_by_id.items()} if self.lib else {}
+            for tid,record in previous.items():retained.setdefault(tid,record['path'])
+            retained.update(destinations)
+            remaining=Counter(retained.values());later=Counter(previous[tid]['path'] for tid,_path in selected)
+            for tid,path in selected:
+                old=previous[tid]['path'];active=getattr(self,'_analysis_worker',None)
+                active_tracks=tuple(getattr(active,'tracks',()) or ())
+                if getattr(active,'track',None) is not None:active_tracks+=active.track,
+                if any(track.track_id==tid and str(track.path)==old for track in active_tracks):
+                    raise ValueError('Wait for this track’s analysis to finish before repairing its location')
+                digest=staged[tid].get(imports.AUDIO_SHA256_KEY)
+                later[old]-=1
+                keep_old=later[old]>0 or remaining[old]>int(str(path)==old)
+                staged_settings=import_relink.prepare(staged_settings,tid,old,str(path),digest,found.proofs[tid],
+                    (str(self.lib.source),self.lib.source_library_id) if self.lib else None,keep_old=keep_old)
+        except ValueError as exc:
+            self._flash_status(str(exc),15);return 0
+        staged_settings=dict(staged_settings)
+        self.settings.clear();self.settings.update(staged_settings)
         self.imported=staged
         if not self._save_state():
             if self.imported is staged:self.imported=previous
+            restored=import_relink.rollback(self.settings,old_settings,staged_settings)
+            self.settings.clear();self.settings.update(restored)
             self._flash_status('Relink NOT saved — files and library links were left unchanged',15)
             return None
         if self.lib is not None:
@@ -4945,6 +5072,12 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._refresh_custom()
             self._reload_current_view()
         self._arm_waveform_rechecks()
+        if old_settings.get('analysis_jobs') is not staged_settings.get('analysis_jobs'):
+            QTimer.singleShot(0,self,self._resume_analysis_jobs)
+        for key,name in (('shared_import_jobs','shared_import_controller'),('pending_prep_edits','prep_controller')):
+            if old_settings.get(key) is not staged_settings.get(key):
+                controller=getattr(self,name,None)
+                if controller is not None:controller.schedule()
         QTimer.singleShot(500,self,self._maybe_fill_waveforms)
         return accepted
 
@@ -8922,6 +9055,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 else:
                     menu.addAction(f"Fix Missing Links… ({len(lost)})",
                                    self._track_menu_action(binding, self._fix_links))
+                    if tid in lost and self._local_relink_binding(tid) is not None:
+                        menu.addAction('Locate this file…', self._track_menu_action(
+                            clicked, lambda: self._locate_import_file(tid)))
         self._add_track_reanalysis_action(menu, ids, binding=binding)
         menu.addSeparator()
         menu.addAction("Choose cover art…", self._track_menu_action(clicked, lambda: self._art_pick(tid)))
@@ -10674,6 +10810,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if hasattr(self,'_remember_stock_device_view'):
             self._remember_stock_device_view()
         self._shutting_down = True
+        presentation=getattr(self,'graveyard_presentation',None)
+        if presentation is not None:presentation.stop()
         self._device_preparation_owner=None
         if usb_settings is not None:usb_settings.stop()
         self.usb_setup_controller.stop()
@@ -10880,12 +11018,19 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     error='Saved metadata needs attention; intentions are preserved'
             return ('Save needs attention — '+str(error) if error else
                     'Finishing metadata saves — SoundBox remains open')
-        for key in ('shared_import_jobs', 'analysis_jobs', 'native_analysis_jobs',
+        from .source_jobs import KEYS as scoped_keys,validated as validate_source_jobs,selected as selected_jobs
+        from soundbox.rekordbox_write import WriteProofError
+        try:validate_source_jobs(settings)
+        except (ValueError,WriteProofError,KeyError,TypeError,AttributeError):
+            return 'Saved analysis or conversion work needs attention; SoundBox remains open'
+        for key in ('shared_import_jobs', 'analysis_jobs', 'native_analysis_jobs', 'media_conversion_jobs',
                     'pending_prep_edits', 'rekordbox_playlist_edits', 'pending_tag_definitions',
                     'pending_tag_assignments', 'pending_metadata_edits'):
             if key in retained:continue
             if key=='pending_metadata_edits' and unadmitted_metadata:continue
             queue = settings.get(key, [])
+            if key in scoped_keys:
+                queue=selected_jobs(queue,getattr(self,'lib',None)) or queue
             if queue:
                 if not isinstance(queue, list):
                     return 'A saved edit queue needs attention; SoundBox remains open'

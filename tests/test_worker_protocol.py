@@ -60,6 +60,31 @@ class PrimitiveWorkerFraming(unittest.TestCase):
         channel._write(marshal.dumps(compile('1', '<synthetic>', 'eval')))
         with self.assertRaisesRegex(protocol.ProtocolError, 'primitive'):channel.receive()
 
+    def test_requested_limit_refuses_ordinary_payload_before_reading_its_body(self):
+        channel = self.channel()
+        os.write(channel.write_fd, struct.pack('!Q', 100))
+        # No body follows: rejection must use the header, without waiting for it.
+        with self.assertRaisesRegex(protocol.ProtocolError, 'requested byte limit'):
+            channel.receive(timeout=.1, max_bytes=99)
+
+    def test_requested_limit_refuses_fragment_total_before_waiting_for_remaining_frames(self):
+        channel = self.channel();total = 2 * protocol.FRAME_BYTES
+        first = (1, 0, (total + protocol._CHUNK_BYTES - 1) // protocol._CHUNK_BYTES,
+                 total, b'x' * protocol._CHUNK_BYTES)
+        thread, errors = self.writer(lambda: channel._write(marshal.dumps(first), fragmented=True))
+        with self.assertRaisesRegex(protocol.ProtocolError, 'requested byte limit'):
+            channel.receive(timeout=3, max_bytes=total - 1)
+        thread.join(3);self.assertFalse(thread.is_alive());self.assertEqual(errors, [])
+
+    def test_requested_limit_accepts_exact_payload_size_and_rejects_invalid_limits_without_io(self):
+        channel = self.channel();value = ('prepared', b'content')
+        size = len(marshal.dumps(value, allow_code=False))
+        channel.send(value)
+        for limit in (0, -1, True, '100'):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                channel.receive(max_bytes=limit)
+        self.assertEqual(channel.receive(max_bytes=size), (value, size))
+
     def test_fragment_missing_order_identity_or_total_change_never_yields_partial_value(self):
         chunk = b'x' * protocol._CHUNK_BYTES
         total = protocol.FRAME_BYTES + 100

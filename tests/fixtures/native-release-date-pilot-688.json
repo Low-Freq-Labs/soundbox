@@ -1,0 +1,34 @@
+{
+  "provenance": "Native6.8.8.0308 same generated bare local pilot complete Release Date replacement; only field/revision/counter/clock facts. No library identity, paths, authority or curation.",
+  "cases": [
+    {
+      "field": "release_date",
+      "counter_before": 383234,
+      "counter_after": 383236,
+      "target_before": {
+        "ReleaseDate": "2026-12-01",
+        "TrackInfoUpdated": "16",
+        "rb_local_usn": 383234,
+        "updated_at": "2026-12-02 02:25:44.721 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "ReleaseDate": "2026-12-02",
+        "TrackInfoUpdated": "17",
+        "rb_local_usn": 383236,
+        "updated_at": "2026-12-02 02:28:18.298 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      }
+    }
+  ]
+}

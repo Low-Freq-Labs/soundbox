@@ -76,8 +76,13 @@ class NativeReaderProcess:
             def exchange(message: tuple) -> Any:
                 channel.send(message)
                 response, _size = channel.receive()
-                if isinstance(response, tuple) and response[:3] == ('error', VERSION, nonce):
-                    raise ProtocolError('Could not read the native library: ' + str(response[3]))
+                if type(response) is tuple and response[:1] == ('error',):
+                    # Malformed failures must take the same invalidation/join
+                    # path as other protocol errors before any payload access.
+                    if (len(response) != 4 or not _matches(response[:3], ('error', VERSION, nonce))
+                            or type(response[3]) is not str):
+                        raise ProtocolError('Invalid native reader failure response')
+                    raise ProtocolError('Could not read the native library: ' + response[3])
                 return response
 
             try:

@@ -3,6 +3,7 @@ import json
 import logging
 import threading
 from collections import deque
+from contextlib import contextmanager
 from copy import deepcopy
 
 from PySide6.QtCore import QObject, QThread, QTimer
@@ -31,31 +32,99 @@ PREFERENCE_KEYS=frozenset(('quantize','beat_jump_mode','waveform_zoom','autoplay
 
 class _CommitTask(QThread):
     """An admitted durable continuation finishes even during shutdown drain."""
-    def __init__(self,repository,patch,expected_queues=None):
+    def __init__(self,repository,patch,expected_queues=None,library_cache=None,*,verified=None,ready=None):
         super().__init__();self.repository=repository;self.patch=patch;self.result=None
         self.expected_queues=expected_queues
+        self.library_cache=library_cache
+        self.verified=verified;self.ready=ready
 
     def run(self):
-        try:self.result=_checked_commit(self.repository,self.patch,self.expected_queues)
+        try:
+            if self.ready is not None:self.ready.wait()
+            if self.verified is not None:
+                library,service=self.verified
+                self.patch,self.library_cache=prepare_cache_patch(self.repository,self.patch,library,service,retain=True)
+            self.result=_checked_commit(self.repository,self.patch,self.expected_queues,self.library_cache)
         except Exception as exc:self.result=exc
 
 
-def _checked_commit(repository,patch,expected_queues):
+class _SaveTask(_CommitTask):
+    """Accepted full checkpoints keep their inputs through joined delivery."""
+    def __init__(self,repository,patch,changes,verified,ready):
+        super().__init__(repository,patch,verified=verified,ready=ready);self.changes=changes;self.presentation=None
+
+    def run(self):
+        try:
+            if self.ready is not None:self.ready.wait()
+            self.patch=self.repository.prepare_save_patch(self.changes,base=self.patch)
+            self.patch,self.library_cache=prepare_cache_patch(self.repository,self.patch,*self.verified,retain=True)
+            from soundbox import graveyard
+            self.presentation=self.repository.capture_patch_values(self.patch,[('settings',graveyard.PRESENTATION_KEY)]).get(
+                ('settings',graveyard.PRESENTATION_KEY))
+            self.result=_checked_commit(self.repository,self.patch,None,self.library_cache)
+        except Exception as exc:self.result=exc
+
+
+def save_verified_state(window,library):
+    """Carry a fresh readback through production saves; isolated hosts stay local."""
+    save=getattr(window,'_save_verified_state',None)
+    return save(library) if library is not None and callable(save) else window._save_state()
+
+
+def prepare_cache_patch(repository,patch,library,service,*,retain=False):
+    """Worker-only preparation at the original canonical recipe's revision."""
+    from soundbox import graveyard,imports,libcache,shared_imports,source_truth
+    paths=(('settings',graveyard.DISPOSAL_KEY),('settings',shared_imports.BINDINGS),
+           ('settings',source_truth.CURATION),('settings',graveyard.PRESENTATION_KEY),
+           ('imported',),('hidden_tracks',),('playlist_removals',))
+    values=repository.capture_patch_values(patch,paths)
+    settings={key:values[('settings',key)] for root,key in paths[:4] if ('settings',key) in values}
+    imported=values.get(('imported',),{})
+    observed=shared_imports.project(deepcopy(library),settings.get(shared_imports.BINDINGS,[]),unavailable={})
+    imports.inject(observed,imported,repair_missing=False)
+    history=settings.get(graveyard.DISPOSAL_KEY,{})
+    wanted=set(values.get(('hidden_tracks',),{}))
+    for bag in values.get(('playlist_removals',),{}).values():wanted.update(bag)
+    # Visibility membership is not a receipt dependency. Cover every durable
+    # history identity so a later Hide needs no new absence inference.
+    if isinstance(history,dict):
+        for history_key,row in history.items():
+            if isinstance(history_key,str):wanted.add(history_key)
+            if isinstance(row,dict) and isinstance(row.get('local_id'),str):wanted.add(row['local_id'])
+    if retain and graveyard.presentation_matches(observed,settings,wanted,imported=imported):
+        cached=libcache.load(repository.area.path('libcache.json'))
+        if cached is not None:
+            cached=shared_imports.project(cached,settings.get(shared_imports.BINDINGS,[]),unavailable={})
+            imports.inject(cached,imported,repair_missing=False)
+            if graveyard.presentation_matches(cached,settings,wanted,imported=imported):return patch,None
+    if service is None or not service.available:
+        raise OSError('Library snapshot preparation is unavailable; retain the edit acknowledgement for retry')
+    payload=service.prepare(observed)
+    record=graveyard.prepare_cached_presentation(observed,payload,settings,wanted,imported=imported)
+    return repository.amend_patch(patch,{('settings',graveyard.PRESENTATION_KEY):record}),payload
+
+
+def _checked_commit(repository,patch,expected_queues,library_cache=None):
     """Selected queue comparison and replacement share the canonical lock."""
-    if not expected_queues:return repository.commit_patch(patch)
-    with repository.area.lock:
-        for key,allowed in expected_queues.items():
-            path=('settings',key)
-            matched=False
-            for queue in allowed:
-                try:
-                    if not queue and not repository.contains_selected_path(path):
-                        repository.verify_selected_values({},missing=(path,))
-                    else:repository.verify_selected_values({path:queue})
-                    matched=True;break
-                except StateChangedError:continue
-            if not matched:raise StateChangedError('Saved source queue changed; preserve and reconcile its current intentions')
-        return repository.commit_patch(patch)
+    def commit():
+        return (repository.commit_patch(patch) if library_cache is None else
+                repository.commit_patch(patch,library_cache=library_cache))
+    if not expected_queues:result=commit()
+    else:
+        with repository.area.lock:
+            for queue_key,allowed in expected_queues.items():
+                path=('settings',queue_key)
+                matched=False
+                for queue in allowed:
+                    try:
+                        if not queue and not repository.contains_selected_path(path):
+                            repository.verify_selected_values({},missing=(path,))
+                        else:repository.verify_selected_values({path:queue})
+                        matched=True;break
+                    except StateChangedError:continue
+                if not matched:raise StateChangedError('Saved source queue changed; preserve and reconcile its current intentions')
+            result=commit()
+    return result
 
 
 class _CheckpointTask(QThread):
@@ -92,6 +161,10 @@ class StateCommitter(QObject):
     def __init__(self,window):
         super().__init__(window);self.window=window;self.owner=TaskOwner(self)
         self.token=None;self.deferred_save=False
+        self._synchronous_waiters=0
+        self._continuation_token=None;self._save_token=None;self._direct_owner=None
+        self.preference_revision=0
+        self._deliveries=deque()
         self._checkpoints=deque()
         self._preferences={};self._preference_epoch=None;self._preference_inflight=False
         self._preference_error=None;self._preference_yield=False
@@ -101,9 +174,32 @@ class StateCommitter(QObject):
         self.owner.drained.connect(self._pump_checkpoints)
         self.window.tag_controller.idle.connect(self._schedule_preferences)
         self.window.tag_controller.idle.connect(self._pump_checkpoints)
+        self.window.tag_controller.idle.connect(self._schedule_deliveries)
+        self.owner.drained.connect(self._schedule_deliveries)
 
     @property
-    def pending(self):return self._active or self.preferences_pending or bool(self._checkpoints)
+    def pending(self):return (self._active or self.direct_active or self._save_token is not None
+                             or self.preferences_pending or bool(self._checkpoints) or bool(self._deliveries))
+
+    def defer_delivery(self,callback):
+        """Retain accepted import results while another canonical/source owner joins."""
+        tags=self.window.tag_controller
+        if not (self.window._state_publication or tags.busy or tags.checking or tags.state_commit_owned):return False
+        self._deliveries.append((self._epoch(),callback));self._schedule_deliveries();return True
+
+    def _schedule_deliveries(self):
+        if self._deliveries:QTimer.singleShot(0,self,self._deliver_results)
+
+    def _deliver_results(self):
+        w=self.window;tags=w.tag_controller
+        if w._shutting_down or w._state_maintenance:
+            self._deliveries.clear();return
+        if self._synchronous_waiters or w._state_publication or tags.busy or tags.checking or tags.state_commit_owned:return
+        while self._deliveries:
+            epoch,callback=self._deliveries.popleft()
+            if epoch==self._epoch():callback()
+            if w._state_publication or tags.busy or tags.checking or tags.state_commit_owned:
+                self._schedule_deliveries();break
 
     @property
     def _active(self):return self.token is not None or bool(self.owner.pending)
@@ -145,6 +241,7 @@ class StateCommitter(QObject):
             # carry its old queued leaves into a new user gesture's generation.
             self._preferences={}
         self._preferences.update(encoded);self._preferences.update(dict.fromkeys(removed))
+        self.preference_revision+=1
         if self._preferences:self._preference_epoch=epoch
         if encoded or removed:self._preference_error=None
         self._schedule_preferences()
@@ -171,6 +268,7 @@ class StateCommitter(QObject):
 
     def _pump_preferences(self,*,allow_shutdown=False):
         w=self.window
+        if self._synchronous_waiters:return False
         if self._checkpoints:
             self._pump_checkpoints();return False
         if (not self._preferences or self._preference_inflight or self._preference_error is not None
@@ -214,8 +312,82 @@ class StateCommitter(QObject):
         self.owner.drain()
         return not self.preferences_pending
 
-    def submit(self,replacements,removals,committed,failed,*,current=None,expected_queues=None):
-        return self._submit(replacements,removals,committed,failed,current=current,expected_queues=expected_queues)
+    def submit(self,replacements,removals,committed,failed,*,current=None,expected_queues=None,verified=None):
+        return self._submit(replacements,removals,committed,failed,current=current,
+                            expected_queues=expected_queues,verified=verified)
+
+    def submit_prepared_cache(self,patch,payload,committed,failed,*,current):
+        replacements,removals=patch.edits()
+        return self._submit(replacements,removals,committed,failed,current=current,
+                            prepared_patch=patch,library_cache=payload)
+
+    @property
+    def direct_active(self):return self._direct_owner is not None
+
+    def _release_save_token(self):
+        token=self._save_token
+        if token is None or self.direct_active:return
+        self._save_token=None;self.window.tag_controller.release_state_commit(token)
+
+    def save_verified(self,changes,library,service):
+        """Join one off-GUI paired checkpoint before its caller publishes a model.
+
+        A canonical continuation may borrow only its own explicitly identified
+        source token. Waiting on the outer retiring owner would deadlock inside
+        its callback; the separate one-shot owner joins just this checkpoint.
+        """
+        w=self.window;tags=w.tag_controller;repository=w._state_repository
+        if w._state_publication or self.direct_active:
+            raise StateChangedError('Another canonical publication owns this save')
+        borrowed=(self._continuation_token is not None and self._continuation_token is self.token
+                  and self.token is getattr(tags,'_state_commit_token',None))
+        token=self._continuation_token if borrowed else self._save_token
+        if token is None:
+            if self._active:raise StateChangedError('Another canonical continuation owns this save')
+            token=object()
+            if not tags.reserve_state_commit(token):raise StateChangedError('Wait for the source operation before saving its presentation')
+            self._save_token=token
+        owner=TaskOwner(self);self._direct_owner=owner;w._state_publication=True
+        predecessors=getattr(w,'_cache_tasks',None)
+        ready=threading.Event() if predecessors is not None and predecessors.pending else None
+        if ready is not None:predecessors.drained.connect(ready.set)
+        worker=None
+        try:
+            patch=repository.capture_save_revision()
+            worker=_SaveTask(repository,patch,deepcopy(changes),(library,service),ready)
+            w._oneshots=getattr(w,'_oneshots',[]);w._oneshots.append(worker)
+            owner.adopt(worker);worker.start()
+            with self.synchronous_priority():owner.drain()
+            result=worker.result
+            if isinstance(result,(OSError,ValueError)):raise result
+            if isinstance(result,Exception):raise OSError(str(result)) from result
+            if w._state_repository is not repository or not repository.current_commit(result):
+                raise StateChangedError('Library changed before the checkpoint could be published')
+            from soundbox import graveyard
+            record=worker.presentation
+            if record is not None:w.settings[graveyard.PRESENTATION_KEY]=record
+            return result
+        finally:
+            if worker is not None and worker in w._oneshots:w._oneshots.remove(worker)
+            if ready is not None:predecessors.drained.disconnect(ready.set)
+            w._state_publication=False;self._direct_owner=None;owner.deleteLater()
+            if not borrowed:
+                # Keep the source lane through the caller's immediate model
+                # publication. A subsequent same-stack save can reuse this token.
+                QTimer.singleShot(0,self,self._release_save_token)
+            presentation=getattr(w,'graveyard_presentation',None)
+            if presentation is not None:QTimer.singleShot(0,presentation,presentation._deliver_refresh)
+            self._schedule_deliveries()
+
+    @contextmanager
+    def synchronous_priority(self):
+        """Let an already staged direct save follow the current disk commit."""
+        self._synchronous_waiters+=1
+        try:yield
+        finally:
+            self._synchronous_waiters-=1
+            self._schedule_preferences()
+            QTimer.singleShot(0,self,self._pump_checkpoints)
 
     def queue_checkpoint(self,capture,completed,failed,*,current,validate=None,with_verification=False):
         """Freeze selected data at one canonical FIFO position, not backlog end.
@@ -241,7 +413,7 @@ class StateCommitter(QObject):
         return False
 
     def _pump_checkpoints(self):
-        if not self._checkpoints or self._active:return False
+        if self._synchronous_waiters or not self._checkpoints or self._active:return False
         w=self.window;row=self._checkpoints[0]
         def is_current():
             try:return row['current']() is True
@@ -289,9 +461,11 @@ class StateCommitter(QObject):
         except Exception as exc:
             reject(exc);return False
 
-    def _submit(self,replacements,removals,committed,failed,*,publish_gui=True,current=None,expected_queues=None):
+    def _submit(self,replacements,removals,committed,failed,*,publish_gui=True,current=None,expected_queues=None,
+                prepared_patch=None,library_cache=None,verified=None):
         w=self.window
         if self._active or getattr(w,'_state_publication',False):return False
+        if library_cache is not None and self.owner.stopping:return False
         def is_current():
             try:return current is None or current() is True
             except Exception:
@@ -312,11 +486,19 @@ class StateCommitter(QObject):
                     for key,options in expected_queues.items())):
                 raise ValueError('Source queue guards require bounded exact canonical alternatives')
             expected_queues=deepcopy(expected_queues)
-        patch=repository.prepare_patch(replacements,removals)
+        patch=prepared_patch if prepared_patch is not None else repository.prepare_patch(replacements,removals)
         token=object();self.token=token;w._state_publication=True
         tags=w.tag_controller
-        if not tags.reserve_state_commit(token):
+        if self._save_token is not None and self._save_token is getattr(tags,'_state_commit_token',None):
+            token=self._save_token;self.token=token;self._save_token=None
+        elif not tags.reserve_state_commit(token):
             self.token=None;w._state_publication=False;return False
+
+        # An older disposable publisher must finish before this transaction can
+        # replace its cache. New publishers yield to the canonical interlock.
+        predecessors=getattr(w,'_cache_tasks',None) if verified is not None else None
+        ready=threading.Event() if predecessors is not None and predecessors.pending else None
+        if ready is not None:predecessors.drained.connect(ready.set)
 
         def complete(result):
             if self.token is not token:return
@@ -334,8 +516,11 @@ class StateCommitter(QObject):
                     if publish_gui:apply_gui_patch(w,result.patch)
                     if result.backup_warning:
                         LOG.warning('Library saved, but rotating backup failed: %s',result.backup_warning)
-                    committed()
+                    self._continuation_token=token
+                    try:committed()
+                    finally:self._continuation_token=None
             finally:
+                if ready is not None:predecessors.drained.disconnect(ready.set)
                 self.token=None
                 tags.release_state_commit(token)
                 self._schedule_preferences()
@@ -343,9 +528,20 @@ class StateCommitter(QObject):
         if self.owner.stopping:
             # Shutdown/maintenance still reconciles already admitted source
             # work. Browsing has ended; never discard its durable continuation.
-            try:result=_checked_commit(repository,patch,expected_queues)
+            if verified is not None:
+                owner=TaskOwner(self);worker=_CommitTask(repository,patch,expected_queues,library_cache,
+                                                        verified=verified,ready=ready)
+                w._oneshots=getattr(w,'_oneshots',[]);w._oneshots.append(worker)
+                owner.adopt(worker,lambda task:complete(task.result));worker.start()
+                try:owner.drain()
+                finally:
+                    if worker in w._oneshots:w._oneshots.remove(worker)
+                    owner.deleteLater()
+                return True
+            try:
+                result=_checked_commit(repository,patch,expected_queues,library_cache)
             except Exception as exc:result=exc
             complete(result);return True
-        worker=_CommitTask(repository,patch,expected_queues)
+        worker=_CommitTask(repository,patch,expected_queues,library_cache,verified=verified,ready=ready)
         self.owner.adopt(worker,lambda task:complete(task.result))
         worker.start();return True

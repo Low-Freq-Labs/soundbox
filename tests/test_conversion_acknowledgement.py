@@ -23,7 +23,7 @@ def fixture(path='/synthetic/song.wav'):
     unknown={'large':[list(range(30)) for _ in range(100)]}
     settings=dict(analysis_results={analysis.result_key(path):record,'unrelated':deepcopy(record)},
                   pending_prep_edits=[intent],future=unknown,alias=unknown)
-    imported={'song':dict(path=path,size=100,file_bookmark='old'), 'unrelated':{'keep':['unchanged']}}
+    imported={'song':dict(path=path,size=100,file_bookmark='old',audio_sha256='a'*64), 'unrelated':{'keep':['unchanged']}}
     job=dict(id='00000000-0000-4000-8000-000000000002',source='/synthetic/master.db',
              library_id='123',path=path,ids=['song'],native=[],error='')
     receipt=dict(format=wave.FORMAT,operation_id=job['id'],track_id='song',path=path,
@@ -52,6 +52,7 @@ class ConversionAcknowledgement(unittest.TestCase):
         self.assertEqual(result['grid_draft']['beats'],settings['analysis_results'][analysis.result_key(job['path'])]['grid_draft']['beats'])
         self.assertEqual(result['grid_draft']['base_sha256'],'b'*64)
         self.assertEqual(updated['pending_prep_edits'][0]['sha256'],'b'*64)
+        self.assertEqual(records['song']['audio_sha256'],'b'*64)
         self.assertEqual(wave.acknowledge(updated,records,[receipt]),(updated,records))
 
     def test_wave_later_invalid_receipt_leaves_every_input_unchanged(self):
@@ -77,6 +78,7 @@ class ConversionAcknowledgement(unittest.TestCase):
         self.assertEqual([t['path'] for t in updated[shared_imports.KEY][0]['tracks']],[str(other.path),target])
         self.assertEqual(updated['pending_prep_edits'][0]['path'],target)
         self.assertNotIn('file_bookmark',records['song'])
+        self.assertEqual(records['song']['audio_sha256'],'b'*64)
         self.assertNotIn(analysis.result_key(path),updated['analysis_results'])
         self.assertIn(analysis.result_key(target),updated['analysis_results'])
 

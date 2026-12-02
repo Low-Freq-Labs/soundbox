@@ -9,6 +9,7 @@ import tempfile
 import threading
 import unittest
 from unittest import mock
+from uuid import uuid4
 
 from PySide6.QtCore import QObject,QEventLoop,QTimer
 from PySide6.QtTest import QTest
@@ -17,10 +18,10 @@ from PySide6.QtWidgets import QApplication
 from test_media_conversion_store import fixture,UUID
 from desktop.media_conversion import MediaConversionController,_load_format_cache,_save_format_cache
 from desktop.tag_controller import TagEditController
-from soundbox import analysis,media_conversion_store as store,media_conversion_jobs as jobs
+from soundbox import analysis,media_conversion_store as store,media_conversion_jobs as jobs,shared_imports,imports
 from soundbox import rekordbox_cue_store as cues,rekordbox_tags as tags
 from soundbox.library import Library,Track
-from soundbox.rekordbox_write import WriteProofError
+from soundbox.rekordbox_write import WriteProofError,_connect,_rows
 
 
 class Host(QObject):
@@ -30,16 +31,32 @@ class Host(QObject):
         self.lib=Library({'1':Track('1','Song','',audio.as_uri(),source_uuid=UUID)},[],str(source/'master.db'),
                          source_kind='rekordbox-db',source_library_id='123')
         data=root/'data';data.mkdir();self.state=data/'library.json';self.fail_save=False
-        self.tag_controller=TagEditController(data,self);self.tag_controller.lib=self.lib;self.tag_controller.verified=True
+        self.tag_controller=TagEditController(data,self,
+            loader=self.load_readback)
+        self.tag_controller.lib=self.lib;self.tag_controller.verified=True
         self._device_operation_owned=lambda:False;self._prepare_grid_cache=mock.Mock();self._flash_status=mock.Mock()
         self._native_reconcile_source=mock.Mock()
         self._native_pending_changed=mock.Mock()
         self._analysis_queue=[];self._resume_analysis_jobs=mock.Mock()
         self._rebind_playback_path=mock.Mock()
         self.player_bar=SimpleNamespace(current_track=lambda:None,refresh_audio_detail=mock.Mock())
+    @staticmethod
+    def load_readback(source):
+        # This synthetic schema intentionally omits the native reader's optional
+        # musical tables. Read its complete current inventory independently.
+        conn=_connect(source,readonly=True)
+        try:rows=_rows(conn,'djmdContent')
+        finally:conn.close()
+        tracks={row['ID']:Track(row['ID'],row['Title'] or '','',Path(row['FolderPath']).as_uri(),
+            source_uuid=row['UUID'],source_native_id=row['ID']) for row in rows if not row['rb_local_deleted']}
+        return Library(tracks,[],str(source),source_kind='rekordbox-db',source_library_id='123')
     def _save_state(self):
         if self.fail_save:return False
         self.state.write_text(json.dumps(dict(settings=self.settings,imported=self.imported)));return True
+    def _on_refresh_done(self,library,**_options):
+        self.lib=shared_imports.project(library,self.settings.get(shared_imports.BINDINGS,[]),unavailable={})
+        imports.inject(self.lib,self.imported,repair_missing=False)
+        self.tag_controller.configure(self.lib,True)
 
 
 class BackgroundConversion(unittest.TestCase):
@@ -109,6 +126,64 @@ class BackgroundConversion(unittest.TestCase):
     def controller_compatibility_inspect():
         from soundbox import cdj_compatibility
         return cdj_compatibility.inspect
+
+    def test_foreign_head_and_reused_detection_id_do_not_starve_current_conversion(self):
+        from soundbox import analysis_jobs
+        w=self.window
+        foreign=dict(id=str(uuid4()),source=str(self.root/'foreign/master.db'),library_id='other',
+            path=str(self.root/'foreign.wav'),ids=['1'],native=[],error='')
+        original=deepcopy(foreign);w.settings[jobs.KEY]=[foreign]
+        detection=analysis_jobs.admit([],w.lib,list(w.lib.tracks_by_id.values()),{'bpm':True})
+        w.settings[analysis_jobs.KEY]=[{**detection[0],'source':foreign['source'],'library_id':foreign['library_id']}]
+        before=deepcopy(w.settings[analysis_jobs.KEY]);self.assertTrue(w._save_state())
+        self.controller.discover();self.wait(lambda:len(self.controller.pending)==1 and bool(w.settings.get(jobs.DONE)))
+        self.assertEqual(self.controller.pending,[original])
+        self.assertEqual(w.settings[analysis_jobs.KEY],before)
+        self.assertEqual(json.loads(w.state.read_bytes())['settings'][jobs.KEY],[original])
+        self.controller.pump();self.assertFalse(self.controller.active)
+        self.assertEqual(self.controller.pending,[original])
+
+    def test_foreign_receipt_error_is_not_cleared_by_selected_scan_and_global_path_stays_owned(self):
+        self.cache_compatible_audio();w=self.window
+        foreign=dict(id=str(uuid4()),source=str(self.root/'foreign/master.db'),library_id='other',
+            path=str(self.audio),ids=['1'],native=[],error='Foreign locator still pending')
+        folder=self.root/'data/media-conversion-originals'/foreign['id'];folder.mkdir(parents=True)
+        (folder/'receipt.json').write_text('{}')
+        w.settings[jobs.KEY]=[foreign];before=deepcopy(foreign);self.assertTrue(w._save_state())
+        self.controller.discover();self.wait(lambda:self.controller._cache_identity is not None and not self.controller.tasks.pending)
+        self.assertEqual(self.controller.pending,[before])
+        with self.assertRaises(ValueError):jobs.validate([foreign,{**foreign,'id':str(uuid4())}])
+        with self.assertRaises(ValueError):jobs.validate([foreign,{**foreign,'path':str(self.root/'different.wav')}])
+
+    def test_foreign_output_owner_refuses_shared_path_but_disjoint_selected_work_progresses(self):
+        w=self.window
+        foreign=dict(id=str(uuid4()),source=str(self.root/'foreign/master.db'),library_id='other',
+            path=str(self.audio.with_suffix('.flac')),ids=['1'],native=[],error='')
+        w.settings[jobs.KEY]=[foreign];before=deepcopy(foreign)
+        with mock.patch.object(self.writer,'convert',wraps=self.writer.convert) as convert:
+            self.controller.discover();self.wait(lambda:self.controller._cache_identity is not None and not self.controller.tasks.pending)
+            self.controller.pump();self.assertEqual(self.controller.pending,[before]);convert.assert_not_called()
+            other=self.audio.with_name('disjoint.wav');other.write_bytes(self.audio.read_bytes())
+            w.lib.tracks_by_id['2']=replace(w.lib.tracks_by_id['1'],track_id='2',location_uri=other.as_uri(),source_uuid='')
+            self.controller.discover();self.wait(lambda:bool(w.settings.get(jobs.DONE)))
+            self.assertEqual(convert.call_count,1);self.assertEqual(convert.call_args.args[0],str(other))
+        self.assertEqual(self.controller.pending,[before])
+
+    def test_overlap_attention_waits_for_maintenance_publication_and_source_owner(self):
+        w=self.window
+        current=dict(id=str(uuid4()),source=str(w.lib.source),library_id=w.lib.source_library_id,
+            path=str(self.audio),ids=['1'],native=[],error='')
+        foreign={**current,'id':str(uuid4()),'source':str(self.root/'foreign/master.db'),
+            'library_id':'foreign','path':str(self.audio.with_suffix('.flac'))}
+        queue=[foreign,current];w.settings[jobs.KEY]=queue;before=deepcopy(queue)
+        for owner,field,value in ((w,'_state_maintenance',True),(w,'_state_publication',True),
+                (w,'_refresh_worker',object()),(w.tag_controller,'_state_commit_token',object()),
+                (w.tag_controller,'busy',True),(w.tag_controller,'verified',False)):
+            with self.subTest(field=field),mock.patch.object(owner,field,value,create=True),mock.patch.object(w,'_save_state') as save:
+                self.controller.pump();self.assertIs(w.settings[jobs.KEY],queue)
+                self.assertEqual(queue,before);save.assert_not_called()
+        self.controller.pump();self.assertIn('overlaps another library',self.controller.pending[1]['error'])
+        self.assertEqual(self.controller.pending[0],foreign)
 
     def test_metadata_replacement_accepts_one_in_flight_scan_without_restarting_inventory(self):
         release,probe=self.held_format_scan();w=self.window;previous=w.lib
@@ -519,6 +594,11 @@ class BackgroundConversion(unittest.TestCase):
         path,binding,_repository,_refused=self.registered_flac_binding()
         w=self.window;metadata=self.generation_controller();tid=binding['local_id']
         w.lib.tracks_by_id[tid].name='Artist - Song (Original Mix)'
+        # Conversion now publishes an independent readback. Keep the fixture's
+        # actual native title equal to the observed title being derived.
+        conn=_connect(self.source/'master.db')
+        try:conn.execute("UPDATE djmdContent SET Title=? WHERE ID='1'",(w.lib.tracks_by_id[tid].name,))
+        finally:conn.close()
         context=tuple(names.freeze_registry(names.build_registry(['Artist'],['Artist'],{})) for _ in range(2))
         derived=threading.Event();release_derived=threading.Event();converting=threading.Event();release_conversion=threading.Event()
         self.addCleanup(release_derived.set);self.addCleanup(release_conversion.set)

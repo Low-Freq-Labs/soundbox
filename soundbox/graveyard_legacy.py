@@ -265,7 +265,8 @@ def issue_bindings(library, settings):
     return result
 
 
-def _explained_issues(record, library, issues, imported):
+def explained_issues(record, library, issues, imported):
+    """Pure identity checks shared by terminal display receipt matchers."""
     for local in library.source_binding_issues:
         binding = issues.get(local) if issues is not None else None
         if binding is None:
@@ -282,7 +283,7 @@ def _explained_issues(record, library, issues, imported):
                 return False
             current = imported.get(local)
             if current is not None:
-                paths = {record['path'], record['native_path'], *record['import_aliases']}
+                paths = {record['path'], record['native_path'], *record.get('import_aliases',[])}
                 if not record['kept'] and record['trash']:
                     paths.add(record['trash'])  # exact terminal output, never a guessed Trash path
                 if not isinstance(current, dict) or type(current.get('path')) is not str or current['path'] not in paths:
@@ -315,7 +316,7 @@ def matches(record, key, existing, library, *, verified, identities, issues=None
         # absence, including UUID-preserving native-ID replacement.
         native_ids, uuids = identities
         return bool(verified and native not in native_ids and (not uid or uid not in uuids)
-            and _explained_issues(record, library, issues, imported))
+            and explained_issues(record, library, issues, imported))
     if local in library.source_binding_issues:
         return False
     if (current.track_id != local or (current.native_id, current.source_uuid) != (native, uid)):

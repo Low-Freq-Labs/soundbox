@@ -9,10 +9,11 @@ from uuid import UUID,uuid4
 from PySide6.QtCore import QObject,QTimer
 from PySide6.QtWidgets import QMessageBox
 
-from soundbox import shared_imports,rekordbox_removal_plan,rekordbox_db,native_identity,graveyard
+from soundbox import shared_imports,rekordbox_removal_plan,rekordbox_db,native_identity,graveyard,graveyard_history,imports
 from soundbox.rekordbox_removal_store import RemovalStore,load_authority,confirmation
-from soundbox.rekordbox_write import _regular,ConflictError
+from soundbox.rekordbox_write import _regular,ConflictError,WriteProofError
 from .devices import human
+from .state_commit import save_verified_state
 
 KEY='graveyard_delete_intent'
 DONE=graveyard.DISPOSAL_KEY
@@ -33,7 +34,8 @@ class RemovalController(QObject):
         # Native-only removal remains unavailable until its paired Restore path
         # has an independently established preservation contract.
         self.collection_enabled=collection_enabled is True
-        self.collection_loader=collection_loader or (lambda source:rekordbox_db.load_live(source,resolve_media_paths=False))
+        self._default_collection_loader=lambda source:rekordbox_db.load_live(source,resolve_media_paths=False)
+        self.collection_loader=collection_loader or self._default_collection_loader
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(400)
         self.timer.timeout.connect(self.pump);self.tags.idle.connect(self.schedule)
         self.tags.changed.connect(self.schedule)
@@ -54,6 +56,15 @@ class RemovalController(QObject):
         authority=load_authority(self.tags.data_root/'rekordbox-removal-authority.json',lib.source,lib.source_library_id)
         if authority is None:raise RuntimeError('Collection deletion awaits its separate native acceptance')
         return RemovalStore(authority,self.tags.data_root,trash=move_to_trash)
+
+    def _readback(self,baseline):
+        """Complete fresh inventory on the source worker, without media repair."""
+        library=(self.tags.readback_library(baseline) if self.collection_loader is self._default_collection_loader
+                 else self.collection_loader(Path(baseline.source)))
+        if (library.source_kind!='rekordbox-db'
+                or (str(library.source),library.source_library_id)!=(str(baseline.source),baseline.source_library_id)):
+            raise RuntimeError('Removal readback belongs to another library; keep its acknowledgement for retry')
+        return library
 
     def status(self,text):self.window._flash_status(text,12)
 
@@ -108,10 +119,8 @@ class RemovalController(QObject):
         from .graveyard import _retain_archive
         path=graveyard.archive_path(data_root,plan['authority']['database'],plan['authority']['library_id'])
         remembered={}
-        if path.exists():
-            _regular(path)
-            if path.stat().st_size>4*1024*1024:raise ValueError('Graveyard history exceeds its bound')
-            saved=json.loads(path.read_bytes())
+        if path.exists() or path.is_symlink():
+            _,saved=graveyard_history.read(path)
             if (saved.get('format'),saved.get('source'),saved.get('library_id'))!=(graveyard.RECOVERED_FORMAT,
                     plan['authority']['database'],plan['authority']['library_id']):raise ValueError('Graveyard history belongs to another source')
             remembered=saved['tracks']
@@ -211,10 +220,8 @@ class RemovalController(QObject):
             if absent:
                 from soundbox import graveyard
                 remembered={};archive=graveyard.archive_path(self.tags.data_root,lib.source,lib.source_library_id)
-                if archive.exists():
-                    _regular(archive)
-                    if archive.stat().st_size>4*1024*1024:raise ValueError('Graveyard identity archive exceeds its bound')
-                    body=json.loads(archive.read_bytes())
+                if archive.exists() or archive.is_symlink():
+                    _,body=graveyard_history.read(archive)
                     if (body.get('format')!=graveyard.RECOVERED_FORMAT or body.get('source')!=str(lib.source)
                             or body.get('library_id')!=lib.source_library_id):raise ValueError('Graveyard identity archive belongs to another library')
                     remembered=body['tracks']
@@ -225,7 +232,9 @@ class RemovalController(QObject):
             dismiss=[e for e in selected if e['id'] in skipped and e.get('native_absent')
                      and e.get('proof',{}).get('kind')=='native-absent-snapshot']
             selected=[e for e in selected if e['id'] not in skipped]
-            if not selected:return dict(empty=True,skipped=skipped,dismiss=dismiss)
+            if not selected:
+                return dict(empty=True,skipped=skipped,dismiss=dismiss,
+                            library=self._readback(lib) if dismiss else None)
             store=self.store(lib);prepared_store=store
             if prior:
                 try:saved=store.completed(prior['folder'],prior['sha256'],prior['selection_sha256'])
@@ -234,9 +243,9 @@ class RemovalController(QObject):
                     if native_only:
                         plan=json.loads((Path(prior['folder'])/'plan.json').read_bytes())
                         return dict(completed=self._collection_readback(store,plan,prior,loader,data_root,area,lib))
-                    return dict(completed=saved)
+                    return dict(completed={**saved,'library':self._readback(lib)})
             prepared=store.prepare(selected,native_only=True) if native_only else store.prepare(selected)
-            return {**prepared,'skipped':skipped}
+            return {**prepared,'skipped':skipped,'before_library':self._readback(lib) if not native_only else None}
         def finished(worker):
             self.preparing=False
             if worker.error:
@@ -274,7 +283,15 @@ class RemovalController(QObject):
                 source=str(lib.source),library_id=lib.source_library_id,ids=[e['id'] for e in result['plan']['selections']],error='')
             if native_only:w.settings[KEY]['native_only']=True
             w.settings[REVIEW]=[j for j in w.settings.get(REVIEW,[]) if j['id']!=job['id']]
-            if not w._save_state():
+            try:
+                if native_only:saved=w._save_state()
+                else:
+                    observed=shared_imports.project(result['before_library'],w.settings.get(shared_imports.BINDINGS,[]),unavailable={})
+                    imports.inject(observed,w.imported,repair_missing=False)
+                    saved=w._accept_source_curation(observed,verified=True,force_save=True)
+            except (OSError,ValueError,TypeError) as exc:
+                self.status('The confirmed source identity needs reconciliation — '+str(exc));saved=False
+            if not saved:
                 w.settings.clear();w.settings.update(before);self.status('Delete was not started because its confirmation could not be saved');return
             self._pause_selected_analysis(w.settings[KEY]['ids']);self.schedule()
         self.preparing=True
@@ -282,33 +299,49 @@ class RemovalController(QObject):
 
     def _pause_selected_analysis(self,ids):
         w=self.window;ids=set(ids);worker=getattr(w,'_analysis_worker',None)
-        if worker is not None and any(t.track_id in ids for t in worker.tracks):worker.cancel()
-        w._analysis_queue=[item for item in getattr(w,'_analysis_queue',[]) if item[1].track_id not in ids]
+        from .source_jobs import scope
+        if (worker is not None and scope(getattr(worker,'library',w.lib))==scope(w.lib)
+                and any(t.track_id in ids for t in worker.tracks)):worker.cancel()
+        w._analysis_queue=[item for item in getattr(w,'_analysis_queue',[])
+            if scope(item[0])!=scope(w.lib) or item[1].track_id not in ids]
 
     def _dismiss_unresolved(self,job,lib,result):
         w=self.window
         if (self.closing or w._shutting_down or not w.lib
                 or (str(w.lib.source),w.lib.source_library_id)!=(str(lib.source),lib.source_library_id)
                 or not set(job['ids'])<=w.graveyard_controller.ids()):return
+        library=result.get('library')
+        if (library is None or library.source_kind!='rekordbox-db'
+                or (str(library.source),library.source_library_id)!=(str(lib.source),lib.source_library_id)):
+            self.status('Refresh the original library before saving stale-entry history');return
         self.tags.admission_paused=True
         try:accepted=self.review(result,result['skipped'])
         finally:self.tags.admission_paused=False
         if not accepted:self._review_done(job['id']);return
+        if (self.closing or w._shutting_down or w._state_maintenance or not w.lib
+                or (str(w.lib.source),w.lib.source_library_id)!=(str(lib.source),lib.source_library_id)
+                or not set(job['ids'])<=w.graveyard_controller.ids()):return
         previous=dict(w.settings);done=w.settings.get(DONE,{})
         try:
             for entry in result['dismiss']:
                 done=graveyard.remember_disposal(done,dict(format=graveyard.DISPOSAL_FORMAT,
                     kind='unresolved-entry-dismissal',source=str(lib.source),source_kind='rekordbox-db',
                     library_id=lib.source_library_id,local_id=entry['id'],native_id=entry['native_id'],proof=entry['proof']))
-        except (ValueError,TypeError,KeyError) as exc:
+            observed=shared_imports.project(deepcopy(library),w.settings.get(shared_imports.BINDINGS,[]),unavailable={})
+            imports.inject(observed,w.imported,repair_missing=False)
+            selected={entry['id'] for entry in result['dismiss']}
+            if not selected<=graveyard.disposed_ids(observed,{**w.settings,DONE:done},selected,verified=True,imported=w.imported):
+                raise ValueError('The complete native readback no longer proves these entries absent')
+        except (ValueError,TypeError,KeyError,WriteProofError) as exc:
             w.settings[REVIEW]=[{**row,'error':str(exc)} if row['id']==job['id'] else row
                                for row in w.settings.get(REVIEW,[])]
             if not w._save_state():w.settings.clear();w.settings.update(previous)
             self.status('The stale entries need history reconciliation — '+str(exc));return
         w.settings[DONE]=done
         w.settings[REVIEW]=[j for j in w.settings.get(REVIEW,[]) if j['id']!=job['id']]
-        if not w._save_state():
+        if not save_verified_state(w,library):
             w.settings.clear();w.settings.update(previous);self.status('The stale entries could not be saved; please retry');return
+        w._publish_created_library(library)
         w._refresh_graveyard();self.schedule()
         self.status(f"Removed {len(result['dismiss'])} stale Graveyard entries; no audio files were identified or deleted")
 
@@ -414,7 +447,7 @@ class RemovalController(QObject):
             result=store.apply(job['folder'],job['sha256'],job['selection_sha256'])
             if job.get('native_only'):
                 return self._collection_readback(store,plan,job,loader,data_root,area,lib)
-            return result
+            return {**result,'library':self._readback(lib)}
         def finished(worker):
             if worker.error:
                 if self._fail(job,worker.error):w._resume_analysis_jobs()
@@ -444,6 +477,10 @@ class RemovalController(QObject):
         if not w.lib or (str(w.lib.source),w.lib.source_library_id)!=(job['source'],job['library_id']):
             self._fail(job,'Saved in the original library; switch back to finish Delete')
             return
+        library=result.get('library')
+        if (library is None or library.source_kind!='rekordbox-db'
+                or (str(library.source),library.source_library_id)!=(job['source'],job['library_id'])):
+            self._fail(job,'The resulting library readback is unavailable; retry to finish Delete');return
         before=deepcopy(w.settings);old_hidden=set(w.hidden)
         path=Path(job['folder'])/'plan.json';_regular(path);raw=path.read_bytes();plan=json.loads(raw)
         if result.get('outcome')!='committed' or result.get('plan_sha256')!=job['sha256']:
@@ -461,8 +498,10 @@ class RemovalController(QObject):
             w.settings.pop(KEY,None);w.hidden.update(job['ids'])
             for tid in job['ids']:w.hidden_dates.setdefault(tid,time.strftime('%Y-%m-%d %H:%M'))
             for key,field in (('analysis_jobs','track_id'),('native_analysis_jobs','local_id')):
-                w.settings[key]=[entry for entry in w.settings.get(key,[]) if entry.get(field) not in job['ids']]
-            if not w._save_state():
+                w.settings[key]=[entry for entry in w.settings.get(key,[])
+                    if (entry.get('source'),entry.get('library_id'))!=(job['source'],job['library_id'])
+                    or entry.get(field) not in job['ids']]
+            if not save_verified_state(w,library):
                 w.settings.clear();w.settings.update(before);w.hidden.clear();w.hidden.update(old_hidden)
                 w.hidden_dates.clear();w.hidden_dates.update(before_dates)
                 self._fail(job,'Removed from native Collection; local acknowledgement failed. Retry to finish');return
@@ -486,15 +525,26 @@ class RemovalController(QObject):
                     kept=selected.get('keep_file',False),plan_sha256=job['sha256']))
         except (ValueError,TypeError,KeyError) as exc:
             self._fail(job,'Files were deleted; their scoped local receipt needs reconciliation — '+str(exc));return
+        try:
+            observed=shared_imports.project(deepcopy(library),w.settings.get(shared_imports.BINDINGS,[]),unavailable={})
+            imports.inject(observed,w.imported,repair_missing=False)
+            if not set(job['ids'])<=graveyard.disposed_ids(observed,{**w.settings,DONE:done},job['ids'],
+                                                          verified=True,imported=w.imported):
+                raise ValueError('The completed deletion lacks its original saved source identity')
+        except (OSError,ValueError,TypeError,WriteProofError) as exc:
+            self._fail(job,str(exc)+'; preserve it for reconciliation');return
         w.settings[DONE]=done;w.settings.pop(KEY,None);w.hidden.update(job['ids'])
         for key,field in (('analysis_jobs','track_id'),('native_analysis_jobs','local_id')):
-            w.settings[key]=[j for j in w.settings.get(key,[]) if j.get(field) not in job['ids']]
-        if not w._save_state():
+            w.settings[key]=[j for j in w.settings.get(key,[])
+                if (j.get('source'),j.get('library_id'))!=(job['source'],job['library_id'])
+                or j.get(field) not in job['ids']]
+        if not save_verified_state(w,library):
             w.settings.clear();w.settings.update(before);w.hidden.clear();w.hidden.update(old_hidden)
             self.status('Files were deleted; the local receipt could not be saved. Retry Delete to finish');return
         if w.player_bar.current_track() in job['ids']:w.player_bar.stop()
         w.graveyard_controller.entries={tid:e for tid,e in w.graveyard_controller.entries.items() if tid not in job['ids']}
         if not self.closing and not w._shutting_down:
+            w._publish_created_library(library)
             kept=len(plan.get('retained',[]))
             message=f"Removed {len(job['ids'])} tracks"
             if plan['audio']:message+=' — files are in Trash'

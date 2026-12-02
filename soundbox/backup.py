@@ -1,9 +1,10 @@
 """Portable library/artwork backup and guarded in-app restore.
 
 The archive contains materialized canonical state, rotating library history and
-artwork, including scoped source/song ownership and managed default photos.
+artwork, including scoped source/song ownership and managed default photos,
+plus bounded source-bound historical song identities.
 It is not a complete AppData, source-media or rekordbox database backup; separate
-Graveyard history, credentials, native authorities and preparation caches are not
+credentials, native authorities and preparation caches are not
 exported. README.txt describes the actual contents and supported restore path.
 
 Restore accepts the .zip OR a folder laid out the same way (e.g. an unzipped
@@ -28,8 +29,9 @@ from .state_io import atomic_bytes, copy_state, plain_tree, state_area
 from .state_repository import portable_state, read_state
 from .state_records import DIRECTORY as _RECORD_DIRECTORY, MARKER as _RECORD_MARKER
 from .state_records import capture_file as _capture_state_file
+from . import graveyard_history
 
-_ITEMS = ("library.json", "backups", "art")
+_ITEMS = ("library.json", "backups", "art",graveyard_history.DIRECTORY)
 
 _README = """SoundBox library and artwork backup — {date}
 =============================================
@@ -38,10 +40,12 @@ library.json   Portable library edits, playlists, membership/removal choices
 backups/       Saved library history, when present.
 art/           Cover images, source/song ownership indexes, saved misses and
                blocks, managed default photos and artwork policy.
+graveyard-identities/  Historical song paths, UUIDs and display evidence,
+                      partitioned by their original library.
 
 This archive does not include your audio, rekordbox database/analysis files,
 device contents, waveform caches, Keychain credentials, native write permissions
-or separate Graveyard history. Keep media and rekordbox backups separately.
+or native transaction recovery. Keep media and rekordbox backups separately.
 
 RESTORE: In SoundBox Settings, use "Restore from backup" and select this .zip
 or library.json inside its extracted folder. Keep the backup folder intact.
@@ -83,6 +87,7 @@ def _validate_bundle(root: Path) -> None:
     sizes = [p.stat().st_size for p in files]
     if sum(sizes) > _MAX_BYTES or any(n > _MAX_FILE_BYTES for n in sizes):
         raise ValueError("Backup exceeds the state size limit")
+    graveyard_history.directory(root/graveyard_history.DIRECTORY)
     policy = root / "art/source-policy.json"
     if policy.exists():
         from .art_sources import parse_exclusions
@@ -137,6 +142,9 @@ def export_backup(data_dir, dest_zip) -> int:
                 if source.exists():
                     if item == 'library.json':
                         _copy_library(source, snapshot / item)
+                    elif item==graveyard_history.DIRECTORY:
+                        for name,(payload,_document) in graveyard_history.directory(source).items():
+                            atomic_bytes(snapshot/item/name,payload)
                     else:
                         copy_state(source, snapshot / item)
         dest_zip.parent.mkdir(parents=True, exist_ok=True)
@@ -258,6 +266,7 @@ def restore_backup(data_dir, src) -> dict:
             # Freeze the entire source before touching any destination, including
             # when the selected backup is the current state directory itself.
             for item in _ITEMS:
+                if item==graveyard_history.DIRECTORY:continue
                 old = data_dir / item
                 if old.exists():
                     copy_state(old, staged / item)
@@ -267,6 +276,15 @@ def restore_backup(data_dir, src) -> dict:
                         _copy_library(source, staged / item)
                     else:
                         copy_state(source, staged / item)
+            current_history=graveyard_history.directory(data_dir/graveyard_history.DIRECTORY)
+            selected_history=graveyard_history.directory(root/graveyard_history.DIRECTORY)
+            for name in sorted(current_history.keys()|selected_history.keys()):
+                if name in current_history and name in selected_history:
+                    document=graveyard_history.merge(current_history[name][1],selected_history[name][1])
+                    payload=(current_history[name][0] if document==current_history[name][1]
+                        else graveyard_history.encode(document))
+                else:payload=(selected_history.get(name) or current_history[name])[0]
+                atomic_bytes(staged/graveyard_history.DIRECTORY/name,payload)
             _prepare_legacy_art_restore(root, staged, data_dir)
             _validate_bundle(staged)
             current = data_dir / "library.json"

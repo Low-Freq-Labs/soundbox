@@ -1,0 +1,55 @@
+{
+  "provenance": "Native6.8.8.0308 generated pilot local Genre replacement. IDs, UUIDs and names anonymized; no source authority, paths or curation. Initial Genre creation with unrelated cleanup is excluded.",
+  "counter_before": 383216,
+  "counter_after": 383220,
+  "target_before": {
+    "GenreID": "600",
+    "TrackInfoUpdated": "9",
+    "rb_local_usn": 383216,
+    "updated_at": "2026-12-02 01:35:47.523 +00:00",
+    "Analysed": 0,
+    "rb_data_status": 0,
+    "rb_local_data_status": 0,
+    "rb_local_deleted": 0,
+    "rb_local_synced": 0,
+    "usn": null
+  },
+  "target_after": {
+    "GenreID": "601",
+    "TrackInfoUpdated": "10",
+    "rb_local_usn": 383220,
+    "updated_at": "2026-12-02 01:38:39.257 +00:00",
+    "Analysed": 0,
+    "rb_data_status": 0,
+    "rb_local_data_status": 0,
+    "rb_local_deleted": 0,
+    "rb_local_synced": 0,
+    "usn": null
+  },
+  "genre_before": {
+    "ID": "600",
+    "Name": "Genre before",
+    "UUID": "00000000-0000-4000-8000-000000000600",
+    "rb_data_status": 0,
+    "rb_local_data_status": 0,
+    "rb_local_deleted": 0,
+    "rb_local_synced": 0,
+    "usn": null,
+    "rb_local_usn": 383213,
+    "created_at": "2026-12-02 01:35:47.573 +00:00",
+    "updated_at": "2026-12-02 01:35:47.573 +00:00"
+  },
+  "genre_after": {
+    "ID": "601",
+    "Name": "Genre after",
+    "UUID": "00000000-0000-4000-8000-000000000601",
+    "rb_data_status": 0,
+    "rb_local_data_status": 0,
+    "rb_local_deleted": 0,
+    "rb_local_synced": 0,
+    "usn": null,
+    "rb_local_usn": 383217,
+    "created_at": "2026-12-02 01:38:39.273 +00:00",
+    "updated_at": "2026-12-02 01:38:39.273 +00:00"
+  }
+}

@@ -41,11 +41,22 @@ class SaveBeforeQuit(unittest.TestCase):
         self.addCleanup(self.window.deleteLater)
 
     def test_queued_and_failed_saves_refuse_close_without_stopping_edits(self):
+        from pathlib import Path
+        from soundbox.library import Library,Track
+        from tests.test_source_jobs import jobs
+        track=Track('1','One','','file:///synthetic/one.wav',source_native_id='1',
+            source_uuid='00000000-0000-4000-8000-000000000001')
+        self.window.lib=Library({'1':track},[],Path('/synthetic/master.db'),
+            source_kind='rekordbox-db',source_library_id='library')
+        scoped=jobs(self.window.lib)
         for key in ('shared_import_jobs', 'analysis_jobs', 'native_analysis_jobs',
-                    'pending_prep_edits', 'rekordbox_playlist_edits'):
+                    'media_conversion_jobs', 'pending_prep_edits', 'rekordbox_playlist_edits'):
             for error in ('', 'Exact source bytes changed'):
                 with self.subTest(queue=key, error=error):
-                    self.window.settings = {key: [dict(error=error)]}
+                    queue=deepcopy(scoped[key]) if key in scoped else [dict(error='')]
+                    queue[0]['error']=error
+                    if key=='analysis_jobs' and error:queue[0]['state']='failed'
+                    self.window.settings = {key: queue}
                     before = deepcopy(self.window.settings)
                     event = QCloseEvent()
                     self.window.closeEvent(event)

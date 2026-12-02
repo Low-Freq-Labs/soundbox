@@ -38,7 +38,7 @@ class UnifiedPlaylists(unittest.TestCase):
         w._row_for=lambda track:dict(artist='Artist '+track.track_id[-1])
         w._apply_settings_to_lib=mock.Mock();w._populate_tree=mock.Mock();w._view_key=''
         w._flash_status=mock.Mock()
-        w._native_refresh_view=mock.Mock();w.native_analysis_controller=SimpleNamespace(pending=[])
+        w._native_refresh_view=mock.Mock();w.native_analysis_controller=SimpleNamespace(pending=[],selected_pending=[])
         def apply_catalog(catalog,request):
             w.lib=shared_imports.project(self.fixture.load(self.fixture.database),w.settings.get(shared_imports.BINDINGS,[]))
             from soundbox import imports
@@ -119,6 +119,15 @@ class UnifiedPlaylists(unittest.TestCase):
         self.controller.pump()
         self.assertEqual(self.state(),before)
         self.assertEqual(self.window.settings[shared_imports.KEY],[])
+
+    def test_malformed_native_analysis_queue_keeps_merge_closed_before_scoped_filter(self):
+        before=self.state();w=self.window
+        for malformed in (None,[{'unknown':'preserved'}]):
+            with self.subTest(queue=malformed):
+                w.native_analysis_controller=SimpleNamespace(pending=malformed,selected_pending=[])
+                self.controller.pump()
+                self.assertEqual(self.state(),before);self.assertEqual(w.settings[shared_imports.KEY],[])
+                self.assertIn('attention',w._flash_status.call_args.args[0])
 
     def test_same_named_native_playlist_is_preserved_for_review(self):
         # No song matching, playlist adoption or source overwrite by name.

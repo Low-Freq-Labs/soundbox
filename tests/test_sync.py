@@ -537,6 +537,19 @@ class TestSyncEndToEnd(unittest.TestCase):
         pr = rep.playlists[0]
         self.assertEqual(pr.copied, 2)
 
+    def test_partial_playlist_write_failure_reports_only_successful_output_and_poisoned_signature(self):
+        tree=(self.target/'Playlists/SETS/My Set.m3u8').resolve();flat=(self.target/'Playlists/SETS - My Set.m3u8').resolve()
+        write=sync_mod.DeviceSession.atomic_write
+        def refuse_one(session,path,data,*args,**kwargs):
+            if path==flat:raise OSError('Generated playlist storage refusal')
+            return write(session,path,data,*args,**kwargs)
+        with mock.patch.object(sync_mod.DeviceSession,'atomic_write',side_effect=refuse_one,autospec=True):
+            report=sync_mod.run(self.lib,self.lib.playlists,self.target,layout='both',dry_run=False)
+        self.assertTrue(tree.is_file());self.assertFalse(flat.exists())
+        self.assertEqual(report.playlists[0].playlist_files,[str(tree)])
+        self.assertTrue(report.playlists[0].errors)
+        self.assertEqual(manifest.load(self.target)['playlists'][manifest.playlist_key(self.lib.playlists[0])]['sig'],'partial')
+
     def test_second_sync_is_idempotent(self):
         sync_mod.run(self.lib, self.lib.playlists, self.target, dry_run=False)
         rep = sync_mod.run(self.lib, self.lib.playlists, self.target, dry_run=False)
@@ -564,6 +577,9 @@ class TestSyncEndToEnd(unittest.TestCase):
             self.lib, self.lib.playlists, self.target, dry_run=False)
         self.assertEqual(victim.read_bytes(), b"USER-CONTENT")
         self.assertEqual(rep.playlists[0].conflicts, 1)
+        self.assertNotIn('/Music/Artist X/Good One/Good One.flac',
+            (self.target/'Playlists/SETS/My Set.m3u8').read_text().splitlines())
+        self.assertNotIn('/Music/Artist X/Good One/Good One.flac',manifest.load(self.target)['files'])
 
     def test_clean_applefiles_scoped(self):
         sync_mod.run(self.lib, self.lib.playlists, self.target, dry_run=False)

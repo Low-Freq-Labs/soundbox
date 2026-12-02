@@ -8,7 +8,7 @@ from collections import defaultdict, deque
 import math
 
 from .library import Playlist
-from .rekordbox_playlist_store import (command_requests,tree_bindings,require_ordinary_delete_scope,
+from .rekordbox_playlist_store import (command_requests,require_tree_delete_scope,require_ordinary_delete_scope,
                                        CREATE_ORDINARY_OPERATIONS,CREATE_SMART_OPERATIONS)
 from .rekordbox_write import WriteProofError
 from . import playlist_creation_placement
@@ -42,7 +42,7 @@ def project(library, jobs):
                     or job['request']['revision']!=base):return
             if job['request']['operation']=='delete_tree':
                 try:
-                    if tree_bindings(catalog,job['request']['playlist_id'])!=job['request']['descendants']:return
+                    require_tree_delete_scope(job['request'],catalog)
                 except (ValueError,KeyError,WriteProofError):return
             for command in command_requests(job['request']):yield {**job,'request':command}
     for job in commands():

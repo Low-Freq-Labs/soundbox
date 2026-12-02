@@ -701,6 +701,7 @@ class NativeDeckBackend(QObject):
                     or self._command_epoch != command_epoch
                     or not self._handle or self._source_failed):
                 return
+        self._end_emitted = False
         self._lib.sb_deck_play(self._handle)
 
     @property
@@ -753,6 +754,7 @@ class NativeDeckBackend(QObject):
         self._poll_epoch = getattr(self, '_poll_epoch', 0) + 1
         precise_ms = max(0.0, float(ms))
         frame = round(precise_ms * self._sample_rate / 1000)
+        self._end_emitted = False
         self._lib.sb_deck_seek_frames(self._handle, frame)
         self._position_ms = round(precise_ms)
         self.positionChanged.emit(self._position_ms)
@@ -1416,7 +1418,8 @@ class NativeDeckBackend(QObject):
             return
         snap = self._snapshot
         self._sample_rate = max(1.0, float(snap.sample_rate))
-        duration = round(snap.duration_frames / self._sample_rate * 1000)
+        duration = (max(1, round(snap.duration_frames / self._sample_rate * 1000))
+                    if snap.duration_frames else 0)
         position = round(snap.position_frames / self._sample_rate * 1000)
         states = {
             0: PlaybackState.STOPPED,
@@ -1433,7 +1436,7 @@ class NativeDeckBackend(QObject):
         # engine. PlayerBar defers that source swap until this poll completes.
         if ended:
             state = PlaybackState.PAUSED
-        if duration > 0:
+        if snap.duration_frames > 0:
             self._loading = False
         if duration != self._duration_ms:
             self._duration_ms = duration

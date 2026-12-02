@@ -151,13 +151,20 @@ class BackgroundScheduling(unittest.TestCase):
 
 
 class GraveyardHistoryPublication(unittest.TestCase):
+    @staticmethod
+    def history():
+        from soundbox import graveyard_history
+        source='/synthetic/master.db';library='library'
+        document=dict(format=graveyard_history.FORMAT,source=source,library_id=library,tracks={
+            'one':dict(id='1',uuid='original',path='/synthetic/song.wav',source=source,
+                library_id=library,display={'title':'Original'},proof={})})
+        return Path(graveyard_history.DIRECTORY)/graveyard_history.filename(source,library),document
+
     def test_equal_history_skips_publication_but_changed_and_missing_bytes_save(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             area = StateRepository(root / 'library.json').area
-            path = root / 'graveyard-identities/fixture.json'
-            relative = Path('graveyard-identities/fixture.json')
-            document = dict(format='fixture', tracks={'one': {'uuid': 'original'}})
+            relative,document=self.history();path=root/relative
             _retain_archive(area, relative, document)
             original = path.read_bytes()
             with mock.patch('desktop.graveyard.atomic_bytes', wraps=atomic_bytes) as write, \
@@ -183,21 +190,21 @@ class GraveyardHistoryPublication(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             area = StateRepository(root / 'state/library.json').area
-            path = area.root / 'graveyard-identities/fixture.json'
-            relative = Path('graveyard-identities/fixture.json')
+            relative,document=self.history();path=area.root/relative
             path.parent.mkdir()
             outside = root / 'unrelated-source'
             outside.write_bytes(b'preserve this unrelated file')
             path.symlink_to(outside)
             with self.assertRaises(ValueError):
-                _retain_archive(area, relative, {})
+                _retain_archive(area, relative, document)
             self.assertEqual(outside.read_bytes(), b'preserve this unrelated file')
             path.unlink()
-            path.write_bytes(b'x' * 17)
-            with mock.patch('desktop.graveyard._MAX_ARCHIVE_BYTES', 16), \
+            from soundbox import graveyard_history
+            bound=len(graveyard_history.encode(document));raw=b'x'*(bound+1);path.write_bytes(raw)
+            with mock.patch('desktop.graveyard._MAX_ARCHIVE_BYTES', bound), \
                     self.assertRaises(ValueError):
-                _retain_archive(area, relative, {})
-            self.assertEqual(path.read_bytes(), b'x' * 17)
+                _retain_archive(area, relative, document)
+            self.assertEqual(path.read_bytes(),raw)
 
 
 class AnalysisRetryScheduling(unittest.TestCase):

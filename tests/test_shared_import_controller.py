@@ -5,6 +5,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+from uuid import uuid4
 
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication, QFrame
@@ -201,6 +202,17 @@ class SharedImports(unittest.TestCase):
         try:row=next(r for r in _rows(conn,'djmdContent') if r['ID']!='1')
         finally:conn.close()
         self.assertEqual((row['BPM'],row['KeyID'],row['Analysed']),(0,'0',0))
+
+    def test_registration_forwards_fresh_model_with_new_bindings_before_gui_publication(self):
+        self.admit(('paired',),native=False);seen=[];w=self.window
+        def save(library):
+            binding=next(row for row in w.settings[jobs.BINDINGS] if row['local_id']=='sb-paired')
+            self.assertIn(binding['native_id'],library.tracks_by_id)
+            self.assertTrue(w.lib.tracks_by_id['sb-paired'].imported)
+            seen.append(library);return w._save_state()
+        w._save_verified_state=save;self.controller.schedule()
+        self.wait(lambda:not self.controller.pending and not w.tag_controller.owned)
+        self.assertEqual(len(seen),1);self.assertFalse(w.lib.tracks_by_id['sb-paired'].imported)
 
     def test_same_song_import_dependency_leaves_source_turn_for_an_unrelated_edit(self):
         from types import MethodType
@@ -441,6 +453,54 @@ class SharedImports(unittest.TestCase):
             prepare.assert_not_called();self.assertEqual(self.database.read_bytes(),before)
             self.assertEqual(self.window.settings[analysis_jobs.KEY],pending)
             self.assertIsNone(self.controller.pending[0]['request'])
+
+    def test_same_source_media_policy_does_not_deadlock_automatic_import_analysis_prerequisite(self):
+        from soundbox import analysis_jobs,media_conversion_jobs
+        track=self.admit(('same-source-prerequisite',),native=False)[0];w=self.window
+        detection=analysis_jobs.admit([],w.lib,[track],dict(bpm=True,key=True))
+        w.settings[analysis_jobs.KEY]=detection
+        media=dict(id=str(uuid4()),source=str(w.lib.source),library_id=w.lib.source_library_id,
+            path=str(track.path),ids=[track.track_id],native=[],error='')
+        w.settings[media_conversion_jobs.KEY]=[media]
+        before=self.database.read_bytes();audio=track.path.read_bytes()
+        with mock.patch.object(self.registration,'prepare',wraps=self.registration.prepare) as prepare:
+            self.controller.schedule()
+            self.wait(lambda:self.controller.pending[0].get('media_ready') and not w.tag_controller.owned)
+            self.controller.pump();prepare.assert_not_called()
+        self.assertEqual(w.settings[analysis_jobs.KEY],detection)
+        self.assertEqual(w.settings[media_conversion_jobs.KEY],[media])
+        self.assertEqual(self.database.read_bytes(),before);self.assertEqual(track.path.read_bytes(),audio)
+
+    def test_foreign_original_or_output_owner_preserves_audio_and_import_without_native_admission(self):
+        from soundbox import media_conversion_jobs
+        track=self.admit(('shared-owner',),native=False)[0];w=self.window
+        original=deepcopy(self.controller.pending[0]);audio=track.path.read_bytes();database=self.database.read_bytes()
+        for suffix in ('.wav','.flac'):
+            with self.subTest(suffix=suffix):
+                w.settings[jobs.KEY]=[deepcopy(original)]
+                foreign=dict(id=str(uuid4()),source=str(self.root/'foreign/master.db'),library_id='foreign',
+                    path=str(track.path.with_suffix(suffix)),ids=[track.track_id],native=[],error='Original foreign recovery')
+                w.settings[media_conversion_jobs.KEY]=[foreign]
+                with mock.patch.object(self.registration,'prepare',wraps=self.registration.prepare) as prepare:
+                    self.controller.pump();prepare.assert_not_called()
+                self.assertIn('overlaps another library',self.controller.pending[0]['error'])
+                self.assertEqual({**self.controller.pending[0],'error':''},original)
+                self.assertEqual(w.settings[media_conversion_jobs.KEY],[foreign])
+                self.assertFalse(w.tag_controller.owned)
+                self.assertEqual(track.path.read_bytes(),audio);self.assertEqual(self.database.read_bytes(),database)
+
+    def test_overlap_annotation_yields_to_canonical_owner_even_during_analysis_prerequisite(self):
+        from soundbox import analysis_jobs,media_conversion_jobs
+        track=self.admit(('publication-owned',),native=False)[0];w=self.window
+        w.settings[analysis_jobs.KEY]=analysis_jobs.admit([],w.lib,[track],dict(bpm=True,key=True))
+        w.settings[media_conversion_jobs.KEY]=[dict(id=str(uuid4()),source=str(self.root/'foreign/master.db'),
+            library_id='foreign',path=str(track.path),ids=[track.track_id],native=[],error='')]
+        queue=self.controller.pending;before=deepcopy(w.settings)
+        for owner,field in ((w,'_state_maintenance'),(w,'_state_publication'),(w.tag_controller,'_state_commit_token')):
+            with self.subTest(field=field),mock.patch.object(owner,field,True,create=True),mock.patch.object(w,'_save_state') as save:
+                self.controller.pump();self.assertIs(self.controller.pending,queue)
+                self.assertEqual(w.settings,before);save.assert_not_called()
+        self.controller.pump();self.assertIn('overlaps another library',self.controller.pending[0]['error'])
 
     def test_analysis_priority_defers_uncommitted_membership_but_acknowledges_committed_membership(self):
         from soundbox.rekordbox_playlist_store import request_for

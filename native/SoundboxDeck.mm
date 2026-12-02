@@ -1,6 +1,8 @@
 #include "MP3Origin.h"
 #include "CloudReadiness.h"
 #include "DecodeWake.h"
+#include "PlaybackState.h"
+#include "GainEnvelope.h"
 #include "WaveformShader.h"
 #include "PresentedFrameState.h"
 #import "SoundboxDeck.h"
@@ -406,26 +408,24 @@ public:
             setError(-1, "Empty audio path");
             return false;
         }
-        playing_.store(false, std::memory_order_release);
-        playRequested_.store(false, std::memory_order_release);
-        requestedSeek_.store(0, std::memory_order_release);
-        positionFrames_.store(0, std::memory_order_release);
-        durationFrames_.store(0, std::memory_order_release);
-        loaded_.store(false, std::memory_order_release);
-        ended_.store(false, std::memory_order_release);
-        visualClockValid_.store(false, std::memory_order_release);
-        const uint64_t generation =
-            generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
         {
             std::lock_guard<std::mutex> lock(commandMutex_);
+            playback_.command(SBPlaybackState::Flags);
+            requestedSeek_.store(0, std::memory_order_release);
+            positionFrames_.store(0, std::memory_order_release);
+            durationFrames_.store(0, std::memory_order_release);
+            loaded_.store(false, std::memory_order_release);
+            visualClockValid_.store(false, std::memory_order_release);
+            const uint64_t generation =
+                generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
             pendingPath_ = path;
             pendingLeadFrames_ = leadFrames;
             pendingExpectedFrames_ = expectedFrames;
             pendingExpectedRate_ = expectedRate;
             pendingGeneration_ = generation;
             pathPending_ = true;
+            clearError();
         }
-        clearError();
         decodeWake_.notify_all();
         requestDisplay();
         return true;
@@ -483,69 +483,83 @@ public:
     }
 
     void play() {
-        if (ended_.load(std::memory_order_acquire)) {
-            seek(0);
-        }
-        playRequested_.store(true, std::memory_order_release);
-        visualStartFrame_.store(positionFrames_.load(std::memory_order_acquire),
-                                std::memory_order_release);
-        visualClockValid_.store(false, std::memory_order_release);
-        if (loaded_.load(std::memory_order_acquire)
-                && decodedSeekSerial_.load(std::memory_order_acquire)
-                    == seekSerial_.load(std::memory_order_acquire)
-                && ring_.available() >= kStartThreshold) {
-            playing_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(commandMutex_);
+            if (playback_.ended()) seekLocked(0);
+            playback_.command(SBPlaybackState::Ended, SBPlaybackState::Requested);
+            visualStartFrame_.store(positionFrames_.load(std::memory_order_acquire),
+                                    std::memory_order_release);
+            visualClockValid_.store(false, std::memory_order_release);
+            startPlaybackIfReadyLocked();
         }
         decodeWake_.notify_all();
         requestDisplay();
     }
 
     void pause() {
-        playRequested_.store(false, std::memory_order_release);
-        playing_.store(false, std::memory_order_release);
-        visualClockValid_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(commandMutex_);
+            playback_.command(SBPlaybackState::Requested | SBPlaybackState::Playing);
+            visualClockValid_.store(false, std::memory_order_release);
+        }
         decodeWake_.notify_all();
         requestDisplay();
     }
 
     void stop() {
-        pause();
-        seek(0);
-    }
-
-    void seek(uint64_t frame) {
-        const uint64_t duration = durationFrames_.load(std::memory_order_acquire);
-        frame = duration ? std::min(frame, duration) : frame;
-        playing_.store(false, std::memory_order_release);
-        requestedSeek_.store(frame, std::memory_order_release);
-        positionFrames_.store(frame, std::memory_order_release);
-        visualStartFrame_.store(frame, std::memory_order_release);
-        ended_.store(false, std::memory_order_release);
-        visualClockValid_.store(false, std::memory_order_release);
-        seekSerial_.fetch_add(1, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> lock(commandMutex_);
+            playback_.command(SBPlaybackState::Requested | SBPlaybackState::Playing);
+            seekLocked(0);
+        }
         decodeWake_.notify_all();
         requestDisplay();
     }
 
+    void seek(uint64_t frame) {
+        {
+            std::lock_guard<std::mutex> lock(commandMutex_);
+            seekLocked(frame);
+        }
+        decodeWake_.notify_all();
+        requestDisplay();
+    }
+
+    // commandMutex_ owns control publication, never codec/AppKit/audio work.
+    void seekLocked(uint64_t frame) {
+        const uint64_t duration = durationFrames_.load(std::memory_order_acquire);
+        frame = duration ? std::min(frame, duration) : frame;
+        playback_.command(SBPlaybackState::Playing | SBPlaybackState::Ended);
+        requestedSeek_.store(frame, std::memory_order_release);
+        positionFrames_.store(frame, std::memory_order_release);
+        visualStartFrame_.store(frame, std::memory_order_release);
+        visualClockValid_.store(false, std::memory_order_release);
+        seekSerial_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    void startPlaybackIfReadyLocked() {
+        if (loaded_.load(std::memory_order_acquire)
+                && decodedGeneration_.load(std::memory_order_acquire)
+                    == generation_.load(std::memory_order_acquire)
+                && decodedSeekSerial_.load(std::memory_order_acquire)
+                    == seekSerial_.load(std::memory_order_acquire)
+                && (!decoderEnded_.load(std::memory_order_acquire)
+                    || decoderComplete_.load(std::memory_order_acquire))
+                && (ring_.available() >= kStartThreshold
+                    || decoderComplete_.load(std::memory_order_acquire))) {
+            playback_.start(playback_.snapshot());
+        }
+    }
+
     void setGain(float gain) {
-        gain = std::clamp(gain, 0.0f, 1.0f);
-        currentGain_.store(gain, std::memory_order_release);
-        targetGain_.store(gain, std::memory_order_release);
-        rampFramesRemaining_.store(0, std::memory_order_release);
-        const uint64_t serial = rampSerial_.fetch_add(1) + 1;
-        rampCompleted_.store(serial, std::memory_order_release);
+        gainEnvelope_.set(gain);
     }
 
     uint64_t rampGain(float gain, double durationMs) {
-        gain = std::clamp(gain, 0.0f, 1.0f);
-        targetGain_.store(gain, std::memory_order_release);
         const double rate = std::max(1.0, sampleRate_.load());
-        uint64_t frames = static_cast<uint64_t>(
+        const uint64_t frames = static_cast<uint64_t>(
             std::max(1.0, durationMs * rate / 1000.0));
-        rampFramesRemaining_.store(frames, std::memory_order_release);
-        rampTotalFrames_.store(frames, std::memory_order_release);
-        rampStartGain_.store(currentGain_.load(), std::memory_order_release);
-        return rampSerial_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        return gainEnvelope_.ramp(gain, frames);
     }
 
     void setPreview(uint64_t frame, bool active) {
@@ -710,7 +724,17 @@ public:
     }
 
     bool hasEnded() const {
-        return ended_.load(std::memory_order_acquire);
+        return playback_.ended();
+    }
+
+    uint64_t positionFrame() const {
+        // A final old callback can retire while a seek/load is being applied.
+        // Until the decoder acknowledges that command, expose its target.
+        if (decodedGeneration_.load(std::memory_order_acquire) != generation_.load()
+                || decodedSeekSerial_.load(std::memory_order_acquire) != seekSerial_.load()) {
+            return requestedSeek_.load(std::memory_order_acquire);
+        }
+        return positionFrames_.load(std::memory_order_acquire);
     }
 
     int snapshot(SBDeckSnapshot *out) {
@@ -719,19 +743,19 @@ public:
         }
         std::memset(out, 0, sizeof(*out));
         out->abi_version = SB_DECK_ABI_VERSION;
-        if (playing_.load(std::memory_order_acquire)) {
+        if (playback_.playing()) {
             out->playback_state = SB_DECK_PLAYING;
         } else if (loaded_.load(std::memory_order_acquire)) {
             out->playback_state = SB_DECK_PAUSED;
         } else {
             out->playback_state = SB_DECK_STOPPED;
         }
-        out->position_frames = positionFrames_.load(std::memory_order_acquire);
+        out->position_frames = positionFrame();
         out->duration_frames = durationFrames_.load(std::memory_order_acquire);
         out->sample_rate = sampleRate_.load(std::memory_order_acquire);
         out->underruns = underruns_.load(std::memory_order_acquire);
         out->generation = generation_.load(std::memory_order_acquire);
-        out->ramp_completed = rampCompleted_.load(std::memory_order_acquire);
+        out->ramp_completed = gainEnvelope_.completed();
         {
             std::lock_guard<std::mutex> lock(errorMutex_);
             out->error_code = errorCode_;
@@ -964,8 +988,8 @@ public:
         if (!outputDirectory || !*outputDirectory) {
             return false;
         }
-        if (playRequested_.load(std::memory_order_acquire)
-                || playing_.load(std::memory_order_acquire)) {
+        if (playback_.requested()
+                || playback_.playing()) {
             return false;
         }
         std::shared_ptr<FrameTraceState> trace;
@@ -2461,7 +2485,7 @@ public:
             return;
         }
         const bool continuous =
-            playRequested_.load(std::memory_order_acquire)
+            playback_.requested()
             || previewActive_.load(std::memory_order_acquire);
         if (!continuous
                 && !displayDirty_.exchange(false, std::memory_order_acq_rel)) {
@@ -3204,9 +3228,8 @@ private:
     }
 
     double predictedFrame(CFTimeInterval presentationTime) const {
-        const double frame = static_cast<double>(
-            positionFrames_.load(std::memory_order_acquire));
-        if (!playing_.load(std::memory_order_acquire)) {
+        const double frame = static_cast<double>(positionFrame());
+        if (!playback_.playing()) {
             return frame;
         }
         if (!visualClockValid_.load(std::memory_order_acquire)) {
@@ -3486,8 +3509,24 @@ private:
             std::memset(data->mBuffers[i].mData, 0,
                         data->mBuffers[i].mDataByteSize);
         }
-        if (!playing_.load(std::memory_order_acquire)
+        gainEnvelope_.begin();
+        const auto playback = playback_.snapshot();
+        if (!(playback & SBPlaybackState::Playing)
                 || data->mNumberBuffers < 2) {
+            // EOF stops transport, but a clickless transition can still own a
+            // gain envelope. Finish it against the silent output clock so its
+            // completion does not wait for another song to supply PCM.
+            if (playback & SBPlaybackState::Ended) gainEnvelope_.silence(frames);
+            renderCallbacks_.fetch_sub(1, std::memory_order_acq_rel);
+            return noErr;
+        }
+        const uint64_t generation = generation_.load(std::memory_order_acquire);
+        const uint64_t seek = seekSerial_.load(std::memory_order_acquire);
+        const uint64_t duration = durationFrames_.load(std::memory_order_acquire);
+        if (!loaded_.load(std::memory_order_acquire)
+                || decodedGeneration_.load(std::memory_order_acquire) != generation
+                || decodedSeekSerial_.load(std::memory_order_acquire) != seek
+                || playback_.snapshot() != playback) {
             renderCallbacks_.fetch_sub(1, std::memory_order_acq_rel);
             return noErr;
         }
@@ -3499,37 +3538,22 @@ private:
         float *left = static_cast<float *>(data->mBuffers[0].mData);
         float *right = static_cast<float *>(data->mBuffers[1].mData);
         uint64_t read = ring_.read.load(std::memory_order_relaxed);
-        float gain = currentGain_.load(std::memory_order_relaxed);
-        uint64_t rampRemaining =
-            rampFramesRemaining_.load(std::memory_order_relaxed);
-        const uint64_t rampTotal =
-            std::max<uint64_t>(1, rampTotalFrames_.load(std::memory_order_relaxed));
-        const float startGain = rampStartGain_.load(std::memory_order_relaxed);
-        const float targetGain = targetGain_.load(std::memory_order_relaxed);
         for (uint32_t i = 0; i < count; ++i) {
-            if (rampRemaining) {
-                const float phase =
-                    1.0f - static_cast<float>(rampRemaining) / rampTotal;
-                gain = startGain + (targetGain - startGain) * phase;
-                --rampRemaining;
-            } else {
-                gain = targetGain;
-            }
+            const float gain = gainEnvelope_.sample();
             const uint32_t index = static_cast<uint32_t>(read + i) & kRingMask;
             left[i] = ring_.left[index] * gain;
             right[i] = ring_.right[index] * gain;
         }
-        currentGain_.store(gain, std::memory_order_relaxed);
-        rampFramesRemaining_.store(rampRemaining, std::memory_order_release);
-        if (!rampRemaining) {
-            currentGain_.store(targetGain, std::memory_order_release);
-            rampCompleted_.store(
-                rampSerial_.load(std::memory_order_acquire),
-                std::memory_order_release);
-        }
+        gainEnvelope_.finish();
         ring_.read.store(read + count, std::memory_order_release);
-        const uint64_t position =
-            positionFrames_.fetch_add(count, std::memory_order_acq_rel) + count;
+        const uint64_t position = startPosition + count;
+        const bool current = generation == generation_.load(std::memory_order_acquire)
+            && seek == seekSerial_.load(std::memory_order_acquire);
+        if (current) {
+            auto expected = startPosition;
+            positionFrames_.compare_exchange_strong(expected, position,
+                std::memory_order_acq_rel, std::memory_order_acquire);
+        }
         // Anchor to CoreAudio's presentation host time when it supplies one.
         // Falling back to callback-entry mach time is safe, but the timestamp
         // removes callback scheduling jitter from the display clock.
@@ -3537,18 +3561,15 @@ private:
             timestamp
             && (timestamp->mFlags & kAudioTimeStampHostTimeValid))
             ? timestamp->mHostTime : mach_absolute_time();
-        updateVisualClock(startPosition, hostTime);
+        if (current && playback_.snapshot() == playback) {
+            updateVisualClock(startPosition, hostTime);
+        }
         if (count < frames && !decoderEnded_.load(std::memory_order_acquire)) {
             underruns_.fetch_add(1, std::memory_order_relaxed);
         }
-        const uint64_t duration = durationFrames_.load(std::memory_order_acquire);
-        if ((duration && position >= duration)
-                || (decoderEnded_.load(std::memory_order_acquire)
-                    && ring_.available() == 0)) {
-            playing_.store(false, std::memory_order_release);
-            playRequested_.store(false, std::memory_order_release);
-            ended_.store(true, std::memory_order_release);
-            positionFrames_.store(duration, std::memory_order_release);
+        if (current && decoderComplete_.load(std::memory_order_acquire)
+                && ((duration && position >= duration) || ring_.available() == 0)) {
+            playback_.finish(playback);
         }
         decodeWake_.notify_one();
         renderCallbacks_.fetch_sub(1, std::memory_order_acq_rel);
@@ -3587,14 +3608,15 @@ private:
     }
 
     void restartAudioUnitForDefaultDevice() {
-        const bool requested = playRequested_.load(std::memory_order_acquire);
-        playing_.store(false, std::memory_order_release);
-        visualClockValid_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(commandMutex_);
+            playback_.command(SBPlaybackState::Playing);
+            visualClockValid_.store(false, std::memory_order_release);
+        }
         stopAudioUnit();
         startAudioUnit(sampleRate_.load(std::memory_order_acquire));
-        if (requested && ring_.available() >= kStartThreshold) {
-            playing_.store(true, std::memory_order_release);
-        }
+        std::lock_guard<std::mutex> lock(commandMutex_);
+        startPlaybackIfReadyLocked();
     }
 
     void startAudioUnit(double sampleRate = 44100.0) {
@@ -3659,6 +3681,7 @@ private:
         uint64_t observedSeek = 0;
         uint64_t leadFrames = 0;
         uint64_t silenceRemaining = 0;
+        bool seekNeeded = false;
         while (true) {
             const uint64_t wakeEpoch = decodeWake_.snapshot();
             if (stopRequested_.load(std::memory_order_acquire)) break;
@@ -3698,13 +3721,16 @@ private:
                         continue;
                     }
                     if (readiness) {
-                        playRequested_.store(false, std::memory_order_release);
                         const std::string name = std::filesystem::path(path).filename().string();
                         const std::string message = readiness == ENEEDAUTH
                             ? "Cloud storage cannot provide " + name
                                 + ". Open your cloud storage app and check its sign-in/connection, then press Play to retry."
                             : "Cannot read " + name + ": " + std::strerror(readiness);
-                        setError(-24, message.c_str());
+                        std::lock_guard<std::mutex> lock(commandMutex_);
+                        if (generation == generation_.load()) {
+                            playback_.command(SBPlaybackState::Flags);
+                            setError(-24, message.c_str());
+                        }
                         continue;
                     }
                     NSError *error = nil;
@@ -3716,11 +3742,14 @@ private:
                     }
                     waitForRenderIdle();
                     ring_.clear();
-                    decoderEnded_.store(false, std::memory_order_release);
                     if (!file) {
                         const char *message = error.localizedDescription.UTF8String;
-                        setError(-20, message ? message : "Unable to open audio file");
-                        loaded_.store(false, std::memory_order_release);
+                        std::lock_guard<std::mutex> lock(commandMutex_);
+                        if (generation == generation_.load()) {
+                            playback_.command(SBPlaybackState::Flags);
+                            setError(-20, message ? message : "Unable to open audio file");
+                            loaded_.store(false, std::memory_order_release);
+                        }
                         continue;
                     }
                     if (!requestedLead && !expectedFrames) {
@@ -3732,7 +3761,11 @@ private:
                     const double rate = file.processingFormat.sampleRate;
                     if (requestedLead && (expectedFrames != static_cast<uint64_t>(file.length)
                             || std::abs(expectedRate - rate) > 0.5)) {
-                        setError(-23, "MP3 decoder clock differs from its validated header");
+                        std::lock_guard<std::mutex> lock(commandMutex_);
+                        if (generation == generation_.load()) {
+                            playback_.command(SBPlaybackState::Flags);
+                            setError(-23, "MP3 decoder clock differs from its validated header");
+                        }
                         file = nil;
                         continue;
                     }
@@ -3755,17 +3788,20 @@ private:
                             != generation_.load(std::memory_order_acquire)) {
                         continue;
                     }
-                    durationFrames_.store(
-                        static_cast<uint64_t>(file.length) + leadFrames,
-                        std::memory_order_release);
-                    positionFrames_.store(0, std::memory_order_release);
-                    requestedSeek_.store(0, std::memory_order_release);
-                    observedSeek = seekSerial_.load(std::memory_order_acquire);
-                    decodedSeekSerial_.store(
-                        observedSeek, std::memory_order_release);
-                    activeGeneration = generation;
-                    loaded_.store(true, std::memory_order_release);
-                    ended_.store(false, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lock(commandMutex_);
+                        if (generation != generation_.load()) continue;
+                        const uint64_t duration = static_cast<uint64_t>(file.length) + leadFrames;
+                        const uint64_t target = std::min(requestedSeek_.load(), duration);
+                        durationFrames_.store(duration, std::memory_order_release);
+                        // A seek admitted while the header was opening remains
+                        // the target. Readiness is published only after AV seek.
+                        requestedSeek_.store(target, std::memory_order_release);
+                        positionFrames_.store(target, std::memory_order_release);
+                        activeGeneration = generation;
+                        seekNeeded = true;
+                        loaded_.store(true, std::memory_order_release);
+                    }
                     // A paused load may have painted cues before its timeline
                     // existed. Repaint when that timeline becomes authoritative,
                     // without waiting for a later waveform or transport event.
@@ -3778,25 +3814,36 @@ private:
                 continue;
             }
 
-            const uint64_t seekSerial =
-                seekSerial_.load(std::memory_order_acquire);
-            if (seekSerial != observedSeek) {
-                playing_.store(false, std::memory_order_release);
+            uint64_t seekSerial;
+            uint64_t requestedSeek;
+            {
+                std::lock_guard<std::mutex> lock(commandMutex_);
+                seekSerial = seekSerial_.load();
+                requestedSeek = requestedSeek_.load();
+            }
+            if (seekNeeded || seekSerial != observedSeek) {
                 waitForRenderIdle();
                 ring_.clear();
-                const uint64_t requested = requestedSeek_.load(std::memory_order_acquire);
                 file.framePosition = static_cast<AVAudioFramePosition>(
-                    requested > leadFrames ? requested - leadFrames : 0);
-                silenceRemaining = requested < leadFrames ? leadFrames - requested : 0;
+                    requestedSeek > leadFrames ? requestedSeek - leadFrames : 0);
+                silenceRemaining = requestedSeek < leadFrames ? leadFrames - requestedSeek : 0;
+                std::lock_guard<std::mutex> lock(commandMutex_);
+                if (activeGeneration != generation_.load()
+                        || seekSerial != seekSerial_.load()) continue;
                 decoderEnded_.store(false, std::memory_order_release);
+                decoderComplete_.store(false, std::memory_order_release);
+                positionFrames_.store(requestedSeek, std::memory_order_release);
+                visualClockValid_.store(false, std::memory_order_release);
                 observedSeek = seekSerial;
+                seekNeeded = false;
                 decodedSeekSerial_.store(
                     observedSeek, std::memory_order_release);
+                decodedGeneration_.store(activeGeneration, std::memory_order_release);
             }
 
             if (ring_.freeSpace() < kDecodeChunk) {
                 decodeWake_.wait(wakeEpoch,
-                    playRequested_.load(std::memory_order_acquire));
+                    playback_.requested());
                 continue;
             }
 
@@ -3808,14 +3855,18 @@ private:
                     const uint32_t index = static_cast<uint32_t>(write + i) & kRingMask;
                     ring_.left[index] = ring_.right[index] = 0.0f;
                 }
+                std::lock_guard<std::mutex> lock(commandMutex_);
+                if (activeGeneration != generation_.load()
+                        || observedSeek != seekSerial_.load()) continue;
                 ring_.write.store(write + count, std::memory_order_release);
                 silenceRemaining -= count;
+                startPlaybackIfReadyLocked();
                 continue;
             }
 
             @autoreleasepool {
                 if (file.framePosition >= file.length) {
-                    decoderEnded_.store(true, std::memory_order_release);
+                    publishDecoderEnd(activeGeneration, observedSeek);
                     decodeWake_.wait(wakeEpoch, false);
                     continue;
                 }
@@ -3829,26 +3880,29 @@ private:
                                                error:&error];
                 if (!ok) {
                     if (file.framePosition >= file.length) {
-                        decoderEnded_.store(true, std::memory_order_release);
+                        publishDecoderEnd(activeGeneration, observedSeek);
                         decodeWake_.wait(wakeEpoch, false);
                         continue;
                     }
                     const char *message = error.localizedDescription.UTF8String;
-                    setError(-21, message ? message : "Audio decode failed");
-                    decoderEnded_.store(true, std::memory_order_release);
+                    publishDecoderEnd(activeGeneration, observedSeek, -21,
+                        message ? message : "Audio decode failed");
                     decodeWake_.wait(wakeEpoch, false);
                     continue;
                 }
                 const uint32_t count = buffer.frameLength;
                 if (!count) {
-                    decoderEnded_.store(true, std::memory_order_release);
+                    publishDecoderEnd(activeGeneration, observedSeek,
+                        file.framePosition >= file.length ? 0 : -21,
+                        "Audio decoder stopped before EOF");
                     decodeWake_.wait(wakeEpoch, false);
                     continue;
                 }
                 float *const *channels = buffer.floatChannelData;
                 if (!channels) {
-                    setError(-22, "Audio decoder did not provide float PCM");
-                    decoderEnded_.store(true, std::memory_order_release);
+                    publishDecoderEnd(activeGeneration, observedSeek, -22,
+                        "Audio decoder did not provide float PCM");
+                    decodeWake_.wait(wakeEpoch, false);
                     continue;
                 }
                 uint64_t write = ring_.write.load(std::memory_order_relaxed);
@@ -3859,14 +3913,26 @@ private:
                     ring_.right[index] =
                         channelCount > 1 ? channels[1][i] : channels[0][i];
                 }
+                std::lock_guard<std::mutex> lock(commandMutex_);
+                if (activeGeneration != generation_.load()
+                        || observedSeek != seekSerial_.load()) continue;
                 ring_.write.store(write + count, std::memory_order_release);
-                if (playRequested_.load(std::memory_order_acquire)
-                        && decodedSeekSerial_.load(std::memory_order_acquire)
-                            == seekSerial_.load(std::memory_order_acquire)
-                        && ring_.available() >= kStartThreshold) {
-                    playing_.store(true, std::memory_order_release);
-                }
+                startPlaybackIfReadyLocked();
             }
+        }
+    }
+
+    void publishDecoderEnd(uint64_t generation, uint64_t seek,
+                           int code = 0, const char *message = "") {
+        std::lock_guard<std::mutex> lock(commandMutex_);
+        if (generation != generation_.load() || seek != seekSerial_.load()) return;
+        decoderComplete_.store(code == 0, std::memory_order_release);
+        decoderEnded_.store(true, std::memory_order_release);
+        if (code) {
+            playback_.command(SBPlaybackState::Flags);
+            setError(code, message);
+        } else {
+            startPlaybackIfReadyLocked();
         }
     }
 
@@ -3980,10 +4046,10 @@ private:
     bool pathPending_ = false;
 
     std::atomic<bool> loaded_{false};
-    std::atomic<bool> playing_{false};
-    std::atomic<bool> playRequested_{false};
+    SBPlaybackState playback_;
     std::atomic<bool> decoderEnded_{false};
-    std::atomic<bool> ended_{false};
+    std::atomic<bool> decoderComplete_{false};
+    std::atomic<uint64_t> decodedGeneration_{0};
     std::atomic<uint32_t> renderCallbacks_{0};
     std::atomic<uint64_t> generation_{0};
     std::atomic<uint64_t> renderGeneration_{0};
@@ -4004,13 +4070,7 @@ private:
     std::atomic<uint64_t> visualLastHostTime_{0};
     std::atomic<uint64_t> visualLastSourceFrame_{0};
 
-    std::atomic<float> currentGain_{0.9f};
-    std::atomic<float> targetGain_{0.9f};
-    std::atomic<float> rampStartGain_{0.9f};
-    std::atomic<uint64_t> rampFramesRemaining_{0};
-    std::atomic<uint64_t> rampTotalFrames_{1};
-    std::atomic<uint64_t> rampSerial_{0};
-    std::atomic<uint64_t> rampCompleted_{0};
+    SBGainEnvelope gainEnvelope_;
 
     std::atomic<bool> previewActive_{false};
     std::atomic<uint32_t> waveformUpdateDepth_{0};

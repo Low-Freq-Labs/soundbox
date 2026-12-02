@@ -169,6 +169,20 @@ def load(path: str | Path) -> Library | None:
             payload = handle.read(size + 1)
         if len(payload) != size:
             return None
+        return decode(payload)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        return None
+
+
+def decode(payload: bytes) -> Library | None:
+    """Validate detached snapshot bytes with exactly the cold-load rules.
+
+    This pure decoder observes no source, paths or current user state. A decoded
+    Library remains an unverified cache, not a native observation.
+    """
+    try:
+        if type(payload) is not bytes or len(payload) > _MAX_CACHE_BYTES:
+            return None
         data = json.loads(payload.decode('utf-8'))
         if (not isinstance(data, dict) or not isinstance(data.get('tracks'), list)
                 or not isinstance(data.get('playlists'), list)
@@ -216,9 +230,7 @@ def load(path: str | Path) -> Library | None:
                        for row in categories)
                 or len({row[0] for row in categories}) != len(categories)):
             return None
-        if not tracks:
-            return None
-        return Library(
+        library=Library(
             tracks_by_id=tracks,
             playlists=playlists,
             source=data.get("source", "cache"),
@@ -228,5 +240,12 @@ def load(path: str | Path) -> Library | None:
             source_tags=[LibraryTag(*(row if schema >= 13 else row[:4])) for row in tags],
             source_tag_categories=[TagCategory(*row) for row in categories],
         )
+        if not tracks:
+            # A complete empty selected source still needs a cold-start model.
+            # Old unscoped/relative empty caches remain unusable placeholders.
+            from .source_truth import scope
+            if library.source_kind not in ('xml','rekordbox-db'):return None
+            scope(library)
+        return library
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
         return None

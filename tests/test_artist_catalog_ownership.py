@@ -48,7 +48,7 @@ class Window(MainWindow):
             setattr(self,name,mock.Mock())
         self._device_operation_owned=lambda:False
 
-    def _save_state(self):
+    def _save_state(self,**_options):
         self._state_repository.save({'settings':self.settings});return True
 
     def _apply_loaded_library(self,**_kwargs):

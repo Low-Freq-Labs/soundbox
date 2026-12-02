@@ -4,6 +4,7 @@ from pathlib import Path
 from uuid import UUID
 
 from . import analysis,prep_edits,alias_intents,source_truth
+from .imports import AUDIO_SHA256_KEY
 from .native_identity import Binding
 from .rekordbox_write import WriteProofError
 
@@ -179,18 +180,18 @@ def _relocated_bindings(values,job,receipt):
 
 def validate(queue):
     if not isinstance(queue,list) or len(queue)>10000:raise ValueError('Invalid media conversion queue')
-    seen=set()
+    seen=set();operations=set()
     for job in queue:
         if (not isinstance(job,dict) or set(job)!={'id','source','library_id','path','ids','native','error'}
                 or any(not isinstance(job[k],str) or not job[k] for k in ('id','source','library_id','path'))
                 or not isinstance(job['error'],str) or not isinstance(job['ids'],list) or not job['ids']
                 or any(not isinstance(tid,str) or not tid for tid in job['ids'])
-                or not isinstance(job['native'],list) or job['path'] in seen):
+                or not isinstance(job['native'],list) or job['path'] in seen or job['id'] in operations):
             raise ValueError('Invalid media conversion identity')
         if str(UUID(job['id']))!=job['id'] or not Path(job['path']).is_absolute():raise ValueError('Invalid media conversion path')
         for ref in job['native']:
             if set(ref)!={'id','uuid'} or not all(isinstance(v,str) and v for v in ref.values()):raise ValueError('Invalid native conversion binding')
-        seen.add(job['path'])
+        seen.add(job['path']);operations.add(job['id'])
 
 
 def acknowledge(settings,imported,job,receipt):
@@ -210,6 +211,7 @@ def acknowledge(settings,imported,job,receipt):
             if str(Path(record['path']).resolve(strict=False))!=path:continue
             record=deepcopy(record);records[tid]=record
             record['size']=receipt['size'];record['path']=target
+            record[AUDIO_SHA256_KEY]=after
             if target!=path:record.pop('file_bookmark',None)
     saved=updated.get('analysis_results',{});key=analysis.result_key(path)
     if key in saved:

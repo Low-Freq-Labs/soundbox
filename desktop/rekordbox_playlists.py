@@ -633,10 +633,9 @@ class PlaylistEditController(QObject):
                 return False
             claimed.add(normalized)
         if request['operation'] == 'delete_tree':
-            from soundbox.rekordbox_playlist_store import tree_bindings
+            from soundbox.rekordbox_playlist_store import require_tree_delete_scope
             try:
-                if tree_bindings(self.window._native_presentation().source_playlist_catalog,request['playlist_id']) != request['descendants']:
-                    raise WriteProofError('The selected folder descendants changed; choose the deletion again')
+                require_tree_delete_scope(request,self.window._native_presentation().source_playlist_catalog)
             except (ValueError,KeyError,WriteProofError) as exc:
                 self.window._flash_status(str(exc),10);return False
             for child in command_requests(request):
@@ -899,6 +898,7 @@ class PlaylistEditController(QObject):
                     later=deepcopy(later);tail[index]=later
                     if not causal:
                         later['error']='Native library changed outside this saved operation; review and retry this queued edit'
+                        _intent_xml_clocks(later['request'],tail_clocks)
                         continue
                     if ('delete_scope_profile' in later['request'] or
                             later['request']['operation'] in (*CREATE_SMART_OPERATIONS, 'delete_smart', 'delete_tree','move_smart','move','create_normalized','create_folder_normalized')):
@@ -918,7 +918,9 @@ class PlaylistEditController(QObject):
                     else:
                         later['request']['revision']=new_catalog['revision']
                         for command in command_requests(later['request']):command['revision']=new_catalog['revision']
-                    _intent_xml_clocks(later['request'],tail_clocks,advance=True)
+                    # A failed renewal retains its exact operation body. Reserve
+                    # those saved clocks for siblings without editing evidence.
+                    _intent_xml_clocks(later['request'],tail_clocks,advance=not bool(later.get('error')))
                     validate_request(later['request'])
                 elif later['source']==job['source'] and later['library_id']==job['library_id']:
                     _intent_xml_clocks(later['request'],tail_clocks)

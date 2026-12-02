@@ -103,6 +103,17 @@ class AsyncMetadataState(unittest.TestCase):
         self.phases.pump();self.phases.deliver();self.settle()
         self.phases.pump();self.phases.deliver();self.settle()
 
+    def test_native_ack_forwards_its_owned_readback_to_verified_canonical_save(self):
+        self.assertTrue(self.controller.enqueue('local-song',{'title':'Desired Title'}))
+        self.bind_curation();self.install();seen=[]
+        def verified(library,*args):
+            self.assertIsNot(library,self.w.lib)
+            self.assertEqual(next(track.name for track in library.tracks_by_id.values() if track.track_id=='local-song'),'Desired Title')
+            seen.append(library);return self.w._commit_metadata_state(*args)
+        self.w._commit_verified_metadata_state=verified
+        self.finish_title()
+        self.assertEqual(len(seen),1);self.assertIs(seen[0],self.w.published[-1])
+
     def test_retired_title_mask_pin_is_committed_with_ack_before_real_publication_guard(self):
         self.assertTrue(self.controller.enqueue('local-song',{'title':'Desired Title'}))
         self.bind_curation();self.install();saves=len(self.w.saved)

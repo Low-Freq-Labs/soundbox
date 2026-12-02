@@ -419,6 +419,7 @@ class TagEditController(TagAssignmentIntents, QObject):
         from soundbox.rekordbox_cbr_analysis_store import load_authority as load_cbr_authority
         from soundbox.rekordbox_tag_definitions import load_authority as load_definition_authority, load_deletion_authority
         from soundbox.rekordbox_tag_rename import load_authority as load_rename_authority,AUTHORITY_FILE as RENAME_AUTHORITY_FILE
+        from soundbox.rekordbox_tag_order import load_authority as load_order_authority
         from soundbox.rekordbox_metadata_store import load_authority as load_metadata_authority
         from soundbox.media_conversion_store import load_authority as load_conversion_authority
         from soundbox.rekordbox_locator_store import load_authority as load_locator_authority
@@ -428,6 +429,7 @@ class TagEditController(TagAssignmentIntents, QObject):
                                  ('rekordbox-tag-definition-authority.json', load_definition_authority),
                                  ('rekordbox-tag-definition-delete-authority.json', load_deletion_authority),
                                  (RENAME_AUTHORITY_FILE,load_rename_authority),
+                                 ('rekordbox-tag-order-authority.json',load_order_authority),
                                  ('rekordbox-metadata-authority.json', load_metadata_authority),
                                  ('rekordbox-grid-authority.json', load_grid_authority),
                                  ('rekordbox-playlist-authority.json', load_playlist_authority),

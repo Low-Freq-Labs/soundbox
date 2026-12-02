@@ -689,7 +689,7 @@ class CdjDeviceMixin:
             editor.set_profile(profile)
         pages = vars(self).get('usb_device_pages')
         if pages is not None:
-            pages.set_global_profile(profile,preserve_edits=False)
+            pages.set_global_profile(profile)
         self._flash_status('Global My Settings saved')
 
     def _promote_usb_settings(self, profile):

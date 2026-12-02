@@ -135,6 +135,17 @@ Storage failure retains the original durable source intention for explicit
 acknowledgement retry; it never repeats the native write merely to save local
 confirmation. Ordinary playlist acknowledgement keeps its existing path.
 
+Folder deletion binds the reviewed subtree before confirmation. Ordinary
+folders retain their existing confirmation profile and native multi-row primitive.
+A mixed smart tree has a separate semantic digest over active node identities,
+names/order, raw smart rules/history state and exact active membership occurrences.
+Renewal, admission, preview and native planning/pre-apply all recheck it; unrelated
+rows and native update clocks cannot silently expand its meaning. Smart stored-
+membership and exact deletion-profile guards remain independent. Legacy mixed
+requests retain their format, exact-baseline apply/recovery and committed replay;
+a changed unstarted baseline requires a new confirmation instead of inventing
+missing historical proof. No semantic profile grants source-write authority.
+
 The local smart rename profile preserves its complete rule and identity.
 Its standalone inline-name window advances the local counter by one and changes
 only Name, the local USN/update clock, and the selected XML clock. The earlier

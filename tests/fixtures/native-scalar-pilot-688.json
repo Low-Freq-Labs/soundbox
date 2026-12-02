@@ -1,0 +1,34 @@
+{
+  "provenance": "Native6.8.8.0308 generated bare local pilot Year edit; only field/revision/counter/clock facts. No source identity, paths, authority or curation.",
+  "cases": [
+    {
+      "field": "year",
+      "counter_before": 383224,
+      "counter_after": 383226,
+      "target_before": {
+        "ReleaseYear": 0,
+        "TrackInfoUpdated": "11",
+        "rb_local_usn": 383224,
+        "updated_at": "2026-12-02 01:49:42.927 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "ReleaseYear": 2026,
+        "TrackInfoUpdated": "12",
+        "rb_local_usn": 383226,
+        "updated_at": "2026-12-02 01:59:31.072 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      }
+    }
+  ]
+}

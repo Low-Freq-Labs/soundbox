@@ -88,6 +88,20 @@ class NativeOnlyController(unittest.TestCase):
         remembered=archive['tracks']['chosen']
         self.assertEqual((remembered['id'],remembered['uuid'],remembered['path']),('1',source_fixture.UUID,str(self.source.audio)))
         self.assertEqual(remembered['display']['title'],'My curated title')
+
+    def test_native_removal_retires_only_exact_source_analysis_with_reused_local_ids(self):
+        from tests.test_source_jobs import jobs
+        current=jobs(self.w.lib);foreign=jobs(replace(self.w.lib,source_library_id='foreign'))
+        for key in ('analysis_jobs','native_analysis_jobs'):
+            current[key][0]['error']='Prior failed detection'
+            if key=='analysis_jobs':current[key][0]['state']='failed'
+            self.w.settings[key]=[current[key][0],foreign[key][0]]
+        self.assertTrue(self.w._save_state());self.c.review.return_value=True
+        self.assertTrue(self.c.request_collection(self.c.capture_collection(['chosen'])))
+        self.c.pump();self.wait(lambda:'chosen' in self.w.hidden and KEY not in self.w.settings)
+        for key in ('analysis_jobs','native_analysis_jobs'):
+            self.assertEqual(self.w.settings[key],foreign[key])
+            self.assertEqual(read_state(self.w._data_file)['settings'][key],foreign[key])
         self.assertFalse(self.w.lib.tracks_by_id)
         self.w._after_track_edit.assert_called_once_with('Removed 1 from native Collection; files kept',
             persist=False,refresh_devices=False)
@@ -121,8 +135,8 @@ class NativeOnlyController(unittest.TestCase):
 
     def test_failed_ack_restart_replays_committed_native_removal_without_another_sql_write(self):
         self.c.review.return_value=True;save=self.w._save_state
-        def fail_ack():
-            return False if 'chosen' in self.w.hidden and KEY not in self.w.settings else save()
+        def fail_ack(**options):
+            return False if 'chosen' in self.w.hidden and KEY not in self.w.settings else save(**options)
         with mock.patch.object(store,'_apply',wraps=store._apply) as apply:
             with mock.patch.object(self.w,'_save_state',side_effect=fail_ack):
                 self.assertTrue(self.c.request_collection(self.c.capture_collection(['chosen'])))

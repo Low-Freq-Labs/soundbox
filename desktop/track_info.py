@@ -371,6 +371,6 @@ class TrackInfoMixin:
         if not self._save_state():
             self.titles,self.overrides=before[:2];self.settings['track_info']=before[2];return False
         self.lib.info_overrides=info
-        self._invalidate_rows([tid]);self._apply_and_refresh()
+        self._invalidate_rows([tid]);self._apply_and_refresh(persist=False)
         self._flash_status('Track information saved in SoundBox')
         return True

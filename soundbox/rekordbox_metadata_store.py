@@ -13,6 +13,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import tempfile
+from typing import Protocol
 from uuid import UUID,uuid4
 
 from . import native_metadata_plan as planner
@@ -34,6 +35,23 @@ ALBUM_PROFILE=planner.ALBUM_PROFILE
 _MAX_RECORD=16*1024**2
 _FIELDS=frozenset(('Title','ArtistID','AlbumID','TrackInfoUpdated','rb_local_usn','updated_at'))
 _REQUEST=frozenset(('operation_id','library_id','track_id','track_uuid','path','field','expected','value','timestamp','artist_seed','artist_pins'))
+
+
+class MetadataAuthorityBinding(Protocol):
+    @property
+    def database(self) -> str: ...
+    @property
+    def library_id(self) -> str: ...
+    @property
+    def schema_sha256(self) -> str: ...
+    @property
+    def application_version(self) -> str: ...
+    @property
+    def accepted(self) -> bool: ...
+    @property
+    def profile(self) -> str: ...
+    @property
+    def pilot_operation_ids(self) -> tuple[str, ...]: ...
 
 
 @dataclass(frozen=True)
@@ -433,6 +451,23 @@ class _Lease(PilotCueStore):
 
 
 class SourceMetadataStore:
+    authority: MetadataAuthorityBinding
+    # Each protocol owns its semantic snapshot/planner/SQL. The lease, journal
+    # and recovery ordering remain shared; old receipts keep their old helpers.
+    _format = FORMAT
+
+    @staticmethod
+    def _snapshot_for(conn,request):return _snapshot(conn,request)
+
+    @staticmethod
+    def _plan_for(snapshot,request,*,profile=PROFILE):return _plan(snapshot,request,profile=profile)
+
+    @staticmethod
+    def _value_for(snapshot,field):return _value(snapshot,field)
+
+    @staticmethod
+    def _apply_rows(conn,changes,field,*,profile=PROFILE):return _apply(conn,changes,field,profile=profile)
+
     def __init__(self,authority,data_root):
         if type(authority) is not MetadataAuthority:raise WriteProofError('Metadata requires its own accepted authority')
         self.authority=authority;self.database=Path(authority.database)
@@ -463,12 +498,12 @@ class SourceMetadataStore:
     def _record(self):
         try:
             record=_read_json(self.journal);self._scope(record['request'])
-            if (record['format']!=FORMAT or record['source']!=str(self.database)
+            if (record['format']!=self._format or record['source']!=str(self.database)
                     or record['library_id']!=self.authority.library_id or record['profile']!=self.authority.profile
                     or record['schema_sha256']!=self.authority.schema_sha256
                     or record['source_file_id']!=list(self.file_id) or record['application_version']!=self.authority.application_version):
                 raise RecoveryRequired('Metadata recovery belongs to another source/profile')
-            changes,after=_plan(record['before'],record['request'],profile=record['profile'])
+            changes,after=self._plan_for(record['before'],record['request'],profile=record['profile'])
             if changes!=record['changes'] or after!=record['after']:
                 raise RecoveryRequired('Metadata recovery exceeds its captured semantic transition')
             self.lease._verify_backup(record['baseline_sha256'])
@@ -480,7 +515,7 @@ class SourceMetadataStore:
                     conn=_connect(path,readonly=True)
                     try:
                         if (_identity(conn)!=(self.authority.library_id,'6000') or _schema(conn)!=self.authority.schema_sha256
-                                or _snapshot(conn,record['request'])!=record['before']):
+                                or self._snapshot_for(conn,record['request'])!=record['before']):
                             raise RecoveryRequired('Metadata semantic BEFORE differs from verified encrypted bytes')
                     finally:conn.close()
                 self._verified_before=key
@@ -524,10 +559,10 @@ class SourceMetadataStore:
                 or type(marker['proof_sha256']) is not str or len(marker['proof_sha256'])!=64
                 or any(c not in '0123456789abcdef' for c in marker['proof_sha256'])):
             raise RecoveryRequired('Acknowledged metadata marker differs from its request/authority')
-        current=_snapshot(conn,request);target=current['target']
+        current=self._snapshot_for(conn,request);target=current['target']
         if (not target or target['UUID']!=request['track_uuid'] or target['FolderPath']!=request['path']
                 or type(target.get('rb_local_deleted')) is not int or target['rb_local_deleted']!=0
-                or _value(current,request['field'])!=request['value'] or current['counter']['int_1']<marker['counter_floor']):
+                or self._value_for(current,request['field'])!=request['value'] or current['counter']['int_1']<marker['counter_floor']):
             raise RecoveryRequired('Acknowledged native metadata changed; preserve its marker')
         if request['field']=='artist':
             _require_artist_identity(current)
@@ -542,7 +577,7 @@ class SourceMetadataStore:
         if not self.journal.exists():return None
         record=self._record();conn.execute('BEGIN IMMEDIATE')
         try:
-            self.lease._guard();current=_snapshot(conn,record['request'])
+            self.lease._guard();current=self._snapshot_for(conn,record['request'])
             if self._xml_sha()!=record['xml_sha256']:raise RecoveryRequired('Metadata XML changed during recovery')
             if current==record['after']:outcome='committed'
             elif current==record['before']:outcome='rolled-back'
@@ -574,15 +609,15 @@ class SourceMetadataStore:
                 self._recover(conn);conn.execute('BEGIN')
                 request=request_for(self.authority.library_id,track_id,track_uuid,path,field,value,expected or '',
                                     operation_id=operation_id)
-                observed=_snapshot(conn,request)
+                observed=self._snapshot_for(conn,request)
                 if observed['target'] is None:raise ConflictError('The native metadata track is missing')
-                if expected is None:request['expected']=_value(observed,field)
+                if expected is None:request['expected']=self._value_for(observed,field)
                 if (self.authority.profile==ALBUM_PROFILE and field=='artist' and value!=request['expected']
                         and observed['target'].get('AlbumID')):
                     album=_one(conn,'djmdAlbum',observed['target']['AlbumID'])
                     if album is None:raise ConflictError('The native metadata album is unavailable')
                     request['album_context']=dict(ID=album['ID'],UUID=album['UUID'],timestamp=_stamp())
-                    request['timestamp']=_stamp();observed=_snapshot(conn,request)
+                    request['timestamp']=_stamp();observed=self._snapshot_for(conn,request)
                 if field=='artist':request['artist_pins']={row['ID']:row['UUID'] for row in observed['artists']}
                 if field=='artist' and value and not any(row['Name']==value and
                         (self.authority.profile!=ALBUM_PROFILE or row['rb_local_deleted']==0) for row in observed['artists']):
@@ -591,14 +626,14 @@ class SourceMetadataStore:
                     if context:context['timestamp']=_stamp()
                     request=request_for(self.authority.library_id,track_id,track_uuid,path,field,value,request['expected'],
                         artist_seed=seed,operation_id=request['operation_id'],artist_pins=request['artist_pins'],album_context=context)
-                    observed=_snapshot(conn,request)
+                    observed=self._snapshot_for(conn,request)
                 if self.authority.profile in (RETIREMENT_PROFILE,ALBUM_PROFILE) and field=='artist' and value!=request['expected']:
                     prior=next((row for row in observed['artists'] if row['ID']==observed['target']['ArtistID']),None)
                     if prior and prior.get('rb_local_synced')==1 and observed['references'].get(prior['ID'])==1:
                         request=request_for(self.authority.library_id,track_id,track_uuid,path,field,value,request['expected'],
                             artist_seed=request['artist_seed'],operation_id=request['operation_id'],artist_pins=request['artist_pins'],
                             retirement_clock=_stamp(),album_context=request.get('album_context'))
-                self._scope(request);_plan(observed,request,profile=self.authority.profile);self.lease._guard()
+                self._scope(request);self._plan_for(observed,request,profile=self.authority.profile);self.lease._guard()
                 return request
             finally:conn.close()
 
@@ -618,6 +653,12 @@ class SourceMetadataStore:
         return self.capture_request(request['track_id'],request['track_uuid'],request['path'],
             request['field'],request['value'],operation_id=request['operation_id'])
 
+    def _verify_saved_identity(self,current,after,request):
+        """A protocol with linked identities verifies them on receipt replay."""
+
+    def _before_apply(self,conn,request):
+        """An explicit pilot may add frozen preconditions inside this transaction."""
+
     def apply(self,request):
         request=deepcopy(request);self._scope(request)
         with self.lease._lock():
@@ -627,19 +668,19 @@ class SourceMetadataStore:
                 if path.exists():
                     receipt=_read_json(path)
                     if receipt.get('format')==ACK_FORMAT:return self._acknowledged(conn,receipt,request)
-                    if (receipt.get('format')!=FORMAT or receipt.get('source')!=str(self.database)
+                    if (receipt.get('format')!=self._format or receipt.get('source')!=str(self.database)
                             or receipt.get('source_file_id')!=list(self.file_id) or receipt.get('request')!=request
                             or receipt.get('outcome')!='committed' or receipt.get('profile')!=self.authority.profile
                             or receipt.get('library_id')!=self.authority.library_id
                             or receipt.get('application_version')!=self.authority.application_version
                             or receipt.get('schema_sha256')!=self.authority.schema_sha256):
                         raise RecoveryRequired('Metadata receipt differs from its captured authority/request')
-                    changes,after=_plan(receipt['before'],request,profile=receipt['profile'])
+                    changes,after=self._plan_for(receipt['before'],request,profile=receipt['profile'])
                     if changes!=receipt['changes'] or after!=receipt['after']:
                         raise RecoveryRequired('Metadata receipt exceeds its exact semantic transition')
-                    current=_snapshot(conn,request);target=current['target']
+                    current=self._snapshot_for(conn,request);target=current['target']
                     if (not target or target['UUID']!=request['track_uuid'] or target['FolderPath']!=request['path']
-                            or target['rb_local_deleted']!=0 or _value(current,request['field'])!=request['value']
+                            or target['rb_local_deleted']!=0 or self._value_for(current,request['field'])!=request['value']
                             or current['counter']['int_1']<receipt['after']['counter']['int_1']):
                         raise RecoveryRequired('Previously saved native metadata changed; preserve its receipt')
                     if request['field']=='artist' and target['ArtistID']:
@@ -649,20 +690,22 @@ class SourceMetadataStore:
                         if (target['ArtistID']!=after['target']['ArtistID'] or not expected or not actor
                                 or actor['UUID']!=expected['UUID']):
                             raise RecoveryRequired('The saved native artist identity was replaced')
+                    self._verify_saved_identity(current,after,request)
                     self.lease._guard();return target
                 conn.execute('BEGIN IMMEDIATE');self.lease._guard()
-                before=_snapshot(conn,request);changes,after=_plan(before,request,profile=self.authority.profile)
+                self._before_apply(conn,request)
+                before=self._snapshot_for(conn,request);changes,after=self._plan_for(before,request,profile=self.authority.profile)
                 if not changes:conn.rollback();return after['target']
                 self.lease._last_counter=None;self.lease._backup(before['counter']['int_1'])
-                record=dict(format=FORMAT,source=str(self.database),library_id=self.authority.library_id,
+                record=dict(format=self._format,source=str(self.database),library_id=self.authority.library_id,
                     schema_sha256=self.authority.schema_sha256,application_version=self.authority.application_version,
                     source_file_id=list(self.file_id),profile=self.authority.profile,request=request,before=before,after=after,
                     changes=changes,baseline_sha256=self.lease._backup_sha,xml_sha256=self._xml_sha())
                 payload=_json(record)
                 if len(payload)>_MAX_RECORD:raise WriteProofError('Metadata proof exceeds its bounded record size')
                 atomic_bytes(self.journal,payload);_fault('journal-ready');self.lease._guard()
-                _apply(conn,changes,request['field'],profile=self.authority.profile)
-                if _snapshot(conn,request)!=after:raise WriteProofError('Native metadata after-readback differs')
+                self._apply_rows(conn,changes,request['field'],profile=self.authority.profile)
+                if self._snapshot_for(conn,request)!=after:raise WriteProofError('Native metadata after-readback differs')
                 if self._xml_sha()!=record['xml_sha256']:raise ConflictError('Metadata XML changed before commit')
                 self.lease._guard();_fault('before-commit');conn.commit();_fault('after-commit')
                 conn.close();conn=None;conn=self.lease._connect()

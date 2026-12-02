@@ -57,7 +57,7 @@ class DeviceNavigationPublication(unittest.TestCase):
         w._show_collection()
         w._view_key = 'sb:Collection'
 
-    def select_device(self, kind, path='/synthetic/DEVICE'):
+    def select_device(self, kind, path='/synthetic/DEVICE', *, scrollable=False):
         w = self.window
         stock = kind in ('stock_ipod', 'dual_boot')
         profile = SimpleNamespace(kind=kind, has_stock_ipod=stock, model='', label=kind,
@@ -66,21 +66,32 @@ class DeviceNavigationPublication(unittest.TestCase):
         w._device_mount_tokens[path] = 7
         item = QTreeWidgetItem([kind])
         item.setData(0, DEVPATH_ROLE, path)
-        w.device_tree.addTopLevelItem(item)
+        if scrollable:
+            # Exercise Qt's real item geometry, not a range beyond its rows.
+            if not getattr(self, '_scroll_device_rows', False):
+                for index in range(80):
+                    other = QTreeWidgetItem([f'Generated device {index}'])
+                    other.setData(0, DEVPATH_ROLE, f'/synthetic/OTHER-{index}')
+                    w.device_tree.addTopLevelItem(other)
+                self._scroll_device_rows = True
+            w.device_tree.insertTopLevelItem(40, item)
+        else:
+            w.device_tree.addTopLevelItem(item)
         w.device_tree.setCurrentItem(item)
+        entries = 80 if scrollable else 1
         if stock:
             track = StockIpodTrackSnapshot(1, 1, 'Device song', 'Device artist', '', '', 'WAV',
                 100, 1000, 1411, 44100, 0, 0, 0, 0, 0, ':iPod_Control:Music:F00:song.wav', 0, 0)
             snapshot = StockIpodSnapshot(Path(path), kind, 'device-uuid', 'FAT32', 'USB',
                 'fixture-disk', True, 1000, 500, '', '', '', '', 'fixture-key', 1, 2, 0x75,
                 0, 'hash', 0, 0, '', 0, (track,), (StockIpodPlaylistSnapshot(99, 'Device set',
-                    'Playlist', False, (StockIpodPlaylistEntry(1, 'Device song', 'Device artist'),)),))
+                    'Playlist', False, (StockIpodPlaylistEntry(1, 'Device song', 'Device artist'),) * entries),))
             w._stock_view_cache[path] = (snapshot, None)
         else:
             song = CdjSong('7', '/Contents/song.wav', 'Device song', 'Device artist', 14000,
                            '8A', 137, 320)
             native = CdjLibrary((CdjPlaylist('99', '0', 'Device set', False,
-                ((song.title, song.path),)),), kind, 8, 8, (), 1, (), songs=(song,))
+                ((song.title, song.path),) * entries),), kind, 8, 8, (), 1, (), songs=(song,))
             w._usb_view_cache[path] = UsbSnapshot(Path(path), 7,
                 DeviceFacts(volume_uuid='device-uuid'), native=native)
             w._usb_device_rows[path] = (kind, 500, None, profile)
@@ -91,11 +102,16 @@ class DeviceNavigationPublication(unittest.TestCase):
         parent = tree.topLevelItem(0)
         parent.setExpanded(True)
         self.assertIsNotNone(parent.child(0))
-        tree.setCurrentItem(parent.child(0))
-        tree.verticalScrollBar().setRange(0, 1000)
-        tree.verticalScrollBar().setValue(240)
-        w.device_tree.verticalScrollBar().setRange(0, 1000)
-        w.device_tree.verticalScrollBar().setValue(72)
+        tree.setCurrentItem(parent.child(entries // 2))
+        if scrollable:
+            w.resize(1100, 900);w.show();self.app.processEvents()
+            tree.scrollToItem(tree.currentItem(), QAbstractItemView.PositionAtCenter)
+            w.device_tree.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+            self.app.processEvents()
+            for view in (tree, w.device_tree):
+                self.assertGreater(view.verticalScrollBar().maximum(), 0)
+                self.assertGreater(view.verticalScrollBar().value(), 0)
+            self.assertTrue(w.device_tree.visualItemRect(item).intersects(w.device_tree.viewport().rect()))
         return item, pages, tree
 
     def seat(self, pages, tree):
@@ -152,7 +168,7 @@ class DeviceNavigationPublication(unittest.TestCase):
             source.setData(0,NATIVE_TREE_ROLE,True)
             source.setData(0,PATH_ROLE,'Generated native set')
             source.setData(0,RB_NODE_ROLE,'99')
-        target,pages,tree = self.select_device(kind)
+        target,pages,tree = self.select_device(kind, scrollable=True)
         w.resize(1100,900);w.show();self.app.processEvents()
         before = self.seat(pages,tree)
         source_current = w.tree.currentItem()
@@ -425,7 +441,7 @@ class DeviceNavigationPublication(unittest.TestCase):
         for kind in ('stock_ipod', 'dual_boot', 'rockbox', 'generic_usb'):
             for structural in (False, True):
                 with self.subTest(kind=kind, structural=structural):
-                    _item, pages, tree = self.select_device(kind)
+                    _item, pages, tree = self.select_device(kind, scrollable=True)
                     before = self.seat(pages, tree)
                     changes = []
                     w.stack.currentChanged.connect(changes.append)

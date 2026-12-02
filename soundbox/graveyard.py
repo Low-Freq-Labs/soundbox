@@ -9,13 +9,13 @@ import stat
 import tempfile
 import hashlib
 
-from .analysis import identity,result_key
+from .analysis import identity
 from .rekordbox_db import _camelot, _copy_stable_snapshot
 from .rekordbox_write import _connect, _identity, _rows, _digest, _cell
-from . import graveyard_legacy
+from . import graveyard_legacy,graveyard_history
 
 
-RECOVERED_FORMAT='soundbox-graveyard-identities-v1'
+RECOVERED_FORMAT=graveyard_history.FORMAT
 DISPOSAL_KEY='graveyard_disposals'
 DISPOSAL_FORMAT='soundbox-graveyard-disposal-v1'
 PRESENTATION_KEY='graveyard_presentation'
@@ -50,6 +50,22 @@ def prepare_presentation(observed,cached,settings,track_ids,*,imported):
     return {**record,'proof_sha256':_digest(record)}
 
 
+def prepare_cached_presentation(observed,payload,settings,track_ids,*,imported):
+    """Bind a fresh accepted view to the prepared snapshot's cold-start model.
+
+    The caller supplies the independently verified observation and owns paired
+    canonical publication. Decode, binding projection and saved-import injection
+    perform no source/file inspection and confer no verification themselves.
+    """
+    from . import imports,libcache,shared_imports
+    if not isinstance(imported,dict):raise ValueError('Current imported identity is unavailable')
+    cached=libcache.decode(payload)
+    if cached is None:raise ValueError('Prepared library snapshot is unavailable')
+    cached=shared_imports.project(cached,settings.get(shared_imports.BINDINGS,[]),unavailable={})
+    imports.inject(cached,imported,repair_missing=False)
+    return prepare_presentation(observed,cached,settings,track_ids,imported=imported)
+
+
 def _presentation_ids(library,settings,imported):
     """An exact saved presentation is not a fresh native-absence observation."""
     from . import source_truth
@@ -65,6 +81,18 @@ def _presentation_ids(library,settings,imported):
             return None
     except (ValueError,TypeError,KeyError):return None
     return set(record['suppressed'])
+
+
+def presentation_matches(observed,settings,track_ids,*,imported):
+    """Retain a saved view only against a caller-owned fresh complete readback.
+
+    Curation pins affect absence matching independently of the receipt digest.
+    Recompute suppression too, including previously suppressed identities, so
+    unchanged track identities alone never preserve an obsolete absence claim.
+    """
+    saved=_presentation_ids(observed,settings,imported)
+    return (saved is not None and saved==disposed_ids(observed,settings,set(track_ids)|saved,
+                                                     verified=True,imported=imported))
 
 
 def _disposal_record(record):
@@ -162,8 +190,24 @@ def disposed_ids(library,settings,track_ids,*,verified=False,imported=None):
             # its map key supplies the historical logical ID, not a new scope.
             local=key
         else:continue
-        if local not in wanted or local in library.source_binding_issues:continue
+        if local not in wanted:continue
         current=library.tracks_by_id.get(local)
+        if local in library.source_binding_issues:
+            # A removed registered import keeps its binding and private curation.
+            # Explain only that exact unavailable alias: a retained pre-write pin,
+            # fresh complete absence, unique binding and unchanged saved import.
+            if not verified or current is not None or record['kind']!='track-disposal':continue
+            pin=pins.get(local)
+            if (not isinstance(pin,dict) or (pin.get('native_id'),pin.get('uuid'),pin.get('path'))
+                    !=(record['native_id'],record['uuid'],record['native_path'])):continue
+            if legacy_identities is None:
+                legacy_identities=({track.native_id for track in library.tracks_by_id.values()},
+                                   {track.source_uuid for track in library.tracks_by_id.values() if track.source_uuid})
+                legacy_issues=graveyard_legacy.issue_bindings(library,settings)
+            if (record['native_id'] not in legacy_identities[0] and record['uuid'] not in legacy_identities[1]
+                    and graveyard_legacy.explained_issues(record,library,legacy_issues,imported)):
+                result.add(local)
+            continue
         if record['kind']=='unresolved-entry-dismissal':
             if not verified or current is not None:continue
             if native_ids is None:native_ids={track.native_id for track in library.tracks_by_id.values()}
@@ -189,7 +233,7 @@ def disposed_ids(library,settings,track_ids,*,verified=False,imported=None):
 
 
 def archive_path(root,source,library_id):
-    return Path(root)/'graveyard-identities'/(result_key(str(source)+'\0'+str(library_id))+'.json')
+    return Path(root)/graveyard_history.DIRECTORY/graveyard_history.filename(source,library_id)
 
 
 def _display(row, artists, albums, genres, keys):

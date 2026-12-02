@@ -7,6 +7,7 @@ import hashlib
 from itertools import chain
 import json
 import math
+import stat
 import time
 import uuid
 from dataclasses import dataclass, field as dataclass_field
@@ -353,6 +354,7 @@ class StateRepository:
         self.backup_error: OSError | None = None
         self._saved_payload: bytes | None = None
         self._saved_identity: tuple | None = None
+        self._publication_stale = False
         self._record_epochs: dict[str, tuple] = {}
         # Equality witnesses never expose the private canonical values. Only
         # deeply immutable caller snapshots can retain a positive comparison.
@@ -367,6 +369,17 @@ class StateRepository:
             return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         except OSError:
             return None
+
+    def _published_identity(self, payload: bytes) -> tuple:
+        """Bind the private baseline to our actual bytes, never a later writer."""
+        self._publication_stale = True
+        try:
+            actual, identity = state_records.capture_file(self.path)
+        except (OSError, ValueError) as exc:
+            raise VerificationChanged('Canonical library changed after publication; reload before saving') from exc
+        if actual != payload:
+            raise VerificationChanged('Canonical library changed after publication; reload before saving')
+        return identity
 
     def load(self) -> dict:
         with self.area.lock:
@@ -387,6 +400,7 @@ class StateRepository:
             self._record_specs = {}
             self._namespace_costs = {}
             self._storage_active = False
+            self._publication_stale = False
             self.recovery = None
             self.writable = True
             if not self.path.exists():
@@ -412,6 +426,8 @@ class StateRepository:
                         continue
                     chosen = candidate
                     self.area.publish({'library.json': payload})
+                    self._saved_identity = self._published_identity(payload)
+                    self._saved_payload = payload
                     break
                 self.recovery = Recovery(damaged, chosen)
                 # No usable backup: allow explicit restore, but forbid ordinary
@@ -423,8 +439,7 @@ class StateRepository:
                     state_records.entry_cost(spec['kind'], key, self._record_epochs[digest][5])
                     for key, digest in spec['entries'])
                 for namespace, spec in self._record_specs.items()}
-            if self.recovery is not None:
-                self._saved_identity = self._identity()
+            self._publication_stale = False
             return copy.deepcopy(data)
 
     def backup(self) -> None:
@@ -488,29 +503,118 @@ class StateRepository:
             raise InvalidState('State patch exceeds the state size limit')
         return StatePatch(token, payload)
 
-    def commit_patch(self, patch: StatePatch) -> StateCommit:
+    def commit_patch(self, patch: StatePatch, *, library_cache: bytes | None = None) -> StateCommit:
         """Commit a previously admitted delta on the caller's ordered worker.
 
         No GUI-owned document is read here. The ordinary save path retains all
         validation, fresh record/file guards, backups and atomic rollback rules.
+        An optional detached library-cache payload shares that same journal;
+        the caller still owns its source observation and presentation proof.
         """
         with self.area.lock:
-            token = _PatchToken(self._patch_owner, self.generation, self._revision)
-            if (not isinstance(patch, StatePatch) or patch._token != token
-                    or self.generation != self.area.generation):
-                raise StateChangedError('State patch is obsolete; capture it again before saving')
-            if self._identity() != self._saved_identity:
-                raise StateChangedError('Canonical library changed; reload before saving')
+            self._check_patch(patch)
+            if library_cache is not None:
+                from .libcache import _MAX_CACHE_BYTES
+                if type(library_cache) is not bytes or not 0 < len(library_cache) <= _MAX_CACHE_BYTES:
+                    raise InvalidState('Paired library cache must be bounded immutable bytes')
+                self._assert_library_cache_target()
             replacements, removals = patch.edits()
             candidate = apply_state_patch(self._document, replacements, removals)
-            self._save(candidate, complete=True)
+            self._save(candidate, complete=True, library_cache=library_cache)
             self._revision += 1
             return StateCommit(patch, self.generation, self._revision,
                                str(self.backup_error) if self.backup_error else '')
 
+    def _check_patch(self, patch: StatePatch) -> None:
+        if not isinstance(patch,StatePatch):raise StateChangedError('Invalid state patch ownership')
+        self._check_revision(patch._token)
+
+    def capture_save_revision(self) -> _PatchToken:
+        """Capture full-checkpoint ownership without visiting or encoding state."""
+        return _PatchToken(self._patch_owner,self.generation,self._revision)
+
+    def _check_revision(self, captured: _PatchToken) -> None:
+        token = _PatchToken(self._patch_owner, self.generation, self._revision)
+        if (captured != token
+                or self._publication_stale
+                or self.generation != self.area.generation):
+            raise StateChangedError('State patch is obsolete; capture it again before saving')
+        if self._identity() != self._saved_identity:
+            raise StateChangedError('Canonical library changed; reload before saving')
+
+    def capture_patch_values(self, patch: StatePatch, paths: Iterable[StateReadPath]) -> dict:
+        """Detach selected candidate inputs on a worker, without publishing.
+
+        Preparation may then run outside the area lock. The original patch's
+        revision/identity fences still precede amendment and eventual commit.
+        Missing paths are omitted; no private baseline value escapes by reference.
+        """
+        selected = _read_paths(paths)
+        with self.area.lock:
+            self._check_patch(patch)
+            candidate = apply_state_patch(self._document, *patch.edits())
+            values = {}
+            for path in selected:
+                found, value, _reachable = _read_value(candidate, path)
+                if found:values[path] = copy.deepcopy(value)
+            return values
+
+    def amend_patch(self, patch: StatePatch, replacements: Mapping[StatePath, Any]) -> StatePatch:
+        """Add prepared leaves without renewing an obsolete recipe's ownership."""
+        with self.area.lock:
+            self._check_patch(patch)
+            original, removals = patch.edits()
+            if set(replacements).intersection(removals):
+                raise InvalidState('Prepared state leaves conflict with captured removals')
+            for path,value in replacements.items():
+                parent=next((owned for owned in original if len(owned)<len(path) and path[:len(owned)]==owned),None)
+                if parent is None:original[path]=value
+                else:
+                    if not isinstance(original[parent],dict):
+                        raise InvalidState('Prepared state leaf crosses a non-dictionary replacement')
+                    original[parent]=apply_state_patch(original[parent],{path[len(parent):]:value})
+            return self.prepare_patch(original, removals)
+
+    def prepare_save_patch(self, changes: Mapping[str, Any], *, base: _PatchToken) -> StatePatch:
+        """Worker-only sparse full-save recipe, retaining its admission revision.
+
+        Equal large settings namespaces keep their existing record ownership.
+        Preparation/encoding runs outside the area lock; competing publications
+        invalidate the original base rather than rebasing this save.
+        """
+        with self.area.lock:
+            self._check_revision(base)
+            document=self._document
+        replacements:dict[StatePath,Any]={}
+        for root,value in changes.items():
+            before=document.get(root)
+            if root=='settings' and isinstance(value,dict) and isinstance(before,dict) and list(value)==list(before):
+                for key,leaf in value.items():
+                    if not _same_json(leaf,before[key]):replacements[(root,key)]=leaf
+            elif root not in document or not _same_json(value,before):replacements[(root,)]=value
+        if not replacements:
+            # A full checkpoint still returns an ordinary nonempty recipe.
+            # Prefer a small unchanged root rather than encoding a large bag.
+            unchanged_root=next((key for key,value in document.items() if not isinstance(value,(dict,list))),None)
+            if unchanged_root is None:unchanged_root=next(iter(document),None)
+            if unchanged_root is None:raise InvalidState('Empty library checkpoint has no state roots')
+            replacements[(unchanged_root,)]=document[unchanged_root]
+        prepared=self.prepare_patch(replacements)
+        with self.area.lock:self._check_revision(base)
+        return prepared
+
+    def _assert_library_cache_target(self) -> None:
+        """A derived file must never retire an unexpected directory occupant."""
+        target = self.area.path('libcache.json')
+        try:mode = target.lstat().st_mode
+        except FileNotFoundError:return
+        if not stat.S_ISREG(mode):
+            raise InvalidState('Paired library cache destination must be a regular file or absent')
+
     def current_commit(self, result: StateCommit) -> bool:
         """Fence queued delivery without taking the state lock or reading files."""
         return (isinstance(result, StateCommit) and isinstance(result.patch, StatePatch)
+                and not self._publication_stale
                 and result.patch._token.owner == self._patch_owner
                 and result.patch._token.generation == result.generation
                 and result.generation == self.generation == self.area.generation
@@ -593,6 +697,7 @@ class StateRepository:
     def current_verification(self, proof: StateVerification) -> bool:
         """Check queued proof ownership without a lock or filesystem access."""
         return (isinstance(proof, StateVerification) and proof._token.owner == self._patch_owner
+                and not self._publication_stale
                 and proof.generation == self.generation == self.area.generation
                 and proof.revision == self._revision)
 
@@ -602,8 +707,10 @@ class StateRepository:
             # Even a successful no-op is another serialized publication owner.
             self._revision += 1
 
-    def _save(self, changes: dict, *, complete: bool = False) -> None:
+    def _save(self, changes: dict, *, complete: bool = False, library_cache: bytes | None = None) -> None:
         with self.area.lock:
+            if self._publication_stale:
+                raise VerificationChanged('Canonical library changed after publication; reload before saving')
             if self.generation != self.area.generation:
                 self._verification_leaves.clear()
                 raise StateChangedError('Library was restored; reload before saving')
@@ -613,9 +720,9 @@ class StateRepository:
             if self._storage_active or any(candidate.get('settings', {}).get(key)
                                            for key in state_records.NAMESPACES
                                            if isinstance(candidate.get('settings', {}), dict)):
-                self._save_records(candidate)
+                self._save_records(candidate, library_cache=library_cache)
                 return
-            if (self._saved_payload is not None and self._saved_identity is not None
+            if (library_cache is None and self._saved_payload is not None and self._saved_identity is not None
                     and _same_json(candidate, self._document)
                     and self._identity() == self._saved_identity):
                 return
@@ -634,7 +741,7 @@ class StateRepository:
                     self._prune_verification_leaves()
                     self._saved_payload = payload
                     self._saved_identity = identity
-            if (payload == self._saved_payload and self._saved_identity is not None
+            if (library_cache is None and payload == self._saved_payload and self._saved_identity is not None
                     and self._identity() == self._saved_identity):
                 return
             self.backup_error = None
@@ -644,17 +751,23 @@ class StateRepository:
                 self.backup_error = exc
             if complete and self._identity() != self._saved_identity:
                 raise StateChangedError('Canonical library changed; reload before saving')
-            self.area.publish({'library.json': payload})
+            writes: dict[str, bytes | Path | None] = {'library.json': payload}
+            if library_cache is not None:
+                self._assert_library_cache_target()
+                writes['libcache.json'] = library_cache
+            self.area.publish(writes)
+            identity = self._published_identity(payload)
             self._document = document
             self._prune_verification_leaves()
             self._saved_payload = payload
-            self._saved_identity = self._identity()
+            self._saved_identity = identity
+            self._publication_stale = False
 
     def _assert_record_base(self) -> None:
         if self._saved_identity is not None and self._identity() != self._saved_identity:
             raise StateChangedError('Canonical library changed; reload before saving')
 
-    def _save_records(self, candidate: dict) -> None:
+    def _save_records(self, candidate: dict, *, library_cache: bytes | None = None) -> None:
         """Publish changed owned records and a small ordered manifest together."""
         self._assert_record_base()
         epochs = state_records.validate_epochs(self.path, self._record_epochs)
@@ -771,7 +884,7 @@ class StateRepository:
             document['settings'][namespace] = owned
         if any(value.revision != revision or value.revision % 2 for value, revision in observed):
             raise InvalidState('Observed state changed while composing its canonical snapshot')
-        if self._storage_active and _same_json(document, self._document):
+        if library_cache is None and self._storage_active and _same_json(document, self._document):
             self._record_epochs = epochs
             return
         body = dict(document)
@@ -801,21 +914,30 @@ class StateRepository:
         for digest in state_records.references(self._record_specs) - live:
             writes[f'{state_records.DIRECTORY}/{digest}.json'] = None
         writes['library.json'] = payload
+        if library_cache is not None:
+            self._assert_library_cache_target()
+            writes['libcache.json'] = library_cache
         self.area.publish(writes)
+        self._publication_stale = True
         # Keep the exact epochs proved before publication. A blind fresh stat
         # here would bless unrelated external tampering after the final guard.
         # Only newly published digests need a stable byte/hash capture.
         published_epochs = {}
-        for digest in live:
-            if digest in epochs:published_epochs[digest] = epochs[digest]
-            else:
-                _, epoch = state_records.capture(self.path, digest)
-                published_epochs[digest] = (*epoch, record_costs[digest])
+        try:
+            for digest in live:
+                if digest in epochs:published_epochs[digest] = epochs[digest]
+                else:
+                    _, epoch = state_records.capture(self.path, digest)
+                    published_epochs[digest] = (*epoch, record_costs[digest])
+        except OSError as exc:
+            raise VerificationChanged('Canonical records changed after publication; reload before saving') from exc
+        identity = self._published_identity(payload)
         self._document = document
         self._prune_verification_leaves()
         self._saved_payload = payload
-        self._saved_identity = self._identity()
+        self._saved_identity = identity
         self._record_specs = specifications
         self._namespace_costs = namespace_costs
         self._record_epochs = published_epochs
         self._storage_active = True
+        self._publication_stale = False

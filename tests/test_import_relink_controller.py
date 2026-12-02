@@ -3,14 +3,18 @@ from copy import deepcopy
 from dataclasses import replace
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
+import time
 import unittest
 from unittest import mock
+from uuid import uuid4
 import wave
 
 from PySide6.QtWidgets import QApplication,QMessageBox
+from PySide6.QtTest import QTest
 
-from soundbox import imports,file_locations
+from soundbox import imports,file_locations,analysis,analysis_jobs,local_grid,local_cues,prep_edits,shared_imports
 from soundbox.library import Library
 from soundbox.state_repository import StateRepository
 
@@ -52,6 +56,286 @@ class ManualRelinkController(unittest.TestCase):
         self.window._relink_search=scope
         result=imports.find_moved(scope['records'],[self.candidate.parent])
         return scope,result
+
+    def locate(self, *, answer=QMessageBox.Yes, confirm=None, selection=None):
+        with mock.patch('desktop.import_locations.QFileDialog.getOpenFileName',
+                        return_value=(str(self.candidate) if selection is None else selection,'')), \
+                mock.patch.object(QMessageBox,'question',side_effect=confirm,return_value=answer) as question:
+            self.window._locate_import_file(self.tid)
+            deadline=time.monotonic()+5
+            while getattr(getattr(self.window,'_import_tasks',None),'pending',0) and time.monotonic()<deadline:
+                QTest.qWait(5)
+            self.assertEqual(getattr(getattr(self.window,'_import_tasks',None),'pending',0),0)
+        return question
+
+    def saved_music(self):
+        old=Path(self.old);self.candidate.rename(old)
+        with wave.open(str(old),'wb') as stream:
+            stream.setnchannels(1);stream.setsampwidth(2);stream.setframerate(8000)
+            stream.writeframes(b'\x00\x00'*32000)
+        record=dict(engine=analysis.ENGINE,path=self.old,epoch=analysis.identity(old.stat()),
+            size=old.stat().st_size,sha256=hashlib.sha256(old.read_bytes()).hexdigest(),
+            duration=4,bpm=120,key='8A',first_cue=None,
+            beats=[[(i%4)+1,i*500,120] for i in range(8)])
+        record=local_grid.edit(record,'shift',1)
+        record=local_cues.edit(record,'hot',0,'add',500)
+        w=self.window;w.lib.source_library_id='123'
+        w.imported[self.tid].update(time=4,size=record['size'],audio_sha256=record['sha256'])
+        w.lib.tracks_by_id[self.tid]=imports.make_track(self.tid,w.imported[self.tid])
+        w.settings['analysis_results']={analysis.result_key(self.old):record}
+        self.assertTrue(w._save_state());old.rename(self.candidate)
+        return record
+
+    def prep_job(self, record):
+        job=dict(version=1,id=str(uuid4()),track_id=self.tid,source=str(self.window.lib.source),
+            library_id=self.window.lib.source_library_id,path=self.old,sha256=record['sha256'],epoch=record['epoch'],
+            duration=4,native_ready=False,grid=record['beats'],cues=[],operations=[],prepared=None,error='')
+        return prep_edits.operation(job,'grid','shift',1)
+
+    def test_exact_file_picker_transfers_saved_grid_key_and_cue_drafts_by_proved_audio_identity(self):
+        record=self.saved_music();self.locate().assert_not_called()
+        w=self.window;results=StateRepository(w._data_file).load()['settings']['analysis_results']
+        moved=results[analysis.result_key(self.candidate)]
+        self.assertNotIn(analysis.result_key(self.old),results)
+        self.assertEqual(moved['path'],str(self.candidate))
+        self.assertEqual(moved['epoch'],analysis.identity(self.candidate.stat()))
+        for key in ('sha256','bpm','key','grid_draft','cue_draft','beats'):
+            self.assertEqual(moved[key],record[key])
+        self.assertEqual(w._analysis_result(w.lib.tracks_by_id[self.tid]),moved)
+        self.assertIs(w.settings['analysis_results'][analysis.result_key(self.candidate)]['beats'],record['beats'])
+
+    def test_folder_search_also_transfers_saved_music_with_its_imported_record(self):
+        record=self.saved_music();scope,result=self.capture()
+        self.window._on_links_found(result,expected=scope)
+        saved=self.window._analysis_result(self.window.lib.tracks_by_id[self.tid])
+        self.assertIsNotNone(saved);self.assertEqual(saved['cue_draft'],record['cue_draft'])
+        self.assertEqual(saved['grid_draft'],record['grid_draft'])
+        self.assertEqual(saved['path'],str(self.candidate))
+
+    def test_legacy_picker_does_not_transfer_saved_music_to_different_audio(self):
+        self.saved_music();w=self.window;w.imported[self.tid].pop(imports.AUDIO_SHA256_KEY)
+        data=bytearray(self.candidate.read_bytes());data[-1]=1;self.candidate.write_bytes(data)
+        previous=w.settings['analysis_results']
+        with mock.patch.object(w,'_save_state') as save:self.locate().assert_called_once()
+        save.assert_not_called();self.assertIs(w.settings['analysis_results'],previous);self.assert_not_published()
+
+    def test_failed_relink_save_rolls_back_music_but_preserves_unrelated_joined_drafts(self):
+        record=self.saved_music();w=self.window;previous=w.settings['analysis_results']
+        newer={**record,'path':str(self.root/'other.wav')}
+        def failed():
+            w.settings['theme_choice']='newer preference'
+            w.settings['analysis_results']={**w.settings['analysis_results'],'unrelated':newer}
+            return False
+        with mock.patch.object(w,'_save_state',side_effect=failed):self.locate()
+        self.assertIs(w.settings['analysis_results'][analysis.result_key(self.old)],record)
+        self.assertNotIn(analysis.result_key(self.candidate),w.settings['analysis_results'])
+        self.assertIs(w.settings['analysis_results']['unrelated'],newer)
+        self.assertEqual(w.settings['theme_choice'],'newer preference')
+        self.assertEqual(previous,{analysis.result_key(self.old):record});self.assert_not_published()
+
+    def test_relink_transfers_only_uncaptured_matching_source_local_intentions(self):
+        record=self.saved_music();w=self.window;track=w.lib.tracks_by_id[self.tid]
+        w.settings[analysis_jobs.KEY]=analysis_jobs.admit([],w.lib,[track],{},rebuild_waveform=True)
+        w.settings[shared_imports.KEY]=shared_imports.admit([],w.lib,[track],dict(kind='collection'),{})
+        w.settings[prep_edits.KEY]=[self.prep_job(record)]
+        previous=deepcopy(w.settings);self.assertTrue(w._save_state())
+        with mock.patch.object(w,'_resume_analysis_jobs') as resume, \
+                mock.patch.object(w.shared_import_controller,'schedule') as registration, \
+                mock.patch.object(w.prep_controller,'schedule') as prep:
+            self.locate().assert_not_called()
+            QTest.qWait(1)
+        resume.assert_called();registration.assert_called();prep.assert_called()
+        disk=StateRepository(w._data_file).load()['settings']
+        for key in (analysis_jobs.KEY,shared_imports.KEY,prep_edits.KEY):
+            row=disk[key][0];old=previous[key][0]
+            self.assertEqual(row['id'],old['id'])
+            self.assertEqual(row['tracks'][0]['path'] if key==shared_imports.KEY else row['path'],str(self.candidate))
+            self.assertEqual(old['tracks'][0]['path'] if key==shared_imports.KEY else old['path'],self.old)
+        self.assertIsNone(disk[shared_imports.KEY][0]['request'])
+        self.assertFalse(disk[shared_imports.KEY][0]['media_ready'])
+        self.assertEqual(disk[prep_edits.KEY][0]['operations'],previous[prep_edits.KEY][0]['operations'])
+        self.assertEqual(disk[prep_edits.KEY][0]['epoch'],analysis.identity(self.candidate.stat()))
+
+    def test_prepared_prep_request_keeps_exact_owners_and_refuses_local_relink(self):
+        record=self.saved_music();w=self.window;job=self.prep_job(record);op=job['operations'][0]
+        job['prepared']=dict(operation_id=op['id'],kind='grid',request=dict(track_id='42',
+            track_uuid='00000000-0000-4000-8000-000000000042',revision='a'*64,
+            operation=op['operation'],value=op['value'],nudges=[]))
+        prep_edits.validate([job]);w.settings[prep_edits.KEY]=[job]
+        before=deepcopy(w.settings)
+        with mock.patch.object(w,'_save_state') as save:self.locate().assert_not_called()
+        save.assert_not_called();self.assertEqual(w.settings,before)
+        self.assertIs(w.settings[prep_edits.KEY][0],job);self.assert_not_published()
+
+    def test_foreign_source_intention_refuses_relink_without_rewriting_its_evidence(self):
+        self.saved_music();w=self.window;track=w.lib.tracks_by_id[self.tid]
+        foreign=Library({self.tid:track},[],str(self.root/'foreign.db'),source_library_id='456')
+        queue=analysis_jobs.admit([],foreign,[track],{})
+        w.settings[analysis_jobs.KEY]=queue;before=deepcopy(queue)
+        with mock.patch.object(w,'_save_state') as save:self.locate().assert_not_called()
+        save.assert_not_called();self.assertIs(w.settings[analysis_jobs.KEY],queue)
+        self.assertEqual(queue,before);self.assert_not_published()
+
+    def test_active_selected_analysis_retains_its_original_input_until_retirement(self):
+        self.saved_music();w=self.window;worker=SimpleNamespace(tracks=[w.lib.tracks_by_id[self.tid]])
+        with mock.patch.object(w,'_analysis_worker',worker,create=True),mock.patch.object(w,'_save_state') as save:
+            self.locate().assert_not_called()
+        save.assert_not_called();self.assert_not_published()
+
+    def test_owned_waveform_first_worker_also_retains_its_single_track_input(self):
+        from desktop.analysis_priority import AnalysisWaveformWorker
+        self.saved_music();w=self.window;track=w.lib.tracks_by_id[self.tid]
+        job=analysis_jobs.admit([],w.lib,[track],{})[0]
+        worker=AnalysisWaveformWorker(w.lib,track,job,self.root/'analysis',lambda _tid:None)
+        self.addCleanup(worker.deleteLater)
+        self.assertFalse(hasattr(worker,'tracks'))
+        with mock.patch.object(w,'_analysis_worker',worker,create=True),mock.patch.object(w,'_save_state') as save:
+            self.locate().assert_not_called()
+        save.assert_not_called();self.assert_not_published()
+
+    def test_shared_import_destination_collision_is_guarded_without_callback_exception(self):
+        self.saved_music();w=self.window;track=w.lib.tracks_by_id[self.tid]
+        other=imports.make_track('sb-other',dict(path=str(self.candidate),time=4,size=self.candidate.stat().st_size))
+        queue=shared_imports.admit([],w.lib,[track,other],dict(kind='collection'),{})
+        w.settings[shared_imports.KEY]=queue;before=deepcopy(queue)
+        with mock.patch.object(w,'_save_state') as save:self.locate().assert_not_called()
+        save.assert_not_called();self.assertIs(w.settings[shared_imports.KEY],queue)
+        self.assertEqual(queue,before);self.assert_not_published()
+
+    def test_malformed_shared_import_queue_is_preserved_with_actionable_refusal(self):
+        self.saved_music();w=self.window;queue=[{'unknown-future-work':['preserve']}]
+        w.settings[shared_imports.KEY]=queue
+        with mock.patch.object(w,'_save_state') as save:self.locate().assert_not_called()
+        save.assert_not_called();self.assertIs(w.settings[shared_imports.KEY],queue);self.assert_not_published()
+
+    def test_unprepared_import_with_actual_wave_conversion_receipt_keeps_its_physical_identity(self):
+        import numpy as np
+        from soundbox import wave_conversion
+        from tests.test_wave_conversion import wave as float_wave
+        w=self.window;old=Path(self.old);self.candidate.rename(old);w.lib.source_library_id='123'
+        float_wave(old,np.zeros(44100*2*5,dtype='<f4'))
+        w.imported[self.tid].update(size=old.stat().st_size,time=5)
+        track=imports.make_track(self.tid,w.imported[self.tid]);w.lib.tracks_by_id[self.tid]=track
+        queue=shared_imports.admit([],w.lib,[track],dict(kind='collection'),{})
+        w.settings[shared_imports.KEY]=queue
+        receipt=wave_conversion.convert(old,self.root/'originals',queue[0]['id'],self.tid)
+        settings,records=wave_conversion.acknowledge(w.settings,w.imported,[receipt])
+        w.settings.clear();w.settings.update(settings);w.imported=records
+        w.lib.tracks_by_id[self.tid]=imports.make_track(self.tid,records[self.tid])
+        self.assertEqual(wave_conversion.acknowledged(w.settings,queue[0]),{self.tid:receipt['after_sha256']})
+        self.assertTrue(w._save_state());old.rename(self.candidate);before=deepcopy(w.settings)
+        with mock.patch.object(w,'_save_state') as save:self.locate().assert_not_called()
+        save.assert_not_called();self.assertEqual(w.settings,before)
+        self.assertIs(w.settings[shared_imports.KEY],queue);self.assert_not_published()
+
+    def test_relink_refuses_independent_destination_music_instead_of_overwriting_it(self):
+        record=self.saved_music();w=self.window
+        independent=local_cues.edit({**record,'path':str(self.candidate),
+            'epoch':analysis.identity(self.candidate.stat())},'hot',1,'add',1000)
+        w.settings['analysis_results'][analysis.result_key(self.candidate)]=independent
+        before=deepcopy(w.settings['analysis_results'])
+        with mock.patch.object(w,'_save_state') as save:self.locate().assert_not_called()
+        save.assert_not_called();self.assertEqual(w.settings['analysis_results'],before)
+        self.assertIs(w.settings['analysis_results'][analysis.result_key(self.candidate)],independent)
+        self.assert_not_published()
+
+    def test_shared_old_path_analysis_survives_one_alias_and_moves_after_both_aliases_relink(self):
+        record=self.saved_music();w=self.window;other='sb-other-local'
+        w.imported[other]=dict(w.imported[self.tid]);w.lib.tracks_by_id[other]=imports.make_track(other,w.imported[other])
+        self.locate().assert_not_called()
+        self.assertIs(w.settings['analysis_results'][analysis.result_key(self.old)],record)
+        scope,result=self.capture()
+        self.assertEqual(result,{other:self.candidate})
+        w._on_links_found(result,expected=scope)
+        self.assertNotIn(analysis.result_key(self.old),w.settings['analysis_results'])
+        self.assertEqual(w._analysis_result(w.lib.tracks_by_id[other])['grid_draft'],record['grid_draft'])
+
+    def test_exact_file_picker_confirms_legacy_record_and_saves_observed_identity_before_track(self):
+        w=self.window;record=w.imported[self.tid]
+        record.pop(imports.AUDIO_SHA256_KEY);record.update(time=0,size=0,added_ts=123)
+        w.custom={'Keep':[self.tid]};w.titles[self.tid]='Curated recording'
+        self.assertTrue(w._save_state());save=w._save_state
+        def durable():
+            self.assertEqual(w.lib.tracks_by_id[self.tid].path,Path(self.old))
+            return save()
+        with mock.patch.object(w,'_save_state',side_effect=durable):
+            question=self.locate()
+        question.assert_called_once()
+        saved=StateRepository(w._data_file).load()
+        self.assertEqual(saved['imported'][self.tid]['path'],str(self.candidate))
+        self.assertEqual(saved['imported'][self.tid]['audio_sha256'],hashlib.sha256(self.candidate.read_bytes()).hexdigest())
+        self.assertEqual(saved['imported'][self.tid]['size'],self.candidate.stat().st_size)
+        self.assertEqual(saved['imported'][self.tid]['time'],2)
+        self.assertEqual(saved['imported'][self.tid]['added_ts'],123)
+        self.assertEqual(saved['custom'],{'Keep':[self.tid]})
+        self.assertEqual(saved['title_overrides'][self.tid],'Curated recording')
+        self.assertEqual(w.lib.tracks_by_id[self.tid].path,self.candidate)
+
+    def test_exact_file_picker_matches_known_original_without_legacy_confirmation(self):
+        self.locate().assert_not_called()
+        self.assertEqual(self.window.lib.tracks_by_id[self.tid].path,self.candidate)
+
+    def test_exact_file_picker_refuses_a_known_different_recording(self):
+        data=bytearray(self.candidate.read_bytes());data[-1]=1;self.candidate.write_bytes(data)
+        with mock.patch.object(self.window,'_save_state') as save:
+            self.locate().assert_not_called()
+        save.assert_not_called();self.assert_not_published()
+
+    def test_exact_file_picker_cancel_and_declined_confirmation_preserve_all_owners(self):
+        self.window.imported[self.tid].pop(imports.AUDIO_SHA256_KEY)
+        previous=self.window.imported;record=previous[self.tid]
+        with mock.patch.object(self.window,'_save_state') as save:
+            self.locate(selection='').assert_not_called()
+            self.locate(answer=QMessageBox.No).assert_called_once()
+        self.assertIs(self.window.imported,previous);self.assertIs(previous[self.tid],record)
+        save.assert_not_called();self.assert_not_published()
+
+    def test_exact_file_picker_false_save_retains_exact_records_and_canonical_state(self):
+        self.window.imported[self.tid].pop(imports.AUDIO_SHA256_KEY)
+        self.assertTrue(self.window._save_state())
+        previous=self.window.imported;record=previous[self.tid];canonical=self.window._data_file.read_bytes()
+        with mock.patch.object(self.window,'_save_state',return_value=False):self.locate()
+        self.assertIs(self.window.imported,previous);self.assertIs(previous[self.tid],record)
+        self.assertEqual(self.window._data_file.read_bytes(),canonical);self.assert_not_published()
+
+    def test_exact_file_picker_rechecks_file_and_song_after_legacy_confirmation(self):
+        self.window.imported[self.tid].pop(imports.AUDIO_SHA256_KEY)
+        def replace(*_args):
+            other=self.root/'other.wav';other.write_bytes(self.candidate.read_bytes())
+            other.replace(self.candidate)
+            return QMessageBox.Yes
+        with mock.patch.object(self.window,'_save_state') as save:self.locate(confirm=replace)
+        save.assert_not_called();self.assert_not_published()
+
+    def test_exact_file_picker_cannot_publish_after_a_source_change_inside_confirmation(self):
+        self.window.imported[self.tid].pop(imports.AUDIO_SHA256_KEY)
+        def replace_source(*_args):
+            self.window.lib=Library({},[],str(self.root/'new.xml'))
+            return QMessageBox.Yes
+        with mock.patch.object(self.window,'_save_state') as save:self.locate(confirm=replace_source)
+        save.assert_not_called();self.assertEqual(self.window.imported[self.tid]['path'],self.old)
+
+    def test_exact_file_picker_never_offers_local_repair_for_native_bound_import(self):
+        self.window.lib.tracks_by_id[self.tid].source_native_id='42'
+        with mock.patch('desktop.import_locations.QFileDialog.getOpenFileName') as picker:
+            self.window._locate_import_file(self.tid)
+        picker.assert_not_called();self.assert_not_published()
+
+    def test_missing_row_menu_binds_exact_file_picker_to_its_original_song(self):
+        w=self.window
+        w.model.set_rows([w.lib.tracks_by_id[self.tid].to_row()])
+        position=w.table.visualRect(w.model.index(0,0)).center()
+        for changed in (False,True):
+            with self.subTest(source_changed=changed):
+                def execute(menu,_position):
+                    action=next(item for item in menu.actions() if item.text()=='Locate this file…')
+                    if changed:w.lib=Library({},[],str(self.root/'new.xml'))
+                    action.trigger()
+                with mock.patch('desktop.app.exec_transient_menu',side_effect=execute), \
+                        mock.patch.object(w,'_locate_import_file') as locate:
+                    w._table_context(position)
+                if changed:locate.assert_not_called()
+                else:locate.assert_called_once_with(self.tid)
 
     def assert_not_published(self):
         self.assertEqual(self.window.imported[self.tid]['path'],self.old)

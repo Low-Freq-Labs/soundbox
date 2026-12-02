@@ -282,6 +282,10 @@ Column controls the default right column; Color edits eight titles. My Settings
 has44 player/mixer fields and explicit Save to Global / Load Global, with the
 global profile in SoundBox Settings seeded from the actual USB. Unrelated exports
 preserve profiles/unknown bytes. Native name differs from the real volume name.
+Saving Global My Settings updates the USB editor's comparison profile while
+preserving its pending choices. Load Global remains the explicit operation that
+changes those USB choices; a Global save never substitutes an older USB baseline
+for a pending draft.
 The generic USB context menu is Export, Delete playlists, Reformat USB, Eject,
 in that order. Generic USB Overview also offers Reformat USB…. Its request binds
 the displayed snapshot and mount session; the menu instead binds the right-clicked
@@ -422,6 +426,15 @@ certify these new changes.
 
 The current export is ordinary files, so it does not depend on the Rockbox
 tag database:
+
+Playable M3U references come only from admitted copies or existing-media reuse;
+unknown conflicting paths and rows left unprocessed by error/cancellation are
+omitted with an incomplete footer. Reports list only successfully written playlist
+outputs. The maintenance XML CLI returns nonzero for incomplete outcomes and skips
+cleanup. Cancellation before any media work may retain exact unchanged owned
+playlist artifacts and their prior manifest without writing; it still reports
+cancellation and does not acknowledge new audio verification. Native CDJ USB
+transaction publication/recovery has its separate contract and remaining blockers.
 
 Generated path components are FAT-safe without destroying the curated display
 metadata. SoundBox compatibility-normalizes punctuation, transliterates Latin

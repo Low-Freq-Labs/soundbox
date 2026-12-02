@@ -9,7 +9,16 @@ did not establish a complete preservation protocol using the current ordinary
 mounted-volume APIs. This proposal is a possible next direction, not an approved
 implementation or a claim that the races are fixed. Rust migration remains deferred.
 
-## Decision needed
+## Current exploration scope
+
+December1: Sonny approved exploring the one-time helper proposal. This authorizes
+local design and reversible preparation, not administrator installation, service
+registration or physical-device experiments. The current product remains app-only
+until a concrete replacement is reviewed and accepted. Preserve FAT32/exFAT and
+all existing preservation oracles. macOS26 and27 are Sonny's manual test matrix;
+the first tester's actual macOS/rekordbox versions remain TBD.
+
+## Installation decision
 
 The current [installer](macos-installer.md) is app-only. Stronger exclusion may
 require an administrator-installed, root-owned helper and a controlled mount
@@ -113,3 +122,68 @@ component explicitly; user settings/environment cannot provision privilege.
 A failure at the first exclusion proof rejects the mechanism. The current API
 limitation remains an open blocker rather than a reason to weaken preservation
 assertions or silently remove exFAT compatibility.
+
+## December1 feasibility review
+
+Apple's [SMAppService registration](https://developer.apple.com/documentation/servicemanagement/smappservice/register())
+supports this class of background service from macOS13. LaunchDaemons need
+administrator approval and users can disable them. A [package example](https://developer.apple.com/documentation/servicemanagement/updating-your-app-package-installer-to-use-the-new-service-management-api)
+uses a signed companion bundle under `/Library/Application Support`. This is a
+packaging route to investigate, not proof that a user-writable SoundBox bundle is
+an acceptable privileged executable. The existing local signing/ad-hoc fallback
+cannot silently become the helper's client identity contract. Plan stable signing,
+root-owned installed files, upgrades, disablement and removal together. Do not
+promise that permission survives every future signing/installation change.
+
+Apple exposes [XPC signing requirements](https://developer.apple.com/documentation/foundation/nsxpcconnection/setcodesigningrequirement(_:))
+and [peer audit-session information](https://developer.apple.com/documentation/xpc/xpc_connection_get_asid(_:)).
+Authenticate both directions and pin the actual user/session; independent bounded
+target/namespace/descriptor checks remain necessary after authentication.
+
+The [published FAT mount utility](https://raw.githubusercontent.com/apple-oss-distributions/msdosfs/main/mount_msdos.tproj/mount_msdos.c)
+uses explicit `-u`, `-g` and `-m` arguments and enables unknown permissions when
+none are supplied. `-m` expresses permitted bits, not an exclusion umask. The
+installed Apple `mount_exfat(8)` manual describes the same option family and
+default `noowners`. [DADiskMountWithArguments](https://developer.apple.com/documentation/diskarbitration/dadiskmountwitharguments(_:_:_:_:_:_:))
+passes options through `mount -o`; it does not establish an equivalent uid/gid/mask
+route. Verify the exact current driver invocation on each OS/filesystem rather
+than treating reported mount flags as enforcement.
+
+A protected root-owned parent outside the mounted filesystem may provide an
+additional traversal boundary. This is an unproved candidate, not exclusion
+evidence: mounting covers the mountpoint directory, and retained descriptors,
+alternate mounts and raw access still need explicit controls. Normal unmount
+must refuse busy targets; force is excluded. Disk Arbitration claims alone do not
+establish filesystem write denial.
+
+`DeviceSessionIdentity` creates fresh default epochs during ordinary observations;
+the coordinator intentionally preserves a matching known token/library session.
+A controlled remount must explicitly retire that attachment after its workers
+join, then observe a new identity and capture a new plan. Existing
+`disconnect`/`observe` operations provide that distinction. Changing ordinary poll
+equality to every freshly generated epoch would instead revoke valid commands.
+Never transplant an old plan to a new private mount or revive it because UUID,
+inode or `st_dev` happens to match an earlier attachment.
+
+## First experiment to make reviewable
+
+Prepare a one-shot disposable-image experiment before a persistent service.
+Its later execution needs separate administrator scope; this exploration has
+registered no service and made no privileged mount or device changes.
+
+| Stage | Exact input/action | Required result |
+| --- | --- | --- |
+| Setup | Fresh private FAT32 and exFAT images; recorded image, backing-file and block-device identities; no selectable physical target | Only owned image entities can enter the experiment |
+| Ordinary access | Independent normal-user writer; known fixtures in PIONEER, Contents and transaction paths | Mutations succeed before acquisition; byte/entity baseline recorded |
+| Busy acquisition | Existing writable/read-only files, mmap, cwd/directory and raw-device handles | Normal unmount refuses or their inability to mutate after acquisition is actually proved |
+| Acquire | Normal unmount, exact driver arguments and protected external parent; fresh volume/device/source checks | Exact identities retained; successful privileged positive write plus denied ordinary-user mutations |
+| Exclusion | Create, edit, replace, rename and unlink all public/transaction fixtures; try alternate mounts and any available raw handles | Every conflicting ordinary writer fails; original bytes/entities remain exact |
+| Release/recovery | Cancel, broker/client exit, disconnect and each permission-restoration transition | Honest bounded recovery and restored ordinary access; no unrelated-volume action |
+
+Root-protect the image backing file and its ancestry from creation; otherwise an
+ordinary backing-file writer tests an image-specific route absent from the claimed
+filesystem boundary. Test raw block access independently. No synthetic fake-backend
+success can pass this mechanism gate. A surviving writer rejects the candidate;
+only then, after both real filesystems pass, evaluate existing exporter positives,
+survivor probes, bounded IPC and a concrete installer. Keep this experiment's
+authority separate from actual USBs, source music/native DBs and service deployment.

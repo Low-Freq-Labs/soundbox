@@ -5,6 +5,7 @@ Apple Silicon/macOS 14+ audio, rendering and process guards.
 - `SoundboxDeck.h`: public C ABI; `SoundboxDeck.mm`: lifecycle, decode, audio and rendering.
 - `WaveformShader.h`: exact Metal source, compiled during the existing deck initialization.
 - `PresentedFrameState.h`: one locked presentation/statistics/reset transaction and coherent diagnostic snapshots; pure C++ concurrency regressions need no AppKit.
+- `PlaybackState.h` fences terminal/start transitions; `GainEnvelope.h` gives the callback sole envelope progress ownership and nonblocking command reads.
 - Main BLUE uses native LUT/encoded gradients over a resident raw PWV5 spectral proxy; exact native pixel parity is unclaimed.
 - BLUE shares protected RGB geometry;3BAND keeps its own PWV7 contours/detail with main-only gain1.20→1.35 and continuous motion.
 - Auxiliary BLUE inner colors are lattice attributes, not a translated RGBA texture; RGB output stays protected.

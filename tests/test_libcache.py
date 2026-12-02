@@ -29,6 +29,31 @@ def _lib() -> Library:
 
 
 class RoundTrip(unittest.TestCase):
+    def test_empty_scoped_sources_round_trip_without_becoming_verified(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'cache.json'
+            for kind,identity in (('xml',''),('rekordbox-db','123')):
+                with self.subTest(kind=kind):
+                    library=Library({},[],str(Path(folder)/'source'),source_kind=kind,source_library_id=identity)
+                    libcache.dump(library,path)
+                    self.assertEqual(libcache.load(path),library)
+                    self.assertEqual(libcache.decode(path.read_bytes()),library)
+
+    def test_detached_decoder_matches_cold_load_without_any_filesystem_observation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'cache.json';libcache.dump(_lib(),path)
+            payload=path.read_bytes();expected=libcache.load(path)
+        with mock.patch.object(Path,'open',side_effect=AssertionError('No decoder IO')), \
+                mock.patch.object(Path,'stat',side_effect=AssertionError('No decoder observation')):
+            self.assertEqual(libcache.decode(payload),expected)
+
+    def test_detached_decoder_refuses_mutable_oversized_and_malformed_bytes(self):
+        for payload in (bytearray(b'{}'), '{}', b'', b'not json', b'\xff', b'[]'):
+            with self.subTest(payload=payload):self.assertIsNone(libcache.decode(payload))
+        with mock.patch.object(libcache,'_MAX_CACHE_BYTES',3), \
+                mock.patch.object(libcache.json,'loads',side_effect=AssertionError('Oversized parse')):
+            self.assertIsNone(libcache.decode(b'1234'))
+
     def test_large_snapshot_encodes_records_without_one_uninterruptible_library_dump(self):
         from dataclasses import replace
         lib = _lib()

@@ -8,6 +8,8 @@ RESUMABLE, never a lie:
 
 import tempfile
 import unittest
+from unittest import mock
+from threading import Event
 from pathlib import Path
 from urllib.parse import quote
 
@@ -97,8 +99,14 @@ class TestCancelSemantics(unittest.TestCase):
         pl = Playlist(name="AGAIN", folder_path=[], keys=["a", "b"], pid="1")
         lib = self._lib(pl)
         engine.export_playlists(lib, [pl], self.dev)
-        rep = engine.export_playlists(lib, [pl], self.dev,
-                                      should_cancel=lambda: True)
+        from soundbox.sync import DeviceSession
+        from soundbox.operation_control import operation_scope
+        saved=manifest.manifest_path(self.dev).read_bytes();previous=self._m3u8('AGAIN.m3u8')
+        stopped=Event()
+        def stop(_done,_total,_label):stopped.set()
+        with mock.patch.object(DeviceSession,'atomic_write',side_effect=AssertionError('Cancelled untouched export wrote a playlist')):
+            with operation_scope(stopped):
+                rep = engine.export_playlists(lib, [pl], self.dev,on_progress=stop,should_cancel=stopped.is_set)
         self.assertTrue(rep.cancelled)
         text = self._m3u8("AGAIN.m3u8")
         self.assertIn("/Music/Artist/A/A.wav", text)
@@ -106,6 +114,34 @@ class TestCancelSemantics(unittest.TestCase):
         self.assertNotIn("CANCELLED", text)
         self.assertEqual(manifest.load(self.dev)["playlists"]["1"]["sig"],
                          manifest.playlist_sig(pl))
+        self.assertEqual(self._m3u8('AGAIN.m3u8'),previous)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(),saved)
+
+    def test_cancelled_partial_playlist_never_adopts_an_unknown_existing_audio_path(self):
+        pl=Playlist('PARTIAL',[],['a','b','c'],pid='1');lib=self._lib(pl)
+        foreign=self.dev/'Music/Artist/B/B.wav';foreign.parent.mkdir(parents=True);foreign.write_bytes(b'foreign recording')
+        entity=foreign.stat().st_ino;done=0
+        def progress(current,_total,_label):
+            nonlocal done
+            done=current
+        report=engine.export_playlists(lib,[pl],self.dev,on_progress=progress,should_cancel=lambda:done>=1)
+        self.assertTrue(report.cancelled);text=self._m3u8('PARTIAL.m3u8')
+        self.assertIn('/Music/Artist/A/A.wav',text.splitlines())
+        self.assertNotIn('/Music/Artist/B/B.wav',text.splitlines())
+        self.assertEqual(foreign.read_bytes(),b'foreign recording');self.assertEqual(foreign.stat().st_ino,entity)
+        self.assertEqual(manifest.load(self.dev)['playlists']['1']['sig'],'partial')
+
+    def test_immediate_cancel_preserves_same_owner_tree_flat_alias_without_writes(self):
+        from soundbox import sync as sync_mod
+        from soundbox.operation_control import operation_scope
+        pl=Playlist('ROOT',[],['a','b'],pid='root');lib=self._lib(pl)
+        sync_mod.run(lib,[pl],self.dev,layout='both',dry_run=False)
+        before=manifest.manifest_path(self.dev).read_bytes();text=self._m3u8('ROOT.m3u8');stopped=Event()
+        def stop(_done,_total,_label):stopped.set()
+        with operation_scope(stopped),mock.patch.object(sync_mod.DeviceSession,'atomic_write',side_effect=AssertionError('Unchanged cancelled playlist was rewritten')):
+            report=sync_mod.run(lib,[pl],self.dev,layout='both',dry_run=False,on_progress=stop,should_cancel=stopped.is_set)
+        self.assertTrue(report.cancelled);self.assertEqual(self._m3u8('ROOT.m3u8'),text)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(),before)
 
 
 if __name__ == "__main__":

@@ -38,6 +38,8 @@ MAX_BATCH_COMMANDS = 64
 MAX_TREE_DELETE_COMMANDS = 256
 ORDINARY_FOLDER_DELETE_PROFILE = 'ordinary-folder-confirmation-v1'
 _FOLDER_DELETE_FIELDS = frozenset(('delete_scope_profile','delete_descendants','delete_scope_revision'))
+TREE_DELETE_CONFIRMATION_PROFILE = 'mixed-folder-confirmation-v1'
+_TREE_DELETE_FIELDS = frozenset(('tree_scope_profile','tree_scope_revision'))
 _CANONICAL_UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 
 SMART_CREATE_PROFILE = 'rekordbox-6.8.7.0303-mytag-smart-create-v1'
@@ -106,15 +108,41 @@ def _ordinary_delete_scope(current, identity):
     bindings = tree_bindings(current, identity,command_limit=None)
     if any(binding['attribute'] not in (0,1) for binding in bindings):
         raise WriteProofError('Ordinary folder deletion cannot admit intelligent playlists')
-    identities = {binding['id'] for binding in bindings}
     # Bind the confirmed presentation, including exact membership occurrences.
     # Native clocks/status fields are writer-owned and differ after a causal ACK;
     # they must not prevent an unchanged queued confirmation from being renewed.
-    nodes = [{key:row[key] for key in ('ID','UUID','ParentID','Attribute','Name','Seq')}
+    return bindings, _delete_scope_revision(current, bindings, ('ID','UUID','ParentID','Attribute','Name','Seq'))
+
+
+def _delete_scope_revision(current, bindings, fields):
+    identities = {binding['id'] for binding in bindings}
+    nodes = [{key:row.get(key,0 if key=='rb_local_synced' else None) for key in fields}
              for row in current['nodes'] if row['ID'] in identities and row['rb_local_deleted']==0]
     members = [{key:row[key] for key in ('ID','UUID','PlaylistID','ContentID','TrackNo')}
                for row in current['members'] if row['PlaylistID'] in identities and row['rb_local_deleted']==0]
-    return bindings, planner.revision(nodes,members)
+    return planner.revision(nodes,members)
+
+
+def _tree_delete_scope(current, identity):
+    bindings = tree_bindings(current, identity)
+    return bindings, _delete_scope_revision(current, bindings,
+        ('ID','UUID','ParentID','Attribute','Name','Seq','SmartList','rb_local_synced'))
+
+
+def require_tree_delete_scope(request, current):
+    """Preserve confirmed mixed-tree semantics, including unstarted legacy work."""
+    bindings, revision = _tree_delete_scope(current,request['playlist_id'])
+    if bindings != request['descendants']:
+        raise ConflictError('Playlist deletion descendants changed; capture a new explicit deletion')
+    if 'tree_scope_profile' in request:
+        if revision != request['tree_scope_revision']:
+            raise ConflictError('The confirmed folder, smart rules or songs changed; choose the deletion again')
+    elif (current['revision'] != request['revision']
+          or planner.revision(current['nodes'],current['members']) != request['revision']):
+        # Identities alone cannot prove which names/rules/members were reviewed.
+        # Exact legacy baselines/recovery remain valid; changed baselines need
+        # a new confirmation rather than silently blessing their current scope.
+        raise ConflictError('The older folder confirmation needs review against the changed library')
 
 
 def require_ordinary_delete_scope(request, current):
@@ -141,7 +169,7 @@ def renew_ordinary_delete_request(request, current, *, operation_id=None):
 
 def tree_delete_for(current, identity):
     """Compose proven leaf operations; never infer native one-click tree clocks."""
-    bindings = tree_bindings(current, identity)
+    bindings, scope_revision = _tree_delete_scope(current, identity)
     projected = {**current,'nodes':[dict(row) for row in current['nodes']],'members':list(current['members'])}
     requests = []
     for binding in bindings:
@@ -156,7 +184,8 @@ def tree_delete_for(current, identity):
                 row['Seq'] -= 1
     root = bindings[-1]
     result = dict(operation_id=uuid4().hex, operation='delete_tree', revision=current['revision'],
-                  playlist_id=root['id'], playlist_uuid=root['uuid'], descendants=bindings, requests=requests)
+                  playlist_id=root['id'], playlist_uuid=root['uuid'], descendants=bindings, requests=requests,
+                  tree_scope_profile=TREE_DELETE_CONFIRMATION_PROFILE,tree_scope_revision=scope_revision)
     validate_request(result)
     return result
 
@@ -166,10 +195,10 @@ def renew_tree_delete_request(request, current, *, operation_id=None):
     validate_request(request)
     if request['operation'] != 'delete_tree':
         raise WriteProofError('Tree deletion renewal requires its captured envelope')
-    fresh = tree_bindings(current, request['playlist_id'])
-    if {row['id']:_json(row) for row in fresh} != {row['id']:_json(row) for row in request['descendants']}:
-        raise ConflictError('Playlist deletion descendants changed; capture a new explicit deletion')
+    require_tree_delete_scope(request,current)
     result = tree_delete_for(current,request['playlist_id'])
+    if 'tree_scope_profile' not in request:
+        for field in _TREE_DELETE_FIELDS:result.pop(field)
     if operation_id is None:
         result['operation_id'] = request['operation_id']
         previous = {child['playlist_id']:child['operation_id'] for child in request['requests']}
@@ -480,8 +509,7 @@ def _require_tree_references(conn, request, *, deleted):
         if ordinary:
             require_ordinary_delete_scope(request,current)
             return
-        if tree_bindings(current,request['playlist_id']) != request['descendants']:
-            raise ConflictError('Playlist deletion gained or replaced a descendant; captured scope preserved')
+        require_tree_delete_scope(request,current)
         return
     identities={binding['id'] for binding in request['delete_descendants' if ordinary else 'descendants']}
     if (any(row['rb_local_deleted']==0 and (row['ID'] in identities or row['ParentID'] in identities)
@@ -1368,8 +1396,8 @@ def _build_plan(conn, request, before_xml):
     original=catalog(conn)
     if original['revision']!=request['revision']:
         raise ConflictError('Native playlist batch baseline changed; refresh and retry')
-    if request['operation'] == 'delete_tree' and tree_bindings(original, request['playlist_id']) != request['descendants']:
-        raise ConflictError('Playlist deletion descendants changed; the captured tree is preserved')
+    if request['operation'] == 'delete_tree':
+        require_tree_delete_scope(request,original)
     if 'plan_encoding' in request:
         return _membership_replay_plan(conn, request, before_xml, original)
     current=deepcopy(original);counter=row(conn,'agentRegistry','localUpdateCount')
@@ -2447,11 +2475,17 @@ def request_for(catalog, operation, *, identity=None, name='', parent='root', fo
 def validate_request(request):
     if isinstance(request,dict) and request.get('operation') == 'delete_tree':
         fields={'operation_id','operation','revision','playlist_id','playlist_uuid','descendants','requests'}
+        if _TREE_DELETE_FIELDS.intersection(request):fields|=_TREE_DELETE_FIELDS
         if (set(request) != fields or not isinstance(request['requests'],list)
                 or not 1 <= len(request['requests']) <= MAX_TREE_DELETE_COMMANDS
                 or not isinstance(request['descendants'],list)
                 or len(request['descendants']) != len(request['requests'])):
             raise WriteProofError('Invalid captured playlist tree deletion')
+        if 'tree_scope_profile' in request:
+            value=request['tree_scope_revision']
+            if (request['tree_scope_profile']!=TREE_DELETE_CONFIRMATION_PROFILE or type(value) is not str
+                    or len(value)!=64 or any(char not in '0123456789abcdef' for char in value)):
+                raise WriteProofError('Invalid captured tree-deletion confirmation')
         for field, length in (('operation_id',32),('revision',64)):
             value=request[field]
             if type(value) is not str or len(value)!=length or any(char not in '0123456789abcdef' for char in value):

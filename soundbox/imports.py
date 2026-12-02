@@ -280,7 +280,7 @@ def probe(path: Path) -> dict:
 
 @dataclass(frozen=True)
 class ProbeObservation:
-    """Transient header/bookmark freshness; never an audio or writer authority."""
+    """Transient file freshness; optional explicit-import audio digest, no writer authority."""
     path: Path
     canonical: Path
     epoch: tuple
@@ -305,6 +305,25 @@ def _observe_record(path: Path, read: Callable[[Path], dict]) -> ProbeObservatio
 def observe_probe(path: Path) -> ProbeObservation | None:
     """Keep header and bookmark reads on one observed regular file."""
     return _observe_record(path,probe)
+
+
+def observe_import(path: Path, *, should_cancel=lambda: False) -> ProbeObservation | None:
+    """Capture an explicitly imported recording for later exact-byte relinking.
+
+    Run in the selected import worker, never startup/header-only repair. Header,
+    bookmark and full digest must describe the same still-current regular file.
+    """
+    observed = observe_probe(path)
+    if observed is None:
+        return None
+    try:
+        digest = _payload_digest(path, observed.epoch[2], should_cancel=should_cancel)
+        if digest is not None and observed.current():
+            return ProbeObservation(observed.path, observed.canonical, observed.epoch,
+                                    {**observed.record, AUDIO_SHA256_KEY: digest})
+    except OSError:
+        pass
+    return None
 
 
 def make_track(tid: str, rec: dict) -> Track:

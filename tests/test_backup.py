@@ -77,6 +77,97 @@ class BackupRoundtrip(unittest.TestCase):
         self._assert_restored(
             t, backup.restore_backup(t, self.data / "library.json"))
 
+    def test_portable_history_survives_all_restore_inputs_after_native_row_is_absent(self):
+        from copy import deepcopy
+        from soundbox import graveyard
+        from soundbox.rekordbox_write import _connect
+        from tests.test_graveyard import GraveyardCatalog
+        source=GraveyardCatalog();source.setUp();self.addCleanup(source.doCleanups)
+        observed=source.catalog()['1']
+        history=dict(format=graveyard.RECOVERED_FORMAT,source=str(source.db),library_id='123',tracks={
+            '1':dict(id='1',uuid=observed['native']['uuid'],path=observed['path'],source=str(source.db),
+                library_id='123',display=deepcopy(observed['display']),proof=deepcopy(observed['proof']))})
+        path=graveyard.archive_path(self.data,source.db,'123');path.parent.mkdir()
+        path.write_text(json.dumps(history))
+        state=json.loads((self.data/'library.json').read_bytes());state['hidden_tracks']={'1':'2026-12-01'}
+        (self.data/'library.json').write_text(json.dumps(state))
+        archive=self.tmp/'historical.zip';backup.export_backup(self.data,archive)
+        conn=_connect(source.db)
+        try:conn.execute("DELETE FROM djmdContent WHERE ID='1'")
+        finally:conn.close()
+        for name,selected in (('zip',archive),('folder',self.data),('json',self.data/'library.json')):
+            with self.subTest(input=name):
+                target=self.tmp/('empty-'+name);target.mkdir()
+                backup.restore_backup(target,selected)
+                restored=graveyard.archive_path(target,source.db,'123')
+                self.assertTrue(restored.is_file())
+                self.assertEqual(json.loads(restored.read_bytes()),history)
+                row=source.catalog(remembered=json.loads(restored.read_bytes())['tracks'])['1']
+                self.assertEqual((row['path'],row['native']['uuid'],row['display'],row['proof']),
+                    (observed['path'],observed['native']['uuid'],observed['display'],observed['proof']))
+                self.assertFalse(row['native']['active'])
+
+    @staticmethod
+    def _put_history(root,document):
+        from soundbox import graveyard_history
+        path=root/graveyard_history.DIRECTORY/graveyard_history.filename(document['source'],document['library_id'])
+        path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(graveyard_history.encode(document))
+        return path
+
+    def test_history_restore_merges_sources_and_disjoint_rows_with_reused_local_ids(self):
+        from tests.test_graveyard_history import document
+        from soundbox import graveyard_history
+        first=document(local='incoming');same_scope=document(local='current',native='2')
+        foreign=document(library='another-library',local='incoming')
+        first_path=self._put_history(self.data,first);target=self._fresh_target()
+        self._put_history(target,same_scope);foreign_path=self._put_history(target,foreign)
+        foreign_bytes=foreign_path.read_bytes()
+        backup.restore_backup(target,self.data)
+        _,merged=graveyard_history.read(target/first_path.relative_to(self.data))
+        self.assertEqual(merged['tracks'],{**same_scope['tracks'],**first['tracks']})
+        self.assertEqual(foreign_path.read_bytes(),foreign_bytes)
+        self.assertEqual(graveyard_history.read(foreign_path)[1],foreign)
+
+    def test_conflicting_same_scope_history_refuses_restore_and_preserves_every_current_file(self):
+        from tests.test_graveyard_history import document
+        from copy import deepcopy
+        original=document();self._put_history(self.data,original)
+        selected=self.tmp/'conflict.zip';backup.export_backup(self.data,selected)
+        archive_bytes=selected.read_bytes()
+        for field,value in (('uuid','different-uuid'),('path','/different/song.wav'),
+                ('display',{'title':'Current name'}),('proof',{})):
+            with self.subTest(field=field):
+                target=self.tmp/('conflict-'+field);target.mkdir()
+                (target/'library.json').write_text('{"settings":{"theme":"current"}}')
+                changed=deepcopy(original);changed['tracks']['local'][field]=value
+                self._put_history(target,changed)
+                before={str(p.relative_to(target)):p.read_bytes() for p in target.rglob('*') if p.is_file()}
+                with self.assertRaisesRegex(ValueError,'conflict'):backup.restore_backup(target,selected)
+                self.assertEqual({str(p.relative_to(target)):p.read_bytes() for p in target.rglob('*') if p.is_file()},before)
+                self.assertEqual(selected.read_bytes(),archive_bytes)
+
+    def test_old_backup_without_history_preserves_current_and_identical_records_keep_original_bytes(self):
+        from tests.test_graveyard_history import document
+        from soundbox import graveyard_history
+        target=self._fresh_target();value=document();path=self._put_history(target,value)
+        raw=json.dumps(value,indent=2).encode();path.write_bytes(raw)
+        backup.restore_backup(target,self.data);self.assertEqual(path.read_bytes(),raw)
+        self._put_history(self.data,value)
+        backup.restore_backup(target,self.data);self.assertEqual(path.read_bytes(),raw)
+        self.assertEqual(graveyard_history.read(path)[1],value)
+
+    def test_invalid_history_backup_preserves_existing_archive_and_restore_state(self):
+        from tests.test_graveyard_history import document
+        value=document();path=self._put_history(self.data,value)
+        destination=self.tmp/'existing.zip';destination.write_bytes(b'keep previous backup')
+        target=self._fresh_target();before=(target/'library.json').read_bytes()
+        raw=path.read_bytes();path.rename(path.with_name('wrong-scope.json'))
+        with self.assertRaisesRegex(ValueError,'filename'):backup.export_backup(self.data,destination)
+        with self.assertRaisesRegex(ValueError,'filename'):backup.restore_backup(target,self.data)
+        self.assertEqual(destination.read_bytes(),b'keep previous backup')
+        self.assertEqual((target/'library.json').read_bytes(),before)
+        self.assertEqual(path.with_name('wrong-scope.json').read_bytes(),raw)
+
     def test_invalid_inputs_raise(self):
         t = self._fresh_target()
         with self.assertRaises(ValueError):

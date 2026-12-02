@@ -151,6 +151,9 @@ class SharedImportController(QObject):
         if self.closing or self.cancelling or w._shutting_down or not self.pending:return
         error=self.queue_error()
         if error:self.status(error);return
+        if (w._state_maintenance or getattr(w,'_state_publication',False) or self.tags.state_commit_owned
+                or getattr(getattr(w,'_state_committer',None),'pending',False)):
+            self.timer.start();return
         self._analysis_deferred.intersection_update(value['id'] for value in self.pending)
         job_index=0;job=deepcopy(self.pending[0])
         try:head_analysis=self._local_analysis(job)
@@ -191,6 +194,12 @@ class SharedImportController(QObject):
         if not lib or not self.tags.verified or lib.source_kind!='rekordbox-db':return
         if (str(lib.source),lib.source_library_id)!=(job['source'],job['library_id']):
             self.status('Import pending in its original rekordbox library');return
+        from .source_jobs import foreign_conversion_paths,conversion_paths
+        try:foreign=foreign_conversion_paths(w.settings,(job['source'],job['library_id']))
+        except (ValueError,WriteProofError,KeyError,TypeError) as exc:
+            self.status('Saved conversion ownership needs attention — '+str(exc));return
+        if any(conversion_paths(item['path'])&foreign for item in job['tracks']):
+            self.fail('Audio conversion overlaps another library’s saved work; intentions retained for review',job['id']);return
         recovery_only=any(t['id'] in getattr(lib,'source_binding_issues',{}) for t in job['tracks'])
         recoverable={binding['local_id'] for binding in w.settings.get(jobs.BINDINGS,[]) if
                      (binding['source'],binding['library_id'])==(job['source'],job['library_id'])}
@@ -280,8 +289,9 @@ class SharedImportController(QObject):
                     try:receipt=media.convert(intent['path'],intent['id'],native=intent['native'],resume_only=True)
                     finally:transitions[intent['id']]=media._folder(intent['id']).exists()
                     if receipt.get('unstarted'):raise WriteProofError('This song’s native identity changed without a matching conversion receipt')
-                    finish_conversion_locator(receipt,lib,self.tags.data_root)
-                    return dict(media_conversion=receipt,media_intent=intent)
+                    receipt=finish_conversion_locator(receipt,lib,self.tags.data_root,readback=self._membership_readback)
+                    return dict(media_conversion=receipt,media_intent=intent,**(
+                        {'library':receipt['library']} if 'library' in receipt else {}))
                 raise WriteProofError('This song’s native identity changed; its original record and saved edits are preserved')
             store=self._registration(lib)
             if job_index and (job['request'] is not None or job.get('media_ready',False)):
@@ -327,10 +337,11 @@ class SharedImportController(QObject):
                             finally:transitions[operation]=media._folder(operation).exists()
                         if not receipt.get('unchanged'):
                             from .media_conversion import finish_conversion_locator
-                            finish_conversion_locator(receipt,lib,self.tags.data_root)
+                            receipt=finish_conversion_locator(receipt,lib,self.tags.data_root,readback=self._membership_readback)
                             intent=dict(id=operation,path=str(path),ids=[item['id']],native=native,
                                         source=job['source'],library_id=job['library_id'],error='')
-                            return dict(media_conversion=receipt,media_intent=intent)
+                            return dict(media_conversion=receipt,media_intent=intent,**(
+                                {'library':receipt['library']} if 'library' in receipt else {}))
                 with phase('import_conversion'):
                     converted=store.convert_imports(job['tracks'],self.tags.data_root/'wave-conversion-originals',
                         job['id'],expected=expected,acknowledged=acknowledged,
@@ -481,7 +492,8 @@ class SharedImportController(QObject):
                 jobs.validate(queue)
                 w.settings[jobs.KEY]=queue[:job_index]+queue[job_index+1:] if value.get('done') else queue
                 with phase('import_acknowledgement_save'):
-                    if not w._save_state():raise OSError('Could not persist import progress; retry uses the same native receipts')
+                    from .state_commit import save_verified_state
+                    if not save_verified_state(w,value.get('library')):raise OSError('Could not persist import progress; retry uses the same native receipts')
             except (WriteProofError,TypeError,ValueError,OSError) as exc:
                 w.settings.clear();w.settings.update(previous);w.imported=previous_imported;self.fail(str(exc),job['id']);return
             for intent in transition_intents:self.path_changes.settle(intent)
@@ -595,7 +607,8 @@ class SharedImportController(QObject):
                 metadata=getattr(w,'metadata_controller',None)
                 if metadata is not None:
                     metadata.stage_import_cancellation(pending,w.settings[jobs.KEY],library=library)
-                if not w._save_state():raise OSError('Could not persist import cancellation; intentions retained')
+                from .state_commit import save_verified_state
+                if not save_verified_state(w,library):raise OSError('Could not persist import cancellation; intentions retained')
             except (WriteProofError,TypeError,ValueError,OSError) as exc:
                 w.settings.clear();w.settings.update(before);self.fail(str(exc));return
             self.timer.stop();self.status('Imports pending' if self.pending else '')

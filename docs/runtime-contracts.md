@@ -9,6 +9,74 @@ certify the subsequently installed6.8.8.0308. Fresh per-domain compatibility,
 recovery and native reopen acceptance precede new-version writes; never restamp
 old authorities or replay old pilots to manufacture that acceptance.
 
+An explicitly accepted metadata pilot uses `rekordbox_metadata_pilot`, never the
+normal permission loader. Its default-off capability binds full frozen requests,
+per-operation whole-database predecessors, physical source identity and the actual
+shared recovery root. Preconditions run after `BEGIN IMMEDIATE` under the shared
+lease, before backup/journal/SQL mutation. Retry cannot recapture a request. A
+passed pilot proves only its measured envelope, not general version/profile
+support or permission to reproduce unrelated native cleanup.
+Album-field pilots use the separate `rekordbox_album_pilot` protocol and receipt
+format; historical metadata v5 describes Artist edits with an existing album.
+The admitted Album slice creates a distinct ASCII name on a bare local track,
+optionally replacing its exclusively referenced local album. Count dangling
+references before inserting a seed identity. Shared/synced albums, name reuse,
+clearing, desktop queue/ACK integration and ordinary activation stay guarded.
+Semantic helpers dispatch through the common metadata transaction engine;
+existing profiles and receipt reconstruction retain their original helpers.
+`rekordbox_genre_pilot` separately admits only the measured exclusive local Genre
+replacement. Its new entity consumes one counter step and the Content result
+four total; its Content clock precedes the new Genre clock in native evidence.
+Do not transfer Album clock/counter rules or reproduce the initial native Genre
+creation's unrelated cleanup. Dangling/historical/shared references remain guarded.
+`rekordbox_label_pilot` independently measures creation from a NULL LabelID and
+exclusive local replacement. Creation consumes three counter steps, replacement
+four; the new Label uses the first step and a clock later than Content's clock.
+Empty-string IDs, name reuse, shared/historical references, ambiguous seeds and
+unrelated entity cleanup stay refused. Its own format and SQL preserve earlier
+Album/Genre/scalar journal semantics and ordinary permission boundaries.
+`rekordbox_scalar_pilot` has a closed measured field catalog. Year uses raw native
+integers and its own profile; booleans, floats, NULL and display strings refuse.
+Zero is an observed predecessor, not an accepted clearing operation. Each later
+field needs its own validation, counter/clock reference and independent profile.
+Complete Release Date replacement uses a separate profile and exact canonical
+`YYYY-MM-DD` calendar strings. Partial dates, alternate encodings, NULL, empty
+predecessors and clearing stay guarded. It preserves Year and uses its own native
+replacement evidence; the transaction UTC timestamp is separate from the date.
+Comments has its own printable ASCII, bare-local creation/replacement profile;
+multiline/Unicode text, whitespace normalization and clearing remain unmeasured.
+The DJ Play Count pilot is restricted to exact small integers0–2, with zero only
+as a predecessor. Reset, display strings, booleans and larger counts remain
+outside this pilot; ordinary playback-count behavior grants no metadata authority.
+Rating has its own native star-integer profile, with zero only as a predecessor.
+Display strings and other formats' encoded rating scales are not source values;
+clearing remains unmeasured. Native reopen must verify the intended star display.
+Color selection uses exact native ID strings and read-only catalog rows. Its
+snapshot/receipt binds the complete referenced rows; missing/inactive rows or
+later identity/caption/code/sort changes refuse apply/replay. Color definitions
+are never writable here. Non-catalog scalar snapshots retain their original
+target/counter shape so existing journals reconstruct unchanged.
+Hot Cue Auto Load has its own exact string switch: native Off is `''`, On is
+`'on'`. NULL, booleans, display words and the literal `'off'` are not equivalent
+predecessors. Its SQL cannot change Publish or cue rows; both switch directions
+require their own frozen request, without recapturing authority on retry.
+Manual Key has a separate existing-catalog selection profile. Requests carry
+canonical raw ID strings, never musical/Camelot display names or normalized
+aliases. Bind the approved display value to the exact observed catalog row;
+same-pitch aliases are not interchangeable identities. Preserve both complete
+selected rows, including synced catalog metadata, through apply and replay.
+Key catalog creation, clearing and analysis/grid/cue changes stay outside it.
+Lyricist has its own printable ASCII direct-text profile for bare local creation
+and replacement. It preserves artist/composer roles and catalogs; it does not
+create or rename an artist. Exact empty-string predecessors are accepted, while
+NULL, normalization, Unicode/multiline values and clearing remain unmeasured.
+Preserve existing catalog entries so old journals reconstruct unchanged.
+The reader can expose new fields, but desktop admission/ACK must bind each field's
+raw value, display encoding, source/song identity and exact older overlay leaf.
+Never route non-Title fields through Artist verification or retire unrelated/
+newer `track_info` overrides. A mixed Save admits its entire intent durably before
+source writes; native readback and canonical ACK publication remain coordinated.
+
 ## Independent USB and iPod targets — explicit November24 requirement
 
 A compatible stock/dual iPod exposes its ordinary USB target alongside the iPod
@@ -85,7 +153,17 @@ ordering operation or rule change. Audit actual RB behavior before claiming
 parity; a column menu establishes visibility, not editability. Every actually
 editable field in Sonny's28-entry metadata screenshot needs a SoundBox editor
 or the appropriate dedicated operation. Audio/file facts stay truthful, and
-path changes retain controlled relink/conversion semantics.
+path changes retain controlled relink/conversion semantics. Explicit accepted
+import/re-import may capture `audio_sha256` off-thread from the still-current
+regular file; it persists with header facts before Track publication. Startup
+backfill never hashes complete audio. A missing-file candidate cannot create its
+own prior identity witness. An explicit selected-file repair of a legacy local
+import needs recording confirmation; existing digest/music evidence must match.
+Its local analysis and eligible same-source intentions move with the imported
+record in one save. Prepared/native/foreign jobs and physical recovery/receipts
+keep their exact paths and refuse local retargeting. Failed save rollback keeps
+unrelated newer drafts. Conversion ACKs transfer the verified AFTER digest only
+with their existing exact selected-record/path ownership.
 
 Inventory single/bulk edits, clear/reset, create/rename/delete/move/reorder and
 assignment operations where applicable. An enabled control, local overlay or
@@ -604,6 +682,24 @@ repository can answer the question.
   source/controller/track/repository ownership before close. Rows, values, errors
   and IDs stay unchanged; Retry Import keeps its existing promotion path. The
   exact checkpoint-token exception is read-only and grants no source admission.
+  Media/native/local-analysis queues retain global serialized order and original
+  operation IDs. Scheduling, discovery retries and status use exact source path
+  plus library ID; native analysis permits reused local IDs across different
+  libraries but never duplicate operation IDs. Current native-analysis publication
+  and conversion intentions must finish before source departure, including a
+  same-path replacement with a different DBID. Unstarted local detection may park;
+  existing active/TaskOwner/canonical fences still apply. Existing foreign work
+  stays unchanged while disjoint selected-library work progresses. Conversion
+  preserves global physical-path ownership across media and import queues;
+  overlapping foreign originals or possible WAVE outputs receive saved attention
+  rather than transformation under another library's authority. Same-source
+  import compatibility prerequisites keep their detection ordering.
+  Normal Quit may also retain complete validated foreign analysis/conversion
+  namespaces after the same fresh canonical checkpoint. A foreign error never
+  authorizes retaining runnable current-library rows in a mixed queue. Source
+  kind/path/library identity, repository/generation and exact whole-queue values
+  remain current through checkpoint completion and close; returning to the source
+  invalidates that retention. Active saves join and unfinished recovery remains.
   Export waits report terminal saved/admission errors and stop polling; they
   preserve every source intention and another device owner's progress. Accepted
   progressing edits still finish and rebind before export capture.
@@ -721,6 +817,11 @@ repository can answer the question.
   visible tags backward. A source/category/identity mismatch blocks new capture
   before queue admission. Definitions awaiting creation remain non-reorderable.
   HANDOFF distinguishes that activation from installed-app verification.
+  Startup source-read preflight discovers this independently accepted order
+  authority even without other authority files or a verified Library. Recovery
+  retains its own exact format/permission and shared writer/lease guards; another
+  domain's presence never substitutes for order permission or updated-version
+  acceptance. Reader publication waits for that recovery to finish.
 - Native tag rename and cross-parent smart-playlist moves are separate
   default-off capabilities. Existing tag creation/order/deletion and playlist
   rename/reorder/creation permissions do not admit them. Rename captures exact
@@ -969,6 +1070,28 @@ repository can answer the question.
   This pure API does not read originals, provision authority, run on
   startup or publish a migration. A caller must freshly review current state,
   preserve newer edits and durably save before presenting adopted history.
+
+  Verified native cache refreshes with disposal history use the desktop
+  presentation owner. Preparation stays outside canonical/source reservation;
+  the original candidate revision, source activity and repository/Restore
+  generation fence the final paired receipt/cache transaction. Browser rows
+  checkpoint independently without another library-cache writer. Preparation
+  and browser tasks join through the ordinary maintenance/shutdown inventory.
+  Native metadata, history/binding/import ACKs and fresh source selection carry
+  the explicit incoming model into that canonical save. Ordinary full checkpoints
+  can reuse only the current verified idle native model; cached startup explicitly
+  suppresses renewal. Retain a receipt only after checking actual cold cache
+  identity and independently recomputed suppression, including source pins.
+  Full checkpoints join a dedicated worker, borrowing only an explicitly owned
+  canonical continuation token when nested. Publish only its display receipt to
+  RAM; newer queued preferences and joined folder/probe results keep their owners.
+  Default disposal saves independently observed pre-delete pins with confirmed
+  intention before apply. Missing-proof replay stays pending reconciliation.
+  Expected removed bindings require matching pins, unique exact identities,
+  complete verified native/UUID absence and unchanged imported path facts; never
+  fabricate pins, erase bindings/issues or grant authority from display proof.
+  Fresh empty XML/native sources may pair scoped empty snapshots. Legacy unscoped
+  empty caches remain refused. Later refresh cannot substitute for ACK durability.
 
   Removal resource rollback accepts original or explicitly recorded restored
   entities, never a foreign equal-byte leaf. Before a new resource publishes,
@@ -1902,6 +2025,14 @@ consumers reject late results. Socket/retry budgets are not a total cancellation
 deadline and never authorize destruction of a running worker.
 
 Canonical library/artwork persistence shares `soundbox.state_io` ownership.
+After publication, the repository captures the actual stable manifest bytes and
+accepts their identity only when they equal its own complete payload. Newly
+written records retain their digest/epoch checks. A changed/unavailable result
+invalidates private commit/verification receipts and further saves require reload;
+never bless another writer's identity onto an older private document or overwrite
+its completed state in cleanup. Backup recovery applies the same adoption rule.
+This defensive engine contract does not replace the app's instance lock or add
+cross-process writer admission.
 Metadata background deltas freeze only selected dict leaves on admission and
 commit on an ordered worker through the ordinary repository validation/save.
 Native source ownership remains reserved until durable joined GUI delivery.
@@ -1921,6 +2052,14 @@ drains existing writers/results before final save, publishes staged validated
 state, and reloads only after worker finished/join. Old area generations cannot
 write after restore. Preserve `.state-transaction` if rollback fails; startup
 recovers it. `.state-retired` is disposable only after commit/rollback retirement.
+Full backups include bounded historical Graveyard identities, validated by
+original source/library/record scope and matching flat hashed filenames. Capture
+reads only those metadata files, never their historical source/audio paths.
+Restore preserves unrelated scopes, merges disjoint rows and coalesces equivalent
+records without adding missing proof. Conflicting overlapping records refuse the
+whole restore before publication. The directory joins the same state/art journal
+and recovery decision. Old backups lacking it preserve current history. Archived
+paths/UUIDs/display/proof never grant native Restore or new-source authority.
 The app entrypoint holds an AppData instance lock. Never fault-inject live state.
 
 Public/personal composition uses the tracked `Soundbox.spec` and

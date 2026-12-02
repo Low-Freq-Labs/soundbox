@@ -1087,28 +1087,43 @@ class SettingsPageMixin:
         self.body_stack.setCurrentIndex(0)
 
     def _on_hide_toggled(self, checked: bool):
-        self.settings["hide_untracked"] = bool(checked)
-        self._sync_settings_enabled()
-        self._apply_and_refresh()
+        return self._commit_filter_settings({"hide_untracked": bool(checked)})
 
     def _on_sub_toggled(self, _checked=False):
-        self.settings["hide_nokey"] = self._chk_nokey.isChecked()
-        self.settings["hide_short"] = self._chk_short.isChecked()
-        self._sync_settings_enabled()  # seconds spinner follows the 'short' rule
-        self._apply_and_refresh()
+        return self._commit_filter_settings({"hide_nokey": self._chk_nokey.isChecked(),
+                                             "hide_short": self._chk_short.isChecked()})
 
     def _set_secs_label(self):
         self._lbl_secs.setText(f"{int(self.settings.get('hide_short_secs', 5))} sec")
 
     def _step_secs(self, delta: int):
         v = max(1, min(60, int(self.settings.get("hide_short_secs", 5)) + delta))
-        self.settings["hide_short_secs"] = v
-        self._set_secs_label()
         # Re-render only if this threshold can actually change what's shown.
-        if self.settings.get("hide_untracked") and self.settings.get("hide_short"):
-            self._apply_and_refresh()
-        else:
-            self._save_state()
+        return self._commit_filter_settings({"hide_short_secs": v},
+            redraw=bool(self.settings.get("hide_untracked") and self.settings.get("hide_short")))
+
+    def _commit_filter_settings(self, changes, *, redraw=True):
+        """Save filter choices before changing effective visibility or counts."""
+        changes={key:value for key,value in changes.items() if self.settings.get(key)!=value}
+        if not changes:
+            self._sync_settings_controls()
+            return True
+        previous={key:(key in self.settings,self.settings.get(key)) for key in changes}
+        self.settings.update(changes)
+        busy=bool(getattr(self,'_state_publication',False))
+        if not self._save_state():
+            for key,value in changes.items():
+                if self.settings.get(key)==value:
+                    present,old=previous[key]
+                    if present:self.settings[key]=old
+                    else:self.settings.pop(key,None)
+            self._sync_settings_controls()
+            self._flash_status('Filter change was not saved; '+(
+                'try again after pending work finishes' if busy else
+                'check available space/permissions and retry'),15)
+            return False
+        self._sync_settings_controls()
+        return self._apply_and_refresh(persist=False) if redraw else True
 
     def _sync_settings_enabled(self):
         """Sub-rows appear only when the master toggle is on (keeps the page tidy — no
@@ -1167,10 +1182,12 @@ class SettingsPageMixin:
         self._sync_settings_controls()
         self._schedule_settings_save('waveform_mode')
 
-    def _apply_and_refresh(self):
+    def _apply_and_refresh(self, *, persist=True):
         """Persist settings, push them to the library, and re-render the view + counts."""
-        self._save_state()
+        if persist and not self._save_state():
+            return False
         self._apply_settings_to_lib()
         if self.lib is not None:
             self._populate_tree(engine.summary(self.lib))  # refresh sidebar counts
             self._reload_current_view()
+        return True

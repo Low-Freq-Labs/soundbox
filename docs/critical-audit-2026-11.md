@@ -23,9 +23,10 @@ overlapping fifty work chunks; those chunks are not fifty delivered fixes.
 The November30 personal186 migration/install later closes the saved-state hold
 recorded below; HANDOFF owns its actual identity and validation. Sonny subsequently
 installed rekordbox6.8.8.0308. Earlier6.8.7 native-domain acceptance remains dated
-evidence, not certification or permission for the updated version. Fresh6.8.8
-source/profile/recovery and normal native-reopen acceptance are deferred to the
-next context. The [field/operation completeness audit](shared-library-audit-2026-11.md#november30-field-and-operation-completeness)
+evidence, not certification or permission for the updated version. The later
+read-only6.8.8 baseline and exact generated Title/Artist plus12-field expansion
+pilots are accepted, including recovery and native reopen. General per-domain
+activation, desktop integration and remaining profiles stay guarded. The [field/operation completeness audit](shared-library-audit-2026-11.md#november30-field-and-operation-completeness)
 and [beta checklist](rc-beta-checklist.md) retain the full offered-feature scope,
 including local iPod readiness alongside the friend's USB/CDJ test lane.
 
@@ -71,6 +72,72 @@ the original checklist wrap-up in a fresh session. The investigation is deferred
 with its evidence and GAP-015 open. No further low-level diagnostic work or
 security-control change is part of this continuation. The fresh complete gate,
 source publication and any new package/install identity are owned by HANDOFF.
+
+Sonny subsequently reopened the diagnostic work in bounded source-only sections.
+One lifecycle-observed DeviceNavigationPublication class run exited138/SIGBUS
+after the sidebar click/keyboard case's success dot, while ordinary stopTest
+dispatched DeferredDelete. The OS report names QWidgetItemV2/QGridLayout and
+QScrollArea destruction. Twenty earlier saved windows had settled shutdown,
+no active owned QThreads/pending TaskOwners and main-thread destruction of the
+tracked windows/views/models. No production/test input changed. The observer's
+callbacks, reference access and receipt IO perturb execution; this neither proves
+an authored layout bug nor identifies the original allocator/painter corruptor.
+
+The unobserved24-case class and separate24-case layout-observed, source-debugger
+and MallocScribble comparisons passed. Pre-delete inspection covered1308 grids
+with no invalid/duplicate widgets; all grid/parent destruction was witnessed.
+Independent widget/itemAt/takeAt ownership and active-scrollbar-timer deletion
+probes passed. Worker handoff/retirement and native cadence/cue checks also pass
+with existing oracles. A passing comparison is not a causal repair. The next
+useful observation must identify the actual failing item/widget/owning grid at
+destruction and its earlier lifetime. No speculative lifecycle rewrite follows.
+
+The first recorded361-case prefix launch was aborted before dispatch without a
+stated reason. An unchanged retry ran, then exited133 after358 CASE END markers
+without producing an aggregate report. Sonny explicitly requested skipping this
+section and moving on. Preserve its failure without further replay or new crash
+inspection until he reopens it. Compact follow-up receipts are under
+`wrapup-resume-20261130/` in the private log root; HANDOFF owns exact scope and
+source/installed status. No complete-gate rerun or new installation is claimed.
+
+## Read-helper error handling — November30
+
+Backend review independently reproduced a malformed reply at each request
+exchange boundary: a three-field error tuple reached response[3], raised
+IndexError and left NativeReaderProcess available with no invalidation. This is
+an inconsistent-helper failure path, not a normal worker response or a cause of
+the skipped Qt failures. It maps to WRITE-013/015/019 in the beta checklist.
+
+The source fix validates the complete four-field error, exact typed version/
+request identity and string payload before access. ProtocolError then uses the
+existing invalidation and owned-process join path. Four regressions cover all
+three exchange boundaries, malformed shape/types/identity, preserved valid error
+details and a real private actor's invalidation/EOF/join with the Library unchanged.
+All64 affected process/snapshot, reader/routing, refresh/framing and cache/cleanup
+checks pass with zero skips, plus changed-file lint and engine types. No native
+SQL, authority, wire-version or valid-response change is introduced. HANDOFF
+separates this uncommitted source fix from installed186 and prior full gates.
+
+## Sidebar scroll fixture — November30
+
+Sonny requested continuing the shown sidebar investigation in very small chunks.
+A single observed drag case found both scrollbars at value0/maximum0 after normal
+layout, despite the fixture's earlier forced0–1000 ranges and72/240 values. The
+old passing comparison therefore supplied no nonzero scroll-preservation proof.
+The fixture now uses generated device rows and repeated playlist occurrences to
+produce actual Qt geometry. Both drag cases and the four-role metadata/full-refresh
+case assert nonzero ranges/positions after settling layout, then preserve the
+existing navigation, selection, expansion and scroll comparisons.
+
+All24 affected offscreen cases, three Cocoa scroll-preservation cases and two
+offscreen sidebar gestures under GuardMalloc pass with zero skips. Changed-test
+lint and whitespace checks pass. An independent bounded sidebar source review
+found no demonstrated production lifetime defect; duplicate alias clearing and
+signal-block restoration remain unproven leads, with no speculative code change.
+The test correction does not establish the cause of the earlier allocator,
+painting or teardown failures. The skipped361-case prefix was not rerun and no
+new OS crash report was inspected. Source-only evidence is retained in
+`wrapup-resume-20261130/sidebar-scroll-fixture.json`; installed186 is unchanged.
 
 ## Reentry review — November28
 
@@ -172,8 +239,11 @@ actual saved-state install hold, not the independent maintenance finding below.
 
 **Confirmed separate P2 follow-up; not a failed current-install proof.** The
 installed186 receipt remains valid for its current refreshed cache and16-row view.
-The presentation signature correctly refuses changed identity dependencies, but
-there is no runtime caller renewing it after later changes.
+At the audit baseline the presentation signature correctly refused changed
+identity dependencies, but no runtime caller renewed it. The later bounded
+verified-refresh owner addresses that route; the subsequent canonical ACK and
+fresh-selection coupling below are also source-implemented. Installed acceptance
+remains separate from186's accepted current view.
 
 Pure synthetic reproduction: create an adopted disposed `local` row, prepare its
 presentation from agreeing verified/cached models, then add either an unrelated
@@ -182,10 +252,10 @@ For each change, `disposed_ids(..., verified=False)` no longer suppresses `local
 while `verified=True` still suppresses it. The complete identity/history/import
 signature changed as designed. No live state, source, media or app was involved.
 
-`graveyard.prepare_presentation` currently has only API/test callers. Normal
+At baseline `graveyard.prepare_presentation` had only API/test callers. Normal
 `MainWindow._on_refresh_done` / `_cache_library` publishes newer cached identities;
 removal ACKs and ordinary import/binding commits change durable history/input
-owners. Neither coordinates a replacement presentation receipt. A later startup
+owners. Neither coordinated a replacement presentation receipt. A later startup
 can expose old rows and their local Restore action until fresh verification.
 Collection exclusions remain intact; filtering performs no automatic restoration
 or deletion. The accepted actual-install cleanup need not retain full snapshots
@@ -200,6 +270,101 @@ a restart window. Do not loosen receipt validation, label unverified cache fresh
 invent curation pins or introduce native write authority. Regressions must cover
 later edits, stale/failed publication, restart, source round trips, restore and
 Quit through actual production assembly. This remains ahead of Rust implementation.
+
+The first implementation slice adds optional immutable `library_cache` bytes to
+`StateRepository.commit_patch`. Cache/manifest/changed records share the existing
+journal in both storage layouts; all no-op exits retain cache-bearing work.
+Patch ownership and fresh canonical/record/Restore guards remain. Independent
+review found that the general journal could replace an unexpected cache directory;
+the dedicated cache admission now requires absence or a regular file before any
+backup and again before publication. Linked paths remain refused.
+
+Nine regressions include16 process-interruption combinations, both existing and
+absent caches, old/new commit-marker outcomes, failed-storage reload/retry, Restore,
+stale payloads and unrelated directory/link preservation. All182 affected state,
+cache, backup and Quit cases pass with zero skips; changed-file lint and170-file
+engine types pass. This demonstrates simulated process-loss recovery, not hardware
+power-loss behavior. `graveyard-paired-state-layer.json` retains the compact result.
+The primitive remains unused by runtime callers. Desktop cache publication must
+switch to preparation before a presentation owner uses it; its independent
+publisher does not share the state lock. Explicit verified incoming models must accompany native
+ACKs, and proof must use the actual serialized/projected/imported cold-start
+model. No generic save hook or later callback closes those remaining gaps.
+GAP-012/STATE-011 remain open; no new full gate or runtime delivery is claimed.
+
+The next slices add cache protocol2 preparation: the real helper returns the
+existing encoder's exact immutable snapshot bytes after staging cleanup, leaving
+both live caches untouched. Receive declarations are bounded before allocation;
+non-encoding protocol failures immediately close admission. Independent review
+caught the abort-read-after-partial-response risk, and real ordinary/fragmented
+declaration regressions prove immediate refusal with the same actor joined.
+`libcache.decode` reuses cold-load validation, and Graveyard's prepared-cache proof
+recreates saved bindings/imports without source inspection or metadata repair.
+Pure regressions cover unrelated native/import/history additions, lost/recreated
+binding issues, returned identities and disagreement refusal. An actual-window
+constructor proves its complete first Graveyard frame after helper preparation
+and paired commit with changed identities and a removed bound import.
+All327 affected offscreen cases and two Cocoa startup cases pass with zero skips.
+A final test-only actor-exit change was rechecked separately so a regression
+cannot wait forever on its own incomplete response; production inputs were
+unchanged throughout the327-case run. Changed-file lint and170-file types pass.
+`graveyard-cache-preparation.json` retains the compact result. Automatic desktop
+renewal, canonical ACK integration, complete runtime lifecycle coverage and new
+full-gate/runtime acceptance remain pending; GAP-012/STATE-011 stay open.
+
+The verified-refresh runtime slice now routes native cache requests with disposal
+history through `desktop.graveyard_presentation`. Preparation uses detached
+post-patch canonical inputs without reserving source/canonical admission; a
+competing save obsoletes the original recipe. Source activity, model replacement,
+Restore generation and cancellation fence the result before the final paired
+commit. A separate browser-only helper checkpoint preserves warm rows without
+rewriting the library cache. `_oneshots` registration closes backup/Restore and
+shutdown retirement; old independent publishers join before a pair can start.
+Explicit deferred selections retain their target instead of rereading the old
+source. Covering all durable history IDs prevents later Hide from reusing an
+otherwise valid receipt with an incomplete suppression set.
+
+Review also caught a final-save handoff race: owner.drained auto-pumps could start
+preferences/checkpoints before a waiting direct save resumed. The synchronous
+waiter now temporarily prioritizes that staged save and waits through any already
+accepted canonical continuation. Pure preparation/browser encoding never enter
+this wait. Actual save-adapter cases prove import persistence during preparation,
+stale-candidate refusal, and retained input with a pair/preferences/checkpoint
+queued together. The final454-case affected offscreen run and14 Cocoa cases pass
+without skips. The actual-window first-frame fixture was strengthened afterward
+to include the disposed identity in both hidden sets and rechecked on both
+platforms; no production input changed after the broader run began. Lint/types and
+structural checks pass. `graveyard-runtime-refresh.json` retains the compact result.
+
+This closes the ordinary verified-refresh cache route in source, not GAP-012's
+whole ACK/startup contract. `_accept_source_curation` still saves selection before
+assigning the incoming Library. Metadata and shared import/cancellation ACKs carry
+explicit readbacks before persistence; pair those at the ACK. Ordinary removal,
+absence dismissal and conversion/locator paths need verified resulting models.
+Do not turn current `w.lib` into fresh readback authority or claim installation,
+new source permission or a full release pass from this bounded slice.
+
+The next ACK continuation now carries explicit resulting models through metadata,
+registration/cancel, removal/dismissal and locator conversion persistence. A
+dedicated joined full-checkpoint worker uses the original revision and sparse
+unchanged-record reuse. Nested canonical continuations borrow only their exact
+source token; newest preferences and joined folder/probe deliveries retain their
+owners. Fresh parsed XML/native source selection pairs the snapshot before model
+publication, including stable scoped empty sources. Cold startup cannot renew.
+
+Independent review caught actual-cache retention and accepted-import delivery
+holes before acceptance. Retention now checks the real cold file and recomputes
+pin-dependent suppression, covering native/XML round trips, missing/corrupt caches
+and curation changes. Default disposal first persists independently observed
+pre-delete identities with confirmation; Hide need not have awaited a refresh.
+Modern removed-import aliases need exact pins, unique binding/import facts and
+complete native/UUID absence. Missing-proof replay and a reappearing dismissed
+native ID preserve actionable intentions instead of falsely acknowledging them.
+The actual-window regressions include immediate Hide→Delete/bound-import cold
+reopen and joined folder/metadata results arriving during another canonical save.
+HANDOFF records this continuation's final validation separately; earlier failed or
+interrupted fixture runs are not passes. No native authority or installed app
+changed, and no new live source/device acceptance is claimed.
 
 ## RC ownership recheck — November26
 
@@ -1103,6 +1268,17 @@ root-creation and empty-FAT-allocation boundaries for separate generated proofs.
 Modern zero-explicit-link MHIT artwork preservation also retains its distinct
 profile/acceptance work; ordinary explicit-link success does not certify it.
 
+December1 USB-026 follow-up reproduced one current Global-save issue on an owned
+synthetic MainWindow: a distinct Global My Settings profile saved durably while
+a USB write was held, but reset the pending USB control to its older baseline.
+Global comparison updates now use the existing draft-preserving path.77 affected
+checks, seven Cocoa widget cases and the final strengthened offscreen case pass;
+the latter uses independent USB/Global values and verifies both after ACK. The
+separate failed-ACK→newer-return-to-baseline→Retry lead passes while observing
+every publication: synchronous staging already protects it, so no ownership
+rewrite was made. The two-input fix follows the earlier6558-case full gate and
+does not claim another full gate, installation or physical USB acceptance.
+
 ## Reproduced follow-ups for later updates — November17
 
 Five generated headless scenarios independently reproduce these scopes while the
@@ -1419,9 +1595,19 @@ application's instance lock prevents two normal app processes. The reproduction
 bypasses that entrypoint through an external engine writer; it does not establish
 ordinary two-app data loss. Exact-byte/epoch proof after publication is the narrow
 defensive fix. Private script/receipt/proposal are under
-`critical-state-publication-audit-20261117/`; no production change is applied.
+`critical-state-publication-audit-20261117/`; no production change was applied at
+that audit baseline. The later STATE-012 source fix verifies published bytes and
+invalidates stale private identity, as recorded above and in HANDOFF.
 
 ## Foreign-work source switching — November28 read-only decision draft
+
+This draft preserves the original alternatives. The later December1 source
+implementation now drains accepted selected-library publication before departure,
+retains foreign queues unchanged and schedules matching selected-library work.
+Source/library/repository identity and physical-path ownership remain guarded;
+foreign Quit custody needs its exact fresh checkpoint. See PREP-015 and HANDOFF
+for source validation and separate runtime acceptance. The historical unresolved
+policy statements below do not override that implementation or grant new writes.
 
 The confirmed media stall is not the same behavior as native-analysis handling.
 `MediaConversionController.pump` picks the first error-free global row, then
@@ -1580,3 +1766,77 @@ an acceptable shortcut.
   production-method proof: `pause-status-ownership-audit-20261118/` under the
   private device-failure audit area. No behavior changed in that original probe;
   the later quiet-status source correction above preserves the same scheduling rules.
+
+## December1 bounded local repair, filter and mixed-tree source sections
+
+Explicit imports now produce a stable independent audio digest off-thread; startup
+backfill stays header-only and conversion ACKs transfer verified AFTER hashes.
+The legacy selected-file picker preserves source/state/song/file ownership through
+confirmation and canonical save. Review found existing detached musical drafts and
+stale queued paths in relink publication. Exact matching saved analysis/grid/key/cue
+owners and eligible same-source uncaptured local intentions now transfer together;
+prepared/native/foreign work, active detector/waveform inputs and same-operation
+physical conversion receipts retain their evidence and refuse retargeting. Changed
+or independent destination music cannot be overwritten. Failed-save rollback keeps
+unrelated newer drafts.43 focused and six Cocoa caller cases plus the1705-case
+library/state/metadata recovery cohort pass. Native Locator/current-version and
+full release/runtime acceptance remain separate.
+
+A generated actual-window probe independently confirmed that failed hide-filter
+saves retained checked controls, changed Library visibility and an unsaved threshold.
+Master/subrule and active/inactive threshold gestures now persist before publishing
+effective filters/counts and restore touched controls/settings on failure/refusal.
+Track Info reuses its successful checkpoint instead of saving twice.45 affected
+checks, two continuation cases and four Cocoa cases pass. No live AppData/source
+or real-app input was used by those fixtures.
+
+Mixed-smart folder confirmation originally compared descendant identities only.
+An actual isolated dialog callback queued a child rename, then the old source
+admitted both that rename and deletion. The new versioned semantic scope binds
+names/order, raw smart rules/history and exact active song occurrences, checked
+through renewal/admission/preview/native planning/pre-apply. Ordinary protocol/hash
+and independent smart-profile/membership guards remain unchanged. Exact legacy
+baselines, interrupted recovery and committed replay keep their request shape;
+a changed legacy baseline needs new confirmation, never invented historical proof.
+564 affected playlist recovery cases and13 Cocoa gestures pass. The later ACK
+review reproduced mutation of a failed legacy child's XML clock under its old
+operation ID. Failed/noncausal requests now reserve their existing clock ledger
+without mutation;76 affected ACK/controller/transition/tree checks and its Cocoa
+case pass, including full request equality and subsequent sibling clock ordering.
+
+HANDOFF and the compact continuation receipts own source hashes, exact test cohorts,
+failed-attempt limits, the inspected synthetic render and unchanged installed186
+identity. Native short-tail source/control checks remain distinct from unaccepted
+real CoreAudio output: retained/candidate/silent-unit probes received no callbacks,
+including a temporary process-bound power assertion. Current6.8.8 live-source
+baseline scope, exact-version/domain acceptance, USB isolation/product choices and
+the full bare gate remain separate. No source/device write, authority activation,
+new package/install, commit/push or skipped GAP-015 replay was performed.
+
+## December1 exact-library queues and canonical save observation
+
+The foreign-work policy section above is historical. Current source drains
+accepted current native/media intentions before departure and parks unstarted
+local detection. Already-foreign queues no longer starve selected-library work.
+Discovery/Retry/status/dedup/dependencies share exact source/library scope; native
+operation IDs and physical conversion paths remain global. Conflicting foreign
+originals/WAVE destinations persist actionable attention without audio mutation.
+Same-source compatibility prerequisites retain their analysis ordering. Unknown
+native queues keep unification closed. Source-bound fresh canonical Quit proofs
+retain valid foreign namespaces; a foreign error cannot retain runnable selected
+rows. Maintenance/publication/active owners precede attention writes, and deletion
+ACKs retain another library's reused IDs. HANDOFF owns100/88 integration controls,
+371 state recovery cases and separate33/12/12 Cocoa selections with their overlaps.
+
+The engine-only post-publication gap is independently reproduced on generated
+temporary state: an actual child repository writer publishes after the parent's
+completed transaction. Flat and record-backed parents previously accepted a later
+file identity with their older private data; newly retired records instead raised
+an unowned file error. Actual stable manifest bytes now precede identity adoption;
+failed adoption invalidates private receipts and requires reload before more saves.
+Backup recovery has the same guard. Existing record digest/error contracts remain.
+No ordinary second-app failure or new cross-process writer admission is claimed.
+The app instance lock remains in force. HANDOFF and its compact receipt preserve
+failed baselines, corrected fixture/error-type controls and exact input cohorts;
+the2228-case attempt was not green. Installed186 remains unchanged. Live6.8.8,
+CoreAudio, USB/product, full release and skipped-crash boundaries stay open.

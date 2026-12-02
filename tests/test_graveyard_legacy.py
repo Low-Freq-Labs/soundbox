@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from soundbox import graveyard, graveyard_legacy as legacy
+from soundbox import graveyard, graveyard_legacy as legacy, libcache
 from soundbox.library import Library, Track
 from soundbox.rekordbox_removal_store import confirmation, NATIVE_VERSION
 from soundbox.rekordbox_write import _digest
@@ -74,6 +74,74 @@ class LegacyHistory(unittest.TestCase):
 
     def record(self, history):
         return next(r for r in history.values() if r.get('format') == legacy.FORMAT)
+
+    def snapshot(self, library):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'libcache.json';libcache.dump(library,path)
+            return path.read_bytes()
+
+    def populated_library(self):
+        return replace(self.library,tracks_by_id={'2':Track('2','Unrelated','',
+            'file:///canonical/other.wav',source_native_id='2',source_uuid=OPERATION)})
+
+    def test_prepared_snapshot_renews_saved_view_after_unrelated_native_import_or_history_changes(self):
+        from soundbox import imports
+        base=self.populated_library();history=self.adopt();original={graveyard.DISPOSAL_KEY:history}
+        original[graveyard.PRESENTATION_KEY]=graveyard.prepare_presentation(
+            base,base,original,{'local'},imported={})
+        for change in ('native','import','history'):
+            with self.subTest(change=change):
+                settings=deepcopy(original);imported={};observed=deepcopy(base)
+                if change=='native':
+                    observed.tracks_by_id['3']=Track('3','New native','','file:///canonical/new.wav',
+                        source_native_id='3',source_uuid='00000000-0000-4000-8000-000000000003')
+                elif change=='import':
+                    imported={'extra':{'path':'/canonical/import.wav'}}
+                    imports.inject(observed,imported,repair_missing=False)
+                else:settings[graveyard.DISPOSAL_KEY]['later']={'format':'future-retained-history'}
+                payload=self.snapshot(observed);before=deepcopy((observed,settings,imported))
+                self.assertEqual(graveyard.disposed_ids(observed,settings,{'local'},verified=False,imported=imported),set())
+                with mock.patch.object(Path,'open',side_effect=AssertionError('No source IO')), \
+                        mock.patch.object(Path,'stat',side_effect=AssertionError('No source observation')), \
+                        mock.patch.object(Path,'resolve',side_effect=AssertionError('No inferred identity')):
+                    record=graveyard.prepare_cached_presentation(observed,payload,settings,{'local'},imported=imported)
+                self.assertEqual((observed,settings,imported),before)
+                settings[graveyard.PRESENTATION_KEY]=record
+                cold=libcache.decode(payload);imports.inject(cold,imported,repair_missing=False)
+                self.assertEqual(graveyard.disposed_ids(cold,settings,{'local'},verified=False,imported=imported),{'local'})
+
+    def test_prepared_snapshot_recreates_binding_issues_and_never_reinjects_removed_import(self):
+        from soundbox import imports,shared_imports
+        binding=dict(source=self.scope['source'],library_id='123',local_id='local',native_id='1',
+            native_uuid=UID,canonical='/canonical/song.wav',native_path='/native/song.wav')
+        settings={graveyard.DISPOSAL_KEY:self.adopt(),shared_imports.BINDINGS:[binding]}
+        imported={'local':{'path':'/trash/song.wav'}}
+        observed=shared_imports.project(self.populated_library(),[binding],unavailable={})
+        imports.inject(observed,imported,repair_missing=False)
+        payload=self.snapshot(observed);before=deepcopy((observed,settings,imported))
+        cold=libcache.decode(payload)
+        self.assertEqual(cold.source_binding_issues,{})
+        self.assertIn('local',observed.source_binding_issues)
+        with mock.patch.object(Path,'open',side_effect=AssertionError('No source IO')), \
+                mock.patch.object(Path,'stat',side_effect=AssertionError('No source observation')):
+            record=graveyard.prepare_cached_presentation(observed,payload,settings,{'local'},imported=imported)
+        self.assertEqual((observed,settings,imported),before)
+        settings[graveyard.PRESENTATION_KEY]=record
+        cold=shared_imports.project(cold,[binding],unavailable={})
+        imports.inject(cold,imported,repair_missing=False)
+        self.assertNotIn('local',cold.tracks_by_id)
+        self.assertEqual(graveyard.disposed_ids(cold,settings,{'local'},verified=False,imported=imported),{'local'})
+
+    def test_prepared_snapshot_refuses_invalid_other_source_and_disagreeing_returned_identity(self):
+        observed=self.populated_library();settings={graveyard.DISPOSAL_KEY:self.adopt()}
+        returned=replace(observed,tracks_by_id={**observed.tracks_by_id,
+            'alias':Track('alias','Returned','','file:///changed.wav',source_native_id='1',source_uuid=UID)})
+        other=replace(observed,source='/other/master.db')
+        for payload in (b'not json',self.snapshot(returned),self.snapshot(other)):
+            with self.subTest(payload=payload[:80]),self.assertRaises(ValueError):
+                graveyard.prepare_cached_presentation(observed,payload,settings,{'local'},imported={})
+        with self.assertRaises(ValueError):
+            graveyard.prepare_cached_presentation(observed,self.snapshot(observed),settings,{'local'},imported=None)
 
     def test_explicit_terminal_adoption_is_pure_idempotent_and_suppresses_verified_absence_without_pins(self):
         before = deepcopy(self.history)

@@ -1,0 +1,99 @@
+{
+  "provenance": "Native6.8.8.0308 generated bare-local Label creation and exclusive replacement. Identities/names are anonymized; complete entity defaults, raw NULL, revisions, counters and independent clocks remain literal. No library identity, paths, authority or curation.",
+  "creation": {
+    "counter_before": 383254,
+    "counter_after": 383257,
+    "target_before": {
+      "LabelID": null,
+      "TrackInfoUpdated": "26",
+      "rb_local_usn": 383254,
+      "updated_at": "2026-12-02 03:04:44.686 +00:00",
+      "Analysed": 0,
+      "rb_data_status": 0,
+      "rb_local_data_status": 0,
+      "rb_local_deleted": 0,
+      "rb_local_synced": 0,
+      "usn": null
+    },
+    "target_after": {
+      "LabelID": "600",
+      "TrackInfoUpdated": "27",
+      "rb_local_usn": 383257,
+      "updated_at": "2026-12-02 03:11:10.018 +00:00",
+      "Analysed": 0,
+      "rb_data_status": 0,
+      "rb_local_data_status": 0,
+      "rb_local_deleted": 0,
+      "rb_local_synced": 0,
+      "usn": null
+    },
+    "label_before": null,
+    "label_after": {
+      "ID": "600",
+      "Name": "Label before",
+      "UUID": "00000000-0000-4000-8000-000000000600",
+      "rb_data_status": 0,
+      "rb_local_data_status": 0,
+      "rb_local_deleted": 0,
+      "rb_local_synced": 0,
+      "usn": null,
+      "rb_local_usn": 383255,
+      "created_at": "2026-12-02 03:11:10.150 +00:00",
+      "updated_at": "2026-12-02 03:11:10.150 +00:00"
+    }
+  },
+  "replacement": {
+    "counter_before": 383257,
+    "counter_after": 383261,
+    "target_before": {
+      "LabelID": "600",
+      "TrackInfoUpdated": "27",
+      "rb_local_usn": 383257,
+      "updated_at": "2026-12-02 03:11:10.018 +00:00",
+      "Analysed": 0,
+      "rb_data_status": 0,
+      "rb_local_data_status": 0,
+      "rb_local_deleted": 0,
+      "rb_local_synced": 0,
+      "usn": null
+    },
+    "target_after": {
+      "LabelID": "601",
+      "TrackInfoUpdated": "28",
+      "rb_local_usn": 383261,
+      "updated_at": "2026-12-02 03:14:18.561 +00:00",
+      "Analysed": 0,
+      "rb_data_status": 0,
+      "rb_local_data_status": 0,
+      "rb_local_deleted": 0,
+      "rb_local_synced": 0,
+      "usn": null
+    },
+    "label_before": {
+      "ID": "600",
+      "Name": "Label before",
+      "UUID": "00000000-0000-4000-8000-000000000600",
+      "rb_data_status": 0,
+      "rb_local_data_status": 0,
+      "rb_local_deleted": 0,
+      "rb_local_synced": 0,
+      "usn": null,
+      "rb_local_usn": 383255,
+      "created_at": "2026-12-02 03:11:10.150 +00:00",
+      "updated_at": "2026-12-02 03:11:10.150 +00:00"
+    },
+    "label_after": {
+      "ID": "601",
+      "Name": "Label after",
+      "UUID": "00000000-0000-4000-8000-000000000601",
+      "rb_data_status": 0,
+      "rb_local_data_status": 0,
+      "rb_local_deleted": 0,
+      "rb_local_synced": 0,
+      "usn": null,
+      "rb_local_usn": 383258,
+      "created_at": "2026-12-02 03:14:18.694 +00:00",
+      "updated_at": "2026-12-02 03:14:18.694 +00:00"
+    }
+  }
+}

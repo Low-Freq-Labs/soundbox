@@ -14,7 +14,7 @@ from .worker_process import WorkerProcess
 from .worker_protocol import EncodingError, PipeChannel, ProtocolError
 
 MODE = 'cache'
-VERSION = 1
+VERSION = 2
 READY = ('ready', MODE, VERSION, libcache.SCHEMA, browser_cache.SCHEMA, library_codec.SCHEMA)
 # Keep the existing artifact ceilings. Marshal repeats display/native facts and
 # adds typed framing; its aggregate allowance must not become a smaller cache
@@ -71,17 +71,39 @@ class CacheProcess:
             raise error
         self._enabled = True
 
-    def _response(self, expected: tuple, nonce: int) -> Any:
-        value, _size = self._worker.channel.receive()
+    def _receive(self, nonce: int, *, max_bytes: int | None = None) -> Any:
+        value, _size = self._worker.channel.receive(max_bytes=max_bytes)
         if isinstance(value, tuple) and _matches(value[:4], ('error', MODE, VERSION, nonce)):
             if len(value) != 5 or type(value[4]) is not str:
                 raise ProtocolError('Invalid cache failure response')
             raise CacheError(value[4])
+        return value
+
+    def _response(self, expected: tuple, nonce: int) -> Any:
+        value = self._receive(nonce)
         if not _matches(value, expected):
             raise ProtocolError('Cache worker response identity changed')
         return value
 
     def write(self, library: Library, inputs: tuple | None, rows: dict, *, key: str | None = None) -> None:
+        self._capture(library, inputs, rows, key=key)
+
+    def prepare(self, library: Library) -> bytes:
+        """Encode on the owned helper without replacing either live cache.
+
+        Called on a desktop worker. The detached bytes grant no fresh source
+        proof; a presentation owner must publish them with canonical state.
+        """
+        result = self._capture(library, None, {}, prepare=True)
+        assert result is not None
+        return result
+
+    def write_browser(self, inputs: tuple | None, rows: dict, *, key: str | None = None) -> None:
+        """Checkpoint independently fingerprinted rows without writing libcache."""
+        self._capture(Library({}, [], ''), inputs, rows, key=key, browser_only=True)
+
+    def _capture(self, library: Library, inputs: tuple | None, rows: dict, *,
+                 key: str | None = None, prepare: bool = False, browser_only: bool = False) -> bytes | None:
         with self._lock:
             if not self.available:
                 raise CacheError('Cache worker is unavailable')
@@ -115,11 +137,28 @@ class CacheProcess:
                         emit('inputs', '', values)
                 for values in _row_batches(rows.items()):
                     emit('rows', '', values)
-                self._worker.channel.send(('commit', MODE, VERSION, nonce, sequence + 1))
+                action = 'prepare' if prepare else 'browser' if browser_only else 'commit'
+                self._worker.channel.send((action, MODE, VERSION, nonce, sequence + 1))
+                if prepare:
+                    # Include only bounded envelope overhead above the existing
+                    # artifact ceiling; refuse a large declaration before assembly.
+                    response = self._receive(nonce, max_bytes=LIBRARY_BYTES + 4096)
+                    if (type(response) is not tuple or len(response) != 5
+                            or not _matches(response[:4], ('prepared', MODE, VERSION, nonce))
+                            or type(response[4]) is not bytes or not 0 < len(response[4]) <= LIBRARY_BYTES):
+                        raise ProtocolError('Invalid prepared library cache response')
+                    return response[4]
                 self._response(('done', MODE, VERSION, nonce), nonce)
+                return None
             except CacheError:
                 raise  # The server retired this failed job; the next nonce is usable.
             except (EncodingError, TypeError, ValueError, RuntimeError) as exc:
+                if isinstance(exc, ProtocolError) and not isinstance(exc, EncodingError):
+                    # A failed receive can leave a body/fragment sequence unread.
+                    # Never parse an abort reply on that no-longer-aligned pipe.
+                    self._enabled = False
+                    self._worker.invalidate(exc)
+                    raise CacheError(str(exc)) from exc
                 # A local capture/encoding failure must release the incomplete
                 # job without publishing either staged artifact.
                 try:
@@ -129,9 +168,6 @@ class CacheProcess:
                 except (OSError, ProtocolError, CacheError) as abort_error:
                     self._enabled = False
                     self._worker.invalidate(abort_error)
-                if isinstance(exc, ProtocolError) and not isinstance(exc, EncodingError):
-                    self._enabled = False
-                    self._worker.invalidate(exc)
                 raise CacheError(str(exc)) from exc
             except (OSError, EOFError) as exc:
                 self._enabled = False
@@ -142,6 +178,20 @@ class CacheProcess:
         with self._lock:
             self._enabled = False
             self._worker.close()
+
+
+def _prepare(root: Path, library: Library) -> bytes:
+    """Use the existing encoder; staging never grants live-path publication."""
+    with tempfile.TemporaryDirectory(prefix='.derived-cache-', dir=root) as directory:
+        path = Path(directory) / 'libcache.json'
+        libcache.dump(library, path)
+        size = path.stat().st_size
+        if not 0 < size <= LIBRARY_BYTES:
+            raise CacheError('Library snapshot exceeds its existing cache ceiling')
+        payload = path.read_bytes()
+        if len(payload) != size:
+            raise CacheError('Prepared library snapshot changed during capture')
+        return payload
 
 
 def _publish(root: Path, library: Library, key: str | None, inputs: tuple | None, rows: dict) -> None:
@@ -164,6 +214,17 @@ def _publish(root: Path, library: Library, key: str | None, inputs: tuple | None
             os.replace(stage / 'browsercache.json', root / 'browsercache.json')
     finally:
         shutil.rmtree(stage)
+
+
+def _publish_browser(root: Path, key: str | None, inputs: tuple | None, rows: dict) -> None:
+    if key is None and inputs is not None:key=browser_cache.fingerprint(inputs,bounded=True)
+    if key is None or (root/'browsercache.json').is_symlink():return
+    with tempfile.TemporaryDirectory(prefix='.derived-cache-',dir=root) as directory:
+        path=Path(directory)/'browsercache.json'
+        browser_cache.dump(path,key,rows)
+        if path.stat().st_size>BROWSER_BYTES:
+            raise CacheError('Prepared rows exceed their existing cache ceiling')
+        os.replace(path,root/'browsercache.json')
 
 
 def serve(channel: PipeChannel, root: Path) -> int:
@@ -204,7 +265,7 @@ def serve(channel: PipeChannel, root: Path) -> int:
                     raise ProtocolError('Cache abort ownership changed')
                 job = None
                 channel.send(('aborted', MODE, VERSION, nonce))
-            elif action in ('part', 'commit'):
+            elif action in ('part', 'commit', 'prepare', 'browser'):
                 if (job is None or job['nonce'] != nonce or len(value) < 5
                         or type(value[4]) is not int or value[4] != job['sequence'] + 1):
                     raise ProtocolError('Cache frame order changed')
@@ -240,9 +301,24 @@ def serve(channel: PipeChannel, root: Path) -> int:
                     inputs = None if job['tail'] is None else (frozenset(job['inputs']), *job['tail'])
                     if inputs is not None and len(inputs[0]) != job['input_count']:
                         raise ProtocolError('Duplicate captured cache input')
-                    _publish(root, library, job['key'], inputs, job['rows'])
-                    job = None
-                    channel.send(('done', MODE, VERSION, nonce))
+                    if action == 'prepare':
+                        if inputs is not None or job['rows'] or job['key'] is not None:
+                            raise ProtocolError('Library preparation does not accept browser-cache inputs')
+                        payload = _prepare(root, library)
+                        job = None
+                        channel.send(('prepared', MODE, VERSION, nonce, payload))
+                    elif action == 'browser':
+                        if (library.tracks_by_id or library.playlists or library.source
+                                or library.source_tags or library.source_tag_categories
+                                or library.source_playlist_catalog or library.source_binding_issues):
+                            raise ProtocolError('Browser-only checkpoint cannot carry library contents')
+                        _publish_browser(root,job['key'],inputs,job['rows'])
+                        job=None
+                        channel.send(('done',MODE,VERSION,nonce))
+                    else:
+                        _publish(root, library, job['key'], inputs, job['rows'])
+                        job = None
+                        channel.send(('done', MODE, VERSION, nonce))
             else:
                 raise ProtocolError('Unknown cache worker operation')
         except Exception as exc:

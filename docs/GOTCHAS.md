@@ -13,6 +13,10 @@ See [HANDOFF](HANDOFF.md) for that boundary and the deferred fresh-version check
 
 ## Device playlist frames
 
+- Scroll-preservation tests need enough generated rows for Qt to produce a real
+  range. Settle layout and assert nonzero offsets before the gesture; never force
+  an item-view scrollbar beyond its model rows. Layout can reset that artificial
+  range, leaving a passing assertion that compared zero with zero.
 - USB and stock iPod Playlists use the same three-column frame. Do not register
   the USB tree with the library browser's COLUMNS width/order/visibility fitting
   or header-resize mirroring. Those hooks belong to the library/Artists views;
@@ -79,6 +83,14 @@ See [HANDOFF](HANDOFF.md) for that boundary and the deferred fresh-version check
   proof; unproved owners fail before publication. The selected source's old
   decisions, including absence, replace its current ones while other source
   namespaces remain intact.
+- Full backups also carry validated historical Graveyard identities. Keep flat
+  source/library-hashed names, exact record scope,4MiB files and64MiB namespace
+  bounds; never resolve historical paths while validating/copying them. Merge
+  disjoint rows and preserve unrelated scopes. Unequal overlapping records have
+  no trustworthy newer timestamp: refuse before publication and preserve both
+  current history and the backup. Empty/missing old proof remains unproved;
+  backup inclusion grants no native Restore or source authority. Publish history
+  with canonical state/art through the existing recovery transaction.
 
 ## Wider responsiveness review — November21
 
@@ -208,6 +220,39 @@ See [HANDOFF](HANDOFF.md) for that boundary and the deferred fresh-version check
 
 ## Ordered metadata state commits — November17
 
+- A paired `libcache.json` publication must refuse an unexpected directory before
+  admission and again after backup. The general state journal supports directory
+  replacement; a derived cache file must not inherit that permission. Prepared
+  cache bytes still need a verified presentation owner and serialized admission.
+- Prepare Graveyard display proof against decoded snapshot bytes after saved
+  binding projection/import injection, not against the live Library twice.
+  Snapshot serialization drops binding issues; cold projection must recreate
+  them before deciding which removed imports stay absent. Never repair imported
+  metadata or read source paths while preparing that detached proof.
+- A refused worker message may leave its body/fragments unread. Close admission
+  immediately on protocol failure; an abort-reply read on that same stream can
+  wait on incomplete data. Local encoding failures retain ordinary abort/retry.
+- Automatic verified-refresh snapshot preparation must leave ordinary canonical saves
+  available. Capture selected candidate values at the original patch revision,
+  prepare outside source/state admission, then commit only that same revision.
+  Register preparation and browser workers in `_oneshots` before start so Restore
+  joins them too. Reserve the canonical lane only for the final pair; accepted
+  synchronous edits retain their staged data while that short write joins.
+- Native ACKs need their explicit resulting Library before canonical persistence;
+  `w.lib` still describes the previous publication. A nested full checkpoint in a
+  committed callback must borrow that exact continuation token and join its own
+  worker, never wait for the outer TaskOwner to retire itself.
+- Receipt retention must also validate the actual cold cache. Native → XML →
+  native can leave a matching old receipt beside a different/missing snapshot.
+  Recompute pin-dependent suppression as well as the identity digest. Empty
+  native/XML snapshots require stable source scope; relative placeholders do not.
+- A joined import result can arrive inside paired-save Qt event dispatch. Retain
+  it through the canonical coordinator with source/destination/file observations;
+  a False synchronous save followed by callback retirement would lose accepted work.
+- Hide → Delete must persist the freshly observed pre-delete identity with the
+  confirmed intention before native apply. Never infer a missing pin from the
+  later receipt. Unknown/conflicting deleted binding aliases remain reconciliation;
+  exact expected aliases still need matching pins and verified complete absence.
 - A worker alone does not prevent stutters: whole-result JSON encoding and GC
   can hold the GIL. Current readback streams the exact existing catalog digest
   bytes and fetches ordinary memberships as bounded scalars, retaining complete
@@ -220,6 +265,12 @@ See [HANDOFF](HANDOFF.md) for that boundary and the deferred fresh-version check
   setup. Prewarm ordinary services before interaction, preserve source-writer
   ownership, and join the actual helper off the GUI while Qt keeps dispatching.
   A failed read never falls back to parsing the whole source on the GUI process.
+- Read-helper error replies need their complete shape and exact typed request
+  identity checked before accessing the message. A truncated reply must become
+  ProtocolError and invalidate the helper, retaining its process until join;
+  IndexError must not leave a failed helper available. Preserve valid error text
+  and the caller's Library/pending intentions. The cache and reader keep their
+  separate existing response schemas.
 - PyInstaller6.21's PySide runtime hook imports QtCore before the application
   entrypoint. The custom-first packaged worker hook skips only its embedded Qt
   configuration for the exact engine flag, while preserving the other bootstrap
@@ -802,13 +853,13 @@ test, after unchanged source-identity and native/manual provenance guards.
   ordinary verified matcher ignores that presentation receipt. Assert real
   MainWindow construction before processing events on synthetic native-scoped
   state, rather than the benchmark's sanitized cache-kind library.
-- The saved history presentation has no ordinary runtime renewal owner yet.
-  Later identity/history changes can correctly invalidate it and expose old
-  disposed rows during the next unverified startup. Coordinate verified source,
-  durable history/binding/import ACKs and exact cache generation with crash-safe
-  canonical publication; never regenerate from an unverified cache or weaken the
-  dependency proof. The [November30 finding](critical-audit-2026-11.md#saved-history-presentation-maintenance--november30)
-  remains separate from the accepted current16-row installed view.
+- The later source candidate's `GraveyardPresentation` owner now coordinates
+  verified refresh, history/binding/import ACKs and source selection with paired
+  canonical/cache publication. Its validation is separate from installed186's
+  accepted16-row view and future runtime acceptance. Never regenerate from an
+  unverified cache or weaken the dependency proof; stale inputs still invalidate
+  the receipt. The [November30 finding](critical-audit-2026-11.md#saved-history-presentation-maintenance--november30)
+  retains the original reproduction and remaining acceptance limits.
 - Count storage with stat/inode identity, without audio decode/hydration. Exact
   old native rows can recover paths; `track <ID>` and title matches cannot.
 - Different native IDs can reference the same file. VOLATIVE’s removed93738342
@@ -957,6 +1008,12 @@ test, after unchanged source-identity and native/manual provenance guards.
   Export the actual folder_path while retaining `cust:<name>` identity; do not
   encode the folder path into a new playlist name/key. Folder deletion needs its
   own explicit descendant-playlist review and never deletes Collection/source audio.
+  Mixed smart-tree confirmation also binds child names/order, raw rules/history
+  state and exact active membership occurrences. Rebuilding leaf requests after a
+  modal or causal ACK must not adopt newer semantics. Check the same proof at
+  admission, preview and source planning/pre-apply. Legacy identities-only requests
+  may keep their exact baseline/recovery/replay, but cannot gain fresh confirmation
+  proof on a changed baseline. Ordinary confirmation hashes/protocol stay intact.
 - Local custom-playlist Remove must save a detached membership/root before
   sidebar/browser refresh or success feedback. A failed save restores the exact
   old root; successful presentation uses `persist=False`. Native/adopted playlists
@@ -1696,6 +1753,12 @@ test, after unchanged source-identity and native/manual provenance guards.
   showed forward settling followed by a 7–13 physical-pixel snap backward.
   Resume must start from the held fractional-millisecond frame. This does not
   replace the gain envelope; it makes its endpoint authoritative.
+- Native startup keeps its4096-frame threshold until clean EOF; a shorter or
+  empty remaining tail must still enter one terminal callback. Decode failure is
+  not clean EOF. Transport epoch CAS fences old startup/end work; header/seek
+  publication checks source generation and seek serial. The callback alone owns
+  gain progress/completion; coalesced hard mute→ramp must start muted, and silent
+  EOF output must complete a fade without waking an idle decoder.
 - Overview and ultra waveform buffers are one visible surface. Prepared loads
   must group both native uploads while presentation is suspended and commit
   them together. Painting the overview while a long ultra section is still
@@ -1956,10 +2019,21 @@ These partial-M3U/schema-2 rules belong to the filesystem/Rockbox engine, not th
 native CDJ USB transaction. Generic CDJ USBs never acquire a sync/pending badge;
 their accepted selected export/recovery contract is below and in the CDJ guide.
 
-- `sync.run` on cancel: writes HONEST partial m3u8s (only on-device entries +
-  "# CANCELLED: N …" footer) and records incomplete playlists with **sig="partial"**
-  → drift flags them → next Sync completes. A cancelled export must NEVER look
-  fully synced.
+- `sync.run` publishes playable M3U lines only for media admitted by the copy/
+  reuse phase. A pathname's existence cannot admit an unknown or conflicting
+  recording, including after cancellation. Failed playlist outputs are absent
+  from the report's successful output list. Partial M3Us carry CANCELLED or
+  INCOMPLETE footers and **sig="partial"** so the next Sync finishes them.
+- Cancellation before any media work may leave an unchanged completed export
+  untouched: compare exact expected small playlist bytes and their owned manifest
+  identities, then perform no writes. Same-owner tree/flat aliases are valid.
+  Only that bounded playlist inspection disables the already-set cancellation
+  Event; never acquire/verify audio there. The report remains cancelled and grants
+  no new audio verification or completed-export acknowledgement.
+- The legacy XML CLI returns nonzero for conflicts, errors, missing inputs or
+  cancellation, before optional cleanup. Default explicit export verifies media;
+  this does not replace ordinary managed Sync's existing inventory-reuse contract
+  or close the separate CDJ/stock/source late-arrival races.
 - `sync.resync` on cancel: ownership prune + forget are SKIPPED (re-polls
   `should_cancel` directly); next Sync finishes.
   Tests: `tests/test_cancel.py`.
@@ -2056,6 +2130,11 @@ their accepted selected export/recovery contract is below and in the CDJ guide.
   the app persists a repair once. `Track.imported` is the non-negotiable
   exemption from rekordbox cue/placeholder hiding; unknown duration must never
   make a real direct import disappear.
+- Explicit accepted import/re-import captures a full audio digest in its joined
+  metadata worker, even with analysis disabled. Header/bookmark/hash and final
+  publication require the same observed regular file. Startup backfill remains
+  header-only. Conversion ACKs transfer verified AFTER hashes; retaining a BEFORE
+  hash on changed bytes makes later exact-file repair unusable.
 - **Moved direct imports must never trigger a startup tree walk.** Healthy
   records get only the saved-path file check. `soundbox.file_locations` stores
   an opaque Core Foundation bookmark on import/relink and resolves it without
@@ -2320,7 +2399,34 @@ their accepted selected export/recovery contract is below and in the CDJ guide.
   retires only its old inactive readback/token; same-generation source changes
   require the original library. Quit may drop a failed ACK continuation only
   after proving its exact durable BEFORE or desired queue on a fresh checkpoint.
+- **Global queues do not make a local ID globally unique.** Native/media/local
+  analysis eligibility uses source path plus DBID; keep persisted order, IDs and
+  foreign errors unchanged. Native operation IDs and media physical paths remain
+  globally unique. Scope discovery/error retries, detection dependencies, status,
+  Retry and deletion ACKs with scheduling. Validate unknown ownership before
+  allowing playlist unification. Current native/media writes drain before source
+  departure; same-path changed DBIDs need the post-read guard too. Idle local
+  detection may park. Foreign-only Quit needs an exact canonical checkpoint tied
+  to the current source/kind/library/repository/generation; one foreign failure
+  cannot retain a mixed queue's runnable current work. Shared audio originals and
+  possible WAVE outputs remain reserved across foreign conversion/import jobs;
+  save actionable attention on admitted collisions. Keep same-source import
+  compatibility preparation running before local analysis, avoiding a dependency
+  cycle between the two conversion producers and detection.
+- **A fresh stat after saving may belong to another writer.** Canonical flat and
+  record manifests must prove stable actual bytes equal their own publication
+  payload before accepting the new identity. Keep new-record digest/epoch checks,
+  invalidate old private receipts on failed adoption and require reload before
+  another save. A later completed writer's state is neither rolled back nor
+  replaced with the first writer's stale private values. Recovery from a backup
+  has the same ownership boundary. This engine-only control is separate from
+  the ordinary application's AppData instance lock.
 - **Native My Tag order has independent acceptance.**
+  Startup recovery discovery must include its order authority even when no
+  other domain permission or verified Library exists. Discovering an accepted
+  scope only routes the shared journal; its exact format handler must reload
+  its own authority before recovery. Test real process loss through RefreshWorker
+  preflight, not just a direct store.recover call.
   `rekordbox_tag_order` composes bounded adjacent swaps within one category;
   it cannot rename/move categories, alter assignments/rules or adopt creation/
   deletion permission. The historical profile preserves status257/synced1 and

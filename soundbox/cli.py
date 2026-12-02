@@ -156,11 +156,15 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             lib, selected, target, layout=args.layout, dry_run=dry,
             derive_artists=args.derive_artists,
         )
-    except RuntimeError as exc:  # safety guard tripped
+    except (RuntimeError,OSError) as exc:
         print(f"\n{exc}")
         return 2
 
     report.print()
+
+    if report.cancelled or any(row.errors or row.conflicts or row.missing for row in report.playlists):
+        print('\nExport incomplete — resolve the reported tracks/playlists and retry.')
+        return 1
 
     # Post-sync: scrub macOS AppleDouble (._*) clutter from our folders only.
     if not dry and args.clean:

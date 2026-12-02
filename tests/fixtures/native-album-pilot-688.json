@@ -1,0 +1,115 @@
+{
+  "provenance": "Native rekordbox6.8.8.0308 bare local Album creation/replacement. Only generated pilot observations; IDs, UUIDs and names anonymized; no source identity, authority, paths or curation.",
+  "cases": [
+    {
+      "case": "create",
+      "counter_before": 383198,
+      "counter_after": 383202,
+      "target_before": {
+        "AlbumID": "",
+        "TrackInfoUpdated": "5",
+        "rb_local_usn": 383198,
+        "updated_at": "2026-12-02 00:36:52.776 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "AlbumID": "601",
+        "TrackInfoUpdated": "6",
+        "rb_local_usn": 383202,
+        "updated_at": "2026-12-02 01:07:06.105 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "album_before": null,
+      "album_after": {
+        "ID": "601",
+        "Name": "Album after",
+        "AlbumArtistID": "",
+        "ImagePath": null,
+        "Compilation": 0,
+        "SearchStr": null,
+        "UUID": "00000000-0000-4000-8000-000000000601",
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null,
+        "rb_local_usn": 383201,
+        "created_at": "2026-12-02 01:07:06.026 +00:00",
+        "updated_at": "2026-12-02 01:07:06.027 +00:00"
+      }
+    },
+    {
+      "case": "replace",
+      "counter_before": 383202,
+      "counter_after": 383207,
+      "target_before": {
+        "AlbumID": "600",
+        "TrackInfoUpdated": "6",
+        "rb_local_usn": 383202,
+        "updated_at": "2026-12-02 01:07:06.105 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "AlbumID": "601",
+        "TrackInfoUpdated": "7",
+        "rb_local_usn": 383207,
+        "updated_at": "2026-12-02 01:11:12.394 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "album_before": {
+        "ID": "600",
+        "Name": "Album before",
+        "AlbumArtistID": "",
+        "ImagePath": null,
+        "Compilation": 0,
+        "SearchStr": null,
+        "UUID": "00000000-0000-4000-8000-000000000600",
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null,
+        "rb_local_usn": 383201,
+        "created_at": "2026-12-02 01:07:06.026 +00:00",
+        "updated_at": "2026-12-02 01:07:06.027 +00:00"
+      },
+      "album_after": {
+        "ID": "601",
+        "Name": "Album after",
+        "AlbumArtistID": "",
+        "ImagePath": null,
+        "Compilation": 0,
+        "SearchStr": null,
+        "UUID": "00000000-0000-4000-8000-000000000601",
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null,
+        "rb_local_usn": 383205,
+        "created_at": "2026-12-02 01:11:12.315 +00:00",
+        "updated_at": "2026-12-02 01:11:12.317 +00:00"
+      }
+    }
+  ]
+}

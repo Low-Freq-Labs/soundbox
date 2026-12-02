@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+from uuid import uuid4
 
 from PySide6.QtCore import QObject,QPoint,Qt,Signal
 from PySide6.QtTest import QTest
@@ -23,6 +24,61 @@ from desktop.removal import KEY,DONE,REVIEW
 class GraveyardStartupPresentation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
+
+    def test_helper_preparation_and_paired_commit_preserve_first_frame_after_identity_changes(self):
+        from desktop.app import MainWindow
+        from desktop.settings_page import _GRAVE_ROLE
+        from soundbox import graveyard_legacy,imports,libcache,shared_imports
+        from soundbox.cache_process import CacheProcess
+        from soundbox.state_repository import StateRepository
+        from test_graveyard_legacy import evidence,encoded,UID,OPERATION
+        plan,result,old=evidence()
+        scope=dict(source='/source/master.db',kind='rekordbox-db',library_id='123')
+        history=graveyard_legacy.adopt({'local':old},scope,[1,2],encoded(plan),encoded(result))
+        base=Library({'2':Track('2','Unrelated','','file:///canonical/other.wav',
+            source_native_id='2',source_uuid=OPERATION)},[],scope['source'],
+            source_kind='rekordbox-db',source_library_id='123')
+        settings={'rekordbox_db_path':scope['source'],DONE:history}
+        settings[graveyard.PRESENTATION_KEY]=graveyard.prepare_presentation(
+            base,base,settings,{'local','visible'},imported={})
+        with tempfile.TemporaryDirectory() as folder:
+            state=Path(folder).resolve()
+            repository=StateRepository(state/'library.json');repository.load()
+            repository.save(dict(hidden_tracks={'local':'2026-11-30','visible':'2026-11-30'},settings=settings,imported={}))
+            libcache.dump(base,state/'libcache.json')
+            binding=dict(source=scope['source'],library_id='123',local_id='local',native_id='1',
+                native_uuid=UID,canonical='/canonical/song.wav',native_path='/native/song.wav')
+            imported={'local':{'path':'/trash/song.wav'}}
+            incoming=replace(base,tracks_by_id={**base.tracks_by_id,
+                '3':Track('3','Later native','','file:///canonical/later.wav',source_native_id='3',
+                    source_uuid='00000000-0000-4000-8000-000000000003')})
+            observed=shared_imports.project(incoming,[binding],unavailable={})
+            imports.inject(observed,imported,repair_missing=False)
+            candidate={**settings,shared_imports.BINDINGS:[binding]}
+            service=CacheProcess(state)
+            try:
+                service.start();payload=service.prepare(observed)
+            finally:service.close()
+            record=graveyard.prepare_cached_presentation(observed,payload,candidate,{'local','visible'},imported=imported)
+            repository.commit_patch(repository.prepare_patch({
+                ('settings',shared_imports.BINDINGS):[binding],
+                ('settings',graveyard.PRESENTATION_KEY):record,
+                ('imported','local'):imported['local']}),library_cache=payload)
+            with mock.patch.object(MainWindow,'_refresh_devices'), \
+                    mock.patch('soundbox.rekordbox_db.db_available',return_value=False), \
+                    mock.patch('soundbox.rekordbox_db.load_live',side_effect=AssertionError('No real source read')):
+                window=MainWindow(isolated_dir=state)
+                try:
+                    # No queued work may repair the constructor's first frame.
+                    self.assertFalse(window.tag_controller.verified)
+                    self.assertIn('3',window.lib.tracks_by_id)
+                    self.assertIn('local',window.lib.source_binding_issues)
+                    self.assertNotIn('local',window.lib.tracks_by_id)
+                    self.assertEqual(window.graveyard_controller.ids(),{'visible'})
+                    self.assertEqual(window._grave.topLevelItemCount(),1)
+                    self.assertEqual(window._grave.topLevelItem(0).data(0,_GRAVE_ROLE),('del','visible',None))
+                finally:
+                    window.shutdown();window.close();window.deleteLater();self.app.processEvents()
 
     def test_native_scoped_saved_view_is_complete_before_first_frame_without_source_verification(self):
         from desktop.app import MainWindow
@@ -100,8 +156,10 @@ class GraveyardUI(unittest.TestCase):
         self.sha=hashlib.sha256((self.folder/'plan.json').read_bytes()).hexdigest()
         self.prepared=dict(folder=str(self.folder),sha256=self.sha,plan=self.plan)
         self.store=mock.Mock();self.store.prepare.return_value=self.prepared
-        self.store.apply.return_value=dict(outcome='committed',operation_id='test-operation',plan_sha256=self.sha,trash={str(self.path):'/private/fake-trash/chosen.wav'})
+        self.store.apply.return_value=dict(outcome='committed',operation_id='test-operation',plan_sha256=self.sha,
+            trash={str(self.path):'/private/fake-trash/chosen.wav'},library=deepcopy(w.lib))
         w.removal_controller.factory=lambda _lib:self.store
+        w.removal_controller.collection_loader=lambda _source:deepcopy(w.lib)
         self.enterContext(mock.patch.object(w.tag_controller,'_recover_pending'))
         self.enterContext(mock.patch.object(w,'_device_operation_owned',return_value=False))
         self.enterContext(mock.patch.object(w,'_after_track_edit'))
@@ -159,7 +217,7 @@ class GraveyardUI(unittest.TestCase):
         job=dict(folder=str(folder),sha256=sha,selection_sha256=confirmation(plan),source=str(library.source),
                  library_id=library.source_library_id,ids=['1'],error='')
         result=dict(outcome='committed',operation_id='generated-'+library.source_library_id,
-            plan_sha256=sha,trash={str(track.path):'/generated/trash/'+track.path.name})
+            plan_sha256=sha,trash={str(track.path):'/generated/trash/'+track.path.name},library=deepcopy(library))
         self.w.settings[KEY]=job;self.assertTrue(self.w._save_state())
         self.w.removal_controller.acknowledge(job,result)
         self.w._refresh_graveyard()
@@ -224,8 +282,8 @@ class GraveyardUI(unittest.TestCase):
         history={'legacy':{'path':str(self.path)}};reviews=[job]
         w.settings[DONE]=history;w.settings[REVIEW]=reviews;self.confirm.return_value=True
         self.assertTrue(w._save_state());before=w._data_file.read_bytes()
-        with mock.patch.object(w._state_repository,'save',side_effect=OSError('generated scoped history refusal')):
-            w.removal_controller._dismiss_unresolved(job,w.lib,dict(dismiss=[entry],skipped=['numeric']))
+        with mock.patch.object(w._state_repository,'commit_patch',side_effect=OSError('generated scoped history refusal')):
+            w.removal_controller._dismiss_unresolved(job,w.lib,dict(dismiss=[entry],skipped=['numeric'],library=deepcopy(w.lib)))
         self.assertIs(w.settings[DONE],history);self.assertIs(w.settings[REVIEW],reviews)
         self.assertEqual(w._data_file.read_bytes(),before);self.assertIn('numeric',w.graveyard_controller.ids())
 
@@ -487,11 +545,17 @@ class GraveyardUI(unittest.TestCase):
         w=self.w;self.confirm.return_value=True;cancel=mock.Mock(side_effect=lambda:setattr(w,'_analysis_worker',None))
         w._analysis_worker=SimpleNamespace(tracks=[w.lib.tracks_by_id['chosen']],cancel=cancel)
         self.addCleanup(lambda:setattr(w,'_analysis_worker',None))
-        w.settings['analysis_jobs']=[dict(track_id='chosen'),dict(track_id='untouched')]
+        # This caller test controls its detector double directly; complete
+        # durable queue/restart custody is exercised in source_jobs/removal tests.
+        current=[dict(source=str(w.lib.source),library_id=w.lib.source_library_id,track_id=tid)
+                 for tid in ('chosen','untouched')]
+        foreign={**deepcopy(current[0]),'id':str(uuid4()),'source':str(self.root/'foreign/master.db'),'library_id':'foreign'}
+        w.settings['analysis_jobs']=[*current,foreign]
         w._analysis_queue=[(w.lib,w.lib.tracks_by_id[tid],{},tid) for tid in ('chosen','untouched')]
+        w._analysis_queue.append((replace(w.lib,source_library_id='foreign'),w.lib.tracks_by_id['chosen'],{},'foreign'))
         w.removal_controller.request();self.wait(lambda:self.disposal_receipts('chosen'))
-        cancel.assert_called_once();self.assertEqual(w.settings['analysis_jobs'],[dict(track_id='untouched')])
-        self.assertEqual([item[1].track_id for item in w._analysis_queue],['untouched'])
+        cancel.assert_called_once();self.assertEqual(w.settings['analysis_jobs'],[current[1],foreign])
+        self.assertEqual([item[1].track_id for item in w._analysis_queue],['untouched','chosen'])
 
     def test_stats_use_selected_files_and_disposed_rows_stay_out_without_purging_curation(self):
         w=self.w;w.graveyard_controller.selection_changed()
@@ -519,6 +583,76 @@ class GraveyardUI(unittest.TestCase):
         self.assertEqual(w.graveyard_controller.ids(),{'chosen'})
         self.assertIn('numeric',w.hidden)
         self.assertEqual(self.disposal_receipts('numeric')[0]['kind'],'unresolved-entry-dismissal')
+
+    def _immediate_disposal_reopen(self,registered):
+        from desktop.app import MainWindow
+        from soundbox import shared_imports,source_truth,libcache
+        w=self.w;self.confirm.return_value=True
+        self.assertNotIn(source_truth.CURATION,w.settings)
+        if registered:
+            w.imported={'chosen':{'path':str(self.path)}}
+            w.settings[shared_imports.BINDINGS]=[dict(source=str(w.lib.source),library_id='123',local_id='chosen',
+                native_id='1',native_uuid=self.uuid,canonical=str(self.path))]
+        self.assertTrue(w._save_state());removed=False;seen=[]
+        baseline=deepcopy(w.lib)
+        if registered:
+            baseline=replace(baseline,tracks_by_id={track.native_id:replace(track,track_id=track.native_id)
+                for track in baseline.tracks_by_id.values()})
+        def readback(_source):
+            return replace(deepcopy(baseline),tracks_by_id={key:deepcopy(track) for key,track in baseline.tracks_by_id.items()
+                if not removed or track.native_id!='1'})
+        def apply(*_args):
+            nonlocal removed
+            saved=read_state(w._data_file)
+            self.assertEqual(saved['settings'][source_truth.CURATION]['active']['pins']['chosen'],
+                             dict(native_id='1',uuid=self.uuid,path=str(self.path)))
+            self.assertIn(KEY,saved['settings']);seen.append(True);removed=True
+            return {**self.store.apply.return_value,'library':readback(w.lib.source)}
+        self.store.apply.side_effect=apply;w.removal_controller.collection_loader=readback
+        w.removal_controller.request();self.wait(lambda:bool(self.disposal_receipts('chosen')))
+        self.assertEqual(seen,[True]);self.assertNotIn('chosen',w.lib.tracks_by_id)
+        self.assertEqual(w.graveyard_controller.ids(),{'numeric'})
+        saved=read_state(w._data_file);cached=libcache.load(w._data_file.parent/'libcache.json')
+        cached=shared_imports.project(cached,saved['settings'].get(shared_imports.BINDINGS,[]),unavailable={})
+        self.assertEqual(graveyard.disposed_ids(cached,saved['settings'],{'chosen'},imported=saved['imported']),{'chosen'})
+        # Close without allowing another verified observation to repair the pair.
+        w.shutdown();w.close()
+        with mock.patch.object(MainWindow,'_refresh_devices'),mock.patch('soundbox.rekordbox_db.db_available',return_value=False), \
+                mock.patch('soundbox.rekordbox_db.load_live',side_effect=AssertionError('No source read on cold paint')):
+            cold=MainWindow(isolated_dir=w._data_file.parent)
+            try:
+                self.assertFalse(cold.tag_controller.verified)
+                self.assertIn('chosen',cold.hidden);self.assertEqual(cold.graveyard_controller.ids(),{'numeric'})
+                self.assertEqual(cold._grave.topLevelItemCount(),1)
+            finally:cold.shutdown();cold.close();cold.deleteLater();self.app.processEvents()
+
+    def test_immediate_hide_delete_saves_observed_identity_before_apply_and_preserves_cold_view(self):
+        self._immediate_disposal_reopen(False)
+
+    def test_registered_import_disposal_keeps_binding_and_complete_cold_view(self):
+        self._immediate_disposal_reopen(True)
+
+    def test_completed_absent_disposal_without_original_pin_keeps_intention_for_reconciliation(self):
+        w=self.w;job=dict(folder=str(self.folder),sha256=self.sha,selection_sha256='x',source=str(w.lib.source),
+                         library_id='123',ids=['chosen'],error='')
+        w.settings[KEY]=deepcopy(job);self.assertTrue(w._save_state())
+        fresh=replace(deepcopy(w.lib),tracks_by_id={'untouched':deepcopy(w.lib.tracks_by_id['untouched'])})
+        w.removal_controller.acknowledge(job,{**self.store.apply.return_value,'library':fresh})
+        self.assertNotIn(DONE,w.settings);self.assertIn(KEY,w.settings)
+        self.assertIn('reconciliation',w.settings[KEY]['error'])
+        self.assertEqual({**w.settings[KEY],'error':''},job)
+        self.assertEqual(read_state(w._data_file)['settings'][KEY],w.settings[KEY])
+
+    def test_absence_review_refuses_a_native_id_that_reappeared_in_complete_readback(self):
+        w=self.w;job=dict(id='returned-review',source=str(w.lib.source),library_id='123',ids=['numeric'],error='')
+        entry=dict(id='numeric',native_id='42',proof=dict(kind='native-absent-snapshot',database_sha256='a'*64))
+        w.settings[REVIEW]=[job];self.assertTrue(w._save_state());self.confirm.return_value=True
+        returned=replace(w.lib.tracks_by_id['chosen'],track_id='42',source_native_id='42')
+        library=replace(deepcopy(w.lib),tracks_by_id={**w.lib.tracks_by_id,'42':returned})
+        w.removal_controller._dismiss_unresolved(job,w.lib,dict(dismiss=[entry],skipped=['numeric'],library=library))
+        self.assertNotIn(DONE,w.settings);self.assertIn('numeric',w.graveyard_controller.ids())
+        self.assertIn('no longer proves',w.settings[REVIEW][0]['error'])
+        self.assertEqual(read_state(w._data_file)['settings'][REVIEW],w.settings[REVIEW])
 
     def test_failed_receipt_save_preserves_durable_intent_for_idempotent_retry(self):
         w=self.w;job=dict(folder=str(self.folder),sha256=self.sha,selection_sha256='x',source=str(w.lib.source),library_id='123',ids=['chosen'],error='')

@@ -1,0 +1,63 @@
+{
+  "provenance": "Native6.8.8.0308 generated bare local pilot ASCII Comments edit; only field/revision/counter/clock facts. No library identity, paths, authority or curation.",
+  "cases": [
+    {
+      "field": "comments",
+      "counter_before": 383240,
+      "counter_after": 383242,
+      "target_before": {
+        "Commnt": "",
+        "TrackInfoUpdated": "19",
+        "rb_local_usn": 383240,
+        "updated_at": "2026-12-02 02:32:33.783 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "Commnt": "SoundBox comment reference",
+        "TrackInfoUpdated": "20",
+        "rb_local_usn": 383242,
+        "updated_at": "2026-12-02 02:39:29.569 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      }
+    },
+    {
+      "field": "comments",
+      "counter_before": 383242,
+      "counter_after": 383244,
+      "target_before": {
+        "Commnt": "SoundBox comment reference",
+        "TrackInfoUpdated": "20",
+        "rb_local_usn": 383242,
+        "updated_at": "2026-12-02 02:39:29.569 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "Commnt": "SoundBox comment replacement reference",
+        "TrackInfoUpdated": "21",
+        "rb_local_usn": 383244,
+        "updated_at": "2026-12-02 02:43:15.023 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      }
+    }
+  ]
+}

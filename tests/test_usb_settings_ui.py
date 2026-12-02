@@ -101,6 +101,63 @@ class UsbSettingsUI(unittest.TestCase):
         QTest.mouseClick(control.view().viewport(),Qt.LeftButton,
                          pos=control.view().visualRect(control.model().index(index,0)).center())
 
+    def player_choice(self):
+        self.w._set_device_tab(6)
+        return next((pair,control) for pair,control in self.pages.my_settings.controls.items()
+                    if control.isEnabled() and control.count()>1)
+
+    def test_failed_ack_keeps_newer_return_to_baseline_through_each_publication(self):
+        w,p,c=self.w,self.pages,self.controller
+        pair,control=self.player_choice();baseline=control.currentData()
+        first_index=(control.currentIndex()+1)%control.count()
+        self.assertNotEqual(control.itemData(first_index),baseline)
+        original=w._state_repository.commit_patch
+        def fail_ack(patch):
+            changes,_=patch.edits()
+            if changes.get(('settings',QUEUE))==[]:raise OSError('Generated ACK storage failure')
+            return original(patch)
+        with mock.patch.object(w._state_repository,'commit_patch',side_effect=fail_ack):
+            self.choose(control,first_index);self.wait(lambda:bool(c.ack.error))
+            self.choose(control,control.findData(baseline))
+            self.assertEqual(len(p._unadmitted_settings),1)
+            self.assertEqual(control.currentData(),baseline)
+        self.hold(1);observed=[];present=w._present_usb_device
+        def publish(*args,**kwargs):
+            present(*args,**kwargs);observed.append(control.currentData())
+        with mock.patch.object(w,'_present_usb_device',side_effect=publish):
+            QTest.mouseClick(p.settings_retry,Qt.LeftButton)
+            self.wait(lambda:len(self.entered)>1 and self.entered[1].is_set())
+        self.assertTrue(observed)
+        self.assertEqual(observed,[baseline]*len(observed))
+        self.assertEqual(control.currentData(),baseline)
+        self.holds[1].set();self.wait(self.settled)
+        self.assertEqual(my_settings.values(w._usb_view_cache[self.dev].native.files)[pair[0]][pair[1]],baseline)
+        self.assertEqual(read_state(w._state_repository.path)['settings'][QUEUE],[])
+
+    def test_global_save_preserves_pending_usb_choice_and_both_durable_profiles(self):
+        w=self.w
+        pair,control=self.player_choice();baseline=control.currentData()
+        chosen_index=(control.currentIndex()+1)%control.count()
+        chosen=control.itemData(chosen_index)
+        self.assertNotEqual(chosen,baseline);self.hold(0)
+        self.choose(control,chosen_index)
+        self.wait(lambda:bool(self.entered and self.entered[0].is_set()))
+        profile=my_settings.values(my_settings.new_files({}).items())
+        global_pair,global_control=next((key,widget) for key,widget in self.pages.my_settings.controls.items()
+                                       if key!=pair and widget.isEnabled() and widget.count()>1)
+        global_choice=global_control.itemData((global_control.currentIndex()+1)%global_control.count())
+        profile[global_pair[0]][global_pair[1]]=global_choice
+        self.assertNotEqual(profile[pair[0]][pair[1]],chosen)
+        self.assertNotEqual(profile,w.settings['cdj_my_settings'])
+        w._save_global_my_settings(profile)
+        self.assertEqual(read_state(w._state_repository.path)['settings']['cdj_my_settings'],profile)
+        self.assertEqual(control.currentData(),chosen)
+        self.holds[0].set();self.wait(self.settled)
+        self.assertEqual(my_settings.values(w._usb_view_cache[self.dev].native.files)[pair[0]][pair[1]],chosen)
+        self.assertEqual(control.currentData(),chosen)
+        self.assertEqual(read_state(w._state_repository.path)['settings']['cdj_my_settings'],profile)
+        self.assertEqual(read_state(w._state_repository.path)['settings'][QUEUE],[])
+
     def test_newer_name_during_failed_ack_retries_through_production_router(self):
         c=self.controller;w=self.w;p=self.pages
         original=w._state_repository.commit_patch

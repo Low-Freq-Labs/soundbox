@@ -95,7 +95,7 @@ class MetadataController(QObject):
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.timeout.connect(self.pump)
         self.tags.idle.connect(self.schedule);self.tags.changed.connect(self.schedule)
 
-    def _commit_background_state(self,before,replacements,*,removals=(),committed,failed,message):
+    def _commit_background_state(self,before,replacements,*,removals=(),committed,failed,message,verified_library=None):
         """Commit detached selected leaves; no source phase advances on admission.
 
         Older isolated hosts retain synchronous saves. Production restores the
@@ -123,7 +123,11 @@ class MetadataController(QObject):
             self._state_commit_token=None;self._state_commit_pending=False;self._state_commit_error=message
             self.timer.stop();self.status(message,attention=True)
             self._release_readback_group()
-        try:accepted=commit(replacements,removals,saved,rejected)
+        verified_commit=getattr(w,'_commit_verified_metadata_state',None)
+        try:
+            accepted=(verified_commit(verified_library,replacements,removals,saved,rejected)
+                      if verified_library is not None and callable(verified_commit)
+                      else commit(replacements,removals,saved,rejected))
         except (OSError,ValueError,RuntimeError) as exc:
             rejected(exc);return False
         if not accepted:rejected('State commit was not admitted')
@@ -2031,7 +2035,7 @@ class MetadataController(QObject):
                 before=group.stage_before;group.staging=False;group.stage_before=None
                 changed_ids=tuple(dict.fromkeys(row['local_id'] for row in group.jobs))
             self._commit_background_state(before,
-                replacements,removals=removals,committed=acknowledged,
+                replacements,removals=removals,committed=acknowledged,verified_library=library,
                 failed=lambda:self.fail(job,'Metadata saved in rekordbox; local acknowledgement failed. Retry after fixing storage.'),
                 message='Metadata saved in rekordbox; local acknowledgement needs storage attention. Retry to finish.')
         if group is not None and group.library is not None:

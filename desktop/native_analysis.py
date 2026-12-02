@@ -77,18 +77,19 @@ def publication_record(record):
 
 def validate(queue):
     if not isinstance(queue,list) or len(queue)>256:raise ValueError('Invalid native analysis queue')
-    seen=set()
+    seen=set();operations=set()
     for job in queue:
         fields={'id','source','library_id','local_id','native_id','uuid','record','error'}
         if (not isinstance(job,dict) or not fields<=set(job)<=fields|{'profile','ctime_rechecked'}
                 or ('profile' in job and job['profile']!=cbr.PROFILE)
                 or ('ctime_rechecked' in job and job['ctime_rechecked'] is not True)
                 or not all(isinstance(job[k],str) and job[k] for k in ('id','source','library_id','local_id','native_id','uuid'))
-                or not isinstance(job['error'],str) or job['local_id'] in seen):
+                or not isinstance(job['error'],str)
+                or (job['source'],job['library_id'],job['local_id']) in seen or job['id'] in operations):
             raise ValueError('Invalid native analysis identity')
         from soundbox.native_registration_plan import _uuid, _native_id
         _uuid(job['id']);_uuid(job['uuid']);_native_id(job['native_id']);analysis.validate_result(job['record'])
-        seen.add(job['local_id'])
+        seen.add((job['source'],job['library_id'],job['local_id']));operations.add(job['id'])
 
 
 def readback(source,tid,uuid):
@@ -138,8 +139,13 @@ class NativeAnalysisController(QObject):
     @property
     def pending(self):return self.window.settings.get(KEY,[])
 
+    @property
+    def selected_pending(self):
+        from .source_jobs import selected
+        return selected(self.pending,self.window.lib)
+
     def pending_track(self,tid):
-        return any(isinstance(j,dict) and j.get('local_id')==tid and not j.get('error') for j in self.pending)
+        return any(j.get('local_id')==tid and not j.get('error') for j in self.selected_pending)
 
     def status(self,message):
         if self.tags.analysis_update_status!=message:
@@ -211,12 +217,13 @@ class NativeAnalysisController(QObject):
         permissions={profile:publication(profile).load_authority(self.tags.data_root/publication(profile).authority_file,
                      w.lib.source,w.lib.source_library_id) for profile in (INITIAL_WAV_PROFILE,cbr.PROFILE)}
         if not any(permission is not None for permission in permissions.values()) and self.factory is None:return
-        queued={j['local_id'] for j in self.pending};queue=list(self.pending);revalidated=[]
+        queued={j['local_id'] for j in self.selected_pending};queue=list(self.pending);revalidated=[]
         # Older builds rejected valid adaptive grids after exact packet equality
         # had already passed. Revalidate that one obsolete refusal once per
         # controller lifetime; the current planner still checks every row.
         obsolete='Packet grid must equal the complete saved grid, including its exact endpoint'
         for index,job in enumerate(queue):
+            if (job['source'],job['library_id'])!=(str(w.lib.source),w.lib.source_library_id):continue
             if 'profile' not in job and job['error']==obsolete and job['id'] not in self._grid_revalidated:
                 revalidated.append(job['id']);job={**job,'error':''};queue[index]=job
             if job['error']==CTIME_CONFLICT and 'ctime_rechecked' not in job:
@@ -258,11 +265,14 @@ class NativeAnalysisController(QObject):
         if self.closing or w._shutting_down or not self.pending:return
         try:validate(self.pending)
         except (ValueError,WriteProofError) as exc:self.fail(str(exc));return
+        pending=self.selected_pending
+        if not pending:
+            self.status('');return
         self._detection_reconciled.intersection_update(j['id'] for j in self.pending)
         priority=getattr(w,'_analysis_source_priority',getattr(w,'_analysis_priority_pending',lambda:False))()
         ready=[];blocked=[]
         detection=self._detection_index()
-        for job in self.pending:
+        for job in pending:
             if job['error']:continue
             track=w.lib.tracks_by_id.get(job['local_id']) if w.lib else None
             if self._unfinished_detection(track,detection):
@@ -270,11 +280,11 @@ class NativeAnalysisController(QObject):
             else:ready.append(job)
         selected=next(iter(ready if ready and not priority else blocked),None)
         if selected is None:
-            if any(not j['error'] for j in self.pending):
+            if any(not j['error'] for j in pending):
                 self.status('Analysis pending — finishing detection')
                 if ready and priority:self.timer.start()
                 return
-            self.status('Analysis needs attention — '+self.pending[0]['error']);return
+            self.status('Analysis needs attention — '+pending[0]['error']);return
         if (self.tags.source_job_owned or w._refresh_worker is not None or w._state_maintenance
                 or device_blocks_library_work(w)):
             self.timer.start();return
@@ -419,9 +429,9 @@ class NativeAnalysisController(QObject):
                     if prep:prep.refresh(tid,result)
                     w._sync_grid();w._sync_cue_editing();w._cache_library()
             self.not_before=0.0
-            self.status('Updating song…' if self.pending else '')
+            self.status('Updating song…' if self.selected_pending else '')
             finish=getattr(w,'_finish_edit_status',None)
-            if not self.pending and finish:finish(quiet=True)
+            if not self.selected_pending and finish:finish(quiet=True)
             self.schedule()
         self.active=tid
         if not self.tags.run_analysis_job(work,completed):self.active='';self.timer.start()
@@ -431,11 +441,13 @@ class NativeAnalysisController(QObject):
         self.timer.stop();w=self.window;can_continue=False
         try:
             validate(self.pending);queue=list(self.pending)
-            index=next((i for i,j in enumerate(queue) if j['id']==job_id),None) if job_id else (0 if queue else None)
+            eligible={j['id'] for j in self.selected_pending}
+            index=next((i for i,j in enumerate(queue) if j['id']==job_id),None) if job_id else next(
+                (i for i,j in enumerate(queue) if j['id'] in eligible),None)
             target=queue[index] if index is not None else None
             if target is not None:
                 queue[index]={**target,'error':str(message)[:4096]};w.settings[KEY]=queue;w._save_state()
-            can_continue=any(not j['error'] for j in queue)
+            can_continue=any(j['id'] in eligible and not j['error'] for j in queue)
         except (ValueError,WriteProofError):pass
         self.status('Analysis needs attention — '+str(message))
         w._flash_status('Couldn’t share analysis: '+str(message),15)
@@ -444,7 +456,9 @@ class NativeAnalysisController(QObject):
     def retry(self):
         try:validate(self.pending)
         except (ValueError,WriteProofError) as exc:self.fail(str(exc));return
-        old=self.pending;queue=[{**job,'error':''} for job in old]
+        old=self.pending;eligible={j['id'] for j in self.selected_pending}
+        queue=[{**job,'error':''} if job['id'] in eligible else job for job in old]
+        if queue==old:return
         self.window.settings[KEY]=queue
         if not self.window._save_state():self.window.settings[KEY]=old;return
         self.not_before=0.0;self.schedule()

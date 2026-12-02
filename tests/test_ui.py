@@ -26,6 +26,7 @@ QStandardPaths.setTestModeEnabled(True)
 from soundbox import engine, manifest as device_manifest, rekordbox_db
 from soundbox.library import Library, Playlist, Track
 from soundbox.device_operations import DeviceSessionIdentity
+from soundbox.state_repository import StateRepository
 from desktop.native_deck import PlaybackState
 
 _app = _win = None
@@ -441,6 +442,116 @@ class SortAndSearch(unittest.TestCase):
 
 
 class SettingsPage(unittest.TestCase):
+    def filter_failure(self, gesture):
+        keys=('hide_untracked','hide_nokey','hide_short','hide_short_secs')
+        original={key:_win.settings[key] for key in keys}
+        track=Track('filter-proof','Short placeholder','','file:///synthetic/placeholder.wav',total_time=5)
+        _win.lib.tracks_by_id[track.track_id]=track
+        try:
+            for mode in ('storage','busy'):
+                with self.subTest(gesture=gesture, failure=mode):
+                    values=dict(hide_untracked=gesture!='master' and gesture!='inactive-secs',
+                        hide_nokey=gesture=='nokey',hide_short=gesture in ('short','active-secs','inactive-secs'),
+                        hide_short_secs=5)
+                    _win.settings.update(values);_win._sync_settings_controls();_win._apply_settings_to_lib()
+                    self.assertTrue(_win._save_state());canonical=_win._data_file.read_bytes()
+                    flags=tuple(getattr(_win.lib,key) for key in keys)
+                    visible=_win.lib.resolve(Playlist('proof',[],keys=[track.track_id]))
+                    with mock.patch.object(_win,'_populate_tree') as tree, \
+                            mock.patch.object(_win,'_reload_current_view') as view, \
+                            mock.patch.object(_win,'_flash_status') as status, \
+                            mock.patch.object(_win,'_state_publication',mode=='busy'), \
+                            mock.patch.object(_win._state_repository,'save',
+                                side_effect=OSError('generated filter storage failure')):
+                        if gesture=='master':_win._chk_hide.setChecked(True)
+                        elif gesture=='nokey':_win._chk_nokey.setChecked(False)
+                        elif gesture=='short':_win._chk_short.setChecked(False)
+                        else:self.assertFalse(_win._step_secs(1))
+                    self.assertEqual({key:_win.settings[key] for key in keys},values)
+                    self.assertEqual(tuple(getattr(_win.lib,key) for key in keys),flags)
+                    self.assertEqual(_win.lib.resolve(Playlist('proof',[],keys=[track.track_id])),visible)
+                    self.assertEqual(_win._chk_hide.isChecked(),values['hide_untracked'])
+                    self.assertEqual(_win._chk_nokey.isChecked(),values['hide_nokey'])
+                    self.assertEqual(_win._chk_short.isChecked(),values['hide_short'])
+                    self.assertEqual(_win._lbl_secs.text(),'5 sec')
+                    self.assertEqual(_win._data_file.read_bytes(),canonical)
+                    tree.assert_not_called();view.assert_not_called()
+                    self.assertTrue(any('not saved' in str(call).lower() for call in status.call_args_list))
+        finally:
+            _win.lib.tracks_by_id.pop(track.track_id)
+            _win.settings.update(original);_win._sync_settings_controls();_win._apply_settings_to_lib()
+            self.assertTrue(_win._save_state())
+
+    def test_failed_master_filter_save_restores_control_visibility_and_canonical_state(self):
+        self.filter_failure('master')
+
+    def test_failed_keyless_filter_save_restores_control_visibility_and_canonical_state(self):
+        self.filter_failure('nokey')
+
+    def test_failed_short_filter_save_restores_control_visibility_and_canonical_state(self):
+        self.filter_failure('short')
+
+    def test_failed_active_threshold_save_restores_label_visibility_and_canonical_state(self):
+        self.filter_failure('active-secs')
+
+    def test_failed_inactive_threshold_save_restores_label_and_canonical_state(self):
+        self.filter_failure('inactive-secs')
+
+    def test_filter_save_precedes_effective_visibility_and_only_runs_once(self):
+        original=_win.settings['hide_untracked']
+        _win.settings['hide_untracked']=False;_win._sync_settings_controls();_win._apply_settings_to_lib()
+        self.assertTrue(_win._save_state());save=_win._state_repository.save
+        def durable(changes):
+            self.assertFalse(_win.lib.hide_untracked)
+            return save(changes)
+        def publish(_summary):
+            self.assertTrue(StateRepository(_win._data_file).load()['settings']['hide_untracked'])
+        try:
+            with mock.patch.object(_win._state_repository,'save',side_effect=durable) as saving, \
+                    mock.patch.object(_win,'_populate_tree',side_effect=publish) as tree:
+                _win._chk_hide.setChecked(True)
+            saving.assert_called_once();tree.assert_called_once()
+            self.assertTrue(_win.lib.hide_untracked)
+        finally:
+            _win.settings['hide_untracked']=original;_win._sync_settings_controls();_win._apply_settings_to_lib()
+            self.assertTrue(_win._save_state())
+
+    def test_failed_filter_save_preserves_an_unrelated_newer_preference(self):
+        original=_win.settings['hide_untracked']
+        _win.settings['hide_untracked']=False;_win._sync_settings_controls();_win._apply_settings_to_lib()
+        def failed():
+            _win.settings['filter-test-newer']={'keep':'joined preference'}
+            return False
+        try:
+            with mock.patch.object(_win,'_save_state',side_effect=failed):
+                _win._chk_hide.setChecked(True)
+            self.assertFalse(_win.settings['hide_untracked'])
+            self.assertFalse(_win.lib.hide_untracked)
+            self.assertEqual(_win.settings['filter-test-newer'],{'keep':'joined preference'})
+        finally:
+            _win.settings.pop('filter-test-newer',None)
+            _win.settings['hide_untracked']=original;_win._sync_settings_controls();_win._apply_settings_to_lib()
+            self.assertTrue(_win._save_state())
+
+    def test_track_info_refresh_reuses_its_successful_checkpoint(self):
+        titles=dict(_win.titles);info=_win.settings.get('track_info')
+        try:
+            with mock.patch.object(_win,'_save_state',wraps=_win._save_state) as save:
+                self.assertTrue(_win._save_track_info('1',{'title':'Edited once','album':'Fixture album'}))
+            save.assert_called_once()
+            saved=StateRepository(_win._data_file).load()
+            self.assertEqual(saved['title_overrides']['1'],'Edited once')
+            self.assertEqual(saved['settings']['track_info']['1']['album'],'Fixture album')
+        finally:
+            _win.titles=titles
+            if info is None:_win.settings.pop('track_info',None)
+            else:_win.settings['track_info']=info
+            _win._apply_settings_to_lib();_win._invalidate_rows(['1'])
+            self.assertTrue(_win._save_state())
+            # This module shares its window: restore rendered rows as well as
+            # saved inputs before later search/selection cases reuse the view.
+            _win._reload_current_view()
+
     def picker(self, value):
         from contextlib import ExitStack
         from PySide6.QtWidgets import QColorDialog, QDialog

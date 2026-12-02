@@ -89,6 +89,9 @@ Healthy tag-order intentions compose exact per-category before/after chains from
 the newest projected order, including repeated targets. A scoped ACK/publication
 handoff keeps older readbacks from replacing a newer tail; source/restore changes,
 failed heads and structural definitions retain their separate admission barriers.
+Startup refresh discovers the independent tag-order authority alongside other
+native domains before reading source pages. Journal dispatch still reloads its
+own exact domain authority; no verified/cached Library grants recovery permission.
 Sparse canonical and GUI patches share `apply_state_patch`, copying each affected
 dictionary ancestor once rather than once per selected song. Whole recency-state
 validation remains bounded by100,000ranks; it is a separately measured residual.
@@ -100,6 +103,47 @@ callable crosses the boundary. Source writers, recovery, exact authorities and
 durable acknowledgement remain on the existing desktop source lane. Helpers
 remain owned until actual joined exit; failed reads retain their intention and
 existing Retry joins/replaces the failed actor before requesting a fresh read.
+The cache helper's `prepare(library)` returns immutable snapshot bytes without
+replacing either live cache. Preparation uses the ordinary encoder and existing
+artifact ceiling; its response has an allocation bound before message assembly.
+An incomplete/refused response closes the channel rather than parsing an abort
+reply on an unaligned stream. This capability uses cache protocol2. `write_browser`
+checkpoints fingerprinted rows without touching `libcache.json`; other ordinary
+cache writes retain the existing encoder route.
+`libcache.decode` shares the cold loader's validation without filesystem IO.
+`graveyard.prepare_cached_presentation` decodes prepared bytes, reapplies saved
+bindings and imports without metadata repair, and compares that exact cold model
+with the caller's verified observation. Neither decoding nor projection supplies
+source verification. Only a paired canonical commit may publish its saved proof.
+`desktop.graveyard_presentation` owns native refresh cache requests when disposal
+history exists. Pure preparation reads detached candidate values from the original
+repository patch, without holding the area lock across helper IPC or reserving
+canonical/source admission. A competing save invalidates that original revision;
+source activity, library replacement and restore generations retire the result.
+The final pair uses `StateCommitter.submit_prepared_cache`, retaining source
+reservation through joined receipt delivery. Accepted synchronous edits may wait
+for that short disk transaction with Qt event dispatch; preparation and browser
+encoding never enter that wait. Browser rows checkpoint separately afterward.
+Both worker phases participate in `_oneshots` maintenance/shutdown retirement.
+Independent cache writers join before paired publication; later cache requests
+coalesce while preparation or browser checkpoint remains owned. Overlapping
+refreshes retain explicit source-selection options rather than rereading the old
+source. Native metadata ACKs prepare or retain the paired view on their ordered
+commit worker. Full checkpoints carry the explicit incoming model through a
+dedicated joined worker before caller publication; nested canonical continuations
+borrow only their own source token. Retention checks the actual cold cache and
+fresh suppression, including pin-dependent absence. Full-save recipes retain the
+original revision and avoid encoding unchanged settings records. Fresh parsed XML
+selection also pairs its snapshot; empty scoped native/XML models remain valid.
+Cold startup never supplies renewal authority. Joined folder/probe results wait in
+the canonical coordinator with their original source/destination/file observations,
+then recheck ownership before saving. Maintenance/source switch/Quit see that work.
+Default disposal captures source curation from a fresh pre-delete observation and
+saves it with confirmed intention before native apply. ACK readback then preserves
+that identity; missing-proof replay retains its intention for reconciliation.
+Expected removed-import binding issues require exact pins, unique bindings,
+complete native/UUID absence and unchanged saved import paths. No pins derive from
+history, and display suppression leaves bindings/issues/native permissions intact.
 Frozen helper startup runs `packaged_worker_hook` before PyInstaller's Qt hook:
 the exact worker flag skips only embedded Qt configuration, preventing its
 QtCore import. Ordinary desktop launches keep the original hook unchanged.
@@ -445,9 +489,10 @@ never reads audio payloads for storage or info.
 Explicit legacy display adoption retains original disposal records and adds only
 proved source-bound display receipts. An exact dependency-bound saved presentation
 can preserve the unverified startup view; it grants no native absence or edit
-authority. Runtime renewal after later identity/history changes is still missing,
-so the [saved-history finding](critical-audit-2026-11.md#saved-history-presentation-maintenance--november30)
-remains open. Cache and presentation publication need coordinated durable ownership.
+authority. Verified refreshes, supported canonical ACKs and fresh source selection
+coordinate cache and presentation through the canonical recovery journal. The
+[saved-history finding](critical-audit-2026-11.md#saved-history-presentation-maintenance--november30)
+retains release/runtime acceptance separately from source validation.
 Source/library-bound historical native rows retain exact provenance outside the
 active Collection; a numeric label alone never authorizes a file path. The i
 button uses this archive for native-deleted selections. Totals deduplicate inode
@@ -1586,14 +1631,28 @@ refresh, preserving compressed waveform payloads.
   prunes hidden subtrees and records capped, inaccessible or failed inventory as
   incomplete. It rejects known-size mismatches even for a sole candidate and
   automatically accepts only a stable digest match to a previously recorded
-  independent `audio_sha256`. Legacy records lack that witness; no production
-  hash producer or exact-file acceptance flow is currently implemented.
+  independent `audio_sha256`. Explicit accepted import/re-import captures that
+  full-byte digest in the existing joined metadata worker, under the same
+  regular-file/canonical/epoch observation as its headers. Canonical save precedes
+  Track publication; stale reads and failed saves publish neither. Analysis can
+  be disabled. Startup backfill remains header-only. A missing imported row also
+  offers `Locate this file…`: one observed file is selected, a known digest must
+  match, and legacy records require explicit recording confirmation before their
+  new identity/header facts are saved. Neither route edits source audio.
+  Both WAVE and general conversion ACKs transfer their independently verified
+  AFTER digest, preventing an original digest following converted bytes.
   Both startup and explicit callbacks retain captured source/song/record/Restore
   ownership and publish track/view changes only after canonical persistence;
   failed saves restore the exact previous imported records. Native-bound imports
   require the separate native Locator route and cannot report a local-only
-  relink. Stable track IDs retain playlists, edits, artwork and analysis. These
-  safety guards leave legacy identity/native Locator functionality open in the
+  relink. `import_relink.prepare` transfers matching saved analysis, grid/cue
+  drafts and exact same-source uncaptured local intentions with the imported
+  record. Native/prepared/foreign work, active analysis and attached physical
+  conversion receipts retain their original owners and refuse the move. Saved
+  musical data with another digest or an independent destination record cannot
+  be overwritten. A failed save restores only the transferred owners and keeps
+  unrelated joined drafts. Stable IDs retain playlists/curation/art. Native
+  Locator functionality and fresh runtime acceptance remain open in the
   [critical ledger](critical-audit-2026-11.md).
 - **Storage-provider timestamp drift is content-verified.** V5 source identity
   normally remains the cheap exact size/mtime gate. If a provider move changes
@@ -1879,7 +1938,8 @@ and full exports materialize complete standalone JSON. Atomic saves, rotating
 backups, corruption auto-recovery, one-click full `.zip` backup/restore
 (library + history + art cache, including managed default photos). This is not a
 complete AppData or media backup: separate native authority files, credentials,
-source audio/rekordbox files and the Graveyard archive below are excluded. Track-specific
+source audio and rekordbox files are excluded. Scoped Graveyard history metadata
+is included under the separate bounded identity validation below. Track-specific
 art belongs to `art/scoped/<source-key>/index.json` and its song-keyed files;
 `art/index.json` and legacy images remain separate saved migration inputs.
 `art/ownership.json` records the one explicitly proved legacy adoption, never a
@@ -2006,6 +2066,21 @@ saves retain attention instead of being hidden behind a finishing message.
 Initial SoundBox curation remains the authoritative migration input; broader
 native profiles and guarded delivery remain separate unfinished work.
 
+`desktop.source_jobs` supplies exact source/library eligibility without replacing
+global persisted queues. Native-analysis discovery, retry, status and publication
+share this scope, including reused local IDs and globally unique operation IDs.
+Media conversion keeps one physical-path owner; selected-library local-analysis
+dependencies and native-analysis unification blockers ignore unrelated foreign
+rows. Foreign import/media originals and possible WAVE destinations stay reserved;
+conflicting admitted work saves attention without changing foreign records or audio.
+Same-source compatibility preparation still precedes import detection/publication.
+Native/media queues drain before departure, including same-path changed DBIDs;
+unstarted local detection can remain parked. `QuitSaves` verifies entire valid
+foreign namespaces against canonical state, rechecking source kind/path/library,
+repository/generation and queue values. Foreign errors cannot retain runnable
+selected rows. Removal ACKs retire only selected-source detection/publication
+records; reused IDs in other libraries survive.
+
 Generated title protection requires the exact current source/local/native
 ID/UUID/path binding with no ambiguity or binding issue. Retained unresolved
 targets and late builder results cannot change a replacement song's title map.
@@ -2063,7 +2138,22 @@ startup cannot advance that final check before native source verification.
 retaining unknown extension namespaces. Invalid shapes enter recovery just like
 invalid JSON; without a usable backup, normal saves remain disabled. Save failures
 return false at the UI adapter and retain a visible window-title warning.
-An identical candidate first compares exact JSON types, map order and values
+Flat and record-backed publication verify stable actual manifest bytes before
+binding the private document to their filesystem identity. Newly published
+records still prove their digests/epochs. A later independent writer's completed
+state is retained; changed/failed adoption invalidates private receipts and blocks
+further saves until reload. Backup-recovery replacement follows the same rule.
+The process-local area lock and app instance lock keep their existing scope.
+`StateRepository.commit_patch(..., library_cache=payload)` can attach detached,
+bounded immutable snapshot bytes to the same journal as the canonical manifest
+and changed song records. Cache-bearing commits bypass ordinary no-op shortcuts;
+the cache destination must be absent or a regular file. The caller owns source
+verification, receipt derivation and serialized cache admission. This repository
+primitive supports the verified refresh owner above. Native ACKs and fresh source
+selection now carry their explicit verified model into paired canonical/cache
+publication. Cold unverified startup cannot renew a presentation receipt; source,
+repository, activity and newer-intention fences remain independently required.
+Without an attached cache, an identical candidate first compares exact JSON types, map order and values
 against the validated saved document, plus its current filesystem identity under
 that same lock. A hit skips validation copies, encoding, backup/publication and
 fsync; changed candidates validate and encode their small inline state and
@@ -2097,9 +2187,19 @@ Restoring legacy artwork requires its selected backup's saved source/song pins;
 current adoption bindings cannot supply missing historical identity proof. An
 unproved entry refuses the restore before live state changes. Valid saved UUID
 pins and stable SoundBox import identities retain their accepted restoration path.
-The separate historical Graveyard identity archive is not yet included in a full
-backup; the [critical ledger](critical-audit-2026-11.md) retains that known gap.
-Do not infer lossless native-deleted identity recovery from a library/art ZIP alone.
+Full backups include `graveyard-identities/` alongside canonical state and art.
+`graveyard_history` validates flat scope-hashed filenames, original source/library
+and per-song identities, bounded display values and recognized optional proof.
+Each file retains its4MiB limit; a captured history namespace is bounded to64MiB.
+Snapshot bytes are captured stably without source/audio access. Restore preserves
+unrelated source files and unions disjoint same-scope records. Equal records
+coalesce; missing/empty legacy proof retains its current representation. Unequal
+overlapping historical records refuse the complete restore before publication,
+preserving current history and the chosen backup. There is no timestamp proving
+which history to replace. Older backups without these files preserve current
+history. The merged directory shares the library/art transaction and recovery
+decision; these records grant display/review evidence, not native Restore or
+new-library authority. Original library/audio paths are never relabeled.
 
 The backup/restore UI temporarily disables editing, closes background admission,
 drains existing direct-window writers while Qt events remain alive, saves the final

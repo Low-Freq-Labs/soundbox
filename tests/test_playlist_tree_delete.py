@@ -262,6 +262,98 @@ class PlaylistTreeDeletion(unittest.TestCase):
         self.assertEqual([row['operation_id'] for row in renewed['requests']],
                          [row['operation_id'] for row in request['requests']])
 
+    def test_mixed_confirmation_binds_names_smart_rules_history_order_and_song_occurrences(self):
+        request=self.request();current=self.writer.snapshot();before=deepcopy(request)
+        for change in ('name','rule','history','node-order','song','occurrence','song-order'):
+            with self.subTest(change=change):
+                changed=deepcopy(current)
+                target=next(row for row in changed['nodes'] if row['ID']=='2300')
+                if change=='name':target['Name']='Newer smart name'
+                elif change=='rule':target['SmartList']=planner.smart_tag_rule('2300',['1','2'])
+                elif change=='history':target['rb_local_synced']=1
+                elif change=='node-order':
+                    for row in changed['nodes']:
+                        if row['ParentID']=='2100':row['Seq']=3-row['Seq']
+                elif change=='song':changed['members'][0]['ContentID']='track-two'
+                elif change=='occurrence':
+                    changed['members'].append({**changed['members'][0],'ID':'new-occurrence',
+                        'UUID':native_uuid(9999),'TrackNo':3})
+                else:
+                    for row in changed['members']:row['TrackNo']=3-row['TrackNo']
+                changed['revision']=planner.revision(changed['nodes'],changed['members'])
+                with self.assertRaises(ConflictError):store.renew_tree_delete_request(request,changed)
+                # The semantic proof is independently checked even if a bad
+                # producer preserves the original outer revision string.
+                changed['revision']=request['revision']
+                with self.assertRaises(ConflictError):store.require_tree_delete_scope(request,changed)
+                self.assertEqual(request,before)
+        unrelated=deepcopy(current)
+        next(row for row in unrelated['nodes'] if row['ID']=='3000')['Name']='Unrelated edit'
+        for row in unrelated['nodes']:
+            if row['ID']!='3000':row['updated_at']='later native clock'
+        unrelated['revision']=planner.revision(unrelated['nodes'],unrelated['members'])
+        renewed=store.renew_tree_delete_request(request,unrelated)
+        self.assertEqual(renewed['revision'],unrelated['revision'])
+        for field in (*store._TREE_DELETE_FIELDS,'operation_id','descendants'):
+            self.assertEqual(renewed[field],request[field])
+
+    def test_mixed_native_plan_rejects_a_forged_fresh_revision_after_child_rename(self):
+        request=self.request()
+        conn=_connect(self.database)
+        try:conn.execute('UPDATE djmdPlaylist SET Name=? WHERE ID=?',('Newer child','2200'));conn.commit()
+        finally:conn.close()
+        current=self.writer.snapshot();request['revision']=current['revision']
+        for child in request['requests']:child['revision']=current['revision']
+        before=self.database.read_bytes(),self.xml.read_bytes(),self.state()
+        with self.assertRaisesRegex(ConflictError,'confirmed'):
+            self.writer.apply(request)
+        self.assertEqual((self.database.read_bytes(),self.xml.read_bytes(),self.state()),before)
+        self.assertFalse(self.writer.journal.exists())
+
+    def test_legacy_mixed_requests_keep_exact_baseline_plan_and_require_new_confirmation_after_changes(self):
+        request=self.request();legacy={key:value for key,value in request.items() if key not in store._TREE_DELETE_FIELDS}
+        store.validate_request(legacy);current=self.writer.snapshot();before=deepcopy(legacy)
+        renewed=store.renew_tree_delete_request(legacy,current)
+        self.assertFalse(store._TREE_DELETE_FIELDS.intersection(renewed))
+        self.assertEqual(legacy,before)
+        conn=_connect(self.database,readonly=True)
+        try:self.assertEqual(store.build_plan(conn,request,self.xml.read_bytes()),store.build_plan(conn,legacy,self.xml.read_bytes()))
+        finally:conn.close()
+        changed=deepcopy(current)
+        next(row for row in changed['nodes'] if row['ID']=='3000')['Name']='Unrelated change'
+        changed['revision']=planner.revision(changed['nodes'],changed['members'])
+        with self.assertRaisesRegex(ConflictError,'older folder confirmation'):
+            store.renew_tree_delete_request(legacy,changed)
+        self.assertEqual(legacy,before)
+
+    def test_legacy_mixed_interruption_recovery_retry_and_committed_replay_preserve_shape(self):
+        request={key:value for key,value in self.request().items() if key not in store._TREE_DELETE_FIELDS}
+        before=self.state(),self.xml.read_bytes()
+        def interrupt(phase):
+            if phase=='sql-applied':raise RuntimeError('owned legacy mixed interruption')
+        with mock.patch.object(store,'_fault',side_effect=interrupt):
+            with self.assertRaises(RuntimeError):self.writer.apply(request,collection_pins=self.writer.prepare_collection_pins(request))
+        restarted=store.PlaylistStore(self.authority,self.root/'recovery')
+        self.assertEqual(restarted.recover(),'rolled-back')
+        self.assertEqual((self.state(),self.xml.read_bytes()),before)
+        renewed=restarted.prepare_retry(request)
+        self.assertFalse(store._TREE_DELETE_FIELDS.intersection(renewed))
+        pins=restarted.prepare_collection_pins(renewed);restarted.apply(renewed,collection_pins=pins)
+        after=self.state(),self.xml.read_bytes()
+        self.assertEqual(restarted.prepare_retry(renewed),renewed)
+        restarted.apply(renewed,collection_pins=pins)
+        self.assertEqual((self.state(),self.xml.read_bytes()),after)
+
+    def test_mixed_confirmation_fields_are_versioned_complete_and_strict(self):
+        request=self.request()
+        for change in ('missing-profile','missing-revision','unknown-profile','invalid-revision'):
+            changed=deepcopy(request)
+            if change=='missing-profile':changed.pop('tree_scope_profile')
+            elif change=='missing-revision':changed.pop('tree_scope_revision')
+            elif change=='unknown-profile':changed['tree_scope_profile']='unaccepted-future-scope'
+            else:changed['tree_scope_revision']='not a digest'
+            with self.subTest(change=change),self.assertRaises(WriteProofError):store.validate_request(changed)
+
     def test_interrupted_tree_recovers_exact_pair_and_retry_persists_new_child_clocks(self):
         request=self.request();pins=self.writer.prepare_collection_pins(request)
         before=self.state(),self.xml.read_bytes()
@@ -476,6 +568,106 @@ class TreeDeletionGestures(unittest.TestCase):
         self.assertEqual(self.window.lib.source_playlist_catalog,before)
         self.assertEqual(self.window._native_presentation().playlists,[])
         self.assertEqual(set(self.window.lib.tracks_by_id),{'one'})
+
+    def test_smart_tree_confirmation_preserves_a_newer_queued_descendant_rename(self):
+        from desktop.rekordbox_playlists import QMessageBox
+        catalog=self.window.lib.source_playlist_catalog
+        before=deepcopy(catalog)
+        def edited(*_args):
+            self.assertTrue(self.controller.enqueue(store.request_for(catalog,'rename',
+                identity='2000',name='Newer child')))
+            return QMessageBox.Yes
+        with mock.patch.object(self.controller,'smart_delete_reason',return_value=''), \
+                mock.patch.object(QMessageBox,'question',side_effect=edited):
+            self.window._native_delete('1000')
+        self.assertEqual([job['request']['operation'] for job in self.controller.pending],['rename'])
+        projected=self.window._native_presentation().source_playlist_catalog
+        self.assertEqual(next(row for row in projected['nodes'] if row['ID']=='2000')['Name'],'Newer child')
+        self.assertEqual(self.window.lib.source_playlist_catalog,before)
+        self.window._save_state.assert_called_once()
+
+    def test_smart_tree_confirmation_preserves_newer_queued_song_occurrences(self):
+        from desktop.rekordbox_playlists import QMessageBox
+        catalog=self.window.lib.source_playlist_catalog
+        def added(*_args):
+            self.assertTrue(self.controller.enqueue(store.request_for(catalog,'append',identity='2000',
+                tracks=[self.window.lib.tracks_by_id['one']])))
+            return QMessageBox.Yes
+        with mock.patch.object(self.controller,'smart_delete_reason',return_value=''), \
+                mock.patch.object(QMessageBox,'question',side_effect=added):self.window._native_delete('1000')
+        self.assertEqual([job['request']['operation'] for job in self.controller.pending],['append'])
+        members=self.window._native_presentation().source_playlist_catalog['members']
+        self.assertEqual([(row['PlaylistID'],row['ContentID'],row['TrackNo']) for row in members],[('2000','one',1)])
+        self.window._save_state.assert_called_once()
+
+    def test_smart_tree_confirmation_cannot_adopt_a_new_child_rule(self):
+        from desktop.rekordbox_playlists import QMessageBox
+        catalog=self.window.lib.source_playlist_catalog;rule=planner.smart_tag_rule('3000',['1','2'])
+        def edited(*_args):
+            next(row for row in catalog['nodes'] if row['ID']=='3000')['SmartList']=rule
+            catalog['revision']=planner.revision(catalog['nodes'],catalog['members'])
+            return QMessageBox.Yes
+        with mock.patch.object(self.controller,'smart_delete_reason',return_value=''), \
+                mock.patch.object(QMessageBox,'question',side_effect=edited):self.window._native_delete('1000')
+        self.assertEqual(self.controller.pending,[]);self.window._save_state.assert_not_called()
+        self.assertEqual(next(row for row in catalog['nodes'] if row['ID']=='3000')['SmartList'],rule)
+
+    def test_smart_tree_admission_and_projection_independently_check_semantic_scope(self):
+        catalog=self.window.lib.source_playlist_catalog;captured=store.tree_delete_for(catalog,'1000')
+        next(row for row in catalog['nodes'] if row['ID']=='2000')['Name']='Newer child'
+        # Deliberately retain the old outer revision: independent envelope proof
+        # must protect both admission and a malformed producer's saved preview.
+        with mock.patch.object(self.controller,'smart_delete_reason',return_value=''):
+            self.assertFalse(self.controller.enqueue(captured))
+        self.assertEqual(self.controller.pending,[]);self.window._save_state.assert_not_called()
+        self.window.settings['rekordbox_playlist_edits']=[dict(source=str(self.window.lib.source),
+            library_id=self.window.lib.source_library_id,request=captured,error='',retry=False)]
+        projected=self.window._native_presentation().source_playlist_catalog
+        self.assertEqual({row['ID'] for row in projected['nodes']},{'1000','2000','3000'})
+        self.assertEqual(next(row for row in projected['nodes'] if row['ID']=='2000')['Name'],'Newer child')
+
+    def test_failed_legacy_tree_ack_renewal_preserves_complete_request_and_reserves_its_clocks(self):
+        # Exercise the production ACK callback with a disposable, explicit
+        # causal catalog result. The native SQL/recovery contract is proved by
+        # PlaylistTreeDeletion; this case owns FIFO retention and clock ordering.
+        catalog=self.window.lib.source_playlist_catalog
+        head=store.request_for(catalog,'rename',identity='2000',name='Saved child rename')
+        tree={key:value for key,value in store.tree_delete_for(catalog,'1000').items()
+              if key not in store._TREE_DELETE_FIELDS}
+        root=store.request_for(catalog,'rename',identity='1000',name='Later root rename')
+        clock=head['xml_timestamp']+100
+        head['xml_timestamp']=clock
+        next(child for child in tree['requests'] if child['playlist_id']=='2000')['xml_timestamp']=clock-5
+        tree['requests'][-1]['xml_timestamp']=clock+30
+        root['xml_timestamp']=clock+5
+        for request in (head,tree,root):store.validate_request(request)
+        def job(request):return dict(source=str(self.window.lib.source),library_id=self.window.lib.source_library_id,
+                                     request=deepcopy(request),error='',retry=False)
+        original=[job(head),job(tree),job(root)]
+        fresh=deepcopy(catalog)
+        next(row for row in fresh['nodes'] if row['ID']=='2000')['Name']=head['name']
+        fresh['revision']=planner.revision(fresh['nodes'],fresh['members'])
+        for causal in (True,False):
+            with self.subTest(causal=causal):
+                self.window.lib.source_playlist_catalog=deepcopy(catalog)
+                self.window.settings['rekordbox_playlist_edits']=deepcopy(original)
+                self.controller.not_before=0
+                callbacks=[]
+                with mock.patch.object(self.window.tag_controller,'run_playlist_job',
+                        side_effect=lambda _work,finished:callbacks.append(finished)):
+                    self.controller.pump()
+                self.assertEqual(len(callbacks),1)
+                transition=(head['revision'],fresh['revision']) if causal else None
+                callbacks[0](SimpleNamespace(error=None,result=dict(catalog=deepcopy(fresh),transition=transition)))
+                tail=self.controller.pending
+                self.assertEqual(len(tail),2);self.assertTrue(tail[0]['error'])
+                self.assertEqual(tail[0]['request'],tree)
+                if causal:
+                    self.assertFalse(tail[1]['error'])
+                    self.assertGreater(tail[1]['request']['xml_timestamp'],tree['requests'][-1]['xml_timestamp'])
+                    self.assertEqual(tail[1]['request']['revision'],fresh['revision'])
+                else:
+                    self.assertTrue(tail[1]['error']);self.assertEqual(tail[1]['request'],root)
 
     def test_confirmation_cannot_absorb_new_descendants_and_projection_preserves_them(self):
         from desktop.rekordbox_playlists import QMessageBox

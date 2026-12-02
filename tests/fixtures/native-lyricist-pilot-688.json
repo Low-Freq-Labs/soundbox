@@ -1,0 +1,63 @@
+{
+  "provenance": "Native6.8.8.0308 generated bare-local pilot printable ASCII Lyricist creation and replacement. Exact scalar/revision/counter/clock facts, without library identity, paths, authority or curation; native related catalogs unchanged.",
+  "cases": [
+    {
+      "field": "lyricist",
+      "counter_before": 383285,
+      "counter_after": 383287,
+      "target_before": {
+        "Lyricist": "",
+        "TrackInfoUpdated": "39",
+        "rb_local_usn": 383285,
+        "updated_at": "2026-12-02 04:24:01.373 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "Lyricist": "SoundBox lyricist reference",
+        "TrackInfoUpdated": "40",
+        "rb_local_usn": 383287,
+        "updated_at": "2026-12-02 04:28:02.114 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      }
+    },
+    {
+      "field": "lyricist",
+      "counter_before": 383287,
+      "counter_after": 383289,
+      "target_before": {
+        "Lyricist": "SoundBox lyricist reference",
+        "TrackInfoUpdated": "40",
+        "rb_local_usn": 383287,
+        "updated_at": "2026-12-02 04:28:02.114 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "Lyricist": "SoundBox lyricist writer check",
+        "TrackInfoUpdated": "41",
+        "rb_local_usn": 383289,
+        "updated_at": "2026-12-02 04:29:35.286 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      }
+    }
+  ]
+}

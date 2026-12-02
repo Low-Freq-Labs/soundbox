@@ -1,6 +1,6 @@
 # SoundBox roadmap
 
-Reviewed November30,2026. [HANDOFF](HANDOFF.md) records the actual source, installed
+Reviewed December1–2,2026. [HANDOFF](HANDOFF.md) records the actual source, installed
 app, release checks and pending acceptance. This page tracks current work;
 [dated release evidence](test-release-gate.md) and the
 [earlier roadmap](archive/roadmap-through-2026-11-05.md) retain historical results.
@@ -20,8 +20,9 @@ Personal186 closes the November30 saved-state compatibility delivery: explicit
 adoption added520 display receipts without changing original history/missing raw
 paths, and current fresh/cached/unverified Graveyard views agree on16 rows.
 Guarded installation, runtime preservation and accepted cleanup are complete.
-Maintaining that saved presentation after later identity changes remains the
-next source fix; it requires coordinated verified/canonical/cache publication.
+The later source candidate now maintains that presentation through paired
+verified refresh, native ACKs, source selection and canonical/cache publication.
+Its source validation is separate from installed186 and future runtime acceptance.
 [HANDOFF](HANDOFF.md) owns exact installed identity and delivery evidence.
 
 The [beta release checklist](rc-beta-checklist.md) is the single next-work queue:
@@ -140,6 +141,9 @@ source domains, current implementation and remaining gaps.
 - Title/artist saves and migration use the independently accepted metadata profile
   and shared guarded writer. Broader Track Info fields, curated native artwork,
   unsupported album/cloud transitions and other metadata scopes remain open.
+  The December1 exact6.8.8 Title/Artist and12-field pilots are accepted; ordinary
+  new-field editor/queue/readback/ACK integration and general6.8.8 enrollment are
+  separate unfinished work. Historical6.8.7 authorities remain unchanged.
 - Initial full WAV and narrow CBR MP3 analysis have independent accepted profiles;
   broader codecs, existing-analysis replacement and gain remain separate gates.
 - Tag/smart deletion envelopes, older/synced records, intelligent-list exclusions

@@ -275,6 +275,29 @@ class TerminalSnapshotOrdering(unittest.TestCase):
         NativeDeckBackend._poll(backend)
         backend.endOfMedia.emit.assert_called_once_with()
 
+    def test_new_play_or_seek_rearms_end_without_an_intermediate_poll(self):
+        for command in ('play', 'setPosition'):
+            with self.subTest(command=command):
+                backend = self.backend(error=0)
+                backend._lib.sb_deck_has_ended.return_value = True
+                NativeDeckBackend._poll(backend)
+                for cycle in range(3):
+                    if command == 'play': backend.play()
+                    else: backend.setPosition(60000)
+                    # The next observed snapshot can already be terminal for
+                    # a zero/one-frame tail; no paused poll is guaranteed.
+                    NativeDeckBackend._poll(backend)
+                    NativeDeckBackend._poll(backend)
+                    self.assertEqual(backend.endOfMedia.emit.call_count, cycle + 2)
+
+    def test_positive_sub_millisecond_duration_finishes_loading(self):
+        backend = self.backend(error=0)
+        backend._snapshot.duration_frames = 1
+        NativeDeckBackend._poll(backend)
+        self.assertFalse(backend._loading)
+        self.assertEqual(backend._duration_ms, 1)
+        backend.durationChanged.emit.assert_called_once_with(1)
+
     def test_each_reentrant_snapshot_boundary_retires_old_source_tail(self):
         for boundary in ('duration', 'position', 'end', 'state', 'ramp'):
             for action in ('new-source', 'same-path', 'close'):
@@ -552,6 +575,113 @@ class NativeDeckContract(unittest.TestCase):
         self._wait_until(lambda: self.deck.position() > 50)
         self.deck.pause()
         self._assert_decoder_parked()
+
+    def test_short_and_exact_eof_seeks_end_once_without_an_intermediate_poll(self):
+        original = _sha256(self.audio)
+        events = []
+        self.deck.endOfMedia.connect(lambda: events.append(True))
+        self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
+        self._wait_until(lambda: self.deck.duration() == 2000)
+        self.deck._poll_timer.stop()
+        for parked in (False, True):
+            for tail in (0, 1, 4095, 4096, 4097):
+                with self.subTest(parked=parked, remaining_frames=tail):
+                    before = len(events)
+                    self.deck.pause()
+                    self.deck.setPosition((88200 - tail) * 1000 / 44100)
+                    if parked: self._assert_decoder_parked()
+                    self.assertFalse(self.deck._lib.sb_deck_has_ended(self.deck._handle))
+                    self.deck.play()
+                    self._wait_until(lambda: self.deck._lib.sb_deck_has_ended(self.deck._handle))
+                    self.deck._poll()
+                    self.deck._poll()
+                    self.assertEqual(len(events), before + 1)
+                    self.assertEqual(self.deck._snapshot.position_frames, 88200)
+                    self.assertEqual(self.deck._snapshot.error_code, 0)
+                    self.deck._poll_timer.stop()
+        self.assertEqual(_sha256(self.audio), original)
+
+    def test_sub_threshold_clips_park_paused_then_play_and_replay_once(self):
+        events = []
+        self.deck.endOfMedia.connect(lambda: events.append(True))
+        for rate in (44100, 48000):
+            for frames in (1, 1000, 4095):
+                with self.subTest(rate=rate, frames=frames):
+                    audio = Path(self.temp.name) / f'short-{rate}-{frames}.wav'
+                    with wave.open(str(audio), 'wb') as out:
+                        out.setnchannels(2)
+                        out.setsampwidth(2)
+                        out.setframerate(rate)
+                        out.writeframes(bytes(frames * 4))
+                    original = _sha256(audio)
+                    before = len(events)
+                    self.deck._poll_timer.start()
+                    self.deck.setSource(QUrl.fromLocalFile(str(audio)))
+                    self._wait_until(lambda: self.deck._snapshot.duration_frames == frames
+                                     and not self.deck._loading)
+                    self._assert_decoder_parked()
+                    self.assertEqual(len(events), before)
+                    self.assertFalse(self.deck._lib.sb_deck_has_ended(self.deck._handle))
+                    self.deck._poll_timer.stop()
+                    for replay in range(2):
+                        self.deck.play()
+                        self._wait_until(lambda: self.deck._lib.sb_deck_has_ended(self.deck._handle))
+                        self.deck._poll()
+                        self.deck._poll()
+                        self.assertEqual(len(events), before + replay + 1)
+                        self.assertEqual(self.deck._snapshot.position_frames, frames)
+                        self.assertEqual(self.deck._snapshot.error_code, 0)
+                        self.deck._poll_timer.stop()
+                    self.assertEqual(_sha256(audio), original)
+
+    def test_eof_gain_envelopes_finish_and_latest_completion_keeps_ownership(self):
+        self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
+        self._wait_until(lambda: self.deck.duration() == 2000)
+        completed = []
+        self.deck.setPosition(88199 * 1000 / 44100)
+        self.deck.ramp_gain(0, 120, lambda: completed.append('tail'))
+        self.deck.play()
+        self._wait_until(lambda: completed == ['tail'])
+        self.assertTrue(self.deck._end_emitted)
+        self.deck.ramp_gain(0, 120, lambda: completed.append('obsolete'))
+        self.deck.ramp_gain(0, 24, lambda: completed.append('latest'))
+        self._wait_until(lambda: completed == ['tail', 'latest'])
+        self._assert_decoder_parked()
+        self.assertEqual(completed, ['tail', 'latest'])
+
+    def test_pending_short_tail_yields_to_pause_stop_seek_and_source_replacement(self):
+        events = []
+        self.deck.endOfMedia.connect(lambda: events.append(True))
+        self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
+        self._wait_until(lambda: self.deck.duration() == 2000)
+        self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
+        self.deck.play()
+        self.deck.pause()
+        self.deck.setPosition(88199 * 1000 / 44100)
+        self._assert_decoder_parked()
+        self.assertEqual(events, [])
+        self.deck.setPosition(400)
+        self.deck.play()
+        self._wait_until(lambda: 450 < self.deck.position() < 1200)
+        self.assertEqual(events, [])
+        self.deck.stop()
+        self._wait_until(lambda: self.deck.position() == 0)
+        self._assert_decoder_parked()
+        self.assertEqual(events, [])
+        # The source load's header may still be opening when the next seek and
+        # Play arrive. The accepted target must survive header publication.
+        self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
+        self.deck.setPosition(400)
+        self.deck.play()
+        self._wait_until(lambda: 450 < self.deck.position() < 1200)
+        self.assertEqual(events, [])
+        self.deck.setPosition(88199 * 1000 / 44100)
+        self.deck.play()
+        self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
+        self._wait_until(lambda: not self.deck._loading)
+        self._assert_decoder_parked()
+        self.assertEqual(self.deck.position(), 0)
+        self.assertEqual(events, [])
 
     def test_full_library_cue_retriggers_do_not_scan_and_return_within_response_budget(self):
         from desktop.app import MainWindow

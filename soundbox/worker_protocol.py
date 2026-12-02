@@ -59,7 +59,14 @@ class PipeChannel:
                 raise ProtocolError('Worker stopped reading')
             remaining = remaining[written:]
 
-    def receive(self, *, timeout: float | None = None) -> tuple[Any, int]:
+    def receive(self, *, timeout: float | None = None, max_bytes: int | None = None) -> tuple[Any, int]:
+        """Read one primitive; protocol refusal requires retiring this channel.
+
+        The optional bound rejects a logical size before body/fragment assembly,
+        so a rejected stream is not positioned at another message boundary.
+        """
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+            raise ValueError('Worker response limit must be a positive integer')
         deadline = None if timeout is None else time.monotonic() + timeout
 
         def exact(size: int) -> bytes:
@@ -81,6 +88,8 @@ class PipeChannel:
             size, fragmented = header & ~_FRAGMENT, bool(header & _FRAGMENT)
             if not 0 < size <= FRAME_BYTES:
                 raise ProtocolError('Worker response exceeds the bounded frame')
+            if not fragmented and max_bytes is not None and size > max_bytes:
+                raise ProtocolError('Worker response exceeds the requested byte limit')
             return exact(size), fragmented
 
         def decode(raw):
@@ -109,6 +118,8 @@ class PipeChannel:
                 if (not FRAME_BYTES < total <= sys.maxsize or count < 2
                         or count != (total + _CHUNK_BYTES - 1) // _CHUNK_BYTES):
                     raise ProtocolError('Invalid worker fragment resource declaration')
+                if max_bytes is not None and total > max_bytes:
+                    raise ProtocolError('Worker response exceeds the requested byte limit')
             if part[2:4] != (count, total):
                 raise ProtocolError('Worker fragment declaration changed')
             assert count is not None and total is not None

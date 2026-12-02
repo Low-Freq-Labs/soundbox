@@ -6,7 +6,7 @@ from PySide6.QtCore import QObject, QTimer
 from soundbox.state_io import StateChangedError
 
 
-QUEUES = ('shared_import_jobs', 'analysis_jobs', 'native_analysis_jobs',
+QUEUES = ('shared_import_jobs', 'analysis_jobs', 'native_analysis_jobs', 'media_conversion_jobs',
           'pending_prep_edits', 'rekordbox_playlist_edits', 'pending_tag_definitions',
           'pending_tag_assignments', 'pending_metadata_edits', 'usb_settings_edits')
 METADATA = ('pending_metadata_edits', 'source_truth_migration', 'source_truth_alias_next')
@@ -33,6 +33,7 @@ class QuitSaves(QObject):
         self.checkpoint = None
         self.verified = None
         self._metadata_retention = None
+        self._source_scope = None
         self.error = None
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
@@ -42,7 +43,9 @@ class QuitSaves(QObject):
         if self.verified is None:return ()
         repository, proof, values = self.verified
         w = self.window
+        from .source_jobs import ownership
         if (w._state_repository is repository and repository.current_verification(proof)
+                and self._source_scope==ownership(getattr(w,'lib',None))
                 and all(w.settings.get(key) == value for key, value in values.items())
                 and (self._metadata_retention is None or self._metadata_retention[0].import_failure_retention_current(
                     self._metadata_retention[1]))):
@@ -59,7 +62,12 @@ class QuitSaves(QObject):
             self.requested = True
             self.error = None
         if self.checkpoint is None and self.error is None:
+            from .source_jobs import ownership,retained_intentions,KEYS
+            source_scope=ownership(getattr(w,'lib',None))
             values = failed_intentions(w.settings)
+            for key in KEYS:
+                values.pop(key,None)
+            values.update(deepcopy(retained_intentions(w)))
             metadata=getattr(w,'metadata_controller',None)
             capture_dependencies=getattr(metadata,'import_failure_retention_capture',lambda:None)
             dependencies=capture_dependencies()
@@ -83,6 +91,7 @@ class QuitSaves(QObject):
                     def current():
                         return bool(self.checkpoint is owner and not w._shutting_down
                             and w._state_repository is repository
+                            and ownership(getattr(w,'lib',None))==source_scope
                             and all(w.settings.get(key) == value for key, value in values.items())
                             and (dependencies is None or metadata.import_failure_retention_current(
                                 dependencies,checkpoint_token=checkpoint_token))
@@ -98,6 +107,7 @@ class QuitSaves(QObject):
                                     failed(StateChangedError('Saved source acknowledgement lost its Quit owner'));return
                             self.checkpoint = None
                             self.verified = repository, proof, payload
+                            self._source_scope=source_scope
                             self._metadata_retention=(metadata,dependencies) if dependencies is not None else None
                             if self.requested:self.poll()
                         QTimer.singleShot(0,self,finish)

@@ -1346,6 +1346,53 @@ def run(
     report.bytes_to_copy = bytes_copied
     cancelled = cancelled or bool(should_cancel and should_cancel())
 
+    def keep_previous_playlists():
+        # A cancellation before any media work can leave a previously complete
+        # export untouched. Verify only its small owned playlist artifacts; this
+        # neither verifies today's audio nor acknowledges a new export.
+        if dry_run or session is None:return False
+        seen:dict[str,str]={}
+        try:
+            for idx,plist in enumerate(selected):
+                entries=entries_by_pl[idx]
+                key=manifest.playlist_key(plist)
+                if previous_manifest.get('playlists',{}).get(key,{}).get('sig')!=manifest.playlist_sig(
+                        plist,getattr(lib,'hidden_ids',frozenset()),getattr(lib,'removed_by_playlist',None)):return False
+                paths=[]
+                if layout in ('tree','both'):
+                    paths.append(pl_mod.tree_playlist_path(playlists_root,plist.destination_folder_path,plist.name))
+                if layout in ('flat','both'):
+                    paths.append(pl_mod.flat_playlist_path(playlists_root,[] if concise_playlists else plist.destination_folder_path,plist.name))
+                expected=pl_mod.render_m3u8(entries).encode('utf-8');sha=hashlib.sha256(expected).hexdigest()
+                for path in paths:
+                    relative='/'+path.relative_to(target).as_posix();alias=_destination_key(relative)
+                    if alias in seen:
+                        if seen[alias]!=key:return False
+                        continue
+                    seen[alias]=key;row=managed_files.get(relative,{})
+                    if (row.get('kind')!='playlist' or row.get('owned') is not True or row.get('source')!=key
+                            or row.get('size')!=len(expected) or row.get('sha256')!=sha):return False
+                    path=session.guard(path)
+                    descriptor=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+                    with os.fdopen(descriptor,'rb') as stream:
+                        details=os.fstat(stream.fileno())
+                        if not stat_mod.S_ISREG(details.st_mode) or details.st_size!=len(expected):return False
+                        if stream.read(len(expected)+1)!=expected:return False
+            return True
+        except (OSError,RuntimeError):return False
+
+    keep_cancelled=False
+    if cancelled and not (copied_paths or already or global_errors):
+        # Match the ordinary cancelled playlist commit boundary: only bounded
+        # playlist text is inspected here, with no source/audio acquisition.
+        with cancellation_disabled():keep_cancelled=keep_previous_playlists()
+    if keep_cancelled:
+        report.cancelled=True
+        report.playlists=[PlaylistReport(name=plist.display_path,in_playlist=len(entries_by_pl[idx]),
+            found=sum(entry.device_path is not None for entry in entries_by_pl[idx]),
+            missing=sum(entry.device_path is None for entry in entries_by_pl[idx])) for idx,plist in enumerate(selected)]
+        return report
+
     # --- Playlist phase ---------------------------------------------------
     # Runs even after a cancel: every playlist still gets an HONEST m3u8 of what
     # made it onto the device, so finished/partial playlists are usable NOW and
@@ -1362,27 +1409,18 @@ def run(
         pr.already_present = sum(1 for e in entries if e.device_path in already)
         pr.conflicts = sum(1 for e in entries if e.device_path in conflicts)
 
-        if cancelled:
-            # Cancel semantics: the playlist file must describe what's actually ON
-            # the device — a playable partial, not a full list with dead entries.
-            # (Entries not yet processed may still exist from an earlier export, so
-            # fall back to a stat for those.)
-            kept, skipped = [], 0
-            for e in entries:
-                if e.device_path is None:
-                    kept.append(e)  # keep the "# MISSING:" comment (source gone)
-                elif (e.device_path in copied_paths or e.device_path in already
-                        or (target / e.device_path.lstrip("/")).exists()):
-                    kept.append(e)
-                else:
-                    skipped += 1
-            text = pl_mod.render_m3u8(kept)
-            if skipped:
-                incomplete.add(manifest.playlist_key(plist))
-                text += (f"# CANCELLED: {skipped} track(s) not exported — "
-                         f"sync the device to finish\n")
-        else:
-            text = pl_mod.render_m3u8(entries)
+        # An existing name alone never proves the selected audio. Conflicts and
+        # unprocessed rows after error/cancellation cannot enter playable M3Us.
+        # Keep only paths admitted by the copy/reuse phase. Ordinary managed
+        # Sync retains its independently captured inventory-reuse contract.
+        kept=[entry for entry in entries if entry.device_path is None
+              or entry.device_path in copied_paths or entry.device_path in already]
+        skipped=len(entries)-len(kept)
+        text=pl_mod.render_m3u8(kept)
+        if skipped:
+            incomplete.add(manifest.playlist_key(plist))
+            reason='CANCELLED' if cancelled else 'INCOMPLETE'
+            text+=(f'# {reason}: {skipped} track(s) not exported — sync the device to finish\n')
         out_paths: list[Path] = []
         if layout in ("tree", "both"):
             out_paths.append(pl_mod.tree_playlist_path(playlists_root, plist.destination_folder_path, plist.name))
@@ -1403,7 +1441,6 @@ def run(
             resolved_paths.append(op)
 
         for op in resolved_paths:
-            pr.playlist_files.append(str(op))
             if not dry_run:
                 device_playlist_path = "/" + str(
                     op.relative_to(target)).replace(os.sep, "/")
@@ -1438,6 +1475,8 @@ def run(
                     incomplete.add(playlist_identity)
                     pr.errors.append(
                         f"ERROR writing playlist {op}: {exc}")
+                    continue
+            pr.playlist_files.append(str(op))
 
         report.playlists.append(pr)
 

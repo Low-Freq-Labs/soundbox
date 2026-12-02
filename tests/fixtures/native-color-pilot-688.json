@@ -1,0 +1,67 @@
+{
+  "provenance": "Native6.8.8.0308 generated bare local pilot Blue selection stores raw ColorID string7. Only Content/revision/counter/clock facts; native color catalog unchanged. Catalog rows in tests are generated independently, not copied curation.",
+  "display_map": {
+    "Blue": "7",
+    "Green": "5"
+  },
+  "cases": [
+    {
+      "field": "color",
+      "counter_before": 383265,
+      "counter_after": 383267,
+      "target_before": {
+        "ColorID": "0",
+        "TrackInfoUpdated": "29",
+        "rb_local_usn": 383265,
+        "updated_at": "2026-12-02 03:22:33.103 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "ColorID": "7",
+        "TrackInfoUpdated": "30",
+        "rb_local_usn": 383267,
+        "updated_at": "2026-12-02 03:34:40.110 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      }
+    },
+    {
+      "field": "color",
+      "counter_before": 383267,
+      "counter_after": 383269,
+      "target_before": {
+        "ColorID": "7",
+        "TrackInfoUpdated": "30",
+        "rb_local_usn": 383267,
+        "updated_at": "2026-12-02 03:34:40.110 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "ColorID": "5",
+        "TrackInfoUpdated": "31",
+        "rb_local_usn": 383269,
+        "updated_at": "2026-12-02 03:38:01.258 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      }
+    }
+  ]
+}

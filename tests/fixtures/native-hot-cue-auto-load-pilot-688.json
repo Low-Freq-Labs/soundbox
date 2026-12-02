@@ -1,0 +1,36 @@
+{
+  "provenance": "Native6.8.8.0308 generated bare-local pilot Hot Cue Auto Load checkbox Off; raw empty string, not off/NULL/bool. Publish stays on. Only raw scalar/revision/counter/clock facts; no library identity, paths, authority or curation.",
+  "cases": [
+    {
+      "field": "hot_cue_auto_load",
+      "counter_before": 383273,
+      "counter_after": 383275,
+      "target_before": {
+        "HotCueAutoLoad": "on",
+        "DeliveryControl": "on",
+        "TrackInfoUpdated": "33",
+        "rb_local_usn": 383273,
+        "updated_at": "2026-12-02 03:46:24.509 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      },
+      "target_after": {
+        "HotCueAutoLoad": "",
+        "DeliveryControl": "on",
+        "TrackInfoUpdated": "34",
+        "rb_local_usn": 383275,
+        "updated_at": "2026-12-02 03:54:55.346 +00:00",
+        "Analysed": 0,
+        "rb_data_status": 0,
+        "rb_local_data_status": 0,
+        "rb_local_deleted": 0,
+        "rb_local_synced": 0,
+        "usn": null
+      }
+    }
+  ]
+}

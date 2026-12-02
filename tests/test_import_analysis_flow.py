@@ -1017,6 +1017,53 @@ class ImportAnalysisFlow(unittest.TestCase):
         self.assertEqual(StateRepository(w._data_file).load()['imported'],w.imported)
         self.assertTrue(w._begin_state_maintenance());w._end_state_maintenance()
 
+    def _held_state_publication(self):
+        from desktop.state_commit import StateCommitter
+        w=self.win;self.assertTrue(w._save_state());w._state_committer=StateCommitter(w)
+        entered=threading.Event();release=threading.Event();self.addCleanup(release.set)
+        commit=w._state_repository.commit_patch
+        def held(*args,**kwargs):
+            entered.set()
+            if not release.wait(5):raise AssertionError('Held state publication was not released')
+            return commit(*args,**kwargs)
+        self.enterContext(mock.patch.object(w._state_repository,'commit_patch',side_effect=held))
+        self.assertTrue(w._state_committer.submit({('settings','accepted-state'):True},(),mock.Mock(),mock.Mock()))
+        self.assertTrue(entered.wait(2));return release
+
+    def test_joined_folder_result_waits_for_canonical_owner_without_dropping_accepted_import(self):
+        w=self.win;w.settings['analysis']=dict(automatic=False)
+        folder=self.root/'joined-folder';folder.mkdir();path=folder/'new.wav';path.write_bytes(b'accepted folder file')
+        entered=threading.Event();expand_release=threading.Event();self.addCleanup(expand_release.set)
+        expand=imports.expand_paths
+        def held(*args,**kwargs):
+            entered.set()
+            if not expand_release.wait(5):raise AssertionError('Folder result did not join')
+            return expand(*args,**kwargs)
+        with mock.patch('soundbox.imports.expand_paths',side_effect=held),mock.patch.object(w,'_probe_import_metadata'):
+            w._import_files([str(folder)]);self.assertTrue(entered.wait(2))
+            state_release=self._held_state_publication();expand_release.set()
+            self.wait(lambda:w._import_tasks.pending==0)
+            self.assertFalse(w.imported);self.assertTrue(w._state_committer.pending)
+            self.assertEqual(len(w._state_committer._deliveries),1)
+            self.assertFalse(w._begin_state_maintenance())
+            state_release.set();self.wait(lambda:bool(w.imported) and not w._state_committer.pending)
+        tid,=w.imported
+        self.assertEqual(str(w.lib.tracks_by_id[tid].path),str(path))
+        self.assertEqual(StateRepository(w._data_file).load()['imported'],w.imported)
+
+    def test_joined_metadata_result_waits_for_canonical_owner_then_persists_complete_details(self):
+        track=self.track('joined-metadata');path=track.path;w=self.win
+        with wave.open(str(path),'wb') as audio:
+            audio.setnchannels(1);audio.setsampwidth(2);audio.setframerate(44100);audio.writeframes(b'\0\0'*44100)
+        w.imported[track.track_id]=dict(path=str(path),size=path.stat().st_size,time=0)
+        release=self._held_state_publication();w._probe_import_metadata([track.track_id])
+        self.wait(lambda:w._import_tasks.pending==0)
+        self.assertEqual(w.imported[track.track_id]['time'],0)
+        self.assertEqual(len(w._state_committer._deliveries),1)
+        release.set();self.wait(lambda:not w._state_committer.pending)
+        self.assertEqual(w.imported[track.track_id]['time'],1)
+        self.assertEqual(StateRepository(w._data_file).load()['imported'],w.imported)
+
     def test_import_metadata_save_failure_retains_records_and_track_until_durable_retry(self):
         track=self.track('metadata-save');path=track.path;w=self.win
         with wave.open(str(path),'wb') as audio:
@@ -1125,7 +1172,8 @@ class ImportAnalysisFlow(unittest.TestCase):
         rec=w.imported[track.track_id]
         self.assertEqual((rec['time'],rec['size'],rec['added_ts'],rec['file_bookmark']),
                          (0,path.stat().st_size,123,'existing'))
-        self.assertEqual(set(rec),{'path','time','size','added_ts','file_bookmark'})
+        self.assertEqual(set(rec),{'path','time','size','added_ts','file_bookmark','audio_sha256'})
+        self.assertEqual(rec['audio_sha256'],hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertEqual(StateRepository(w._data_file).load()['imported'],w.imported)
 
     def test_import_probe_publishes_only_unchanged_members_of_a_mixed_batch(self):
@@ -1167,6 +1215,38 @@ class ImportAnalysisFlow(unittest.TestCase):
         saved=StateRepository(w._data_file).load()
         self.assertEqual(saved['imported'],w.imported);self.assertEqual(saved['custom'],w.custom)
         self.assertEqual(saved['title_overrides'],w.titles)
+        self.assertEqual(saved['imported'][track.track_id]['audio_sha256'],hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_analysis_disabled_import_saves_original_digest_then_real_fix_links_relocates_it(self):
+        w=self.win;path=self.root/'original.wav';self._probe_wav(path)
+        w.settings['analysis']=dict(automatic=False)
+        expected=hashlib.sha256(path.read_bytes()).hexdigest()
+        gui=threading.get_ident();hash_threads=[];digest=imports._payload_digest
+        def observed_hash(*args,**options):
+            hash_threads.append(threading.get_ident())
+            return digest(*args,**options)
+        with mock.patch.object(imports,'_payload_digest',side_effect=observed_hash):
+            w.table.files_dropped.emit('',[str(path)])
+            self.wait(lambda:getattr(getattr(w,'_import_tasks',None),'pending',0)==0)
+        self.assertEqual(len(w.imported),1)
+        tid=next(iter(w.imported));saved=StateRepository(w._data_file).load()['imported']
+        self.assertEqual(saved[tid]['audio_sha256'],expected)
+        self.assertTrue(hash_threads);self.assertNotIn(gui,hash_threads)
+        self.assertEqual(w.settings.get(analysis_jobs.KEY,[]),[])
+        # Reconstruct the durable record before searching. No hash is manually
+        # seeded and no analysis component or native Locator is involved.
+        w.imported=saved;w.custom={'Keep':[tid]};w.titles[tid]='Curated original'
+        self.assertTrue(w._save_state())
+        moved=self.root/'moved'/'renamed.wav';moved.parent.mkdir();path.rename(moved)
+        w._fix_links([moved.parent])
+        self.wait(lambda:w.imported[tid]['path']==str(moved))
+        self.wait(lambda:not w._oneshots)
+        reloaded=StateRepository(w._data_file).load()
+        self.assertEqual(reloaded['imported'][tid]['audio_sha256'],expected)
+        self.assertEqual(reloaded['imported'][tid]['path'],str(moved))
+        self.assertEqual(reloaded['custom'],{'Keep':[tid]})
+        self.assertEqual(reloaded['title_overrides'][tid],'Curated original')
+        self.assertEqual(w.lib.tracks_by_id[tid].path,moved)
 
     def test_skipped_complete_file_duplicate_does_not_probe_details(self):
         w=self.win;track=self.track('skipped-details');path=track.path;self._probe_wav(path)

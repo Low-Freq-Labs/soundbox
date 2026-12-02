@@ -65,6 +65,41 @@ class DisposalReceipts(unittest.TestCase):
         settings[source_truth.CURATION]['active']['pins']['local']['uuid']='replaced'
         self.assertEqual(graveyard.disposed_ids(library,settings,{'local'}),set())
 
+    def test_receipt_retention_recomputes_pin_dependent_suppression(self):
+        from soundbox import source_truth
+        library=replace(self.library,tracks_by_id={});settings=deepcopy(self.settings)
+        settings[source_truth.CURATION]=dict(format='soundbox-source-truth-v1',active=dict(
+            scope=source_truth.scope(library),pins={'local':dict(native_id='1',uuid=UUID,path='/native/alias.wav')}),partitions={})
+        settings[graveyard.PRESENTATION_KEY]=graveyard.prepare_presentation(library,library,settings,{'local'},imported={})
+        self.assertTrue(graveyard.presentation_matches(library,settings,{'local'},imported={}))
+        settings[source_truth.CURATION]['active']['pins']={}
+        self.assertFalse(graveyard.presentation_matches(library,settings,{'local'},imported={}))
+        self.assertEqual(graveyard.disposed_ids(library,settings,{'local'}),set())
+
+    def test_removed_registered_import_needs_exact_observed_pin_binding_and_saved_path(self):
+        from soundbox import shared_imports,source_truth
+        binding=dict(source=str(self.library.source),library_id='123',local_id='local',native_id='1',
+                     native_uuid=UUID,canonical='/canonical/song.wav',native_path='/native/alias.wav')
+        settings={**deepcopy(self.settings),shared_imports.BINDINGS:[binding]}
+        settings[source_truth.CURATION]=dict(format='soundbox-source-truth-v1',active=dict(
+            scope=source_truth.scope(self.library),pins={'local':dict(native_id='1',uuid=UUID,path='/native/alias.wav')}),partitions={})
+        imported={'local':{'path':'/canonical/song.wav'}}
+        library=shared_imports.project(replace(self.library,tracks_by_id={}),[binding],unavailable={})
+        self.assertIn('local',library.source_binding_issues)
+        self.assertEqual(graveyard.disposed_ids(library,settings,{'local'},verified=True,imported=imported),{'local'})
+        for change in ('no-pin','binding','duplicate','relink','unknown-issue','native-alias','uuid-alias'):
+            with self.subTest(change=change):
+                candidate=deepcopy(settings);records=deepcopy(imported);fresh=deepcopy(library)
+                if change=='no-pin':candidate[source_truth.CURATION]['active']['pins']={}
+                elif change=='binding':candidate[shared_imports.BINDINGS][0]['native_path']='/different/raw.wav'
+                elif change=='duplicate':candidate[shared_imports.BINDINGS]*=2
+                elif change=='relink':records['local']['path']='/newer/relinked.wav'
+                elif change=='unknown-issue':fresh.source_binding_issues['unknown']='unresolved'
+                else:
+                    alias=replace(self.track,track_id='other',source_native_id='1' if change=='native-alias' else '99')
+                    fresh.tracks_by_id['other']=alias
+                self.assertEqual(graveyard.disposed_ids(fresh,candidate,{'local'},verified=True,imported=records),set())
+
     def test_unregistered_import_needs_its_own_exact_local_path_without_inventing_uuid(self):
         record={**self.record,'local_id':'sb-import','native_id':'sb-import','uuid':'',
                 'path':'/canonical/import.wav','native_path':'/canonical/import.wav'}
