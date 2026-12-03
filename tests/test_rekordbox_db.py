@@ -272,6 +272,25 @@ class TrackMapping(unittest.TestCase):
         self.assertTrue(t.source_analysis_path.endswith(
             "/rekordbox/share/PIONEER/USBANLZ/x/ANLZ0000.DAT"))
 
+    def test_raw_metadata_preserves_missing_null_zero_and_exact_switch_spelling(self):
+        track=self._track(Title=None,ArtistID=None,AlbumID='',GenreID='0',LabelID='12',
+            KeyID='17',ReleaseYear=0,ReleaseDate=None,Commnt='',DJPlayCount=0,
+            Rating=None,ColorID='0',HotCueAutoLoad='',Lyricist=None)
+        observed=_read_tracks(FakeDB(tracks=[track]))[str(track.ID)]
+        expected=dict(Title=None,ArtistID=None,AlbumID='',GenreID='0',LabelID='12',
+            KeyID='17',ReleaseYear=0,ReleaseDate=None,Commnt='',DJPlayCount=0,
+            Rating=None,ColorID='0',HotCueAutoLoad='',Lyricist=None)
+        self.assertEqual(observed.source_metadata_raw,expected)
+        self.assertIs(type(observed.source_metadata_raw['DJPlayCount']),int)
+        self.assertEqual(observed.info['hotCueAutoLoad'],'Off')
+        del track.ReleaseDate
+        track.HotCueAutoLoad='ON'
+        next_track=_read_tracks(FakeDB(tracks=[track]))[str(track.ID)]
+        self.assertNotIn('ReleaseDate',next_track.source_metadata_raw)
+        self.assertEqual(next_track.source_metadata_raw['HotCueAutoLoad'],'ON')
+        self.assertEqual(next_track.info['hotCueAutoLoad'],'On')
+        self.assertEqual(observed.source_metadata_raw,expected)
+
     def test_deleted_track_skipped(self):
         out = _read_tracks(FakeDB(tracks=[self._track(rb_local_deleted=1)]))
         self.assertEqual(out, {})

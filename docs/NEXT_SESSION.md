@@ -1,130 +1,75 @@
-# Next SoundBox session — desktop metadata integration
+# Next session — execute the parallel release plan
 
-Read [AGENTS](../AGENTS.md), [HANDOFF](HANDOFF.md), complete
-[runtime contracts](runtime-contracts.md), relevant folder guides and
-[GOTCHAS](GOTCHAS.md). Inspect Git status and preserve newer user edits.
+Read [AGENTS](../AGENTS.md), [HANDOFF](HANDOFF.md), the complete
+[runtime contracts](runtime-contracts.md), [execution plan](rc-beta-checklist.md)
+and [agent packets](release-workstreams.md). Inspect Git status and existing
+agents; preserve newer edits. Installed 189 is accepted; do not reinstall it or
+replay completed migration, pilots, Turn Up testing or diagnostic cleanup.
 
-## Execution for the next working session
+## The first turn is already planned
 
-Sonny wants sustained autonomous implementation through the day, in small tested
-sections. Once he starts the session, continue through the authorized local work
-queue without ending each section to request another routine confirmation. Give
-brief progress updates and keep the next concrete action ready. Read current
-instructions once, then revisit only relevant changed material.
+Sonny wants sustained autonomous local work with multiple subagents per section,
+clear human-readable code and independent validation. Do not spend the session
+recreating the inventory or treating all old unchecked release gates as missing
+code. The [ledger](rc-beta-ledger.json) preserves 269 original requirements and 10
+new DEV requirements; related requirements are cross-references, not dispatch gates.
 
-Choose routine reversible implementation details independently. Keep focused
-critical-path audits alongside fixes, using the existing checklist and compact
-finding receipts. Finish each slice's code, affected recovery/lifecycle checks
-and documentation before moving to the next slice. Preserve complete first
-frames, durable saves, newer drafts and source/repository ownership throughout.
+Root reserves exact files and uses the available **root + three worker slots**:
 
-If one domain needs a live acceptance, product choice or permission outside the
-current scope, prepare its concrete reviewable proposal and record that boundary;
-continue independent source/test work in the meantime. A blocked acceptance row
-does not block every local task. Ask only when an answer is actually needed for
-the next dependent action. New live-source writes, app control, installations,
-helper/device experiments and ordinary6.8.8 activation remain separately scoped.
-Stop when Sonny asks or when no meaningful authorized work can proceed.
+1. **A / P01 / S4:** implementation owner for the final-publication CDJ foreign-
+   arrival interval in `soundbox/cdj_transaction.py` and its reserved existing tests.
+   Keep fresh/replacement success controls and exact foreign preservation. Shared
+   primitive changes go to root; no physical/helper/mount work.
+2. **B / P01 / S4:** independent validator, with a separately reserved late-arrival
+   test module. Define positive and foreign-survivor expectations independently;
+   inspect actual commit/recovery boundaries, not only helper idempotence.
+3. **C / P03 / S1:** make the explicit analysed 105 Hot Cue profile/envelope contract
+   implementation-ready from existing sanitized facts. No source changes or new
+   permission files until contract review; native `ON`→Off is still unmeasured.
+4. **Root:** review C's contract, integrate accepted A/B changes, own shared-file
+   hooks/ledger and choose affected checks. No agent reviews its own implementation.
 
-## First work
+After P01 handoff, A/B take the distinct P02 recovery interval. After P03 review,
+C can implement P04 in disjoint reserved files and a different agent validates it.
+This supports two implementation lanes and a rotating validator within four slots.
+If a dependency stalls, use ready P08/P09/P10/P12 or S9-P1/S9-P3 work instead of
+idling all agents. Never overlap shared-file edits or run duplicate broad gates.
 
-All12 approved metadata expansion fields are accepted on the exact generated
-6.8.8 pilot; Title/Artist were accepted earlier. The registered WAV stays protected.
-Completed copied DB/XML/captures/helpers and next-field baselines are retired.
-Do not resume or replay any pilot. Compact operation evidence is indexed in
-`native-688-metadata-expanded-20261201/completion.json` under SoundBox's logs.
+## Every workstream gets multiple agents
 
-Continue META-014–020 in [the beta checklist](rc-beta-checklist.md), using local
-code and generated-library tests. Pilot success did not connect new fields to
-ordinary SoundBox editors, durable queues, verified readback or canonical ACK.
+S1–S9 each have implementation and independent-validation briefs in
+[agent packets](release-workstreams.md). S9's [whole-repo audit](maintainability-audit.md)
+identifies actual naming/size/implicit-interface debt and good boundaries to keep.
+Apply readable names/one-action-per-line/explicit ownership to new work immediately;
+refactor existing code through small DEV packets, not a repo-wide rewrite.
 
-1. Audit `desktop/metadata_controller.py`, `metadata_batch.py`, `track_info.py`,
-   `app.py` row overlays and engine field readers/request/ACK ownership. Existing
-   dispatcher and non-Title verification still assume Title/Artist.
-2. Define per-field raw native CAS and display codecs. Preserve NULL/zero/empty
-   distinctions, raw Key/Color IDs, native star integers and empty-string Off.
-   Reuse measured protocols without reinterpreting older journals or granting
-   broader analysed/synced/Unicode/clear/catalog-creation profiles.
-3. Validate and durably admit the entire mixed Save before any source write.
-   Exact source/song/field identities and captured older override leaves bind
-   ACK; newer same-field edits and unrelated drafts survive. Local overlays must
-   not conceal verified native readback or imply native success.
-4. Extend affected recovery/lifecycle/error tests and docs alongside each small
-   coherent slice. Existing pilot stores intentionally refuse ordinary metadata
-   ACK/retirement. Do not enable general6.8.8 authorities as an integration shortcut.
+A handoff names packet + requirement IDs, writable files, behavior, evidence type,
+checks and residual boundary. Root updates implementation and acceptance separately.
+Source-fixed work awaiting native/hardware acceptance stays credited. Current scope
+includes reversible local code, generated/copied owned fixtures and focused checks;
+new real-app/native/device/network/privileged steps need their concrete current scope.
+Prepare those proposals without blocking independent source work.
 
-The first concrete slice is a cohesive per-field raw/display contract and its
-generated tests. Inspect `soundbox/track_info.py`, `native_metadata_plan.py`,
-`rekordbox_metadata_pilot.py`, the separate Album/Genre/Label/scalar protocols,
-and `desktop/metadata_controller.py:_validate_queue/enqueue`. Prove raw types,
-field/profile separation, complete mixed-intent validation and old Title/Artist
-queue compatibility before adding dispatch. Merely widening the current string
-validator or accepted-field list would lose native CAS and profile boundaries.
-Reuse/extend `test_metadata_controller`, `test_metadata_batch`,
-`test_metadata_edit_persistence`, `test_metadata_async_state`,
-`test_track_info_selection` and the pilot recovery modules as their dependencies
-change. Preview named `metadata`/`rb-db`/`state` recovery selections with `--plan`.
+## Standing holds and finish rules
 
-Keep one release queue in the beta checklist. Supporting audits own reproducible
-findings and proof, not competing unchecked task lists. Dated detailed results
-are in [the historical session record](archive/handoff-2026-12-01-before-source-wrap.md).
+- Preserve complete first frames, coordinated audio/waveform readiness, current
+  selection/drafts, durable ACKs, original audio and exact source/record identity.
+- Preserve user curation, original conversions, the registered pilot WAV, required
+  offline fixtures/toolchain dependencies and unfinished recovery. Keep the saved
+  failed compressed conversion idle. No broad source authority or old JSON restamp.
+- GAP-015 crash-prefix/report work stays held; no replay or crash inspection until
+  Sonny reopens it. Ordinary complete validation remains required.
+- Helper deployment, privileged mounts, physical target operations, erase/replay
+  and permanent deletion are not implied by the plan. Keep FAT32/exFAT and all
+  foreign-file/positive-export controls; no whole-device/media-tree backups.
+- Run meaningful affected integration/recovery/Cocoa checks per small slice. Root
+  freezes and runs complete bare `./check.sh --render` before commit/push/wrap-up.
+  Gates never skip or weaken oracles; local evidence is not native acceptance.
+- Do not commit/push unless asked; “wrap up” follows the publication contract.
+  Runtime changes require the guarded build/install/relaunch procedure and its
+  current authorization. Retire completed payloads/one temporary previous app after
+  accepted verification; keep compact receipts, live state and pending recovery.
 
-## User and runtime boundaries
-
-Sonny chose this stopping point and will resume when ready. Work should stay out
-of his foreground. The completed exact-pilot app-control delegation has ended;
-get fresh explicit scope before any further real-app input/termination, live
-source experiment, installation, helper deployment or device action.
-
-Personal186 remains installed and accepted. Its original dirty build identity is
-unchanged; later source fixes are uninstalled. Do not restamp/reinstall186, replay
-its completed migration, recapture the whole library or restore old curation.
-All15 ordinary historical authorities still name6.8.7.0303; the installed native
-app is6.8.8.0308. Exact pilots do not constitute general per-domain activation.
-Finish the remaining6 compatibility/enrollment before Sonny's later7 test.
-
-- GAP-015 crash-prefix work is explicitly skipped. Do not rerun that prefix or
-  inspect its crash report without Sonny reopening it. No weakened oracles,
-  narrow crash loops or speculative lifetime fix.
-- GAP-001/002 remains open. Helper-proposal exploration is accepted; deployment,
-  privileged mount and physical-device experiments are not. Preserve exFAT and
-  every existing file-preservation requirement.
-- Recipient versions stay TBD; Sonny plans manual macOS26/27 tests. Friend uses
-  USB/CDJ; full iPod/stock/Rockbox acceptance remains separate. Native artwork,
-  broader metadata, source/version/device/recipient and final release gates remain.
-- Preserve canonical state plus records, curation, original music/conversions,
-  immutable fixtures, the registered pilot WAV and unfinished recovery. Keep the
-  saved failed compressed-format conversion idle. Completed diagnostic payloads
-  retire under standing cleanup; compact receipts remain.
-
-Use Python3.14/.venv and affected named recovery/integration checks for each
-slice. Complete bare `./check.sh --render` before publication/wrap-up. Current
-source/install identity and exact final validation belong in HANDOFF.
-
-## Workspace after needed-only cleanup
-
-The maintained tests and required offline fixture roots are intact. The installed
-Rust1.99 toolchain and offline Cargo dependency cache remain under
-`soundbox-cdj-ref/toolchain-1.99/`; Python3.14/.venv and all56 pinned packages match.
-Both production and fixture-adapter Rust workspaces resolve their locked Apple
-Silicon dependencies offline. Keep `build/native/` and
-`build/cdj/release/soundbox-cdj`; the installed app stays personal186.
-
-Old generated exports, the aborted partial iPod capture, compiler/debug caches,
-completed test outputs and the heavy old malloc recording are retired. Do not
-recreate them for status checks. Current full6757 reports and compact results
-remain valid for unchanged source/test/build inputs. The first Rust build will
-take longer while it recreates compiler caches; that is expected provisioning,
-not missing source or an instruction to fetch replacement fixtures. Never
-substitute fixtures or weaken checks to avoid that build.
-
-Only run affected checks after implementation changes; avoid repeating the
-entire completed pilot sequence. Retire completed disposable outputs after their
-compact outcomes are saved, preserving actual pending recovery and required
-inputs. Cleanup proof: `cleanup-20261202-needed-only/verification.json` under
-SoundBox's logs. Historical full payloads referenced by old notes may be gone.
-
-At an authorized publication, the existing GitHub CLI credential can supply
-HTTPS Git authentication if the SSH agent has no loaded identity. Derive the
-same repository from origin, verify its remote head and use per-command transport
-options; preserve saved origin/global configuration and never print credentials.
+Continue through the ready queue, giving brief findings/next-step updates. Ask only
+for an actual missing decision or a ready acceptance outside scope; stop when
+Sonny asks or no meaningful authorized local packet remains.

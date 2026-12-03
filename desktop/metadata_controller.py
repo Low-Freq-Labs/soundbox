@@ -17,6 +17,7 @@ from .task_owner import TaskOwner
 from .workers import OneShotTask
 from .metadata_batch import MetadataReadbackGroup, prefix as batch_prefix, staged_patch
 from .tag_controller import device_blocks_library_work
+from . import metadata_save_controller as save_jobs
 
 KEY='pending_metadata_edits'
 ACKS='metadata_receipt_acks'
@@ -45,13 +46,19 @@ def _validate_queue(queue):
     if not isinstance(queue,list) or len(queue)>256:raise ValueError('Queue')
     seen=set()
     for job in queue:
-        if (not isinstance(job,dict) or not _JOB<=set(job) or set(job)-_JOB-{'companion_conflict','curation'}
+        whole=save_jobs.is_save(job)
+        if (not isinstance(job,dict) or not _JOB<=set(job) or set(job)-_JOB-({'format'} if whole else {'companion_conflict','curation'})
                 or not native._operation(job['id']) or job['id'] in seen
                 or any(type(job[k]) is not str for k in _JOB-{'request','retry'})
                 or not Path(job['source']).is_absolute() or not job['library_id'] or not job['local_id']
                 or not Path(job['path']).is_absolute() or type(job['retry']) is not bool
                 or bool(job['native_id'])!=bool(job['track_uuid'])):raise ValueError('Identity')
         if job['native_id']:native._native_id(job['native_id'])
+        if whole:
+            save=save_jobs.validate_job(job)
+            nested={row['operation_id'] for row in save['fields']}
+            if job['id'] in nested or nested&seen:raise ValueError('Duplicate complete metadata operation')
+            seen.update((job['id'],*nested));continue
         if job['field'] not in ('title','artist'):raise ValueError('Field')
         _intent_value(job['value'],job['field'])
         if 'curation' in job:provenance.validate_snapshot(job['curation'])
@@ -67,12 +74,19 @@ def _validate_queue(queue):
                 ('track_id','native_id'),('track_uuid','track_uuid'),('path','path'),('field','field'),('value','value'))):
                 raise ValueError('Captured request differs from intention')
         seen.add(job['id'])
+    from soundbox.metadata_save import validate_fifo
+    validate_fifo([job['request'] for job in queue if save_jobs.is_save(job)])
 
 
 class MetadataController(QObject):
-    def __init__(self,window,*,store_factory=None,loader=None,batch_size=None):
+    def __init__(self,window,*,store_factory=None,loader=None,batch_size=None,field_store_factory=None):
         super().__init__(window);self.window=window;self.tags=window.tag_controller
         self.factory=store_factory;self.loader=loader
+        available=None
+        if field_store_factory is None:
+            field_store_factory=getattr(self.tags,'make_metadata_field_store',None)
+            available=getattr(self.tags,'metadata_fields_available',None)
+        self.whole_saves=save_jobs.MetadataSaveController(self,field_store_factory,available=available)
         self.batch_size=(8 if store_factory is None else 1) if batch_size is None else batch_size
         if type(self.batch_size) is not int or not 1<=self.batch_size<=32:raise ValueError('Invalid metadata group size')
         self._readback_group=None
@@ -228,7 +242,7 @@ class MetadataController(QObject):
             for row in ledger:
                 if not isinstance(row,dict) or set(row)!={'entry','error'} or type(row['error']) is not str:
                     raise ValueError('Retirement record')
-                native.validate_retirement(row['entry']);identity=(row['entry']['source'],row['entry']['request']['operation_id'])
+                save_jobs.validate_retirement(row['entry']);identity=(row['entry']['source'],row['entry']['request']['operation_id'])
                 if identity in seen:raise ValueError('Duplicate retirement')
                 seen.add(identity)
         except (ValueError,TypeError,KeyError,WriteProofError):return 'Saved metadata receipt retirements need attention'
@@ -275,8 +289,8 @@ class MetadataController(QObject):
             captured=deepcopy(selected);epoch=self._truth_epoch()
             def retire():
                 count=0
-                for row in captured:
-                    try:native.retire_acknowledged_receipt(self.tags.data_root,row['entry'])
+                for index,row in enumerate(captured):
+                    try:save_jobs.retire_receipt(self,row['entry'],index)
                     except Exception as exc:return count,str(exc)
                     count+=1
                 return count,''
@@ -289,7 +303,7 @@ class MetadataController(QObject):
                 else:self._resume_receipt_retirement()
             self.tasks.adopt(worker,completed);worker.start();return
         captured=deepcopy(ledger[0]);entry=captured['entry']
-        worker=OneShotTask(lambda:native.retire_acknowledged_receipt(self.tags.data_root,entry),
+        worker=OneShotTask(lambda:save_jobs.retire_receipt(self,entry,0),
                            log_label='Acknowledged metadata receipt retirement')
         def completed(task):
             current=w.settings.get(ACKS,[])
@@ -441,7 +455,7 @@ class MetadataController(QObject):
             if origin is None:continue
             alias_intents.validate_origins({identity:origin})
             if not junk_ready:junk=w._title_junk();junk_ready=True
-            owned=[(job['field'],job['value']) for job in pending.get(local,[]) if _matches_track(job,track)]
+            owned=[pair for job in pending.get(local,[]) if _matches_track(job,track) for pair in save_jobs.intents(job)]
             revised,titles,artists=provenance.reconcile(origin,title=track.name,artist=track.artist,
                 titles=titles,artists=artists,owned=owned,junk=junk,copy_map=copy_map,
                 cleanup=metadata_cleanup_policy.choice_for(w.settings,incoming)=='clean')
@@ -917,7 +931,11 @@ class MetadataController(QObject):
         """Show a frozen pair until both fields acknowledge, then newer edits."""
         w=self.window;result={};descriptor=w.settings.get(source_truth.MIGRATION)
         targets=w.settings.get(source_truth.TARGETS,{})
-        if self.queue_error() or self._migration_error():return result
+        try:pending=save_jobs.presentation_queue(self,track)
+        except (ValueError,TypeError,KeyError,AttributeError,WriteProofError):return result
+        if pending is None:
+            if self.queue_error() or self._migration_error():return result
+            pending=self.pending
         if (descriptor and descriptor.get('format')!=_BUILDING and w.lib
                 and descriptor.get('scope')==source_truth.scope(w.lib)):
             key=(id(targets),getattr(targets,'revision',None),descriptor.get('id'))
@@ -933,16 +951,17 @@ class MetadataController(QObject):
                         and (row['native_id'],row['uuid'],row['path'])==(track.native_id,track.source_uuid,track.source_native_path or str(track.path))):
                     result=dict(title=row['title'],artist=row['display_artist'])
         if w.lib:
-            for job in self.pending:
+            for job in pending:
                 if ((job['source'],job['library_id'],job['local_id'])==(str(w.lib.source),w.lib.source_library_id,track.track_id)
                         and _matches_track(job,track)):
-                    result[job['field']]=job['value'] or (metadata.UNKNOWN_ARTIST if job['field']=='artist' else '')
+                    if save_jobs.is_save(job):result.update(save_jobs.display_fields(job))
+                    else:result[job['field']]=job['value'] or (metadata.UNKNOWN_ARTIST if job['field']=='artist' else '')
         next_plan=w.settings.get(alias_intents.NEXT)
         if next_plan and next_plan['state']=='ready' and w.lib and next_plan['scope']==source_truth.scope(w.lib):
             identity=alias_intents.key(next_plan['scope'],dict(local_id=track.track_id,native_id=track.native_id,
                 uuid=track.source_uuid,path=track.source_native_path or str(track.path)))
             row=w.settings[alias_intents.TARGETS].get(identity)
-            if row:result=dict(title=row['title'],artist=row['display_artist'])
+            if row:result.update(title=row['title'],artist=row['display_artist'])
         elif next_plan and next_plan['state']=='building' and w.lib and next_plan['scope']==source_truth.scope(w.lib):
             identity=alias_intents.key(next_plan['scope'],dict(local_id=track.track_id,native_id=track.native_id,
                 uuid=track.source_uuid,path=track.source_native_path or str(track.path)))
@@ -1027,6 +1046,7 @@ class MetadataController(QObject):
             w._flash_status('Finish or retry the audio path update, then retry this artist or cleanup change',12)
             return False
         scope=source_truth.scope(w.lib);visible={};owned={};owned_titles={};previous={}
+        scalar_pending=tuple(save_jobs.scalar_jobs(self.pending))
         for track in w.lib.tracks_by_id.values():
             identity=alias_intents.key(scope,dict(local_id=track.track_id,native_id=track.native_id,
                 uuid=track.source_uuid,path=track.source_native_path or str(track.path)))
@@ -1037,10 +1057,10 @@ class MetadataController(QObject):
             row.update({field:value for field,value in w.settings.get('track_info',{}).get(track.track_id,{}).items()
                         if field in ('title','artist')})
             visible[identity]=dict(title=fields.get('title',row['title']),artist=fields.get('artist',row['artist']))
-            owned[identity]=[job['value'] for job in self.pending if job['field']=='artist'
+            owned[identity]=[job['value'] for job in scalar_pending if job['field']=='artist'
                 and (job['source'],job['library_id'],job['local_id'])==(scope['source'],scope['library_id'],track.track_id)
                 and _matches_track(job,track)]
-            owned_titles[identity]=[job['value'] for job in self.pending if job['field']=='title'
+            owned_titles[identity]=[job['value'] for job in scalar_pending if job['field']=='title'
                 and (job['source'],job['library_id'],job['local_id'])==(scope['source'],scope['library_id'],track.track_id)
                 and _matches_track(job,track)]
         present=set(visible)
@@ -1389,7 +1409,7 @@ class MetadataController(QObject):
         if self.factory:return False
         return self.reason()==EDITING_DISABLED_REASON
 
-    def reason(self):
+    def reason(self,*,check_permission=True):
         w=self.window;lib=w.lib
         if self.queue_error():return self.queue_error()
         if self._state_commit_pending:return 'Saving song updates…'
@@ -1404,7 +1424,7 @@ class MetadataController(QObject):
             if plan and plan['scope']!=scope and (key==alias_intents.NEXT or plan.get('format')==_BUILDING
                     or plan.get('active') or plan.get('unresolved') or plan.get('cursor',0)<len(plan.get('order',[]))):
                 return 'Switch to the original library to finish its metadata saves'
-        if not self.factory and native.load_authority(self.tags.data_root/'rekordbox-metadata-authority.json',
+        if check_permission and not self.factory and native.load_authority(self.tags.data_root/'rekordbox-metadata-authority.json',
                 lib.source,lib.source_library_id) is None:return EDITING_DISABLED_REASON
         return ''
 
@@ -1421,15 +1441,43 @@ class MetadataController(QObject):
         from soundbox import rekordbox_db
         return rekordbox_db.load_metadata_readback(previous)
 
-    def enqueue(self,track_id,changes):
+    def enqueue(self,track_id,changes,*,catalogs=None,observations=None):
         """Persist intended effective values and local curation atomically."""
-        w=self.window;reason=self.reason()
+        if isinstance(changes,dict) and changes and (set(changes)-{'title','artist'} or
+                self.whole_saves.admits_text(changes)):
+            return self.whole_saves.enqueue(track_id,changes,catalogs=catalogs,observations=observations)
+        return self._enqueue_legacy(track_id,changes)
+
+    def stage_legacy_changes(self,track_id,changes):
+        """Prepare the existing origin/reset transaction without saving or display.
+
+        Complete mixed admission owns the final commit. Restore the exact GUI
+        roots before returning even when validation or a builder refuses.
+        """
+        w=self.window;before={name:getattr(w,name) for name in ('settings','titles','overrides')}
+        try:return self._enqueue_legacy(track_id,changes,stage_only=True)
+        finally:
+            for name,value in before.items():setattr(w,name,value)
+
+    def _enqueue_legacy(self,track_id,changes,*,stage_only=False):
+        w=self.window
+        # Pure planning uses prepared field permission admission in its caller;
+        # it must not reread the unrelated historical permission on the GUI.
+        reason=self.reason(check_permission=False) if stage_only else self.reason()
         if reason:w._flash_status(reason,12);return False
         if (not isinstance(changes,dict) or not changes or set(changes)-{'title','artist'}):
             w._flash_status('Those metadata fields need their separate native save profile',12);return False
+        try:
+            # Validate the entire gesture before provenance/curation builders.
+            # Empty editor text is an existing reset gesture; its eventual
+            # effective native Title is validated below after derivation.
+            for value in changes.values():_intent_value(value,'artist')
+        except ValueError as exc:
+            w._flash_status(str(exc),12);return False
         track=w.lib.tracks_by_id.get(track_id)
         if track is None or track_id in getattr(w.lib,'source_binding_issues',{}):
             w._flash_status('Refresh the song identity before editing metadata',12);return False
+        scalar_pending=tuple(save_jobs.scalar_jobs(self.pending))
         cleanup=metadata_cleanup_policy.choice_for(w.settings,w.lib)=='clean'
         previous=engine.track_row(track,w.overrides,w.titles,registry=w.lib.artist_registry,junk=w._title_junk(),library=w.lib,
             cleanup=metadata_cleanup_policy.choice_for(w.settings,w.lib)=='clean')
@@ -1443,7 +1491,7 @@ class MetadataController(QObject):
         relocated_origins=(existing_origins if origin_identity in existing_origins else
                            alias_intents.library_origins(w.lib,existing_origins))
         prior_origin=relocated_origins.get(origin_identity)
-        owned=[job['value'] for job in self.pending if job['field']=='artist' and job['local_id']==track_id
+        owned=[job['value'] for job in scalar_pending if job['field']=='artist' and job['local_id']==track_id
                and (job['source'],job['library_id'])==(scope['source'],scope['library_id']) and _matches_track(job,track)]
         if prior_origin and track.artist in [prior_origin['native_artist'],*owned]:automatic=prior_origin['automatic']
         else:
@@ -1451,7 +1499,7 @@ class MetadataController(QObject):
             trusted=[t.artist for t in w.lib.tracks_by_id.values() if t.artist]+list(w.overrides.values())
             automatic=metadata.effective_artist(track_id,w.titles.get(track_id) or track.name,track.artist,
                 registry=metadata.build_registry(bases,trusted,cleanup_enabled=cleanup),stem=track.path.stem,cleanup=cleanup)
-        owned_titles=[job['value'] for job in self.pending if job['field']=='title' and job['local_id']==track_id
+        owned_titles=[job['value'] for job in scalar_pending if job['field']=='title' and job['local_id']==track_id
                and (job['source'],job['library_id'])==(scope['source'],scope['library_id']) and _matches_track(job,track)]
         automatic_title=(prior_origin['automatic_title'] if prior_origin and track.name in
             [prior_origin['native_title'],*owned_titles] else metadata.effective_title(track_id,track.name,previous['artist'],
@@ -1470,7 +1518,6 @@ class MetadataController(QObject):
         origin=provenance.edit(origin,changes)
         titles,artists=dict(w.titles),dict(w.overrides)
         for field,value in changes.items():
-            if type(value) is not str:w._flash_status('Metadata must be text',12);return False
             values=artists if field=='artist' else titles
             if value.strip():values[track_id]=value.strip()
             else:values.pop(track_id,None)
@@ -1512,11 +1559,12 @@ class MetadataController(QObject):
         origin=protected_origins[origin_identity]
         wanted=[]
         for field,original in (('title',track.name),('artist',track.artist)):
-            queued=[job for job in self.pending if (job['source'],job['library_id'],job['local_id'],job['field'])==
+            queued=[job for job in scalar_pending if (job['source'],job['library_id'],job['local_id'],job['field'])==
                     (str(w.lib.source),w.lib.source_library_id,track_id,field) and _matches_track(job,track)]
             if (queued[-1]['value'] if queued else original)!=effective[field] or field in changes and not queued:
                 wanted.append(field)
-        if len(self.pending)+len(wanted)>256:w._flash_status('Wait for pending metadata saves to finish',12);return False
+        if len(self.pending)+(1 if stage_only else len(wanted))>256:
+            w._flash_status('Wait for pending metadata saves to finish',12);return False
         before_settings=w.settings;before_titles=w.titles;before_artists=w.overrides
         w.settings=dict(before_settings)
         queue=list(self.pending)
@@ -1566,6 +1614,11 @@ class MetadataController(QObject):
                 targets=deepcopy(w.settings[alias_intents.TARGETS])
                 alias_intents.apply_edits(next_plan['plan'],targets,{identity:edit})
                 w.settings[alias_intents.TARGETS]=targets
+        if stage_only:
+            return dict(settings=w.settings,titles=w.titles,overrides=w.overrides,
+                        jobs=deepcopy(queue[len(before_settings.get(KEY,[])):]),effective=dict(effective),
+                        curation={field:provenance.snapshot(origin,field,titles if field=='title' else artists,
+                                  info.get(field) if field not in changes else None) for field in set(wanted)|set(changes)})
         if not w._save_state():
             w.titles=before_titles;w.overrides=before_artists;w.settings=before_settings
             return False
@@ -1601,7 +1654,7 @@ class MetadataController(QObject):
 
     def _retains(self,job):
         return next((i for i,current in enumerate(self.pending) if isinstance(current,dict)
-                     and {**current,'error':''}=={**job,'error':''}),None)
+                     and save_jobs.same_job({**current,'error':''},{**job,'error':''})),None)
 
     def fail(self,job,message,*,companion=None):
         self._release_readback_group()
@@ -1613,6 +1666,30 @@ class MetadataController(QObject):
             self.status('Metadata save needs attention — '+str(message),attention=True)
         else:
             getattr(self.window,'_background_notice',self.window._flash_status)(str(message),12)
+
+    def stage_text_ack(self,job,track,remaining,library,*,retire_legacy_overlay=True,retired_overlay=False):
+        """Stage one existing text-provenance ACK; the caller owns its one commit."""
+        w=self.window;origins=w.settings.get(alias_intents.ORIGINS)
+        if not origins:return None
+        identity=alias_intents.key(source_truth.scope(library),dict(local_id=job['local_id'],
+            native_id=job['native_id'],uuid=job['track_uuid'],path=job['path']))
+        if identity not in origins:return None
+        origin=provenance.acknowledge({**origins[identity],
+            'native_artist' if job['field']=='artist' else 'native_title':job['value']},job)
+        if retire_legacy_overlay:
+            info,retired=provenance.retire_overlay(origin,job,w.settings.get('track_info',{}))
+            if retired:w.settings['track_info']=info
+            retired_overlay=retired_overlay or retired
+        owned=[(row['field'],row['value']) for row in save_jobs.scalar_jobs(remaining)
+            if row['local_id']==job['local_id'] and (row['source'],row['library_id'])==
+            (job['source'],job['library_id']) and _matches_track(row,track)]
+        origin,w.titles,w.overrides=provenance.reconcile(origin,title=track.name,
+            artist=track.artist,titles=w.titles,artists=w.overrides,owned=owned,junk=w._title_junk(),
+            fields=(job['field'],),retired_overlay=retired_overlay,
+            cleanup=metadata_cleanup_policy.choice_for(w.settings,library)=='clean')
+        alias_intents.validate_origins({identity:origin})
+        w.settings[alias_intents.ORIGINS]={**origins,identity:origin}
+        return identity
 
     def _expected_companion(self,job):
         w=self.window;field='artist' if job['field']=='title' else 'title'
@@ -1637,8 +1714,9 @@ class MetadataController(QObject):
         return field,'' if value==metadata.UNKNOWN_ARTIST else value
 
     def _future_companion(self,job,field,track):
-        if any(row['field']==field and (row['source'],row['library_id'],row['local_id'])==
-               (job['source'],job['library_id'],job['local_id']) and _matches_track(row,track) for row in self.pending[1:]):
+        if any(row['field']==field and row['id']!=job['id'] and (row['source'],row['library_id'],row['local_id'])==
+               (job['source'],job['library_id'],job['local_id']) and _matches_track(row,track)
+               for row in save_jobs.scalar_jobs(self.pending)):
             return True
         next_plan=self.window.settings.get(alias_intents.NEXT)
         if next_plan and next_plan['state']=='ready':
@@ -1711,6 +1789,18 @@ class MetadataController(QObject):
                 or w._state_maintenance or device_blocks_library_work(w)):self.timer.start(2000);return
         imports=getattr(w,'shared_import_controller',None)
         if imports and imports.source_priority:self.timer.start(2000);return
+        if save_jobs.is_save(self.pending[0]):
+            job=self.pending[0]
+            if (not any(row['request'] is not None for row in job['request']['fields'])
+                    and any((pending.get('source'),pending.get('library_id'))==(job['source'],job['library_id'])
+                        and pending.get(field)==job['local_id'] and not pending.get('error') and pending.get('state')!='failed'
+                        for key,field in (('analysis_jobs','track_id'),('native_analysis_jobs','local_id'))
+                        for pending in w.settings.get(key,[]))):
+                publisher=getattr(w,'native_analysis_controller',None)
+                if publisher:publisher.schedule()
+                self.timer.start(2000);return
+            if time.monotonic()<self.not_before:self.schedule();return
+            self.whole_saves.pump(deepcopy(self.pending[0]));return
         reason=self.reason()
         if reason:self.status(reason,attention=True);return
         if time.monotonic()<self.not_before:self.schedule();return
@@ -1938,26 +2028,7 @@ class MetadataController(QObject):
                 group.staging=True
             if retirement is not None:
                 w.settings[ACKS]=[*w.settings.get(ACKS,[]),dict(entry=retirement,error='')]
-            if prior_origins:
-                identity=alias_intents.key(source_truth.scope(library),dict(local_id=job['local_id'],
-                    native_id=job['native_id'],uuid=job['track_uuid'],path=job['path']))
-                if identity in prior_origins:
-                    origin_identity=identity
-                    origin=provenance.acknowledge({**prior_origins[identity],
-                        'native_artist' if job['field']=='artist' else 'native_title':job['value']},job)
-                    info,retired_overlay=provenance.retire_overlay(origin,job,w.settings.get('track_info',{}))
-                    if retired_overlay:w.settings['track_info']=info
-                    remaining=([repair] if repair else [])+queue[1:]
-                    owned=[(row['field'],row['value']) for row in remaining
-                        if row['local_id']==job['local_id'] and (row['source'],row['library_id'])==
-                        (job['source'],job['library_id']) and _matches_track(row,matches[0])]
-                    origin,w.titles,w.overrides=provenance.reconcile(origin,title=matches[0].name,
-                        artist=matches[0].artist,titles=w.titles,artists=w.overrides,owned=owned,junk=w._title_junk(),
-                        fields=(job['field'],),retired_overlay=retired_overlay,
-                        cleanup=metadata_cleanup_policy.choice_for(w.settings,library)=='clean')
-                    alias_intents.validate_origins({identity:origin})
-                    w.settings[alias_intents.ORIGINS]={**prior_origins,
-                        identity:origin}
+            origin_identity=self.stage_text_ack(job,matches[0],([repair] if repair else [])+queue[1:],library)
             if prior_descriptor and prior_descriptor.get('format')!=_BUILDING and prior_descriptor.get('active'):
                 active=prior_descriptor['active'];operations=active['operations']
                 if operations.get(job['field'])==job['id']:

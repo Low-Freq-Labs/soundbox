@@ -21,7 +21,8 @@ class IdentityProjection(unittest.TestCase):
             bpm='140.00',key='6A',source_uuid='00000000-0000-4000-8000-000000000001',
             source_analysis_path='/native/ANLZ0000.DAT',source_cues=[{'position_ms':1234}],
             source_cue_revision='native-revision',source_cue_refs=[{'native_id':'cue'}],source_tag_ids=['tag'],
-            source_tag_times={'tag':1794251437.42})
+            source_tag_times={'tag':1794251437.42},
+            source_metadata_raw={'ReleaseYear':None,'Rating':0,'HotCueAutoLoad':'','KeyID':'17'})
         self.other=Track('43','Other','Artist','file://localhost/canonical/other.wav')
         self.lib=Library({'42':self.track,'43':self.other},
             [Playlist('Set',[],['42','43','42'],'7',added_keys=['42'])],
@@ -51,6 +52,7 @@ class IdentityProjection(unittest.TestCase):
         track=lib.tracks_by_id['sb-existing']
         self.assertEqual((track.bpm,track.key,track.source_cue_revision),('140.00','6A','native-revision'))
         self.assertEqual(track.source_tag_times,self.track.source_tag_times)
+        self.assertEqual(track.source_metadata_raw,self.track.source_metadata_raw)
         self.assertTrue(lib.tracks_by_id['sb-unregistered'].imported)
         self.assertEqual(len(lib.tracks_by_id),3)
 

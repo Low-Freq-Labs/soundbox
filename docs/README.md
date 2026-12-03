@@ -1,6 +1,6 @@
 # Documentation
 
-- [Handoff](HANDOFF.md): current source/install state; [next session](NEXT_SESSION.md): pending installation, validation and acceptance.
+- [Handoff](HANDOFF.md): current source/install state; [next session](NEXT_SESSION.md): exact parallel start roster and scope.
 - [Getting started](getting-started.md): prerequisites, source launch and build commands.
 - [Architecture](ARCHITECTURE.md) · [Player](PLAYER.md) · [Devices](DEVICES.md)
 - [Runtime contracts](runtime-contracts.md): detailed source/state/lifecycle safety rules.
@@ -8,7 +8,7 @@
 - [Release gate](test-release-gate.md) · [Public/personal boundaries](release-boundaries.md)
 - [First launch](first-launch.md): library selection, cleanup/artwork choices and curation rules.
 - [macOS installer](macos-installer.md): app-only beta installation, upgrades and signing scope.
-- [Beta release checklist](rc-beta-checklist.md): single execution queue, all28 fields/feature operations, RB6/7, device and clean-user acceptance.
+- [Release execution plan](rc-beta-checklist.md) · [Agent packets](release-workstreams.md) · [Requirement ledger](rc-beta-ledger.json) · [Human-readability audit](maintainability-audit.md)
 - [RC execution](rc-beta-results-2026-11-26.md): dated results, confirmed blockers and action/write inventories.
 - [Physical USB execution](usb-physical-results-2026-11-26.md): authorized TEST-2 evidence and separate manual/firmware boundaries.
 - [RC write ledger](rc-write-ledger.md): ownership/proof; [USB isolation proposal](usb-write-isolation-design.md): unaccepted architecture option.

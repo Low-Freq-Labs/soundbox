@@ -455,6 +455,10 @@ class SourceMetadataStore:
     # Each protocol owns its semantic snapshot/planner/SQL. The lease, journal
     # and recovery ordering remain shared; old receipts keep their old helpers.
     _format = FORMAT
+    _ack_format = ACK_FORMAT
+
+    @staticmethod
+    def _same_snapshot(left,right):return left==right
 
     @staticmethod
     def _snapshot_for(conn,request):return _snapshot(conn,request)
@@ -504,7 +508,7 @@ class SourceMetadataStore:
                     or record['source_file_id']!=list(self.file_id) or record['application_version']!=self.authority.application_version):
                 raise RecoveryRequired('Metadata recovery belongs to another source/profile')
             changes,after=self._plan_for(record['before'],record['request'],profile=record['profile'])
-            if changes!=record['changes'] or after!=record['after']:
+            if not self._same_snapshot(changes,record['changes']) or not self._same_snapshot(after,record['after']):
                 raise RecoveryRequired('Metadata recovery exceeds its captured semantic transition')
             self.lease._verify_backup(record['baseline_sha256'])
             key=record['baseline_sha256'],_digest(record)
@@ -515,7 +519,7 @@ class SourceMetadataStore:
                     conn=_connect(path,readonly=True)
                     try:
                         if (_identity(conn)!=(self.authority.library_id,'6000') or _schema(conn)!=self.authority.schema_sha256
-                                or self._snapshot_for(conn,record['request'])!=record['before']):
+                                or not self._same_snapshot(self._snapshot_for(conn,record['request']),record['before'])):
                             raise RecoveryRequired('Metadata semantic BEFORE differs from verified encrypted bytes')
                     finally:conn.close()
                 self._verified_before=key
@@ -579,8 +583,8 @@ class SourceMetadataStore:
         try:
             self.lease._guard();current=self._snapshot_for(conn,record['request'])
             if self._xml_sha()!=record['xml_sha256']:raise RecoveryRequired('Metadata XML changed during recovery')
-            if current==record['after']:outcome='committed'
-            elif current==record['before']:outcome='rolled-back'
+            if self._same_snapshot(current,record['after']):outcome='committed'
+            elif self._same_snapshot(current,record['before']):outcome='rolled-back'
             else:raise RecoveryRequired('Unexpected metadata state; exact recovery evidence retained')
             receipt={**record,'outcome':outcome,'inactive_sqlite_journal':_inactive_journal_proof(self.database)}
             if outcome=='committed':atomic_bytes(self._receipt_path(record['request']['operation_id']),_json(receipt))
@@ -647,7 +651,7 @@ class SourceMetadataStore:
                 path=self._receipt_path(request['operation_id'])
                 if path.exists():
                     marker=_read_json(path)
-                    if marker.get('format')==ACK_FORMAT:self._acknowledged(conn,marker,request)
+                    if marker.get('format')==self._ack_format:self._acknowledged(conn,marker,request)
                     return deepcopy(request)
             finally:conn.close()
         return self.capture_request(request['track_id'],request['track_uuid'],request['path'],
@@ -667,16 +671,16 @@ class SourceMetadataStore:
                 self._recover(conn);path=self._receipt_path(request['operation_id'])
                 if path.exists():
                     receipt=_read_json(path)
-                    if receipt.get('format')==ACK_FORMAT:return self._acknowledged(conn,receipt,request)
+                    if receipt.get('format')==self._ack_format:return self._acknowledged(conn,receipt,request)
                     if (receipt.get('format')!=self._format or receipt.get('source')!=str(self.database)
-                            or receipt.get('source_file_id')!=list(self.file_id) or receipt.get('request')!=request
+                            or receipt.get('source_file_id')!=list(self.file_id) or not self._same_snapshot(receipt.get('request'),request)
                             or receipt.get('outcome')!='committed' or receipt.get('profile')!=self.authority.profile
                             or receipt.get('library_id')!=self.authority.library_id
                             or receipt.get('application_version')!=self.authority.application_version
                             or receipt.get('schema_sha256')!=self.authority.schema_sha256):
                         raise RecoveryRequired('Metadata receipt differs from its captured authority/request')
                     changes,after=self._plan_for(receipt['before'],request,profile=receipt['profile'])
-                    if changes!=receipt['changes'] or after!=receipt['after']:
+                    if not self._same_snapshot(changes,receipt['changes']) or not self._same_snapshot(after,receipt['after']):
                         raise RecoveryRequired('Metadata receipt exceeds its exact semantic transition')
                     current=self._snapshot_for(conn,request);target=current['target']
                     if (not target or target['UUID']!=request['track_uuid'] or target['FolderPath']!=request['path']
@@ -705,7 +709,7 @@ class SourceMetadataStore:
                 if len(payload)>_MAX_RECORD:raise WriteProofError('Metadata proof exceeds its bounded record size')
                 atomic_bytes(self.journal,payload);_fault('journal-ready');self.lease._guard()
                 self._apply_rows(conn,changes,request['field'],profile=self.authority.profile)
-                if self._snapshot_for(conn,request)!=after:raise WriteProofError('Native metadata after-readback differs')
+                if not self._same_snapshot(self._snapshot_for(conn,request),after):raise WriteProofError('Native metadata after-readback differs')
                 if self._xml_sha()!=record['xml_sha256']:raise ConflictError('Metadata XML changed before commit')
                 self.lease._guard();_fault('before-commit');conn.commit();_fault('after-commit')
                 conn.close();conn=None;conn=self.lease._connect()

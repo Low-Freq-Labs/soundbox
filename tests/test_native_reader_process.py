@@ -3,12 +3,13 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from hashlib import sha256
 import marshal
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
 
-from sqlalchemy import String, DateTime, Float
+from sqlalchemy import String, DateTime, Float, MetaData
 from sqlalchemy.dialects.sqlite import dialect
 from sqlalchemy.schema import CreateTable
 from pyrekordbox.db6 import tables
@@ -21,10 +22,17 @@ from soundbox.worker_protocol import ProtocolError
 from soundbox.worker_protocol import FRAME_BYTES
 
 
-def fixture(path):
+def fixture(path, *, nullable_content=()):
     connection = _connect(path, create=True)
     try:
-        for table in tables.Base.metadata.sorted_tables:
+        schema=tables.Base.metadata
+        if nullable_content:
+            # This generated edge-case source must admit actual SQL NULLs.
+            # Clone the schema so no other fixture's constraints are changed.
+            schema=MetaData()
+            for table in tables.Base.metadata.sorted_tables:table.to_metadata(schema)
+            for name in nullable_content:schema.tables['djmdContent'].columns[name].nullable=True
+        for table in schema.sorted_tables:
             connection.execute(str(CreateTable(table).compile(dialect=dialect())))
         def insert(table, **values):
             row = {}
@@ -197,7 +205,8 @@ class FullLibraryWireFacts(unittest.TestCase):
     def test_nondefault_playlist_binding_visibility_and_nullable_cue_facts_survive(self):
         track = Track('record-id', 'Unicode 日本語', '', 'file:///never-open.wav',
             source_cues=None, source_tag_ids=[], source_cue_refs=[{'Kind': 17, 'opaque': None}],
-            source_tag_times={'tag': 1.5}, source_cue_revision='revision')
+            source_tag_times={'tag': 1.5}, source_cue_revision='revision',
+            source_metadata_raw={'ReleaseYear':None,'Rating':0,'ColorID':'0','HotCueAutoLoad':'','KeyID':'17'})
         original = Library({'different-map-key': track}, [Playlist('P', ['Folder'], ['record-id'], '2', ['added'], 'legacy')],
             Path('/synthetic/master.db'), source_kind='rekordbox-db', source_library_id='123',
             hidden_ids={'hidden'}, removed_by_playlist={'2': {'removed'}}, title_junk=['rule'],
@@ -205,6 +214,141 @@ class FullLibraryWireFacts(unittest.TestCase):
         receiver = library_codec.LibraryReceiver(library_codec.describe(original), max_records=100)
         for kind, field, rows in library_codec.batches(original):receiver.add(kind, field, rows)
         self.assertEqual(asdict(receiver.finish()), asdict(original))
+
+
+class RawMetadataObservations(unittest.TestCase):
+    def test_related_uuid_replacement_stays_fresh_through_helper_readback_and_cache14(self):
+        from soundbox import libcache
+        root=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve();source=root/'master.db'
+        fixture(source)
+        identities = {name:str(100+index) for index,name in enumerate(('Artist','Album','Genre','Label'))}
+        original = {'djmd'+name+'.UUID':f'00000000-0000-4000-8000-{int(identity):012d}'
+                    for name,identity in identities.items()}
+        connection=_connect(source)
+        try:
+            for name,identity in identities.items():
+                table='djmd'+name
+                columns=list(connection.execute('PRAGMA table_info("'+table+'")'))
+                row={column[1]:(0 if 'INT' in column[2].upper() else '2026-12-02 12:00:00.000 +00:00'
+                               if column[1] in ('created_at','updated_at') else '') for column in columns}
+                row.update(ID=identity,Name='Retained '+name,UUID=original[table+'.UUID'])
+                connection.execute('INSERT INTO "'+table+'" ('+','.join('"'+key+'"' for key in row)+') VALUES ('
+                    +','.join('?' for _ in row)+')',tuple(row.values()))
+            connection.execute('UPDATE djmdContent SET '+','.join('"'+name+'ID"=?' for name in identities)
+                               +' WHERE ID=?',(*identities.values(),'1'))
+        finally:connection.close()
+        reader=NativeReaderProcess(root/'reader');self.addCleanup(reader.close)
+        before=sha256(source.read_bytes()).hexdigest()
+        first=reader.read_preview(source);first_snapshot=deepcopy(asdict(first))
+        raw=first.tracks_by_id['1'].source_metadata_raw
+        self.assertEqual({key:raw[key] for key in original},original)
+        self.assertEqual({name:raw[name+'ID'] for name in identities},identities)
+        old_cache=root/'first-cache.json';libcache.dump(first,old_cache)
+        self.assertEqual(json.loads(old_cache.read_bytes())['schema'],14)
+        cached_first=libcache.load(old_cache);self.assertIsNotNone(cached_first)
+        cached_snapshot=deepcopy(asdict(cached_first));cached_bytes=old_cache.read_bytes()
+        self.assertEqual(cached_first.tracks_by_id['1'].source_metadata_raw,raw)
+        self.assertEqual(sha256(source.read_bytes()).hexdigest(),before)
+        replacement={key:f'00000000-0000-4000-8000-{1000+index:012d}' for index,key in enumerate(original)}
+        connection=_connect(source)
+        try:
+            for name,identity in identities.items():
+                connection.execute('UPDATE "djmd'+name+'" SET UUID=? WHERE ID=?',
+                                   (replacement['djmd'+name+'.UUID'],identity))
+        finally:connection.close()
+        changed=sha256(source.read_bytes()).hexdigest();self.assertNotEqual(changed,before)
+        with mock.patch.object(rekordbox_db,'load_metadata_readback',side_effect=AssertionError('No parent fallback')):
+            fresh=reader.read_metadata(first)
+        current=fresh.tracks_by_id['1'].source_metadata_raw
+        self.assertEqual(current,{**raw,**replacement})
+        self.assertTrue(all(type(current[key]) is str for key in replacement))
+        self.assertEqual(asdict(first),first_snapshot)
+        self.assertEqual(asdict(cached_first),cached_snapshot)
+        self.assertEqual(old_cache.read_bytes(),cached_bytes)
+        new_cache=root/'fresh-cache.json';libcache.dump(fresh,new_cache)
+        cached_fresh=libcache.load(new_cache);self.assertIsNotNone(cached_fresh)
+        self.assertEqual(cached_fresh.tracks_by_id['1'].source_metadata_raw,current)
+        self.assertIsNot(cached_fresh.tracks_by_id['1'].source_metadata_raw,current)
+        self.assertEqual(sha256(source.read_bytes()).hexdigest(),changed)
+
+    def test_complete_key_color_catalogs_stay_raw_fresh_and_source_immutable_through_ipc_and_cache(self):
+        from soundbox import libcache
+        root=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve();source=root/'master.db'
+        fixture(source)
+        connection=_connect(source)
+        try:
+            for table,changes in (('djmdKey',dict(ID='700',ScaleName='Am',Seq=1)),
+                                  ('djmdColor',dict(ID='7',Commnt='Blue',ColorCode=255,SortKey=6))):
+                columns=list(connection.execute('PRAGMA table_info("'+table+'")'))
+                row={column[1]:(0 if 'INT' in column[2].upper() else '2026-12-02 12:00:00.000 +00:00'
+                               if column[1] in ('created_at','updated_at') else '') for column in columns}
+                row.update(changes,UUID='catalog-'+changes['ID'],rb_local_synced=1,usn=9007199254740993)
+                connection.execute('INSERT INTO "'+table+'" ('+','.join('"'+key+'"' for key in row)+') VALUES ('
+                    +','.join('?' for _ in row)+')',tuple(row.values()))
+            connection.execute("UPDATE djmdContent SET KeyID='700',ColorID='7' WHERE ID='1'")
+        finally:connection.close()
+        reader=NativeReaderProcess(root/'reader');self.addCleanup(reader.close)
+        before=sha256(source.read_bytes()).hexdigest()
+        first=reader.read_preview(source)
+        self.assertEqual(first.tracks_by_id['1'].key,'8A')
+        self.assertEqual(first.source_metadata_catalogs['key'][0]['ScaleName'],'Am')
+        self.assertEqual(first.source_metadata_catalogs['color'][0]['Commnt'],'Blue')
+        self.assertEqual(first.source_metadata_catalogs['key'][0]['usn'],9007199254740993)
+        self.assertIs(type(first.source_metadata_catalogs['key'][0]['usn']),int)
+        self.assertEqual(sha256(source.read_bytes()).hexdigest(),before)
+        connection=_connect(source)
+        try:connection.execute("UPDATE djmdKey SET ScaleName='Em' WHERE ID='700'")
+        finally:connection.close()
+        second=reader.read_metadata(first)
+        self.assertEqual(second.source_metadata_catalogs['key'][0]['ScaleName'],'Em')
+        self.assertEqual(first.source_metadata_catalogs['key'][0]['ScaleName'],'Am')
+        self.assertEqual(second.tracks_by_id['1'].key,'9A')
+        path=root/'cache.json';libcache.dump(second,path)
+        self.assertEqual(libcache.load(path).source_metadata_catalogs,second.source_metadata_catalogs)
+
+    def test_generated_native_readback_keeps_typed_cells_through_helper_and_cache(self):
+        from soundbox import libcache
+        root=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        source=root/'master.db'
+        values=dict(ArtistID=None,AlbumID='',GenreID=None,LabelID=None,KeyID='0',
+            ReleaseYear=None,ReleaseDate='',Commnt=None,DJPlayCount=None,
+            Rating=0,ColorID='0',HotCueAutoLoad='',Lyricist=None)
+        fixture(source,nullable_content=values)
+        def update(changes):
+            connection=_connect(source)
+            try:
+                connection.execute('UPDATE djmdContent SET '+','.join('"'+key+'"=?' for key in changes)
+                    +' WHERE ID=?',(*changes.values(),'1'))
+            finally:connection.close()
+        update(values)
+        reader=NativeReaderProcess(root/'reader');self.addCleanup(reader.close)
+        before=sha256(source.read_bytes()).hexdigest()
+        first=reader.read_preview(source)
+        track=first.tracks_by_id['1']
+        expected={'Title':'日本語 - Song',**values}
+        self.assertEqual(track.source_metadata_raw,expected)
+        self.assertIs(type(track.source_metadata_raw['Rating']),int)
+        self.assertEqual((track.year,track.rating,track.info['hotCueAutoLoad']),('','','Off'))
+        self.assertEqual(sha256(source.read_bytes()).hexdigest(),before)
+        # A VARCHAR fixture stores PlayCount as text. Preserve that observation;
+        # a display codec must not manufacture an accepted native integer.
+        changes=dict(ReleaseYear=0,Rating=None,DJPlayCount='0',ColorID=None,
+                     HotCueAutoLoad=None,KeyID='00')
+        update(changes)
+        before=sha256(source.read_bytes()).hexdigest()
+        second=reader.read_metadata(first)
+        current=second.tracks_by_id['1']
+        self.assertEqual(current.source_metadata_raw,{**expected,**changes})
+        self.assertIs(type(current.source_metadata_raw['ReleaseYear']),int)
+        self.assertIs(type(current.source_metadata_raw['DJPlayCount']),str)
+        self.assertEqual(track.source_metadata_raw,expected)
+        self.assertEqual(sha256(source.read_bytes()).hexdigest(),before)
+        path=root/'cache.json';libcache.dump(second,path)
+        cached=libcache.decode(path.read_bytes())
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached.tracks_by_id['1'].source_metadata_raw,current.source_metadata_raw)
+        self.assertIs(type(cached.tracks_by_id['1'].source_metadata_raw['ReleaseYear']),int)
+        self.assertIs(type(cached.tracks_by_id['1'].source_metadata_raw['DJPlayCount']),str)
 
 
 class NativeReaderResponseFences(unittest.TestCase):

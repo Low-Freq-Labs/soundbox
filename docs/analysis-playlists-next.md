@@ -264,7 +264,7 @@ group even when TrackNo is unchanged. Bulk selection composes proven single-entr
 operations rather than assuming an unobserved bulk counter formula. First legacy
 ordinary edits can add a missing XML node at zero; later edits touch its clock.
 
-The original playlist milestone used cache9; current `libcache` schema13 retains
+The original playlist milestone used cache9; current `libcache` schema14 retains
 raw catalogs/clocks and empty folders. Collection now reads all active supported
 native audio independently of membership. Exact UUID pins remain compatible
 retention metadata after a final playlist reference disappears;

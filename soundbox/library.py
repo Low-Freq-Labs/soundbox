@@ -78,6 +78,11 @@ class Track:
     # Empty retains the original native/XML identity convention.
     source_native_id: str = ""
     source_native_path: str = ""
+    # Exact native column observations stay separate from normalized display;
+    # dotted djmdArtist/Album/Genre/Label.UUID cells bind selected related actors.
+    # Missing keys are unavailable; a present NULL/zero/empty cell keeps its type.
+    # Cached observations never supply writer authority or fresh source proof.
+    source_metadata_raw: dict[str, object] = field(default_factory=dict)
 
     @property
     def native_id(self) -> str:
@@ -247,6 +252,9 @@ class Library:
     # Prepared exact-source manual display inputs; omitted from reader/cache IPC.
     # They grant no write authority and must be rebuilt by presentation owners.
     metadata_context: object | None = field(default=None, repr=False, compare=False)
+    # Complete read-only Key/Color rows, once per source rather than per song.
+    # Cached facts are presentation only; native selection revalidates them.
+    source_metadata_catalogs: dict[str, list[dict]] = field(default_factory=dict)
 
     @property
     def track_count(self) -> int:

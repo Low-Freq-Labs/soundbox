@@ -1,5 +1,11 @@
 # Shared library, analysis and player corrections
 
+Current execution is the December 2 [parallel release plan](rc-beta-checklist.md)
+and [agent packets](release-workstreams.md). Personal 189 and the guarded metadata
+integration are installed; [HANDOFF](HANDOFF.md) records exact scope and proof.
+The dated deferral and prior builds below are historical, not a competing queue
+or current permission to repeat native experiments.
+
 November30 scope: personal186 is installed and accepted; Sonny then installed
 rekordbox6.8.8.0308. Earlier6.8.7 exact-library/domain acceptance below does not
 certify the update or authorize old-authority restamping. Fresh6.8.8 checks and

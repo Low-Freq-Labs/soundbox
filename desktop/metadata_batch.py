@@ -58,7 +58,7 @@ def prefix(pending, limit):
     result = []
     cells = set()
     for job in pending[:limit]:
-        if (job['error'] or job['retry'] or not job['track_uuid'] or 'companion_conflict' in job
+        if (job['field'] not in ('title','artist') or job['error'] or job['retry'] or not job['track_uuid'] or 'companion_conflict' in job
                 or result and (job['source'],job['library_id']) != (result[0]['source'],result[0]['library_id'])):
             break
         cell = job['native_id'],job['track_uuid'],job['path'],job['field']

@@ -26,6 +26,9 @@ proved legacy choices; simply opening a source never adopts old logical IDs.
 `desktop.artwork_requests` reserves a selected manual choice before asynchronous
 preparation so an older automatic fetch cannot overwrite it. Matching Track Info
 dialogs receive a complete decoded replacement; unrelated selections stay intact.
+Track Info actions retain the opening repository object and repository/area
+generations as well as source/song/artwork identity. Restore/replacement
+invalidates stale callbacks; ordinary saved revisions retain prepared artwork.
 `desktop.artists_browser` owns prepared artist rows and incremental tree updates, preserving navigation state.
 `desktop.native_publication` recognizes own metadata snapshots that can reuse
 prepared imports/services while fresh native cue/tag/smart state is published.
@@ -51,6 +54,39 @@ ordered canonical commit; only durable success publishes the complete Library.
 Each operation retains its own journal and recovery receipt. Partial failure,
 source replacement and newer gestures leave unresolved work recoverable rather
 than treating a partially applied group as complete.
+`soundbox.metadata_fields` separately owns the closed raw/display/value contracts
+for Title/Artist plus the12 measured expansion fields. Native cell observations
+survive in `Track.source_metadata_raw` through helper IPC and cache14, retaining
+missing/NULL/zero/empty/type distinctions independently of presentation. Its
+value preflight grants no native authority or full-row/profile eligibility.
+`metadata_save` freezes complete gestures and all changed requests before source
+dispatch, verifies the actual canonical record and stages exact raw-result/
+operation prefixes. Captured overlay edit tokens preserve newer equal-text
+gestures. Same-field successors name their exact preceding operation; its raw
+result rebases the successor in the same canonical ACK. Artist+Album structural
+composition remains guarded. `rekordbox_metadata_field_store` reuses the12
+measured expansion protocols plus bounded Title/Artist protocols with its own default-off field authority, raw-CAS extension,
+strict typed recovery, journal/ACK formats and canonical-proved compaction.
+`desktop.metadata_save_controller` routes complete mixed records through the
+existing metadata FIFO/source owner through prepared field permissions or an
+explicit generated-store factory.
+Title/Artist gestures first stage their existing frozen origins, reset values
+and title shields; curation and complete intent share one admission commit.
+All requests freeze durably before the first apply; bounded transaction assertions
+also verify remaining no-ops and already completed fields before later SQL.
+Fresh complete readback rechecks the completed raw/name/catalog prefix;
+prefix/successor updates, overlay tokens and receipt retirement commit together.
+Selected iPod checkpoints retain the complete envelope, while legacy batches
+stop at its boundary. Factory stores must match the exact source/field/recovery
+root. The source owner prepares strict per-field permission availability before
+interaction, reloads each accepted permission on workers and recovers only its
+field journal before startup reads. Missing/revoked/foreign permissions refuse;
+there is no enrollment writer or automatic6.8.8 activation. Broader profiles stay guarded.
+`metadata_catalog` retains complete Key/Color SQL-driver rows once per Library,
+through bounded IPC/cache14 facts. Dialogs detach opening raw cells/catalogs;
+changed native cells or catalog meanings cannot silently retarget a Save.
+Native Key choices retain raw IDs behind Camelot labels, and Lyricist has its
+own native text control. XML/legacy sources keep those fields read-only.
 `desktop.onboarding` holds a fresh source's first publication until its explicit
 Clean/Keep and background-art choices are durably saved. Preview reads do not
 resolve media paths. `soundbox.metadata_cleanup_policy` binds that choice to the
@@ -120,6 +156,9 @@ history exists. Pure preparation reads detached candidate values from the origin
 repository patch, without holding the area lock across helper IPC or reserving
 canonical/source admission. A competing save invalidates that original revision;
 source activity, library replacement and restore generations retire the result.
+If only the same owner's canonical revision advanced, preparation or commit
+recaptures after the lane drains and retries quietly. Source/repository/Restore
+changes, cancellation and genuine storage errors keep their existing fences.
 The final pair uses `StateCommitter.submit_prepared_cache`, retaining source
 reservation through joined receipt delivery. Accepted synchronous edits may wait
 for that short disk transaction with Qt event dispatch; preparation and browser
@@ -447,14 +486,15 @@ before FAT32/exFAT MBR formatting, reusing a correctly typed full-capacity sole
 first partition only for same-filesystem quick erase. Other layouts or filesystem
 changes repartition; post-format physical/map/filesystem checks remain.
 Track.info and retained settings.track_info overlays feed display/export;
-browsercache schema5 and libcache schema13 preserve these fields without
-analysis/art rebuilds. In tested source, native Title/Artist edits use
-`desktop.metadata_controller` and an independently admitted native store;
-unsupported native Track Info fields refuse rather than report a local-only save.
+browsercache schema5 and libcache schema14 preserve these fields without
+analysis/art rebuilds. Native Title/Artist edits retain their independently
+admitted metadata route. The guarded 14-field complete-Save path described above
+adds typed readback and durable ACKs under separate default-off field permissions;
+unsupported source/version/profile saves refuse rather than report local-only success.
 Legacy/XML overlays remain supported migration/display inputs. Metadata authority
 stays disabled for unaccepted sources; Sonny's exact library has separately
-accepted v5 Title/Artist activation. That does not complete broader Track Info or
-artwork persistence; see HANDOFF and the shared-library audit. The ordinary desktop playlist API
+accepted v5 Title/Artist activation. General enrollment, broader field profiles and
+native artwork publication remain separate work; see HANDOFF and the shared-library audit. The ordinary desktop playlist API
 shares the accepted Tag/Cue/Grid lane and has separate explicit authority. The
 historical standalone pilot under research has only its exact-plan approval,
 shared recovery root/lock/journal and no general authority or app loader; see HANDOFF.
@@ -682,7 +722,7 @@ remain explicit; see [compatibility limits](cdj-media-compatibility.md).
 Stable logical IDs project with `native_identity` while `Track.native_id` retains
 the native SQL ID. `Track.native_path` preserves a raw native alias separately
 from its canonical playback/cache path. `native_paths` captures/rechecks alias
-inode/epoch proofs. Introduced in cache11, these fields remain in current cache13; cue/grid/tag/CDJ adapters translate
+inode/epoch proofs. Introduced in cache11, these fields remain in current cache14; cue/grid/tag/CDJ adapters translate
 to native SQL IDs while UI/cache/curation retain logical IDs. Independent existing
 native-ID curation blocks activation until a reviewed merge. Import injection and
 late metadata probes cannot overwrite projected native data. Bare registration
@@ -948,12 +988,12 @@ controls, with a matching three-point corner radius. Info and Settings use
 centered vector icons, avoiding font bearings. The player-layout popup is sized
 to the selector field after Qt lays it out. Info opens Summary/Info for the selected
 row, with artwork prepared for both tabs.
-Tested source routes native Title/Artist changes through durable intentions and
-exact source readback. Metadata authority defaults off for an unaccepted source;
-Sonny's exact library has separately accepted v5 Title/Artist authority, recorded
-in HANDOFF. Other native Track Info fields refuse unsupported saves.
-Save dispatch includes only changed controls, so an unchanged unsupported field
-does not block a Title-only edit. Save and artwork actions retain the exact
+Native changes use the guarded complete-Save path described above, retaining the
+accepted v5 Title/Artist route and independent default-off field permissions.
+Source/version/profile admission remains exact; installed integration is not
+general enrollment. Save includes changed controls and required assertions for
+the complete gesture, so an unchanged unsupported field does not grant new
+authority or block a supported Title-only edit. Save and artwork actions retain the exact
 source/library, logical/native IDs, UUID and native/local paths captured before
 artwork preparation or the modal event loop; a replacement requires reopening.
 Existing local overlays remain preserved migration/display/export input, and
@@ -968,7 +1008,8 @@ TaskOwner retains the worker through finished/join and drains before dialog clos
 or application shutdown. Successful art publication refreshes matching dialogs;
 an in-flight refresh is coalesced without painting its obsolete result. The old
 cover remains until its replacement is ready. No extra work is added to
-track loading. Comments spans the Info row; Lyricist is omitted from that form.
+track loading. Comments spans the Info row; native Info has Lyricist and the
+prepared Key selector. Legacy/XML keeps those additional controls read-only.
 Global My Settings and Keyboard put their scrollbars at the window's right edge.
 Flexible prep
 gaps redistribute around it. FooterBar draws a single full-width top separator at a fixed28-point height.
@@ -1505,7 +1546,7 @@ refresh, preserving compressed waveform payloads.
   precedence. Removal/no-op/failure creates no local promotion. Header sorts
   override the default; native rules/memberships and exports keep their order.
   `LibraryTag`, source UUIDs/memberships, per-tag dates and library identity
-  travel through instant-paint cache schema13 (older4–12 remain readable).
+  travel through instant-paint cache schema14 (older4–13 remain readable).
   Export snapshots omit this display-only date graph. Cached data cannot grant
   write authority.
 - **Tag and smart deletion retain independent native admission.** Local tag
@@ -2425,7 +2466,7 @@ source failure/discard restores the newest catalog presentation. Persisted creat
 rename and membership intents also project immediate feedback, including nested
 pending creations. Collection UUID pins retain affected native songs
 without granting registration or analysis authority. Raw playlist catalogs/clocks
-and empty folders travel in cache13; older snapshots paint read-only until verified.
+and empty folders travel in cache14; older snapshots paint read-only until verified.
 Bounded transaction envelopes compose at most64 accepted create/append/remove
 commands and16384 memberships through the same writer/lock/journal/paired backup.
 Exact child identities and clocks persist before admission. Pure row/counter

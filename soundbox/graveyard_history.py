@@ -30,11 +30,16 @@ def _proof(value):
     if type(kind) is not str:return False
     fields={'native-read-snapshot':{'kind','database_sha256','row_sha256'},
         'native-absent-snapshot':{'kind','database_sha256'},
-        'native-only-removal-plan':{'kind','operation_id'}}.get(kind)
+        'native-only-removal-plan':{'kind','operation_id'},
+        'retained-exact-native-row':{'kind','provenance','row_sha256'}}.get(kind)
     if fields is None or set(value)!=fields:return False
     for key,item in value.items():
         if not _text(item):return False
         if key.endswith('_sha256') and (len(item)!=64 or any(c not in '0123456789abcdef' for c in item)):return False
+    # Historical retention used a lexical receipt path instead of a whole-DB
+    # digest. Preserve that closed shape without opening a retired diagnostic
+    # path or upgrading it to current native/absence/write authority.
+    if kind=='retained-exact-native-row' and not Path(value['provenance']).is_absolute():return False
     return True
 
 

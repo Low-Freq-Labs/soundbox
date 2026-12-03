@@ -131,6 +131,7 @@ def _owned_inactive_journal(database: Path, recovery_root: Path, library_id: str
                                        'soundbox-native-metadata-v1', 'soundbox-native-album-pilot-v1',
                                        'soundbox-native-genre-pilot-v1', 'soundbox-native-label-pilot-v1',
                                        'soundbox-native-scalar-pilot-v1',
+                                       'soundbox-native-metadata-field-v1',
                                        'soundbox-native-mytag-v1')
                 and record.get('source') == str(database) and record.get('library_id') == library_id
                 and record.get('source_file_id') == [info.st_dev, info.st_ino]

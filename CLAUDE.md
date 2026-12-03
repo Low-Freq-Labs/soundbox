@@ -27,6 +27,8 @@ Native macOS library/prep/player app bridging rekordbox to USB, stock iPod and R
 - Canonical `library.json` and referenced `.state-records/` are inseparable; materialize portable snapshots through the state repository.
 - No automated input/termination of real apps, live-source tests, device erase/replay, restoration or permanent deletion without current explicit scope.
 - Work autonomously on reversible local changes. Inspect and preserve the dirty worktree.
+- Execute release work through [agent packets](docs/release-workstreams.md), with separate implementation and independent validation subagents, explicit file reservations and a root coordinator. Reuse the available agent slots; no self-review or overlapping shared-file edits.
+- Keep code readable for human developers: domain-revealing names, explicit ownership, cohesive modules and one action/guard per line in changed critical orchestration. Follow [the maintainability plan](docs/maintainability-audit.md); preserve wire/state/API/ABI compatibility rather than performing blanket renames or formatting churn.
 - Keep parallel critical-path audits running alongside focused fixes; record reproducible findings separately and deliver validated fixes in later updates without blocking the active release on unrelated audits.
 - Do not commit/push unless asked; “wrap up” authorizes validated completion/publication under the detailed contracts.
 

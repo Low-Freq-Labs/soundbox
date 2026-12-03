@@ -18,7 +18,8 @@ def library():
         source_cues=[{'kind': 1, 'position': 24.0}], source_cue_revision='fresh',
         source_cue_refs=[{'UUID': 'cue', 'clock': 17}], source_tag_times={'tag': 1.5},
         source_tag_ids=['tag'], info={'opaque': [None, 1, 'x']}, source_native_id='native',
-        source_native_path='/never-native.wav', source_uuid='uuid')
+        source_native_path='/never-native.wav', source_uuid='uuid',
+        source_metadata_raw={'ReleaseYear':None,'Rating':0,'HotCueAutoLoad':'','KeyID':'17'})
     return Library({'one': track}, [Playlist('Favorites', [], ['one', 'one'], 'p', ['one'], 'old')],
         Path('/never/master.db'), source_kind='rekordbox-db', source_library_id='source',
         hidden_ids={'hidden'}, removed_by_playlist={'p': ['hidden']}, title_junk=['junk'],

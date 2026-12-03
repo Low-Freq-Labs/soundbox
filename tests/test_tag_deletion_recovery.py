@@ -18,6 +18,7 @@ from soundbox import rekordbox_tag_order as order
 from soundbox.library import Library
 from soundbox.rekordbox_write import _inactive_journal_proof, _owned_inactive_journal
 from tests import test_native_tag_order_writer as order_fixture
+from tests import test_rekordbox_metadata_field_store as field_fixture
 
 
 class TagDeletionRecovery(unittest.TestCase):
@@ -190,3 +191,126 @@ raise SystemExit('Process-loss boundary was not reached')
                 result,error=self.refresh(read)
                 self.assertIsNone(result);self.assertTrue(error);read.assert_not_called()
                 self.assertEqual(self.store.journal.read_bytes(),raw);self.assertEqual(self.fixture.snapshot(),before)
+
+
+class MetadataFieldStartupRecovery(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app=QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        from PySide6.QtWidgets import QFrame
+        from soundbox import rekordbox_metadata_field_store as native
+        self.case,self.store,self.request=field_fixture.OrdinaryFieldStore.fixture(self,'year')
+        self.source=self.case.database;self.data=self.case.data
+        self.window=QFrame();self.window.settings={};self.addCleanup(self.close)
+        self.controller=TagEditController(self.data,self.window,store_factory=lambda _:None)
+        self.authority=self.data/native.authority_filename('year')
+        self.authority.write_text(json.dumps(asdict(self.store.authority)))
+
+    def close(self):
+        self.controller.owner.drain();self.window.deleteLater();self.app.processEvents()
+
+    def refresh(self,read):
+        worker=RefreshWorker(self.source);worker.preflight=self.controller.recover_before_read
+        worker.native_reader=SimpleNamespace(read_live=read)
+        owner=TaskOwner(self.window);owner.adopt(worker);worker.start();owner.drain();owner.deleteLater()
+        return worker.result,worker.error
+
+    def crash(self,phase):
+        program='''import json,os,sys
+from pathlib import Path
+from soundbox import rekordbox_metadata_field_store as f,rekordbox_metadata_store as m,rekordbox_cue_store as c
+c._closed=lambda:None;c._installed_version=lambda:f.APPLICATION_VERSION
+raw=json.loads(Path(sys.argv[1]).read_bytes())
+authority=f.load_authority(Path(sys.argv[1]),Path(raw['database']),raw['library_id'],'year')
+assert authority is not None
+store=f.SourceMetadataFieldStore(authority,Path(sys.argv[2]))
+m._fault=lambda phase:os._exit(73) if phase==sys.argv[4] else None
+store.apply(json.loads(sys.argv[3]))
+raise SystemExit('Process-loss boundary was not reached')
+'''
+        child=subprocess.run([sys.executable,'-c',program,str(self.authority),str(self.data),
+            json.dumps(self.request),phase],capture_output=True,text=True,timeout=30)
+        self.assertEqual(child.returncode,73,child.stderr)
+        self.assertTrue(self.store.journal.is_file())
+
+    def saved_intent(self):
+        from desktop import metadata_save_controller as jobs
+        from desktop.metadata_controller import KEY
+        from soundbox import metadata_save
+        from soundbox.state_repository import StateRepository,read_state
+        scope=dict(source=str(self.source),kind='rekordbox-db',library_id='123')
+        binding=dict(local_id='1',native_id='1',track_uuid=self.request['track_uuid'],path=self.request['path'])
+        overlays,_=metadata_save.capture_overlays({}, {}, '1', ('year',))
+        save=metadata_save.build(scope,binding,{'year':str(self.request['value'])},
+            {'ReleaseYear':self.request['raw_expected']},profiles={'year':self.store.authority.profile},overlays=overlays)
+        save['fields'][0]['operation_id']=self.request['operation_id']
+        save=metadata_save.freeze_requests(save,{'year':self.request})
+        job=dict(format=jobs.FORMAT,id=save['id'],source=scope['source'],library_id='123',**binding,
+                 field='save',value='',request=save,retry=False,error='')
+        repository=StateRepository(self.data/'library.json');repository.load()
+        repository.save({'settings':{KEY:[job]}})
+        self.window.settings=read_state(repository.path)['settings']
+        # This isolated startup host supplies only the already loaded canonical
+        # settings; no tag-intent GUI/coordinator is needed for cold discovery.
+        self.controller._tag_intent_owner=self.window
+
+    def process_loss_then_refresh(self,phase,*,stale_title=False):
+        from soundbox import rekordbox_metadata_field_store as native,rekordbox_metadata_store as metadata
+        before=self.case.case.state()
+        self.crash(phase)
+        if stale_title:
+            wrong=replace(self.store.authority,field='title',profile=metadata.RETIREMENT_PROFILE,library_id='456')
+            (self.data/native.authority_filename('title')).write_text(json.dumps(asdict(wrong)))
+        observed=[];threads=[]
+        def read(source,**_options):
+            self.assertEqual(Path(source),self.source)
+            self.assertFalse(self.store.journal.exists(),'Reader ran before accepted field recovery')
+            observed.append(self.case.case.state());threads.append(get_ident())
+            return Library({},[],source,source_kind='rekordbox-db',source_library_id='123')
+        self.assertIsNone(self.controller.lib);self.assertFalse(self.controller.verified)
+        with mock.patch.object(native.SourceMetadataFieldStore,'apply',side_effect=AssertionError('Startup reapplied a frozen field')):
+            result,error=self.refresh(read)
+            self.assertFalse(error,error);self.assertIsNotNone(result)
+            result,error=self.refresh(read)
+        self.assertFalse(error,error);self.assertIsNotNone(result)
+        self.assertEqual(len(observed),2);self.assertNotIn(get_ident(),threads)
+        after=observed[0];self.assertEqual(observed[1],after)
+        if phase=='before-commit':self.assertEqual(after,before)
+        else:
+            self.assertEqual((before['schema'],before['metadata']),(after['schema'],after['metadata']))
+            self.assertEqual({name for name in before['tables'] if before['tables'][name]!=after['tables'][name]},
+                             {'djmdContent','agentRegistry'})
+            self.assertEqual(self.case.case.mutate("SELECT ReleaseYear FROM djmdContent WHERE ID='1'"),[(2026,)])
+            self.assertEqual(self.case.case.mutate("SELECT int_1 FROM agentRegistry WHERE registry_id='localUpdateCount'"),
+                             [(self.case.ref['counter_after'],)])
+
+    def test_own_year_permission_recovers_process_loss_before_commit_before_reader_without_verified_library(self):
+        self.process_loss_then_refresh('before-commit')
+
+    def test_own_year_permission_recovers_process_loss_after_commit_without_duplicate_counter(self):
+        self.process_loss_then_refresh('after-commit')
+
+    def test_stale_earlier_title_permission_cannot_mask_correct_year_recovery_root(self):
+        self.process_loss_then_refresh('after-commit',stale_title=True)
+
+    def test_disabled_foreign_and_old_permissions_cannot_recover_saved_field_or_dispatch_reader(self):
+        from soundbox import rekordbox_metadata_field_store as native,rekordbox_metadata_store as metadata
+        self.crash('after-commit');self.saved_intent()
+        evidence={path:path.read_bytes() for path in (self.source,self.store.journal,
+                  self.store.root/'baseline.db',self.store.root/'baseline.json')}
+        body=asdict(self.store.authority)
+        changes=(None,{'accepted':False},{'database':str(self.case.root/'other/master.db')},
+                 {'format':metadata.AUTHORITY_FORMAT},{'format':'soundbox-native-metadata-pilot-authority-v1'})
+        for change in changes:
+            with self.subTest(permission=change):
+                if change is None:self.authority.unlink()
+                else:self.authority.write_text(json.dumps({**body,**change}))
+                read=mock.Mock(side_effect=AssertionError('Unreconciled native source was read'))
+                with mock.patch.object(native,'SourceMetadataFieldStore') as dispatch:
+                    result,error=self.refresh(read)
+                    dispatch.assert_not_called()
+                self.assertIsNone(result);self.assertIn('accepted field authority',error);read.assert_not_called()
+                self.assertEqual({path:path.read_bytes() for path in evidence},evidence)

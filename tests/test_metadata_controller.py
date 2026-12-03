@@ -14,6 +14,7 @@ from desktop.metadata_controller import ACKS,KEY,MetadataController
 from desktop.app import MainWindow
 from soundbox import alias_intents,engine,metadata_provenance,rekordbox_metadata_store as native,source_truth as truth
 from soundbox.library import Library,Track
+from soundbox.rekordbox_write import WriteProofError
 from tests.test_tag_creation_controller import Tags
 
 UUID='00000000-0000-4000-8000-000000000001'
@@ -264,6 +265,52 @@ class MetadataPhases(unittest.TestCase):
         self.assertFalse(self.controller.enqueue('local-song',{'album':'Not native yet','title':'Desired'}))
         self.assertEqual(self.w.titles,{});self.assertNotIn(KEY,self.w.settings)
         self.assertFalse(self.w.tag_controller.admitted)
+
+    def test_legacy_prepare_only_preserves_exact_gui_owners_and_does_not_save_publish_or_dispatch(self):
+        owners={name:getattr(self.w,name) for name in ('settings','titles','overrides')}
+        staged=self.controller.stage_legacy_changes('local-song',{'title':'Desired title','artist':'Desired artist'})
+        self.assertIsInstance(staged,dict)
+        self.assertEqual([(row['field'],row['value']) for row in staged['jobs']],
+                         [('title','Desired title'),('artist','Desired artist')])
+        self.assertTrue(staged['settings'][KEY]);self.assertTrue(staged['settings'][alias_intents.ORIGINS])
+        self.assertEqual(staged['titles']['local-song'],'Desired title')
+        self.assertEqual(staged['overrides']['local-song'],'Desired artist')
+        for name,value in owners.items():self.assertIs(getattr(self.w,name),value)
+        self.assertFalse(self.w.saved);self.assertFalse(self.w.published)
+        self.assertFalse(self.w.tag_controller.admitted);self.assertFalse(self.controller.timer.isActive())
+        self.w._invalidate_rows.assert_not_called();self.w._build_artist_registry.assert_not_called()
+
+    def test_legacy_prepare_only_refuses_a_bad_entire_gesture_and_restores_owners_on_builder_failure(self):
+        owners={name:getattr(self.w,name) for name in ('settings','titles','overrides')}
+        self.assertFalse(self.controller.stage_legacy_changes('local-song',{'title':'Desired title','artist':None}))
+        with mock.patch('desktop.metadata_controller.provenance.edit',side_effect=ValueError('generated refusal')):
+            with self.assertRaises(ValueError):self.controller.stage_legacy_changes('local-song',{'title':'Desired title'})
+        for name,value in owners.items():self.assertIs(getattr(self.w,name),value)
+        self.assertFalse(self.w.saved);self.assertFalse(self.w.tag_controller.admitted)
+
+    def test_entire_mixed_gesture_is_validated_before_curation_queue_or_save(self):
+        self.w.settings['track_info']={'local-song':{'comments':'Keep my draft'}}
+        before=deepcopy((self.w.settings,self.w.titles,self.w.overrides))
+        for bad in (None,False,2026,{},'bad\0value','x'*4097):
+            for field in ('title','artist'):
+                changes={'title':'Valid title','artist':'Valid artist',field:bad}
+                with self.subTest(field=field,bad=type(bad).__name__):
+                    self.assertFalse(self.controller.enqueue('local-song',changes))
+                    self.assertEqual((self.w.settings,self.w.titles,self.w.overrides),before)
+                    self.assertFalse(self.w.saved)
+                    self.assertFalse(self.w.tag_controller.admitted)
+        self.assertFalse(self.writes)
+
+    def test_legacy_title_artist_queue_stays_string_typed_and_rejects_expansion_without_versioned_admission(self):
+        from desktop.metadata_controller import _validate_queue
+        self.assertTrue(self.controller.enqueue('local-song',{'title':'Title','artist':'Artist'}))
+        original=deepcopy(self.controller.pending)
+        _validate_queue(original)
+        for changes in ({'value':5},{'field':'rating','value':'5'},
+                        {'field':'hot_cue_auto_load','value':''}):
+            with self.assertRaises((ValueError,WriteProofError)):
+                _validate_queue([{**original[0],**changes}])
+        self.assertEqual(self.controller.pending,original)
 
     def freeze_pair(self):
         track=self.w.lib.tracks_by_id['local-song'];track.name='Artist - Song';track.artist=''

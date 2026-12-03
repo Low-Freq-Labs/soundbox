@@ -255,17 +255,18 @@ wait wheel replaces only white pixels with the selected accent and keeps black
 details intact. Summary and Info controls are built before presentation; switching
 tabs requires no deferred field construction. Artwork
 editing is centered inside Info; Summary centers its artwork/title group and
-anchors selectable technical details in a bordered panel. Lyricist is omitted
-from Info and Comments spans the full row. Global My Settings and Keyboard scroll
+anchors selectable technical details in a bordered panel. Native Info includes
+Lyricist and a prepared Key selector; Comments spans the full row. Global My Settings and Keyboard scroll
 at the right window edge.
 Album Artist, Track Number, Disc Number, Original Artist, Composer, Remixer and
-Mix Name are omitted. Native Title/Artist edits use durable source intentions
-and verified native readback under the independently accepted exact-library v5
-metadata authority. That activation does not provision other libraries or fields.
-Broader native Track Info and artwork persistence remain
-unfinished; unsupported native field saves refuse. Retained local overlays still
-feed migration/display/export, and legacy/XML sources retain local edits. These
-boundaries do not imply broader native field support; current installed identity
+Mix Name are omitted. Native complete-Save admission freezes all changed fields
+before the shared FIFO writes, verifies typed readback and durably acknowledges
+the result. Title/Artist retain their accepted v5 route; the other measured fields
+require their own exact-library/version/profile permission, default-off until
+accepted. Personal 189 includes this guarded 14-field integration; it does not
+enroll general 6.8.8 libraries or unsupported profiles. Native artwork publication
+remains unfinished. Retained local overlays still feed migration/display/export,
+and legacy/XML sources retain local edits. Current installed identity
 and validation remain in [HANDOFF](HANDOFF.md).
 BPM remains tied to the beatgrid controls. USB-song Track Info is read-only and
 offers no desktop source-edit authority. Its cover comes from the selected
@@ -275,7 +276,7 @@ Mac artwork cache or reads other covers, catalogs or audio for the information
 request. Discovery finishes before that selected read, and device admission is
 held until its decoder retires. Info fields also appear as optional
 browser columns. These display inputs were introduced with prepared row cache
-schema3/library cache11 and remain in current schemas5/13 without resetting curation, analysis or artwork. New optional
+schema3/library cache11 and remain in current schemas5/14 without resetting curation, analysis or artwork. New optional
 fields stay hidden when older header state is restored; deliberate selections
 that exceed the viewport can scroll. Progress/count/Cancel share a fixed-height
 footer and cannot resize the browser.

@@ -274,6 +274,76 @@ class AutomaticGraveyardSnapshots(unittest.TestCase):
         w._cache_library();self.wait(self.settled)
         self.assertIn('3',libcache.load(self.root/'libcache.json').tracks_by_id)
 
+    def test_serialized_preference_commit_during_preparation_retries_fresh_without_error_logging(self):
+        w=self.window;self.incoming();entered=Event();release=Event();self.addCleanup(release.set)
+        prepare=self.service.prepare;calls=[]
+        def held(library):
+            calls.append(get_ident())
+            if len(calls)==1:
+                entered.set()
+                if not release.wait(3):raise AssertionError('Preparation release was not delivered')
+            return prepare(library)
+        with mock.patch.object(self.service,'prepare',side_effect=held), \
+                mock.patch('desktop.workers.LOG.exception') as logged, \
+                mock.patch('desktop.graveyard_presentation.LOG.warning') as warned:
+            w._cache_library();self.wait(entered.is_set)
+            w.settings['waveform_zoom']=184.0
+            self.assertTrue(w._state_committer.queue_preferences({'waveform_zoom':184.0}))
+            self.wait(lambda:not w._state_committer.pending)
+            self.assertEqual(read_state(w._state_repository.path)['settings']['waveform_zoom'],184.0)
+            release.set();self.wait(self.settled)
+        logged.assert_not_called();warned.assert_not_called()
+        self.assertEqual(len(calls),2);self.assertNotIn(get_ident(),calls)
+        self.assertEqual(self.controller.error,'')
+        saved=read_state(w._state_repository.path);cold=libcache.load(self.root/'libcache.json')
+        self.assertEqual(saved['settings']['waveform_zoom'],184.0)
+        self.assertIn('3',cold.tracks_by_id)
+        self.assertEqual(graveyard.disposed_ids(cold,saved['settings'],{'local'},imported={}),{'local'})
+
+    def test_prepared_recipe_stale_before_commit_retries_fresh_on_the_serialized_lane(self):
+        w=self.window;self.incoming();w._state_committer=StateCommitter(w)
+        submit=w._state_committer.submit_prepared_cache;calls=[]
+        def competing(patch,payload,committed,failed,**options):
+            calls.append(patch)
+            if len(calls)==1:
+                settings=read_state(w._state_repository.path)['settings']
+                w._state_repository.save({'settings':{**settings,'theme_accent':'newer'}})
+                w.settings['theme_accent']='newer'
+            return submit(patch,payload,committed,failed,**options)
+        with mock.patch.object(w._state_committer,'submit_prepared_cache',side_effect=competing), \
+                mock.patch('desktop.graveyard_presentation.LOG.warning') as warned:
+            w._cache_library();self.wait(self.settled)
+        self.assertEqual(len(calls),2);warned.assert_not_called()
+        self.assertEqual(self.controller.error,'')
+        self.assertEqual(read_state(w._state_repository.path)['settings']['theme_accent'],'newer')
+        self.assertIn('3',libcache.load(self.root/'libcache.json').tracks_by_id)
+        self.assertFalse(w.tag_controller.state_commit_owned)
+
+    def test_stale_preparation_cannot_rebase_across_restore_or_repository_replacement(self):
+        w=self.window;before=(self.root/'libcache.json').read_bytes()
+        for change in ('restore','repository'):
+            with self.subTest(owner=change):
+                repository=StateRepository(self.root/'library.json');repository.load();w._state_repository=repository
+                self.incoming();entered=Event();release=Event();self.addCleanup(release.set)
+                prepare=self.service.prepare;calls=[]
+                def held(library):
+                    calls.append(True);entered.set()
+                    if not release.wait(3):raise AssertionError('Preparation release was not delivered')
+                    return prepare(library)
+                with mock.patch.object(self.service,'prepare',side_effect=held):
+                    w._cache_library();self.wait(entered.is_set)
+                    settings=read_state(repository.path)['settings']
+                    repository.save({'settings':{**settings,'owner_change':change}})
+                    if change=='restore':
+                        with repository.area.lock:repository.area.generation+=1
+                    else:
+                        replacement=StateRepository(repository.path);replacement.load();w._state_repository=replacement
+                    release.set();self.wait(lambda:not self.controller.tasks.pending)
+                    self.app.processEvents()
+                self.assertEqual(calls,[True]);self.assertIsNone(self.controller.requested)
+                self.assertFalse(self.controller.active);self.assertEqual(self.controller.error,'')
+                self.assertEqual((self.root/'libcache.json').read_bytes(),before)
+
     def test_browser_checkpoint_failure_does_not_withhold_durable_gui_receipt(self):
         w=self.window;self.incoming()
         w._cache_process=SimpleNamespace(available=True,prepare=self.service.prepare,
@@ -314,7 +384,7 @@ class AutomaticGraveyardSnapshots(unittest.TestCase):
         self.assertEqual(graveyard.disposed_ids(cold,saved['settings'],{'local'},imported={}),{'local'})
         self.assertEqual(w._state_committer.owner.pending,0)
 
-    def test_accepted_import_save_pairs_now_and_obsoletes_older_refresh_candidate(self):
+    def test_accepted_import_save_retries_refresh_using_current_canonical_inputs(self):
         w=self.window;self.incoming();entered=Event();release=Event();self.addCleanup(release.set)
         prepare=self.service.prepare
         def held(library):
@@ -329,13 +399,13 @@ class AutomaticGraveyardSnapshots(unittest.TestCase):
             QTimer.singleShot(0,release.set)
             self.assertTrue(MainWindow._save_state(w))
             imports.inject(w.lib,w.imported,repair_missing=False)
-            release.set();self.wait(lambda:bool(self.controller.error) and not self.controller.tasks.pending)
+            release.set();self.wait(self.settled)
         self.assertEqual(read_state(w._state_repository.path)['imported'],w.imported)
         self.assertNotEqual((self.root/'libcache.json').read_bytes(),before)
         saved=read_state(w._state_repository.path)
         self.assertEqual(graveyard.disposed_ids(libcache.load(self.root/'libcache.json'),saved['settings'],
             {'local'},imported=saved['imported']),{'local'})
-        w._cache_library();self.wait(self.settled)
+        self.assertEqual(self.controller.error,'')
         self.assertIn('new-import',libcache.load(self.root/'libcache.json').tracks_by_id)
 
     def test_source_work_start_during_preparation_discards_the_old_observation(self):

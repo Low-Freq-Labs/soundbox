@@ -5,11 +5,14 @@ stay distinct from display strings, and new fields need their own references,
 profile and validation rather than inheriting Year semantics.
 """
 from copy import deepcopy
-from datetime import date
 import sqlite3
 
 from . import native_metadata_plan as text_plan,rekordbox_metadata_store as metadata
 from .rekordbox_album_pilot import _local
+from .metadata_fields import (
+    _year, _release_date, _comments, _play_count, _rating, _color_id,
+    _hot_cue_auto_load, _key_id, _lyricist,
+)
 from .rekordbox_metadata_pilot import (
     MetadataPilotAuthority,PILOT_VERSION,SourceMetadataPilotStore,YEAR_FIELD_PROFILE,RELEASE_DATE_FIELD_PROFILE,
     COMMENTS_FIELD_PROFILE,PLAY_COUNT_FIELD_PROFILE,RATING_FIELD_PROFILE,COLOR_FIELD_PROFILE,
@@ -19,61 +22,6 @@ from .rekordbox_write import ConflictError,RecoveryRequired,WriteProofError,_dig
 
 FORMAT='soundbox-native-scalar-pilot-v1'
 _REQUEST=frozenset(('operation_id','library_id','track_id','track_uuid','path','field','expected','value','timestamp'))
-
-
-def _year(value,*,expected=False):
-    if type(value) is not int or not (0 if expected else 1)<=value<=9999:
-        raise WriteProofError('Year pilot requires an exact native integer; clearing is unmeasured')
-
-
-def _release_date(value,*,expected=False):
-    # Native empty and NULL are different predecessors. Neither is admitted by
-    # the complete-date replacement profile, and no display normalization runs.
-    if type(value) is not str or len(value)!=10:
-        raise WriteProofError('Release Date pilot requires a complete native calendar date')
-    try:parsed=date.fromisoformat(value)
-    except ValueError as exc:raise WriteProofError('Invalid native Release Date') from exc
-    if parsed.isoformat()!=value:
-        raise WriteProofError('Release Date pilot requires canonical YYYY-MM-DD')
-
-
-def _comments(value,*,expected=False):
-    if type(value) is not str:raise WriteProofError('Comments pilot requires exact native text')
-    # Only the measured bare-local printable ASCII slice is admitted here.
-    # Multiline/Unicode and clearing need their own native references.
-    text_plan._text(value,empty=expected)
-
-
-def _play_count(value,*,expected=False):
-    if type(value) is not int or not (0 if expected else 1)<=value<=2:
-        raise WriteProofError('DJ Play Count pilot admits only exact approved small integers; reset is unmeasured')
-
-
-def _rating(value,*,expected=False):
-    if type(value) is not int or not (0 if expected else 1)<=value<=5:
-        raise WriteProofError('Rating pilot requires exact native star integers; clearing is unmeasured')
-
-
-def _color_id(value,*,expected=False):
-    if type(value) is not str or value not in tuple(str(x) for x in range(0 if expected else 1,9)):
-        raise WriteProofError('Color pilot requires a native catalog ID string; clearing is unmeasured')
-
-
-def _hot_cue_auto_load(value,*,expected=False):
-    # Native Off is the empty string, not "off", NULL or a boolean.
-    if type(value) is not str or value not in ('','on'):
-        raise WriteProofError('Hot Cue Auto Load requires its exact native switch strings')
-
-
-def _key_id(value,*,expected=False):
-    if expected and type(value) is str and value=='0':return
-    metadata._native_id(value)
-
-
-def _lyricist(value,*,expected=False):
-    if type(value) is not str:raise WriteProofError('Lyricist pilot requires exact native text')
-    # This independently measured ASCII text field has no related artist row.
-    text_plan._text(value,empty=expected)
 
 
 # Column, independently admitted profile, native counter increment, raw validator.

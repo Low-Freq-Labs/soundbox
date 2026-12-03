@@ -16,19 +16,19 @@ source identity, recovery and normal-Quit drains remain independent of immediate
 presentation. [Player contracts](PLAYER.md) and [runtime contracts](runtime-contracts.md)
 define those boundaries.
 
-Personal186 closes the November30 saved-state compatibility delivery: explicit
-adoption added520 display receipts without changing original history/missing raw
-paths, and current fresh/cached/unverified Graveyard views agree on16 rows.
-Guarded installation, runtime preservation and accepted cleanup are complete.
-The later source candidate now maintains that presentation through paired
-verified refresh, native ACKs, source selection and canonical/cache publication.
-Its source validation is separate from installed186 and future runtime acceptance.
+Personal 189 is installed and accepted. It maintains Graveyard presentation
+through paired verified refresh, native ACKs, source selection and canonical/cache
+publication, including the retained-row compatibility and same-owner retry fixes.
+Its guarded 14-field metadata integration is installed; independent field
+permissions remain default-off pending their exact acceptance. Runtime preservation
+and accepted cleanup are complete. The earlier 186 adoption remains dated evidence.
 [HANDOFF](HANDOFF.md) owns exact installed identity and delivery evidence.
 
 The [beta release checklist](rc-beta-checklist.md) is the single next-work queue:
-saved-history renewal, data-preservation blockers, full functionality within
-chosen features, version/recipient acceptance and exact artifact handoff. All28
-screenshot fields and offered-operation families are mapped there. Sonny's
+data-preservation blockers, full functionality within chosen features,
+version/recipient acceptance, human maintainability and exact artifact handoff.
+Its nine workstreams and agent packets preserve all original requirements in the
+ledger, including all 28 screenshot fields and offered-operation families. Sonny's
 installed RB is now6.8.8.0308; prior6.8.7 writer acceptance is historical. Finish6
 before testing7. The friend uses USB/CDJ; full iPod readiness stays in local
 acceptance. SB-exported artwork display has Sonny's positive CDJ report; desktop
@@ -139,11 +139,11 @@ source domains, current implementation and remaining gaps.
 - Tag-definition creation and My Tag ANY/OR smart-playlist creation have separate
   exact-library acceptance. Creation does not authorize deletion or existing-rule edits.
 - Title/artist saves and migration use the independently accepted metadata profile
-  and shared guarded writer. Broader Track Info fields, curated native artwork,
-  unsupported album/cloud transitions and other metadata scopes remain open.
-  The December1 exact6.8.8 Title/Artist and12-field pilots are accepted; ordinary
-  new-field editor/queue/readback/ACK integration and general6.8.8 enrollment are
-  separate unfinished work. Historical6.8.7 authorities remain unchanged.
+  and shared guarded writer. The December 1 exact 6.8.8 Title/Artist and 12-field
+  pilots are accepted; the guarded complete editor/queue/readback/ACK integration
+  is installed in personal 189. General 6.8.8 enrollment, broader field profiles,
+  curated native artwork and unsupported album/cloud transitions remain open.
+  Historical 6.8.7 authorities remain unchanged.
 - Initial full WAV and narrow CBR MP3 analysis have independent accepted profiles;
   broader codecs, existing-analysis replacement and gain remain separate gates.
 - Tag/smart deletion envelopes, older/synced records, intelligent-list exclusions

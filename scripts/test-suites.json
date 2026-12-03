@@ -73,6 +73,7 @@
         "test_mac_process",
         "test_media_registration",
         "test_metadata_async_state",
+        "test_metadata_save_controller",
         "test_metadata_controller",
         "test_mutation_domain",
         "test_native_analysis_controller",
@@ -130,6 +131,7 @@
       ],
       "recovery": [
         "test_encrypted_backup",
+        "test_rekordbox_metadata_field_store",
         "test_native_evidence_hashes",
         "test_native_cipher",
         "test_native_snapshot",
@@ -164,9 +166,12 @@
       ]
     },
     "metadata": {
-      "description": "Titles, artists, aliases, curation protection and background native metadata updates.",
+      "description": "Metadata raw/display contracts, titles, artists, aliases, curation protection and background native updates.",
       "quick": [
         "test_metadata",
+        "test_metadata_fields",
+        "test_metadata_catalog",
+        "test_metadata_save",
         "test_metadata_credits",
         "test_native_metadata",
         "test_metadata_curation_pins",
@@ -178,6 +183,8 @@
         "test_artist_catalog_ownership",
         "test_background_metadata_presentation",
         "test_metadata_async_state",
+        "test_metadata_save_controller",
+        "test_track_info_selection",
         "test_metadata_background_pause",
         "test_metadata_companions",
         "test_import_metadata_cancellation",
@@ -202,6 +209,8 @@
         "test_rekordbox_genre_pilot",
         "test_rekordbox_label_pilot",
         "test_rekordbox_scalar_pilot",
+        "test_rekordbox_metadata_field_store",
+        "test_tag_deletion_recovery.MetadataFieldStartupRecovery",
         "test_save_shutdown",
         "test_state_commit",
         "test_metadata_batch"

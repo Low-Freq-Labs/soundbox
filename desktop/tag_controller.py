@@ -83,6 +83,8 @@ class TagEditController(TagAssignmentIntents, QObject):
         self._store_factory = store_factory or self._make_store
         self._requires_authority = store_factory is None
         self._authority = None
+        self._metadata_field_authorities = {}
+        self._metadata_field_identity = None
         self.checking = False
         self._ready = not self._requires_authority
         self._probe_error = ""
@@ -241,6 +243,11 @@ class TagEditController(TagAssignmentIntents, QObject):
             self._cue_store_identity = None
         self.lib = lib
         self.verified = verified
+        from soundbox import rekordbox_metadata_field_store as metadata_fields
+        native_verified=bool(lib and verified and lib.source_kind=='rekordbox-db')
+        self._metadata_field_identity=identity if native_verified else None
+        self._metadata_field_authorities=(metadata_fields.load_authorities(self.data_root,lib.source,lib.source_library_id)
+                                          if native_verified else {})
         if not self.busy:
             from .tag_assignment_intents import restore_request
             self._pending = (restore_request(self.pending[0]['request'])
@@ -285,6 +292,22 @@ class TagEditController(TagAssignmentIntents, QObject):
         if authority is None:
             raise RuntimeError('Tag editing is not enabled for this rekordbox library')
         return LiveTagStore(authority, self._write_root(lib))
+
+    def metadata_fields_available(self, lib, names):
+        """Prepared admission facts only; no source/config IO during a gesture."""
+        return bool(lib and lib is self.lib and self.verified and lib.source_kind=='rekordbox-db'
+            and self._metadata_field_identity==(str(lib.source),lib.source_library_id)
+            and set(names)<=set(self._metadata_field_authorities))
+
+    def make_metadata_field_store(self, lib, field):
+        """Fresh permission and physical-source guards belong on the worker."""
+        if lib is not self.lib or not self.metadata_fields_available(lib,(field,)):
+            raise WriteProofError('Refresh the native library before saving metadata')
+        from soundbox import rekordbox_metadata_field_store as metadata_fields
+        authority=metadata_fields.load_authority(self.data_root/metadata_fields.authority_filename(field),
+                                               lib.source,lib.source_library_id,field)
+        if authority is None:raise WriteProofError('Saving this field is unavailable for this library')
+        return metadata_fields.SourceMetadataFieldStore(authority,self.data_root)
 
     def _make_cue_store(self, lib, track_id):
         authority = load_cue_authority(self.data_root / 'rekordbox-cue-authority.json',
@@ -355,6 +378,18 @@ class TagEditController(TagAssignmentIntents, QObject):
             if authority is None:
                 raise RuntimeError('Metadata recovery needs its accepted library authority; evidence preserved')
             SourceMetadataStore(authority, self.data_root).recover()
+        elif record.get('format') == 'soundbox-native-metadata-field-v1':
+            from soundbox import rekordbox_metadata_field_store as metadata_fields
+            request=record.get('request')
+            if type(request) is not dict:raise RuntimeError('Invalid metadata field recovery; evidence preserved')
+            field=request.get('field')
+            try:
+                authority=metadata_fields.load_authority(self.data_root/metadata_fields.authority_filename(field),
+                                                       lib.source,lib.source_library_id,field)
+            except WriteProofError:authority=None
+            if authority is None:
+                raise RuntimeError('Metadata field recovery needs its separately accepted field authority; evidence preserved')
+            metadata_fields.SourceMetadataFieldStore(authority,self.data_root).recover()
         elif record.get('format') == 'soundbox-native-playlists-v1':
             from soundbox.rekordbox_playlist_store import PlaylistStore, load_authority as load_playlist_authority
             authority = load_playlist_authority(self.data_root/'rekordbox-playlist-authority.json',
@@ -420,10 +455,12 @@ class TagEditController(TagAssignmentIntents, QObject):
         from soundbox.rekordbox_tag_definitions import load_authority as load_definition_authority, load_deletion_authority
         from soundbox.rekordbox_tag_rename import load_authority as load_rename_authority,AUTHORITY_FILE as RENAME_AUTHORITY_FILE
         from soundbox.rekordbox_tag_order import load_authority as load_order_authority
-        from soundbox.rekordbox_metadata_store import load_authority as load_metadata_authority
+        from soundbox.rekordbox_metadata_store import load_authority as load_metadata_authority, _read_json
+        from soundbox import rekordbox_metadata_field_store as metadata_fields
         from soundbox.media_conversion_store import load_authority as load_conversion_authority
         from soundbox.rekordbox_locator_store import load_authority as load_locator_authority
         source = Path(source)
+        recovered=set()
         for filename, loader in (('rekordbox-cue-authority.json', load_cue_authority),
                                  ('rekordbox-tag-authority.json', load_authority),
                                  ('rekordbox-tag-definition-authority.json', load_definition_authority),
@@ -438,19 +475,34 @@ class TagEditController(TagAssignmentIntents, QObject):
                                  ('rekordbox-media-conversion-authority.json', load_conversion_authority),
                                  ('rekordbox-media-locator-authority.json', load_locator_authority),
                                  ('rekordbox-analysis-authority.json', load_analysis_authority),
-                                 ('rekordbox-cbr-analysis-authority.json', load_cbr_authority)):
+                                 ('rekordbox-cbr-analysis-authority.json', load_cbr_authority),
+                                 *((metadata_fields.authority_filename(field),
+                                    lambda path,source,library_id,field=field:
+                                    metadata_fields.load_authority(path,source,library_id,field))
+                                   for field in metadata_fields.AUTHORITY_FIELDS)):
             path = self.data_root / filename
             if not path.exists() and not path.is_symlink():
                 continue
             try:
-                _regular(path)
-                data = json.loads(path.read_bytes())
+                data = _read_json(path,65536)
                 authority = loader(path, source, data.get('library_id', ''))
             except (OSError, ValueError, TypeError, AttributeError, WriteProofError):
                 continue  # invalid permission disables writing, not ordinary browsing
-            if authority is not None:
+            if authority is not None and authority.library_id not in recovered:
                 self._recover_pending(SimpleNamespace(source=source, source_library_id=authority.library_id))
-                return
+                recovered.add(authority.library_id)
+        # A durable whole Save can identify its pending recovery root even if
+        # its permission was removed. It grants no recovery/write authority:
+        # the domain dispatcher must still load that journal's own permission.
+        from .metadata_controller import KEY
+        from . import metadata_save_controller
+        settings=getattr(getattr(self,'_tag_intent_owner',None),'settings',{})
+        for job in settings.get(KEY,[]):
+            if (not metadata_save_controller.is_save(job) or job.get('source')!=str(source)
+                    or job.get('library_id') in recovered):continue
+            metadata_save_controller.validate_job(job)
+            self._recover_pending(SimpleNamespace(source=source,source_library_id=job['library_id']))
+            recovered.add(job['library_id'])
 
     def reason(self, selected_ids) -> str:
         if self.queue_error():return self.queue_error()

@@ -88,7 +88,10 @@ See [HANDOFF](HANDOFF.md) for that boundary and the deferred fresh-version check
   bounds; never resolve historical paths while validating/copying them. Merge
   disjoint rows and preserve unrelated scopes. Unequal overlapping records have
   no trustworthy newer timestamp: refuse before publication and preserve both
-  current history and the backup. Empty/missing old proof remains unproved;
+  current history and the backup. The historical `retained-exact-native-row`
+  proof keeps only its exact kind/absolute lexical provenance path/row digest
+  shape. Never resolve that retired diagnostic path or upgrade it to whole-DB,
+  native absence, Restore or write authority. Empty/missing old proof remains unproved;
   backup inclusion grants no native Restore or source authority. Publish history
   with canonical state/art through the existing recovery transaction.
 
@@ -238,6 +241,10 @@ See [HANDOFF](HANDOFF.md) for that boundary and the deferred fresh-version check
   Register preparation and browser workers in `_oneshots` before start so Restore
   joins them too. Reserve the canonical lane only for the final pair; accepted
   synchronous edits retain their staged data while that short write joins.
+  A newer same-owner canonical revision can invalidate preparation or its
+  prepared commit. Quietly discard that payload and retry after the save lane
+  drains; never rebase across source/repository/Restore/cancel ownership. An
+  unchanged-token disk identity failure or real storage error remains terminal.
 - Native ACKs need their explicit resulting Library before canonical persistence;
   `w.lib` still describes the previous publication. A nested full checkpoint in a
   committed callback must borrow that exact continuation token and join its own
@@ -325,6 +332,34 @@ See [HANDOFF](HANDOFF.md) for that boundary and the deferred fresh-version check
 
 ## Shared metadata completion — November13 source
 
+- Native metadata display text is not raw CAS. `Track.source_metadata_raw`
+  preserves observed column names/types through the reader, IPC and cache14;
+  older caches intentionally leave it empty. Do not infer NULL from a missing
+  key, convert a string count into an integer, or recover raw Key/Color IDs from
+  their captions. `metadata_fields` shares the measured scalar validators and
+  preflights complete mixed values, without granting row/profile eligibility or
+  writer authority. Existing Title/Artist reset gestures still resolve origins;
+  the codec's empty Artist is a literal native value, not that reset gesture.
+  Key/Color catalog rows live once in `Library.source_metadata_catalogs`, using
+  raw driver cells rather than ORM-normalized clocks. The bounded observer may
+  omit unavailable catalogs; missing facts never become invented native choices.
+  A dialog's selected rows bind captions/pitch/code/sort through request capture
+  and fresh readback. A compatible Library refresh does not consent to overwrite
+  a changed cell from an older dialog. Keep Source/Restore ownership and raw
+  opening observations separate from complete artwork preparation.
+- Hot Cue Auto Load's analysed native checkbox writes uppercase `ON`; the bare
+  reference measures lowercase `on` to empty-string Off only. Both known On
+  spellings display as On, with exact raw CAS preserved. Ordinary On stays
+  guarded, including an initially unchanged On after a queued Off. Preflight that
+  eventual predecessor before admission so the older Off can ACK normally.
+  Historical scalar pilot validation/reconstruction is separate and unchanged.
+- Complete Saves freeze every changed request before SQL, then revalidate the
+  remaining sequence inside each transaction. Read-only assertions also cover
+  remaining no-ops and completed fields; stale late intent cannot authorize an
+  earlier write. Recheck completed raw/name/catalog results at fresh ACK, including
+  the seeded related UUID from dotted `djmdArtist/Album/Genre/Label.UUID` cells.
+  Equal IDs/names cannot substitute another actor. Factory source/field/recovery
+  roots must match the Save exactly, even when a copied DB has the same DBID.
 - Metadata text is not necessarily ASCII. V3 preserves Unicode codepoints rather
   than normalizing combining marks, and a title-only save leaves AlbumID and
   artist rows intact. Reusing a synced artist does not require modifying it.
@@ -732,7 +767,7 @@ test, after unchanged source-identity and native/manual provenance guards.
   cancel before capture; mount/UUID and standalone intents survive deferral.
 - Preserve removed songs in Collection using exact native UUID pins bound to the
   source library. These pins are display retention, never registration or source
-  permission. Cache schema13 retains raw playlist rows/clocks, empty folders and
+  permission. Cache schema14 retains raw playlist rows/clocks, empty folders and
   distinct logical/native IDs and raw native alias paths;
   encode its catalog one row at a time, as with tracks. Intelligent memberships
   retain their computed keys when their containing folder is renamed.
@@ -853,10 +888,12 @@ test, after unchanged source-identity and native/manual provenance guards.
   ordinary verified matcher ignores that presentation receipt. Assert real
   MainWindow construction before processing events on synthetic native-scoped
   state, rather than the benchmark's sanitized cache-kind library.
-- The later source candidate's `GraveyardPresentation` owner now coordinates
+- The installed personal 189 `GraveyardPresentation` owner coordinates
   verified refresh, history/binding/import ACKs and source selection with paired
-  canonical/cache publication. Its validation is separate from installed186's
-  accepted16-row view and future runtime acceptance. Never regenerate from an
+  canonical/cache publication. Scoped startup acceptance preserves the 16-row
+  view and 534 valid historical identities. A same-owner newer canonical revision
+  recaptures and retries after the lane drains; source/repository/Restore changes,
+  cancellation and real storage errors retain their fences. Never regenerate from an
   unverified cache or weaken the dependency proof; stale inputs still invalidate
   the receipt. The [November30 finding](critical-audit-2026-11.md#saved-history-presentation-maintenance--november30)
   retains the original reproduction and remaining acceptance limits.
@@ -2320,7 +2357,7 @@ their accepted selected export/recovery contract is below and in the CDJ guide.
   Verified inactive zero-header journals remain untouched. Never manufacture a
   data mutation or manually delete a journal to clear this state.
 - **Cue edit identity must not recook audio.** Raw source revisions and native
-  IDs live outside normalized display dictionaries. Current cache schema13 retains
+  IDs live outside normalized display dictionaries. Current cache schema14 retains
   those fields (introduced in schema7); older cache paints remain read-only until
   a fresh source read. Cue saves
   publish a new target Track/Library view on the GUI thread and update markers

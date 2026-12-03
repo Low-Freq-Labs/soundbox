@@ -2,9 +2,10 @@
 
 Version boundary: Sonny installed rekordbox6.8.8.0308 on November30 after the
 personal186 delivery. The6.8.7.0303 references and accepted authorities below are
-historical exact-library/domain evidence; they do not certify6.8.8. Fresh source,
-schema, companion, recovery and native-reopen checks are pending. Finish that6
-baseline before7; never restamp old authorities. [HANDOFF](HANDOFF.md) owns status.
+historical exact-library/domain evidence; they do not certify 6.8.8. The December 1
+read-only 6.8.8 source/schema/companion baseline is complete within its recorded
+scope. Per-domain recovery/profile/native-reopen acceptance and enrollment remain
+open. Finish 6 before 7; never restamp old authorities. [HANDOFF](HANDOFF.md) owns status.
 
 Native sibling ordering, its independent acceptance flag, playlist-only icon
 preferences and bounded native commands are documented in
@@ -590,8 +591,8 @@ keyed completely; finite floats use IEEE bytes to distinguish signed zero and
 integers. Nested/unusual values and oversized inputs remain uncached. Fresh SQL,
 authority, counter, journal, baseline and recovery checks always run independently.
 The cue milestone used instant-paint
-schema7 and read older4–6 caches. Current `libcache` uses schema13 and reads
-schemas4–13; every cached view remains unverified for editing until fresh source
+schema7 and read older4–6 caches. Current `libcache` uses schema14 and reads
+schemas4–14; every cached view remains unverified for editing until fresh source
 load. These fields
 do not alter waveform fingerprints or force recooking. Cue saves publish only a
 new target Track/Library view and live markers, without seeking/reloading audio,

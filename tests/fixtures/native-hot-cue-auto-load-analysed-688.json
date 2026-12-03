@@ -1,0 +1,43 @@
+{
+  "provenance": "Native6.8.8.0308 authorised local analysed-WAV checkbox reference, December2. Exact original track/audio/analysis restored afterward. Only scalar/revision/counter/clock facts; no library identities, paths, audio, authority or curation. This is distinct from the bare-local pilot: native On writes uppercase ON. No ordinary profile or permission is inferred.",
+  "cases": [
+    {
+      "field": "hot_cue_auto_load",
+      "counter_before": 383293,
+      "counter_after": 383295,
+      "target_before": {
+        "HotCueAutoLoad": "on", "DeliveryControl": "on",
+        "TrackInfoUpdated": "4", "rb_local_usn": 381943,
+        "updated_at": "2026-11-24 03:19:14.833 +00:00",
+        "Analysed": 105, "rb_data_status": 0, "rb_local_data_status": 0,
+        "rb_local_deleted": 0, "rb_local_synced": 0, "usn": null
+      },
+      "target_after": {
+        "HotCueAutoLoad": "", "DeliveryControl": "on",
+        "TrackInfoUpdated": "5", "rb_local_usn": 383295,
+        "updated_at": "2026-12-03 01:59:01.369 +00:00",
+        "Analysed": 105, "rb_data_status": 0, "rb_local_data_status": 0,
+        "rb_local_deleted": 0, "rb_local_synced": 0, "usn": null
+      }
+    },
+    {
+      "field": "hot_cue_auto_load",
+      "counter_before": 383295,
+      "counter_after": 383297,
+      "target_before": {
+        "HotCueAutoLoad": "", "DeliveryControl": "on",
+        "TrackInfoUpdated": "5", "rb_local_usn": 383295,
+        "updated_at": "2026-12-03 01:59:01.369 +00:00",
+        "Analysed": 105, "rb_data_status": 0, "rb_local_data_status": 0,
+        "rb_local_deleted": 0, "rb_local_synced": 0, "usn": null
+      },
+      "target_after": {
+        "HotCueAutoLoad": "ON", "DeliveryControl": "on",
+        "TrackInfoUpdated": "6", "rb_local_usn": 383297,
+        "updated_at": "2026-12-03 01:59:19.665 +00:00",
+        "Analysed": 105, "rb_data_status": 0, "rb_local_data_status": 0,
+        "rb_local_deleted": 0, "rb_local_synced": 0, "usn": null
+      }
+    }
+  ]
+}

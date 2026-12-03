@@ -436,8 +436,8 @@ Loading a USB playlist song uses its actual device audio and ANLZ companions,
 after mount/path validation in the shared device lane. The player reads that
 exported cue/grid analysis without substituting Mac source audio or source cue
 session overlays. Device track IDs cannot use desktop source cue/grid editing.
-The dashboard remembers its per-device tab, expanded playlists, selected row and
-scroll position across visits and launches.
+Each launch starts a device at Overview; later visits in that session retain its
+tab. Expanded playlists, selected rows and scroll keep their saved-view behavior.
 
 Accepted foreground prep/tag edits use the existing bottom-left footer label, with its normal font,
 color and spacing: `Updating beatgrid…`, `Updating BPM…`, `Updating hot cue…`,
@@ -732,7 +732,7 @@ Cue panel:
   closes admission and drains the owners. RAM presentation
   alone is not proof of native success; durable intentions survive restart.
 - `source_cue_revision` and `source_cue_refs` retain raw edit identities outside
-  display cues/waveform fingerprints. Snapshot cache schema13 reads older4–12
+  display cues/waveform fingerprints. Snapshot cache schema14 reads older4–13
   caches; cached data cannot grant write permission. No whole-library recook is
   required for these fields. Source audio and ANLZ/XML remain untouched.
 - Whole-track and scrolling memory arrows are slightly wider than hot-cue

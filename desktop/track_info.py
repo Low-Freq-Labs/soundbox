@@ -1,10 +1,13 @@
 """Track information with complete artwork on its first visible frame."""
+from copy import deepcopy
 from PySide6.QtCore import Qt, QThread, QEventLoop, QSize
 from PySide6.QtGui import QColor, QCursor, QImage, QPixmap
 from PySide6.QtWidgets import (QApplication,QDialog,QDialogButtonBox,QGridLayout,QHBoxLayout,
     QLabel,QLineEdit,QMessageBox,QPlainTextEdit,QPushButton,QScrollArea,QTabWidget,QVBoxLayout,QWidget)
 from .choices import ComboBox as QComboBox
 from soundbox.track_info import EDITABLE
+from soundbox import metadata_catalog, metadata_fields
+from soundbox.rekordbox_write import WriteProofError
 from .task_owner import TaskOwner
 from .image_decode import read_image
 from . import theme
@@ -13,6 +16,51 @@ from . import theme
 def _edit_identity(library,track):
     return (str(library.source),library.source_kind,library.source_library_id,track.track_id,
             track.native_id,track.source_uuid,str(track.path),str(track.native_path))
+
+
+def _edit_owner(window):
+    repository=getattr(window,'_state_repository',None)
+    return (repository,getattr(repository,'generation',None),
+            getattr(getattr(repository,'area',None),'generation',None))
+
+
+def _edit_current(window,owner):
+    current=_edit_owner(window)
+    return (current[0] is owner[0] and current[1:]==owner[1:] and not getattr(window,'_state_maintenance',False)
+            and not getattr(window,'_shutting_down',False))
+
+
+def _native_form(window,track):
+    """Detach exact catalog meanings and raw editor baselines at dialog opening."""
+    if window.lib.source_kind!='rekordbox-db':return {},None,None,None
+    catalogs=deepcopy(window.lib.source_metadata_catalogs)
+    try:
+        metadata_catalog.validate(catalogs)
+        choices={name:metadata_catalog.choices(catalogs,name) for name in metadata_catalog.TABLES}
+    except WriteProofError:
+        catalogs={};choices={}
+    values={}
+    info=getattr(window,'settings',{}).get('track_info',{}).get(track.track_id,{})
+    controller=getattr(window,'metadata_controller',None)
+    pending=controller.display_fields(track) if controller is not None else {}
+    for field in metadata_fields.FIELDS:
+        if (field.name in ('title','artist') or field.encoding=='related' or field.column not in track.source_metadata_raw):continue
+        if field.editor in info or field.editor in pending:continue
+        try:values[field.editor]=metadata_fields.display_value(field.name,track.source_metadata_raw[field.column])
+        except WriteProofError:continue  # Browsing remains usable; native admission still rejects these raw types.
+    # Musical labels cannot reconstruct a Key ID. A pending catalog gesture
+    # carries that exact selected identity independently of its display caption.
+    if controller is not None:
+        from .metadata_save_controller import is_save,intents,validate_job
+        for job in controller.pending:
+            if (not is_save(job) or (job['source'],job['library_id'],job['local_id'],job['native_id'],job['track_uuid'],job['path'])!=
+                    (str(window.lib.source),window.lib.source_library_id,track.track_id,track.native_id,track.source_uuid,
+                     track.source_native_path or str(track.path))):continue
+            try:validate_job(job)
+            except (ValueError,WriteProofError):continue
+            for name,value in intents(job):
+                if name in metadata_catalog.TABLES:values[metadata_fields.field_contract(name).editor]=value
+    return {name:rows for name,rows in choices.items() if rows},values,catalogs,deepcopy(track.source_metadata_raw)
 
 
 def _themed_wait_cursor():
@@ -49,10 +97,13 @@ class ArtworkWorker(QThread):
 
 class TrackInfoDialog(QDialog):
     def __init__(self, row, *, artwork=None, pick_art=None, save=None, parent=None, desktop_artwork=True,
-                 artwork_current=None, artwork_cache=None):
+                 artwork_current=None, artwork_cache=None,native_choices=None,native_values=None):
         super().__init__(parent)
         self.setWindowTitle('Track information');self.resize(800,760)
         self.row=dict(row);self.controls={};self.save_callback=save
+        self._native_choices=deepcopy(native_choices or {});self._native_values=dict(native_values or {})
+        self._native_editors=({'lyricist'}|({'key'} if self._native_choices.get('key') else set())
+                              if native_values is not None else set())
         self._artwork=artwork;self._pick_art=pick_art;self._image=QImage()
         self._desktop_artwork=desktop_artwork
         self._artwork_current=artwork_current
@@ -97,7 +148,8 @@ class TrackInfoDialog(QDialog):
         self.tabs.addTab(summary,'Summary');self.tabs.addTab(QWidget(),'Info')
         self._build_info_tab()
         actions=QHBoxLayout()
-        note=QLabel('Edits are saved in SoundBox and used for USB export.');note.setObjectName('SettingsSub')
+        note=QLabel('Edits are saved to the shared rekordbox library.' if native_values is not None else
+                    'Edits are saved in SoundBox and used for USB export.');note.setObjectName('SettingsSub')
         note.setVisible(save is not None);actions.addWidget(note);actions.addStretch()
         buttons=QDialogButtonBox(QDialogButtonBox.Close);buttons.rejected.connect(self.reject)
         if save:
@@ -176,26 +228,31 @@ class TrackInfoDialog(QDialog):
             ('releaseDate','Release date'),('bpm','BPM'),('key','Key'),('playCount','DJ play count'),
             ('rating','Rating'),('genre','Genre'),('label','Label'),('color','Color'),
             ('hotCueAutoLoad','Hot cue auto load'),('publishInfo','Publish track information'),
-            ('comments','Comments'),('message','Message'),('myTags','My Tag')]
+            ('lyricist','Lyricist'),('comments','Comments'),('message','Message'),('myTags','My Tag')]
         for at,(key,label) in enumerate(visible):
             field=QWidget();fl=QVBoxLayout(field);fl.setContentsMargins(0,0,0,0);fl.setSpacing(4)
             caption=QLabel(label);caption.setObjectName('SettingsSub');fl.addWidget(caption)
             control=QPlainTextEdit() if key=='comments' else QLineEdit()
-            value=str(self.row.get(key) or ('0' if key in ('year','playCount','rating','color') else ''))
-            if key in ('color','rating','hotCueAutoLoad'):
+            value=self._editor_value(key)
+            if key in ('color','rating','hotCueAutoLoad') or key in self._native_choices:
                 control=QComboBox()
-                choices=(list(enumerate(('None','Pink','Red','Orange','Yellow','Green','Aqua','Blue','Purple')))
+                choices=(self._native_choices[key] if key in self._native_choices else
+                    list(enumerate(metadata_catalog.COLOR_NAMES))
                     if key=='color' else [(i,'Unrated' if i==0 else '★'*i) for i in range(6)] if key=='rating'
                     else [('Off','Off'),('On','On')])
                 for token,text in choices:control.addItem(text,str(token))
                 index=control.findData(value)
-                if index<0:control.addItem(value,value);index=control.count()-1
+                if index<0:
+                    caption=(str(self.row['key']) if key=='key' and value=='0' and self.row.get('key') else
+                             value if key=='hotCueAutoLoad' and value else
+                             'None' if value=='0' else '—' if not value else str(self.row.get(key) or 'Unavailable'))
+                    control.addItem(caption,value);index=control.count()-1
                 control.setCurrentIndex(index);control.setFixedHeight(28)
             elif isinstance(control,QPlainTextEdit):
                 control.setObjectName('TrackComments');control.setPlainText(value);control.setFixedHeight(64)
             else:control.setText(value)
             control.setAccessibleName(label)
-            editable=self.save_callback is not None and key in EDITABLE|{'title','artist'}
+            editable=self.save_callback is not None and key in EDITABLE|{'title','artist'}|self._native_editors
             if isinstance(control,QComboBox):control.setEnabled(editable)
             else:control.setReadOnly(not editable)
             if key=='bpm':control.setToolTip('Edit BPM with the loaded track’s beatgrid controls')
@@ -205,13 +262,18 @@ class TrackInfoDialog(QDialog):
             field.setProperty('infoField',key)
             if key=='title':grid.addWidget(field,0,0,1,2)
             elif key=='artist':grid.addWidget(field,0,2)
-            elif key=='comments':grid.addWidget(field,5,0,1,3)
-            elif key=='message':grid.addWidget(field,6,0)
-            elif key=='myTags':grid.addWidget(field,6,1,1,2)
+            elif key=='lyricist':grid.addWidget(field,5,0,1,3)
+            elif key=='comments':grid.addWidget(field,6,0,1,3)
+            elif key=='message':grid.addWidget(field,7,0)
+            elif key=='myTags':grid.addWidget(field,7,1,1,2)
             else:grid.addWidget(field,1+(at-2)//3,(at-2)%3,Qt.AlignTop)
         for column in range(3):grid.setColumnStretch(column,1)
-        grid.setRowStretch(7,1)
+        grid.setRowStretch(8,1)
         scroll.setWidget(host);iv.addWidget(scroll,1)
+
+    def _editor_value(self,key):
+        return str(self._native_values[key] if key in self._native_values else self.row.get(key) or (
+            '0' if key in ('year','playCount','rating','color') else ''))
 
     def done(self,result):
         self._owner.drain()
@@ -222,8 +284,7 @@ class TrackInfoDialog(QDialog):
         changes={key:(control.toPlainText() if isinstance(control,QPlainTextEdit) else
                     control.currentData() if isinstance(control,QComboBox) else control.text())
                  for key,control in self.controls.items()}
-        changes={key:value for key,value in changes.items() if value!=str(self.row.get(key) or (
-            '0' if key in ('year','playCount','rating','color') else ''))}
+        changes={key:value for key,value in changes.items() if value!=self._editor_value(key)}
         try:
             if changes and self.save_callback and not self.save_callback(changes):return
         except ValueError as exc:
@@ -304,6 +365,7 @@ class TrackInfoMixin:
                     entry=controller.entries.get(tid,{})
                     native=entry.get('native') or {}
                     source=(str(self.lib.source),self.lib.source_kind,self.lib.source_library_id) if self.lib else None
+                    edit_owner=_edit_owner(self)
                     owns=(source is not None and getattr(controller,'_source_identity',None)==source)
                     def historical_artwork():
                         lookup=getattr(self.art_cache,'historical_image_path',None)
@@ -312,6 +374,7 @@ class TrackInfoMixin:
                                 if owns and lookup is not None else None)
                     def historical_current():
                         return (self.art_cache.scope_owner is scope_owner and self.lib is not None
+                                and _edit_current(self,edit_owner)
                                 and (str(self.lib.source),self.lib.source_kind,self.lib.source_library_id)==source)
                     _exec_info(TrackInfoDialog(row,artwork=historical_artwork,parent=self,
                         artwork_current=historical_current,artwork_cache=cache));return
@@ -326,11 +389,12 @@ class TrackInfoMixin:
             self._flash_status('Select a track to view its information');return
         tid=track.track_id
         identity=_edit_identity(self.lib,track)
+        edit_owner=_edit_owner(self)
         requests=getattr(self,'_art_requests',None)
         if requests is not None:
             requests.wait_for_manual(tid)
             selected=self.lib.tracks_by_id.get(tid) if self.lib else None
-            if selected is None or _edit_identity(self.lib,selected)!=identity:
+            if selected is None or _edit_identity(self.lib,selected)!=identity or not _edit_current(self,edit_owner):
                 self._flash_status('The song identity changed; reopen Track information before editing');return
             track=selected
         cache=self.art_cache
@@ -338,27 +402,37 @@ class TrackInfoMixin:
         def binding_current():
             selected=self.lib.tracks_by_id.get(tid) if self.lib else None
             return (self.art_cache.scope_owner is scope_owner and selected is not None
+                    and _edit_current(self,edit_owner)
                     and _edit_identity(self.lib,selected)==identity)
         def current():
             if not binding_current():
                 self._flash_status('The song identity changed; reopen Track information before editing');return False
+            if getattr(self,'_state_publication',False):
+                self._flash_status('Finishing the current save; try the information edit again',8);return False
             return True
         def save(changes):
-            return self._save_track_info(tid,changes) if current() else False
+            if not current():return False
+            return (self._save_track_info(tid,changes,native_catalogs=native_catalogs,native_observations=native_observations)
+                    if native_catalogs is not None
+                    else self._save_track_info(tid,changes))
         def pick_art():
             return self._art_pick(tid) if current() else None
-        dialog=TrackInfoDialog(self._row_for(track),
+        row=self._row_for(track)
+        native_choices,native_values,native_catalogs,native_observations=_native_form(self,track)
+        dialog=TrackInfoDialog(row,native_choices=native_choices,native_values=native_values,
             artwork=lambda:self.art_cache.image_path(tid) if binding_current() else None,
             pick_art=pick_art,save=save,parent=self,artwork_current=binding_current,artwork_cache=cache)
         _exec_info(dialog)
 
-    def _save_track_info(self,tid,changes):
+    def _save_track_info(self,tid,changes,*,native_catalogs=None,native_observations=None):
         from copy import deepcopy
         from soundbox.track_info import validate
         from soundbox.paths import TITLE_MAX,ARTIST_MAX
         controller=getattr(self,'metadata_controller',None)
         if controller is not None and self.lib and self.lib.source_kind=='rekordbox-db':
-            return controller.enqueue(tid,changes)
+            return (controller.enqueue(tid,changes,catalogs=native_catalogs,observations=native_observations)
+                    if native_catalogs is not None
+                    else controller.enqueue(tid,changes))
         extra=validate({k:v for k,v in changes.items() if k not in ('title','artist')})
         for key,limit in (('title',TITLE_MAX),('artist',ARTIST_MAX)):
             if key in changes and (not changes[key].strip() or len(changes[key])>limit):

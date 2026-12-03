@@ -56,10 +56,15 @@ snapshot/receipt binds the complete referenced rows; missing/inactive rows or
 later identity/caption/code/sort changes refuse apply/replay. Color definitions
 are never writable here. Non-catalog scalar snapshots retain their original
 target/counter shape so existing journals reconstruct unchanged.
-Hot Cue Auto Load has its own exact string switch: native Off is `''`, On is
-`'on'`. NULL, booleans, display words and the literal `'off'` are not equivalent
-predecessors. Its SQL cannot change Publish or cue rows; both switch directions
-require their own frozen request, without recapturing authority on retry.
+Hot Cue Auto Load keeps exact raw spellings: the bare pilot measured `'on'` to
+`''` (Off), while a separate analysed105 local-WAV native reference measured
+`'on'` to `''` to uppercase `'ON'`. Both known On spellings display as On without
+normalizing raw CAS. NULL, booleans, display words and literal `'off'` remain
+distinct. Ordinary field saves admit only the measured bare Off transition;
+native On and analysed support need independent profiles and enrollment.
+Historical scalar pilot validators/planners retain their original reconstruction.
+Its SQL cannot change Publish or cue rows. Reject an unmeasured queued On even
+when initially unchanged, before an older Off can commit and require causal ACK.
 Manual Key has a separate existing-catalog selection profile. Requests carry
 canonical raw ID strings, never musical/Camelot display names or normalized
 aliases. Bind the approved display value to the exact observed catalog row;
@@ -76,6 +81,71 @@ raw value, display encoding, source/song identity and exact older overlay leaf.
 Never route non-Title fields through Artist verification or retire unrelated/
 newer `track_info` overrides. A mixed Save admits its entire intent durably before
 source writes; native readback and canonical ACK publication remain coordinated.
+`Track.source_metadata_raw` carries observed native column cells independently
+of display text. Missing keys remain unavailable; NULL, integer zero, ID strings
+and empty-string switches retain their actual types through IPC and cache14.
+Older caches supply no raw facts until refresh. Cached cells grant no freshness
+or authority. `metadata_fields` performs complete mixed-value/predecessor
+preflight with explicit per-field profiles; full protocol planning, durable
+admission and verified ACK remain separate requirements. Legacy Title/Artist
+reset gestures first resolve their frozen automatic origins in the controller.
+`metadata_save` has its own versioned whole-gesture record, not a reinterpretation
+of old Title/Artist jobs. All changed requests freeze before dispatch; fresh
+canonical verification compares the entire saved record. Cursor advancement
+carries an exact operation/raw-result prefix and typed ID/UUID/raw-path readback.
+Older override leaves retire only with their durably captured edit tokens;
+newer equal-text gestures survive too. Combined changed Artist+Album stays guarded
+until a complete structural transition chain is proved before its first write.
+Complete mixed records now use that same desktop FIFO through
+`metadata_save_controller`, with prepared field permissions or an explicit
+generated-store factory.
+Absent that independent admission, refuse the entire gesture before canonical
+publication. Legacy batches stop at a Save wrapper; selected iPod checkpoints
+verify its complete nested record. Title/Artist planning stages existing frozen
+origins, reset values, manual edits and title shields without publishing partial
+curation. Those roots and the whole intent commit once on admission; their
+field-operation provenance ACK commits with the cursor and verified readback.
+Factories cannot redirect to another same-ID source, field/profile or recovery
+root. Production availability comes from independently accepted new-format per-field
+files prepared for the exact verified Library; worker construction reloads the
+permission. Unverified/superseded Library owners cannot dispatch. Missing or
+revoked fields refuse the entire mixed Save before SQL. Pure Title/Artist keeps
+its historical route unless all requested text fields have their own permissions.
+These readers create no enrollment, restamp no old authority and activate nothing
+without separately accepted exact-library field permissions.
+Same-field successor Saves name their exact earlier source/song/field operation.
+They cannot capture requests until its result is acknowledged. Transfer that
+known raw result into the successor's predecessor cells in the same canonical
+patch as the older ACK, preserving the newer intention, operation and draft.
+Whole-FIFO validation refuses missing, reordered or replaced dependencies;
+ordinary refreshes and equal values alone grant no causal rebase.
+`rekordbox_metadata_field_store` reuses the12 measured expansion protocols and
+bounded bare-local ASCII Title/Artist semantics through
+the shared lease/backup/journal. Its independent default-false field authority,
+typed raw-CAS extension and separate journal/ACK formats grant no pilot replay,
+old-authority restamping or normal6.8.8 enrollment. Shared snapshot/ACK hooks
+retain legacy defaults; only the new field path uses strict typed snapshots.
+Its compactor freshly verifies the exact durable canonical retirement entry
+and repository owner before publishing a private marker. Pilot stores retain
+their ordinary-ACK refusal. The shared source owner also discovers independently
+accepted per-field
+permissions before startup reads, with no verified Library required for recovery.
+Dispatch still loads the journal field's own permission. Scan all distinct
+authorized library roots; an earlier empty stale-DBID root cannot hide later
+recovery. A validated pending whole Save can identify a root after permission
+removal, but grants no recovery authority: its unfinished journal stays blocked
+until that field's permission is available.
+Before real SQL, its transaction also verifies bounded read-only assertions for
+remaining no-ops and completed fields. Unchanged fields grant no write authority;
+their stale raw values, related names or selected catalog rows refuse an earlier
+write. Fresh ACK rechecks the completed prefix too, including receipt-only replay.
+External drift retains the unfinished Save for reconciliation rather than
+silently rebasing it or removing the queue after its final field.
+Complete Key/Color SQL-driver rows stay in `Library.source_metadata_catalogs`,
+once per source, bounded to256KiB through reader IPC/cache14. Dialogs freeze
+opening raw cells and selected catalog facts. Later native value/name/pitch/code/
+sort changes cannot silently replace those intent preconditions. Native Key
+choices retain their actual IDs behind musical labels; Lyricist is direct text.
 
 ## Independent USB and iPod targets — explicit November24 requirement
 
@@ -189,6 +259,12 @@ complete waveform is still preparing. Decoder, metadata and waveform preparation
 may overlap internally; measure time to the complete usable deck as well as input
 responsiveness, never an earlier partial callback as the speedup. Unsupported or
 failed work retains truthful error/retry ownership rather than silent success.
+
+Track Info mutation callbacks also retain their opening canonical repository
+object and repository/area generations. Restore or repository replacement
+invalidates them even when the selected source/song tuple is unchanged. Ordinary
+saves and compatible native readback keep the dialog owned; transient canonical
+publication defers mutation without invalidating its prepared artwork/first frame.
 
 Preserve selection, multi-selection, scroll, focus and typed drafts through
 refresh; the latest load/transport/artwork choice wins over older callbacks.

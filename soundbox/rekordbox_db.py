@@ -27,33 +27,23 @@ from urllib.parse import quote
 from .library import Library, LibraryTag, Playlist, TagCategory, Track
 from .rekordbox_analysis import resolve_dat_path
 from .native_snapshot import native_snapshot
+from .metadata_catalog import camelot as _camelot
 
 REKORDBOX_DB = Path.home() / "Library" / "Pioneer" / "rekordbox" / "master.db"
-
-# rekordbox musical key name -> Camelot (matches the XML's Tonality the user knows).
-_CAMELOT = {
-    "C": "8B", "Db": "3B", "C#": "3B", "D": "10B", "Eb": "5B", "D#": "5B",
-    "E": "12B", "F": "7B", "Gb": "2B", "F#": "2B", "G": "9B", "Ab": "4B",
-    "G#": "4B", "A": "11B", "Bb": "6B", "A#": "6B", "B": "1B",
-    "Cm": "5A", "Dbm": "12A", "C#m": "12A", "Dm": "7A", "Ebm": "2A", "D#m": "2A",
-    "Em": "9A", "Fm": "4A", "Gbm": "11A", "F#m": "11A", "Gm": "6A", "Abm": "1A",
-    "G#m": "1A", "Am": "8A", "Bbm": "3A", "A#m": "3A", "Bm": "10A",
-}
 
 _HOT_CUE_COLORS = (
     [255, 55, 111], [69, 172, 219], [125, 193, 61], [170, 114, 255],
     [48, 210, 110], [224, 100, 27], [48, 90, 255], [195, 175, 4],
 )
 _AUDIO_FILE_TYPES = (1, 4, 5, 6, 11, 12)
+_METADATA_COLUMNS = ('Title','ArtistID','AlbumID','GenreID','LabelID','KeyID',
+                     'ReleaseYear','ReleaseDate','Commnt','DJPlayCount','Rating',
+                     'ColorID','HotCueAutoLoad','Lyricist')
 
 
 def db_available(path: str | Path | None = None) -> bool:
     """True if a rekordbox database exists to read."""
     return Path(path or REKORDBOX_DB).is_file()
-
-
-def _camelot(scale: str) -> str:
-    return _CAMELOT.get((scale or "").strip(), scale or "")
 
 
 def load_live(path: str | Path | None = None, *, retain_tracks: dict | None = None,
@@ -88,6 +78,7 @@ def load_live(path: str | Path | None = None, *, retain_tracks: dict | None = No
             tracks_by_id = _read_tracks(
                 db, source, memberships, track_ids=audio_ids, full_audio=True,
                 tag_times=tag_times, resolve_media_paths=resolve_media_paths)
+            metadata_catalogs = _metadata_catalogs(db)
             try:
                 _populate_cue_edit_state(db, tracks_by_id)
             except Exception as exc:  # optional write identity must not disable browsing
@@ -115,6 +106,7 @@ def load_live(path: str | Path | None = None, *, retain_tracks: dict | None = No
             source_tag_categories=tag_categories,
             source_library_id=library_id,
             source_playlist_catalog=catalog,
+            source_metadata_catalogs=metadata_catalogs,
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -143,6 +135,29 @@ def _snapshot_identity(path: Path) -> tuple[int, int, int, int, int] | None:
         return None
     return (stat.st_dev, stat.st_ino, stat.st_size,
             stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def _metadata_catalogs(db):
+    """Bounded raw facts from the private snapshot, never ORM-normalized clocks."""
+    from sqlalchemy.exc import SQLAlchemyError
+    from . import metadata_catalog
+    from .rekordbox_write import WriteProofError
+    try:connection = db.session.connection()
+    except AttributeError:return {}
+    catalogs = {}
+    for name, table in metadata_catalog.TABLES.items():
+        try:
+            result = connection.exec_driver_sql('SELECT * FROM "'+table+'" ORDER BY ID LIMIT ?',
+                                                (metadata_catalog.MAX_ROWS+1,))
+            rows = [dict(row) for row in result.mappings()]
+            metadata_catalog.validate({name:rows})
+        except (SQLAlchemyError,ValueError,TypeError,WriteProofError) as error:
+            logging.getLogger(__name__).warning('Optional native metadata catalog unavailable: %s',error)
+            continue
+        catalogs[name] = rows
+    # Keep the combined descriptor bounded as well as each individual catalog.
+    try:return metadata_catalog.validate(catalogs)
+    except WriteProofError:return {}
 
 
 def _populate_cue_edit_state(db, tracks: dict[str, Track]) -> None:
@@ -498,6 +513,9 @@ def _read_tracks(db, source: Path | None = None,
                 if resolve_media_paths else _lexical_analysis_path(share,getattr(c,"AnalysisDataPath","") or "")) or ""),
             source_cues=cues_by_track.get(str(c.ID), []),
             source_uuid=str(getattr(c, "UUID", "") or ""),
+            source_metadata_raw={**{column:getattr(c,column) for column in _METADATA_COLUMNS if hasattr(c,column)},
+                **{'djmd'+name+'.UUID':getattr(actor,'UUID') for name in ('Artist','Album','Genre','Label')
+                   if (actor:=getattr(c,name,None)) is not None and hasattr(actor,'UUID')}},
             source_tag_ids=assigned_tags,
             source_tag_times=({tag: timestamp for tag, timestamp in tag_times.get(str(c.ID), {}).items()
                                if tag in assigned_ids}

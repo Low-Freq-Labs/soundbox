@@ -29,6 +29,44 @@ def _lib() -> Library:
 
 
 class RoundTrip(unittest.TestCase):
+    def test_complete_catalog_facts_roundtrip_but_old_caches_do_not_invent_them(self):
+        from tests.test_metadata_catalog import key
+        with tempfile.TemporaryDirectory() as area:
+            path=Path(area)/'cache.json';lib=_lib();lib.source_metadata_catalogs={'key':[key('700','Am')]}
+            libcache.dump(lib,path)
+            self.assertEqual(libcache.load(path).source_metadata_catalogs,lib.source_metadata_catalogs)
+            old=json.loads(path.read_text());old['schema']=13
+            for row in old['tracks']:row.pop()
+            path.write_text(json.dumps(old))
+            self.assertEqual(libcache.load(path).source_metadata_catalogs,{})
+
+    def test_raw_native_metadata_roundtrips_without_display_coercion(self):
+        with tempfile.TemporaryDirectory() as area:
+            path=Path(area)/'cache.json';lib=_lib()
+            raw={'ReleaseYear':0,'Rating':None,'DJPlayCount':'0','ColorID':'0',
+                 'HotCueAutoLoad':'','KeyID':'17','Commnt':'  Preserve spacing  '}
+            lib.tracks_by_id['1'].source_metadata_raw=raw
+            libcache.dump(lib,path)
+            observed=libcache.load(path).tracks_by_id['1'].source_metadata_raw
+            self.assertEqual(observed,raw)
+            self.assertIs(type(observed['ReleaseYear']),int)
+            self.assertIs(type(observed['DJPlayCount']),str)
+            self.assertIsNone(observed['Rating'])
+            self.assertNotIn('Lyricist',observed)
+
+    def test_schema13_retains_tag_times_without_inventing_raw_metadata(self):
+        with tempfile.TemporaryDirectory() as area:
+            path=Path(area)/'cache.json';lib=_lib();track=lib.tracks_by_id['1']
+            track.source_tag_ids=['tag'];track.source_tag_times={'tag':1794251437.42}
+            track.source_metadata_raw={'Rating':4}
+            libcache.dump(lib,path)
+            data=json.loads(path.read_bytes());data['schema']=13
+            data['tracks']=[row[:26] for row in data['tracks']]
+            path.write_text(json.dumps(data))
+            restored=libcache.load(path).tracks_by_id['1']
+            self.assertEqual(restored.source_tag_times,track.source_tag_times)
+            self.assertEqual(restored.source_metadata_raw,{})
+
     def test_empty_scoped_sources_round_trip_without_becoming_verified(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'cache.json'
@@ -188,6 +226,28 @@ class RoundTrip(unittest.TestCase):
 
 
 class Tolerant(unittest.TestCase):
+    def test_malformed_catalog_facts_refuse_the_derived_cache_without_normalization(self):
+        with tempfile.TemporaryDirectory() as area:
+            path=Path(area)/'cache.json';libcache.dump(_lib(),path)
+            valid=json.loads(path.read_text())
+            for facts in (None,[],{'other':[]},{'key':[{'ID':True}]},{'color':[{'ColorCode':float('inf')}]}):
+                valid['source_metadata_catalogs']=facts
+                path.write_text(json.dumps(valid))
+                self.assertIsNone(libcache.load(path))
+
+    def test_malformed_raw_native_observation_dictionaries_refuse_the_cache(self):
+        with tempfile.TemporaryDirectory() as area:
+            path=Path(area)/'cache.json';libcache.dump(_lib(),path)
+            valid=json.loads(path.read_bytes())
+            index=libcache._TRACK_FIELDS.index('source_metadata_raw')
+            for raw in (None,[],{'Rating':True},{'Rating':[]},{'Rating':float('nan')},
+                        {'Rating':float('inf')},{'':0},{'x'*65:0},
+                        {str(i):i for i in range(33)}):
+                with self.subTest(raw=raw):
+                    valid['tracks'][0][index]=raw
+                    path.write_text(json.dumps(valid))
+                    self.assertIsNone(libcache.load(path))
+
     def test_invalid_unassigned_and_unbounded_assignment_times_fall_back(self):
         import copy
         with tempfile.TemporaryDirectory() as td:

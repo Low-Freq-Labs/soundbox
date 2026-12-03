@@ -61,9 +61,10 @@ class ArtworkCompletion(unittest.TestCase):
             QTest.qWait(5)
         self.assertTrue(predicate())
 
-    def open_selected(self):
+    def open_selected(self, *, raw=None):
         window = self.window
         window.lib = library()
+        if raw is not None:window.lib.tracks_by_id['1'].source_metadata_raw=dict(raw)
         window.stack = SimpleNamespace(currentIndex=lambda: 0)
         window._selected_track = lambda: window.lib.tracks_by_id['1']
         window._row_for = lambda track: {'id': track.track_id, 'title': track.name}
@@ -79,11 +80,13 @@ class ArtworkCompletion(unittest.TestCase):
     def test_open_info_survives_neighbor_refresh_with_draft_and_new_complete_cover(self):
         cache = self.window.art_cache
         cache.store_ok('1', result('red'))
-        dialog = self.open_selected()
+        opening={'Title':'Song','Rating':0}
+        dialog = self.open_selected(raw=opening)
         dialog.controls['title'].setText('Unsaved title')
         refreshed = library()
         neighbor = library(tid='2', uuid='neighbor').tracks_by_id['2']
         refreshed.tracks_by_id['2'] = neighbor
+        refreshed.tracks_by_id['1'].source_metadata_raw={'Title':'New native title','Rating':5}
         current = cache.for_library(refreshed)
         self.assertIsNot(current, cache)
         self.assertIs(current.scope_owner, cache.scope_owner)
@@ -96,7 +99,8 @@ class ArtworkCompletion(unittest.TestCase):
         self.assertGreater(dialog._image.pixelColor(10, 10).blue(), 200)
         self.assertEqual(dialog.controls['title'].text(), 'Unsaved title')
         self.assertTrue(dialog.save_callback({'title': 'Unsaved title'}))
-        self.window._save_track_info.assert_called_once_with('1', {'title': 'Unsaved title'})
+        self.window._save_track_info.assert_called_once_with('1', {'title': 'Unsaved title'},
+            native_catalogs={},native_observations=opening)
 
     def test_real_info_factory_rejects_old_source_session_after_return_to_same_source(self):
         cache = self.window.art_cache

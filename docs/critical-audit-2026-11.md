@@ -10,6 +10,26 @@ path does not imply that its original full capture or private prototype still ex
 Keep uncertain leads distinct from confirmed findings. Focused releases need not
 wait for unrelated audits to finish; only validated changes join an update.
 
+## December2 installed metadata acceptance corrections
+
+The first189 startup reproduced two issues missed by the prior6903-case gate.
+`graveyard_history._proof` rejected the exact old retained-native-row proof
+shape in five saved records. Preserve its lexical provenance and row digest
+without resolving retired diagnostics or treating it as native absence/write
+authority; generated round-trip/refusal/merge tests and existing history/UI/core
+coverage pass72 cases. The534-row live history now validates without data repair.
+
+`GraveyardPresentation` could prepare against an older canonical revision while
+a preference/import save completed, then leave a terminal obsolete-patch error.
+Catch expected contention inside preparation, discard the old payload and retry
+after the canonical lane drains only for the same source/repository/generation
+with an advanced revision. Stale prepared commits use the same rule; foreign
+disk failures, Restore/cancel/shutdown and genuine storage errors retain their
+fences. All28 presentation cases,49 adjacent state/backup cases,20 shutdown cases
+and2 Cocoa first-frame cases pass. These are focused proofs of the corrective
+slice, not a new complete-gate claim. Corrected189 startup and the16-row Graveyard
+are verified; HANDOFF owns installed identity, retained curation and cleanup.
+
 At the earlier November28 documentation checkpoint, the source fixes and focused results
 below remain distinct from delivery. Personal182 is still the installed runtime;
 signed184 is an uninstalled candidate. Its full6284-case gate failed with an
@@ -29,6 +49,191 @@ pilots are accepted, including recovery and native reopen. General per-domain
 activation, desktop integration and remaining profiles stay guarded. The [field/operation completeness audit](shared-library-audit-2026-11.md#november30-field-and-operation-completeness)
 and [beta checklist](rc-beta-checklist.md) retain the full offered-feature scope,
 including local iPod readiness alongside the friend's USB/CDJ test lane.
+
+## Metadata expansion integration audit — December2
+
+This review maps to META-014–020 in the single beta checklist. The accepted
+6.8.8 exact pilots do not connect the additional fields to ordinary desktop
+saves or activate a new-version authority. The following source findings were
+reproduced without reading live state, controlling apps or touching devices.
+
+The native reader normalized several distinct source cells into one display:
+NULL/zero Year and Rating became empty text, NULL/zero Play Count and Color
+became `0`, and NULL/empty-string Hot Cue Auto Load became Off. Uppercase `ON`
+also became On. Raw KeyID was absent. `Track.source_metadata_raw` now retains
+the separately observed native columns with their exact types and missing-key
+semantics. The ordinary display is unchanged. Fresh readback, logical identity
+projection, helper IPC and schema14 library snapshots preserve those values;
+older snapshots supply an empty raw map rather than inventing observations.
+Cached cells confer neither freshness nor native writer authority.
+
+The legacy `MetadataController` rows and dispatcher remain Title/Artist-only;
+their companion/readback/provenance assumptions must not consume other fields.
+A separately versioned whole-Save wrapper now has its own validation and
+coordinator, described below. Production permission admission defaults off.
+Mixed Title/Artist plus expansion fields now stage the existing origin/migration
+bookkeeping in one complete gesture; old queue rows retain their own dispatch.
+Related and scalar pilot stores retain their ordinary ACK/retirement refusals;
+the exact-pilot capability is not an integration shortcut.
+
+`MainWindow._row_for` unconditionally layers legacy `settings.track_info` over
+native display values. Legacy `metadata_provenance` still owns only Title/Artist
+overlays. The new `metadata_save` path separately captures source/song/field,
+older leaf and edit token, and retires only an exact matching older overlay.
+Its complete request set must persist before source dispatch; value-codec
+preflight alone supplies no row eligibility, catalog proof or SQL permission.
+Legacy Title/Artist resets retain their frozen automatic origins.
+
+Reader/cache proof:78 focused cases pass in8.005s across `test_rekordbox_db`,
+`test_native_reader_process` and `test_libcache`;57 additional disjoint cases
+pass in1.869s across cache-process, native-identity, prepared-publication and
+export-snapshot modules. Generated encrypted sources prove fresh NULL/zero/text
+readback, exact source-byte preservation and helper/cache round trips. Prepared
+reuse retains newer raw cells while preserving imports. All135 cases run once,
+with zero skips; these focused runs are not a full release gate. Changed-file
+pyflakes, three-file engine mypy and whitespace checks pass. HANDOFF retains the
+separate installed186 identity and the remaining integration/acceptance scope.
+
+### Guarded ordinary field writer — December2
+
+`rekordbox_metadata_field_store` now supplies source/test infrastructure for the
+12 expansion fields through one explicit field/profile per instance. Its own
+default-false authority binds source, DBID, schema and6.8.8.0308; no authority
+file or enrollment writer was added in that initial slice; the subsequent
+permission/startup wiring below reads separately accepted field permissions.
+It shares the existing physical-source guards, lease, lock, journal and encrypted
+baseline, reusing the measured semantic/SQL helpers. New requests additionally
+freeze the exact typed raw predecessor. Retry verifies that unchanged request
+or its receipt, without refreshing its identity, seeds or expected value.
+
+New journal/ACK/retirement formats preserve the old protocol meanings and pilot
+ACK refusals. Typed snapshot comparisons and complete selected catalog/related
+rows plus name/UUID lookup evidence guard replay. Private proof compaction
+requires a current canonical repository verification, then freshly verifies the
+exact retirement leaf before publication. Source commit alone cannot compact it.
+The shared inactive-journal recognizer adds only this new transaction format.
+
+The268-case recovery cohort passes in68.433s:11 new field-store cases plus257
+legacy metadata, exact-pilot, Album/Genre/Label/scalar and shared startup-recovery
+cases, zero skips. It includes all12 capture/apply/readback/ACK/replay paths and
+six real child-process exits across scalar/related journal-ready, before-commit
+and after-commit boundaries. After explicit operation-ID/clock admission was
+hardened, its exact affected case passes in0.824s. A subsequently added isolated
+planner regression passes in0.400s: Album and v3 Artist requests each plan from
+the original bare row, but Album's result invalidates that Artist profile.
+Freezing independent requests is therefore insufficient proof of that mixed
+structural sequence. This is a guarded integration boundary, not a claimed UI
+fix or activated source capability. Changed-file lint/types/whitespace pass;
+these focused checks are not a whole-tree release result.
+
+### Guarded desktop whole Saves and bounded presentation — December2
+
+`desktop.metadata_save_controller` coordinates complete mixed Save wrappers on
+the existing metadata FIFO/source worker, with an explicit generated-store seam.
+Admission, the complete captured request set and each joined native readback ACK
+are separate durable phases. A source reservation lasts through canonical
+publication. ACK saves exact prefix results, dependent successors, older-overlay
+retirement, curation pins and receipt retirement together; newer same-field tokens
+and unrelated drafts survive. Legacy batching stops at wrapper boundaries.
+Missing factories refuse new admission; saved failures remain eligible for the
+ordinary exact canonical Quit checkpoint. A genuine external CAS change stays
+attention on Retry; no automatic source recapture is implied.
+
+Opening raw fields and Key/Color catalog rows bind the dialog's selected meaning.
+Changed selected cells refuse before publication; changed catalog captions/pitch
+refuse the entire capture before any field writes. Pending Key uses Camelot
+presentation while its raw ID stays exact; Color retains its existing raw-ID
+model. Matching analysis prerequisites still precede uncaptured Saves. Selected
+iPod export checkpoints include the entire nested envelope. An explicit factory
+may recover only a journal matching this Save's frozen request digest; this is
+separate from the subsequently added independent startup-discovery route below;
+it grants no native acceptance or activation.
+
+Mixed text fields stage the existing Title/Artist origin/reset/title-shield
+transaction before publication, then commit its curation with the whole Save.
+Text ACK uses the field operation and captured provenance token; rollback restores
+settings/titles/artists together. A later queued text edit keeps its origin token
+and receives only its exact predecessor's verified raw result. The factory is
+also bound to the exact source/library/field/profile/recovery root: a same-ID
+cloned source cannot redirect an intent.
+
+Audit reproductions exposed two complete-Save holes: an unchanged later field
+could become stale before earlier SQL, and an already acknowledged field could
+drift before final completion. Transaction assertions now check remaining no-ops
+and completed raw/name/catalog results before real SQL; fresh ACK checks the
+completed prefix again. Completed seeded Artist/Album/Genre/Label assertions and
+fresh readback also compare the exact related UUID. Equal IDs/names cannot
+substitute a new actor. Assertions grant no additional write permission.
+
+The earlier129-case controller/batch/refresh/iPod cohort passes in35.921s with zero
+skips, including all25 new coordinator/schema cases. Its compact report is
+`build/check/metadata-save-presentation-focused.json`. Earlier broader289-case
+lifecycle/conversion/relink/backup/maintenance evidence passes in140.327s on its
+then-current inputs; it is not final-tree release proof. The controller cases
+cover three actual child-process journal boundaries, storage refusal, receipt
+replay, causal On→Off, typed stale results, opening-cell conflicts and saved
+failed-intention Quit custody. Subsequent61 whole-Save/controller/catalog cases
+pass in26.072s, plus the fresh related-UUID ACK case in0.931s. The30 writer cases
+pass in17.921s, including no-op/catalog/name/UUID drift refusal. Full metadata
+recovery validation and current-reader proof belong in HANDOFF; none of these
+focused reports is a full release gate.
+
+An isolated pure500-row/20-one-field-Save projection measured0.319387s before
+and0.017368s after selected-only presentation validation. This is one synthetic
+CPU pass, not installed timing. The deterministic regression reduces full Save
+validations from10,000 to20; complete source/FIFO validation remains on admission,
+pump and ACK. Malformed selected envelopes supply no display, while valid
+unrelated drafts remain visible and malformed global queues still block writes.
+Changed-file lint/whitespace checks pass; ordinary activation, broader profiles
+and installed/runtime acceptance remain separate.
+
+### Prepared field permissions and cold recovery — December2
+
+Production `MetadataController` now uses `TagEditController`'s prepared field
+permission catalog; no factory injection is required. New exact-format field
+files bind source, library ID, schema, field/profile, version and explicit
+acceptance. These readers create no authority files, adopt no pilot/old format
+and restamp no current permissions. Availability is prepared for an exact verified
+Library before a gesture, then checked without IO. Worker construction reloads
+the permission and rechecks Library ownership; same-object unverified state,
+revocation and source replacement cannot resume captured writes. Historical text
+routing stays separate unless all requested text fields have their own permission.
+
+Startup preflight dispatches the journal's own field authority before the reader,
+without requiring a verified Library. It checks every distinct authorized root;
+a stale earlier same-path/different-DBID permission cannot hide the current root.
+A validated canonical whole Save supplies root identity after permission removal,
+never permission. Missing/disabled/foreign/old permissions retain journal/baseline/
+source bytes and block an unreconciled read. Permission discovery is bounded and
+rejects symlinks; no new permission/activation UI or broader profile is implied.
+
+Four generated actual-process-loss/RefreshWorker cases pass in2.540s, followed by
+the strengthened missing-permission case in0.877s. Two strict permission-reader
+cases pass in0.007s. Normal prepared-store/mixed admission, revocation, fallback
+text routing and unverified-owner checks have focused proof; HANDOFF owns the
+combined lifecycle cohort and its exact count. The named metadata recovery
+suite passes882 cases in191.764s; the198-case permission/source/reader/state/Quit
+cohort passes in76.989s. Subsequent35 controller/admission cases pass in0.768s
+and the in-flight verification-loss case passes in0.974s. New installed/native acceptance
+remains separate from this source-only connection.
+
+## Track Info Restore ownership — December2
+
+META-017: `desktop/track_info.py` previously bound source/song/path and artwork
+scope, but not the opening canonical repository/generations. A Restore or
+repository replacement preserving those visible identities could leave an old
+dialog's save/artwork callbacks usable. The local fix captures the repository
+object by identity plus its repository/area generations before manual-artwork
+join, and rechecks through dialog actions/artwork publication. Ordinary saved
+revisions and compatible readbacks remain usable; transient canonical publication
+defers mutation without discarding the prepared first frame.
+
+All10 `test_track_info_selection` cases pass under Cocoa in0.630s, including
+repository replacement, both generation fences, Restore during artwork join,
+shutdown/maintenance and ordinary revision preservation. The new replacement
+regression first caught value equality in the ownership comparison; explicit
+object identity fixes it. This is a focused local fix, uninstalled and not proof
+of ordinary expanded metadata admission or native acceptance.
 
 ## Wrap-validation hold — November30
 

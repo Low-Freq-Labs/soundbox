@@ -8,8 +8,10 @@ remain in the shared recovery domain. No agent has disposed of real source audio
 run removal SQL as an implementation test. Sonny chooses and confirms targets.
 Those native acceptance/activation results retain their recorded6.8.7.0303
 scope; the later6.8.8.0308 update requires fresh domain/version validation.
-Saved-history presentation renewal is implemented and source-validated in the
-later candidate; it is separate from installed186 and future runtime acceptance.
+Saved-history presentation renewal and the retained-row compatibility/contention
+corrections are installed in personal 189. Its scoped startup verification retains
+the 16-entry view and 534 valid historical identities; that presentation evidence
+does not activate removal under a new version or library.
 Lossless native Restore remains open in the [beta checklist](rc-beta-checklist.md).
 
 ## Confirmation and source contract

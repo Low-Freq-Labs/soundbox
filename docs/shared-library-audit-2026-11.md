@@ -31,15 +31,17 @@ Other native field/artwork/analysis profiles below remain independently gated.
 The December1 exact generated6.8.8 pilot separately accepts Title/Artist and the
 all12 expansion fields recorded in HANDOFF, including manual existing-catalog Key
 and direct-text ASCII Lyricist.
-These bounded source protocols do not close the
-desktop integration gap: durable queue admission, verified readback and canonical
-ACK still assume Title/Artist. New-field ACK must retire only the captured older
-field override, preserving newer same-field edits and unrelated drafts; saved
-Track Info overlays must not conceal fresh native values. Raw native NULL/zero/
-empty values require field-specific CAS and display encodings. A mixed Save must
-validate and durably admit its whole intent before source writes. Pilot stores
-intentionally refuse ordinary ACK/retirement until that integration is complete.
-HANDOFF records current exact-pilot evidence, retention and remaining fields.
+The December2 guarded integration is installed in personal189 and connects these bounded protocols through
+complete mixed Save admission, frozen requests, typed readback, canonical cursor/
+successor/curation ACKs and exact older-overlay tokens. New permission readers
+prepare independent exact-library field availability and own-field startup
+recovery; they create no enrollment or general activation. Missing/NULL/zero/empty
+native values stay distinct through reader/helper/cache14, including selected
+related UUIDs and complete Key/Color catalog facts. Remaining no-ops and completed
+fields are asserted before later SQL and rechecked at ACK. Pilot stores retain
+their separate ordinary-ACK refusal. Broader profiles, Artist+Album composition,
+actual new permissions and broader native reopen acceptance remain independent.
+HANDOFF records source validation, retained pilot evidence and installed189.
 
 The November25 source candidate groups up to eight existing metadata field
 operations per complete fresh readback and durable canonical acknowledgement.
@@ -158,7 +160,7 @@ Device ownership and application preferences remain application-specific.
 | --- | --- |
 | Inline title and artist | Durable paired intentions, exact readback, counterpart preservation and automatic-value resets are implemented. Exact-library v5 native acceptance and general activation are approved; the preserved backfill completed with native/curation verification. New queued edits retain exact completion checks. Later helper/QOL scrolling acceptance is recorded in HANDOFF. |
 | Automatic title cleaning and artist derivation/merges | Frozen paired migration, raw scalar provenance, durable merge/unmerge and cleanup-rule/drop-word successor plans are implemented. Dirty native refreshes feed background derivation; changed global trust/canonical context expands the row set. The approved preserved backfill completed; subsequent edits still require their own durable/native verification. |
-| Track Info | Title/Artist saves include only changed controls and reject stale dialog identities. All12 expansion fields have bounded6.8.8 pilot protocols/acceptance; ordinary editor/queue/readback/ACK integration and broader profiles remain unfinished. Refusal is not completion. |
+| Track Info | Title/Artist saves include only changed controls and reject stale dialog identities. All12 expansion fields have bounded6.8.8 pilot acceptance and guarded local mixed editor/queue/readback/ACK integration. Exact-library field enrollment, broader profiles and general native acceptance remain unfinished. Refusal is not completion. |
 | Curated track artwork | Art cache and exported derivatives do not update native ImagePath/artwork. Inventory native counterpart, image lifecycle and identity before adding a publisher; preserve curated originals and audio. Artist-profile fallback remains distinct from a real track cover. |
 | My Tag assignment | Durable single-flight intentions, exact selected identities/readback and restart acknowledgement are implemented and source-tested. Historical/synced deletion and unsupported native row-state envelopes remain separate open work. |
 | Create/delete tags | Creation, rename/order and local unsynced deletion have independent accepted exact-library profiles. Synced deletion candidates do not grant production permission; surviving synced sibling/empty-association windows still need proof. Preserve current tag identities and assignments. |
@@ -186,7 +188,7 @@ reference, not6.8.8 acceptance or proof of every field/operation.
 
 December1 review of the vendor's [6.8.0 manual, p25](https://cdn.rekordbox.com/files/20231201105226/rekordbox6.8.0_manual_EN.pdf#page=25)
 confirms a Key selector and Lyricist text field inside its track-information
-editing procedure. This supports keeping both missing editors in META-019/020;
+editing procedure. The controls are now installed in guarded form (META-019/020);
 it does not prove6.8.8 allowed values, SQL/counter semantics or native persistence.
 The inspected page and file hash are recorded in the compact manual reference
 receipt; no full vendor PDF or rendered capture needs retention.
@@ -201,9 +203,10 @@ remain historical. Finish6 before testing7.
 
 ### Screenshot field matrix
 
-This describes production source, not native6.8.8 acceptance. "Extra controls"
-below are editable in Track Info but rejected by the native save dispatcher;
-only non-native fallback stores them as local/export overrides.
+This describes installed guarded integration, not general native 6.8.8 acceptance.
+Complete native Saves freeze changed requests and use prepared, independently
+accepted field authorities; unenrolled or unsupported fields refuse the whole
+gesture. XML/legacy sources retain their local/export route.
 
 | Field | SoundBox route and remaining completion |
 | --- | --- |
@@ -211,22 +214,22 @@ only non-native fallback stores them as local/export overrides.
 | Artist | Inline/Track Info; native related-row/provenance protocol exists. Revalidate exact6.8.8 scope. |
 | Art | Choose/fetch/remove local covers and export derivatives; native ImagePath/image publisher and lifecycle missing. |
 | BPM | Track Info read-only; loaded-track grid editor has its own restricted native profile. Broader lock/codec/companion acceptance open. |
-| Key | Read-only production UI; bare existing-catalog pilot accepted, editor/queue/ACK and broader profiles missing. Initial analysis-derived KeyID is separate. |
+| Key | Bare existing-catalog pilot accepted; guarded local native-ID editor/queue/ACK implemented. Actual enrollment and broader profiles remain open. Initial analysis-derived KeyID is separate. |
 | Time | Read-only source/audio fact. |
 | Format | Read-only source/file fact; conversion remains a separate operation. |
 | Bitrate | Read-only source/audio fact. |
-| Genre | Extra control; exclusive-local replacement pilot accepted, ordinary native save/ACK and creation/broader profiles missing. |
+| Genre | Extra control; exclusive-local replacement pilot accepted, guarded local Save/ACK implemented; enrollment and creation/broader profiles missing. |
 | Date Added | Read-only; verify actual RB editability and date meaning independently. |
-| Album | Extra control; bare ASCII creation/exclusive replacement pilot accepted, ordinary native save/ACK and broader profiles missing. |
-| Year | Extra control; exact-integer pilot accepted, ordinary native save/ACK and clearing/broader profiles missing. |
-| Release Date | Extra ISO-date control; complete-date replacement pilot accepted, ordinary native save/ACK and blank/partial-date semantics remain open. |
-| Comments | Extra control; bare ASCII pilot accepted, ordinary native save/ACK and multiline/Unicode/clear profiles missing. |
-| DJ Play Count | Extra integer control; small0–2 pilot accepted, ordinary native save/ACK and reset/larger counts missing. |
-| Rating | Extra0–5-star control; native-integer pilot accepted, ordinary native save/ACK and clearing/broader profiles missing. |
-| Label | Extra control; bare ASCII creation/exclusive replacement pilot accepted, ordinary native save/ACK and broader profiles missing. |
-| Color | Extra0–8 control; exact catalog-selection pilot accepted, ordinary native save/ACK and clearing/broader profiles missing. |
+| Album | Extra control; bare ASCII creation/exclusive replacement pilot accepted, guarded local Save/ACK implemented; enrollment and broader profiles missing. |
+| Year | Extra control; exact-integer pilot accepted, guarded local Save/ACK implemented; enrollment and clearing/broader profiles missing. |
+| Release Date | Extra ISO-date control; complete-date replacement pilot accepted, guarded local Save/ACK implemented; enrollment and blank/partial-date semantics remain open. |
+| Comments | Extra control; bare ASCII pilot accepted, guarded local Save/ACK implemented; enrollment and multiline/Unicode/clear profiles missing. |
+| DJ Play Count | Extra integer control; small0–2 pilot accepted, guarded local Save/ACK implemented; enrollment and reset/larger counts missing. |
+| Rating | Extra0–5-star control; native-integer pilot accepted, guarded local Save/ACK implemented; enrollment and clearing/broader profiles missing. |
+| Label | Extra control; bare ASCII creation/exclusive replacement pilot accepted, guarded local Save/ACK implemented; enrollment and broader profiles missing. |
+| Color | Extra0–8 control; exact catalog-selection pilot accepted, guarded local Save/ACK implemented; enrollment and clearing/broader profiles missing. |
 | Message | Display-only DeliveryComment; verify actual RB editability and implement its native semantics when editable. |
-| Hot Cue Auto Load | Extra On/Off control; raw empty/on pilot accepted, ordinary native save/ACK and broader row profiles missing. Distinct from USB My Settings. |
+| Hot Cue Auto Load | Extra On/Off control; raw empty/on pilot accepted, guarded local Save/ACK implemented; enrollment and broader row profiles missing. Distinct from USB My Settings. |
 | Publish Track Information | Display-only DeliveryControl; complete verified native editor/semantics. Not permission to enable automatic network work. |
 | Size | Read-only source/audio fact. |
 | Date Created | Read-only DateCreated; verify actual RB editability and date meaning independently. |
@@ -234,7 +237,7 @@ only non-native fallback stores them as local/export overrides.
 | Bit Depth | Read-only source/audio fact. |
 | Location | Read-only summary; controlled Fix Links/locator workflow owns path changes. |
 | My Tag | Read-only summary here; dedicated tag assignment/management UI. Category/move/deletion gaps below. |
-| Lyricist | Read/browser column exists; bare ASCII pilot accepted, production form/queue/ACK and broader text profiles missing. |
+| Lyricist | Bare ASCII pilot accepted; guarded local native form/queue/ACK implemented. Actual field enrollment, native reopen and broader text profiles remain open. |
 
 Sonny additionally confirms on November30 that artwork exported from SoundBox
 displays correctly on CDJs. This is positive user-observed physical evidence for
@@ -245,11 +248,12 @@ desktop rekordbox library, independently of the working CDJ export/display.
 Production evidence: [Track Info form/save](../desktop/track_info.py),
 [allowed extra fields/export mapping](../soundbox/track_info.py), and
 [`MetadataController.enqueue`](../desktop/metadata_controller.py).
-The form enables ten extra fields, but native saves dispatch the whole change
-dictionary to a controller accepting only Title/Artist. A mixed Title+Album save
-therefore refuses as a whole. The existing footer describes local/export saving;
-it must eventually explain the completed native persistence truthfully.
-Browser inline editing is limited to Title/Artist in [model](../desktop/model.py).
+The December2 native form uses actual Key/Color IDs and Lyricist text, binds
+opening raw/catalog facts and reports shared-library persistence. Complete mixed
+Saves use prepared independent field permissions; unsupported/unenrolled fields
+refuse the whole gesture. XML/legacy sources retain their local/export route and
+read-only native-only controls. Browser inline editing remains Title/Artist in
+[model](../desktop/model.py). Installed189 includes the guarded integration; broader native enrollment remains separate.
 
 The [native reader](../soundbox/rekordbox_db.py) uses `created_at` for actual
 library-add sorting but populates both displayed `date_added` and
@@ -265,7 +269,7 @@ user defect; compare independent6.8.8 values before changing it.
 | Smart playlists | Tag ANY/OR creation, rename/move/order and limited delete | Existing-rule editor missing; older/synced deletion and lossless smart exclusions remain open. |
 | Hot/Memory cues | Single-cue add/delete, audition/jump, display imported labels/loops | No cue name/color/move editor; planner accepts add/delete only and creates blank-label/default-color single cues. Synced deletion and cue-first/later-analysis preservation open. Inventory existing loop controls/data preservation before deciding loop-operation scope. |
 | Grid/BPM | Origin/phase, double/half/reset and manual BPM | Restricted profile/codec/lock/companion domains need broader completion and6.8.8/native/device acceptance. |
-| Analysis/key | Local decoder/analysis, narrow initial native WAV/CBR MP3 | Existing-analysis replacement and broader native codecs incomplete; manual Key is a separate missing operation. |
+| Analysis/key | Local decoder/analysis, narrow initial native WAV/CBR MP3; guarded manual native Key control/queue/ACK | Existing-analysis replacement and broader native codecs incomplete; manual Key enrollment and broader profiles remain separate. |
 | Artwork | Local discovery/manual cover choices, source-scoped curation/export derivatives | Native cover publication/lifecycle missing. Artist fallback is not native track artwork. |
 | Import/relink/conversion | Separate registration/locator/conversion transactions with identity/ACK fixes | Stale technical fields, foreign-source queue policy and fresh native acceptance remain. Do not reopen already-fixed partial-import/recovery triggers without new evidence. |
 | Removal/Graveyard | Local hide/unhide and separate confirmed native-and-disk disposal | Lossless native Restore incomplete; native-only removal stays disabled. Saved-history renewal and portable/source-bound history remain separate. |

@@ -278,6 +278,10 @@ def _canonical_projection(host,playlists,ids):
             path=('settings',key,index)
             for field in ('id','source','library_id',identity,'path','native_id','track_uuid','source_uuid','native_path','field','value'):
                 item(path,row,field)
+            if key=='pending_metadata_edits':
+                from .metadata_save_controller import is_save
+                if is_save(row):
+                    item(path,row,'format');item(path,row,'request')
             if key==prep_edits.KEY:
                 grid=row.get('grid',[])
                 if grid:value((*path,'grid',0),grid[0])

@@ -14,16 +14,19 @@ class NativePublication(unittest.TestCase):
 
     def test_ready_imports_rejoin_without_replacing_fresh_cues_tags_or_smart_membership(self):
         previous=self.library()
+        previous.tracks_by_id['1'].source_metadata_raw={'Rating':None,'KeyID':'17'}
         imported=Track('import','Set','DJ','file:///missing/set.m4a',imported=True)
         previous.tracks_by_id['import']=imported
         fresh=replace(previous,tracks_by_id={'1':replace(previous.tracks_by_id['1'],
-            name='New',artist='New artist',source_cues=[{'time':2}],source_tag_ids=['tag'])},
+            name='New',artist='New artist',source_cues=[{'time':2}],source_tag_ids=['tag'],
+            source_metadata_raw={'Rating':0,'KeyID':'18'})},
             playlists=[Playlist('Smart',[],['1'])])
         self.assertTrue(reuse_prepared_imports(previous,fresh,{'import':{'path':'/missing/set.m4a'}}))
         self.assertIs(fresh.tracks_by_id['import'],imported)
         self.assertEqual(fresh.tracks_by_id['1'].name,'New')
         self.assertEqual(fresh.tracks_by_id['1'].source_cues,[{'time':2}])
         self.assertEqual(fresh.tracks_by_id['1'].source_tag_ids,['tag'])
+        self.assertEqual(fresh.tracks_by_id['1'].source_metadata_raw,{'Rating':0,'KeyID':'18'})
         self.assertEqual(fresh.playlists[0].keys,['1'])
 
     def test_changed_identity_media_or_other_display_inputs_require_full_preparation(self):

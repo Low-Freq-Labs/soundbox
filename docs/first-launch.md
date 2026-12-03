@@ -16,8 +16,10 @@ manual edits and aliases within their independently supported write domains.
 
 General-user native enrollment remains unfinished beta work: selecting Clean or
 Keep never installs Sonny's authority files or substitutes for the recipient's
-exact-library/version acceptance. Sonny's November30 update to6.8.8.0308 also
-needs fresh acceptance; prior6.8.7 evidence does not certify it. See the
+exact-library/version acceptance. Sonny's 6.8.8.0308 read baseline and exact
+metadata pilots are accepted, with guarded integration installed in personal 189.
+General domain/profile enrollment still needs its own acceptance; prior 6.8.7
+evidence does not certify it. See the
 [beta checklist](rc-beta-checklist.md) before treating onboarding as tester-ready.
 
 Artwork is an independent, initially unchecked option. No automatic cover search

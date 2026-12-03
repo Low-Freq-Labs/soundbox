@@ -20,8 +20,8 @@ from pathlib import Path
 
 from .library import Library, LibraryTag, Playlist, TagCategory, Track
 
-SCHEMA = 13
-_READABLE_SCHEMAS = {4, 5, 6, 7, 8, 9, 10, 11, 12, SCHEMA}
+SCHEMA = 14
+_READABLE_SCHEMAS = {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, SCHEMA}
 _MAX_CACHE_BYTES = 256 * 1024**2
 _MAX_TAG_TIMES = 16_384
 
@@ -35,7 +35,7 @@ _TRACK_FIELDS = (
     "imported", "source_analysis_path", "source_cues", "source_uuid", "source_tag_ids",
     "source_cue_revision", "source_cue_refs",
     "info", "source_native_id", "source_native_path",
-    "source_tag_times",
+    "source_tag_times", "source_metadata_raw",
 )
 _PLAYLIST_FIELDS = ("name", "folder_path", "keys", "pid")
 _TEXT_FIELDS = frozenset((
@@ -73,6 +73,13 @@ def _track_values(row, fields):
            or type(timestamp) not in (int, float) or not math.isfinite(timestamp)
            or not 0 <= timestamp < 253402300800 for tag, timestamp in times.items()):
         return None
+    raw = values.get('source_metadata_raw', {})
+    if (not isinstance(raw, dict) or len(raw) > 32
+            or any(type(key) is not str or not 0 < len(key) <= 64
+                   or value is not None and type(value) not in (str, int, float)
+                   or type(value) is float and not math.isfinite(value)
+                   for key, value in raw.items())):
+        return None
     if 'source_cue_refs' in values and values['source_cue_refs'] is None:
         return None
     return values if values['track_id'] else None
@@ -107,6 +114,7 @@ def dump(lib: Library, path: str | Path) -> None:
         "source_kind": lib.source_kind,
         "source_library_id": lib.source_library_id,
         "source_playlist_catalog": lib.source_playlist_catalog,
+        "source_metadata_catalogs": lib.source_metadata_catalogs,
         "source_tags": [[tag.tag_id, tag.name, tag.category, tag.source_uuid, tag.category_id, tag.category_uuid]
                         for tag in lib.source_tags],
         "source_tag_categories": [[category.category_id, category.name, category.source_uuid]
@@ -203,7 +211,8 @@ def decode(payload: bytes) -> Library | None:
                     or revision(catalog['nodes'],catalog['members'])!=catalog['revision']):return None
         tracks = {}
         fields = (_TRACK_FIELDS[:20] if schema < 7 else _TRACK_FIELDS[:22] if schema == 7
-                  else _TRACK_FIELDS[:-1] if schema < 12 else _TRACK_FIELDS)
+                  else _TRACK_FIELDS[:25] if schema < 12 else _TRACK_FIELDS[:26] if schema < 14
+                  else _TRACK_FIELDS)
         for row in data["tracks"]:
             values = _track_values(row, fields)
             if values is None:
@@ -230,6 +239,11 @@ def decode(payload: bytes) -> Library | None:
                        for row in categories)
                 or len({row[0] for row in categories}) != len(categories)):
             return None
+        from . import metadata_catalog
+        from .rekordbox_write import WriteProofError
+        metadata_catalogs = data.get('source_metadata_catalogs', {}) if schema >= 14 else {}
+        try:metadata_catalog.validate(metadata_catalogs)
+        except WriteProofError:return None
         library=Library(
             tracks_by_id=tracks,
             playlists=playlists,
@@ -239,6 +253,7 @@ def decode(payload: bytes) -> Library | None:
             source_playlist_catalog=data.get("source_playlist_catalog", {}),
             source_tags=[LibraryTag(*(row if schema >= 13 else row[:4])) for row in tags],
             source_tag_categories=[TagCategory(*row) for row in categories],
+            source_metadata_catalogs=metadata_catalogs,
         )
         if not tracks:
             # A complete empty selected source still needs a cold-start model.

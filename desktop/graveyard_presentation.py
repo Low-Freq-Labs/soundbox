@@ -4,6 +4,7 @@ import logging
 from PySide6.QtCore import QEventLoop,QObject,QTimer
 
 from soundbox import graveyard
+from soundbox.state_io import StateChangedError
 from .state_commit import StateCommitter,prepare_cache_patch
 from .task_owner import TaskOwner
 from .workers import OneShotTask
@@ -85,6 +86,25 @@ class GraveyardPresentation(QObject):
         pending=w._libcache_pending;w._libcache_pending=None
         if pending is w.lib and pending is not None:w._start_library_cache(pending)
 
+    def _owns_observation(self,request,library,repository,epoch,source_epoch):
+        w=self.window
+        return (self.requested is request and not self.closing and not w._shutting_down
+                and not w._state_maintenance and w.lib is library
+                and w._state_repository is repository
+                and (repository.generation,repository.area.generation)==epoch
+                and self._source_epoch==source_epoch
+                and w._rekordbox_source_verified and w.tag_controller.verified)
+
+    def _retry_stale(self,error,request,library,repository,epoch,source_epoch,revision):
+        # Only another in-process canonical revision permits recapture. An
+        # unchanged recipe failing disk identity needs reconciliation, not an
+        # endless automatic worker loop. Restore/source generations never rebase.
+        if (isinstance(error,StateChangedError)
+                and self._owns_observation(request,library,repository,epoch,source_epoch)
+                and repository.capture_save_revision()!=revision):
+            self._prepared=None;self.error='';self.schedule();return True
+        return False
+
     def pump(self):
         w=self.window;request=self.requested
         if request is None or self.active or self.closing or self.error or self.tasks.pending:return
@@ -102,29 +122,32 @@ class GraveyardPresentation(QObject):
         committer=w._state_committer
         if self._committer is not committer:
             committer.owner.drained.connect(self.schedule);self._committer=committer
+        if committer._active or committer.direct_active:return
         repository=w._state_repository
         epoch=(repository.generation,repository.area.generation)
         source_epoch=self._source_epoch
         if self._prepared is None or self._prepared[0] is not request:
+            revision=repository.capture_save_revision()
             patch=repository.prepare_patch({('settings',graveyard.PRESENTATION_KEY):
                 w.settings.get(graveyard.PRESENTATION_KEY)})
-            worker=OneShotTask(lambda:prepare_cache_patch(repository,patch,library,service),
-                               log_label='Graveyard snapshot preparation')
+            def prepare():
+                try:return prepare_cache_patch(repository,patch,library,service)
+                except StateChangedError as exc:return exc
+            worker=OneShotTask(prepare,log_label='Graveyard snapshot preparation')
             def prepared(job):
                 if self.closing or self.requested is not request:return
                 if w._shutting_down or w._state_maintenance or job.cancellation.is_set():
                     self.requested=None;return
-                if (self._source_epoch!=source_epoch or w.lib is not library
-                        or w._state_repository is not repository
-                        or (repository.generation,repository.area.generation)!=epoch):
+                if not self._owns_observation(request,library,repository,epoch,source_epoch):
                     self.requested=None;return
                 if isinstance(job.result,Exception):
+                    if self._retry_stale(job.result,request,library,repository,epoch,source_epoch,revision):return
                     self.error=str(job.result)
                     LOG.warning('Graveyard snapshot preparation failed: %s',job.result)
                     return
-                self._prepared=(request,job.result,repository,epoch,source_epoch)
+                self._prepared=(request,job.result,repository,epoch,source_epoch,revision)
             self._watch(worker,prepared);return
-        _request,(patch,payload),prepared_repository,prepared_epoch,prepared_source=self._prepared
+        _request,(patch,payload),prepared_repository,prepared_epoch,prepared_source,revision=self._prepared
         if (prepared_repository is not repository or prepared_epoch!=epoch or prepared_source!=source_epoch):
             self._prepared=None;self.requested=None;return
         def current():
@@ -143,6 +166,7 @@ class GraveyardPresentation(QObject):
             self._deliver_refresh()
         def failed(error):
             self.active=False
+            if self._retry_stale(error,request,library,repository,epoch,source_epoch,revision):return
             if self.requested is request:
                 if not current():self.requested=None
                 else:self.error=str(error)

@@ -46,6 +46,22 @@ class HistoricalIdentityEvidence(unittest.TestCase):
             for value in variants:
                 with self.subTest(value=value),self.assertRaises(ValueError):history.validate(value,name=self.path.name)
 
+    def test_retained_native_row_legacy_provenance_remains_opaque_and_has_no_absence_authority(self):
+        from soundbox.graveyard import _absence_proof
+        proof=dict(kind='retained-exact-native-row',provenance='/retired/diagnostics/analysis-rows.json',row_sha256='c'*64)
+        value=deepcopy(self.document);value['tracks']['local']['proof']=proof
+        with mock.patch.object(Path,'resolve',side_effect=AssertionError('Never resolve retained diagnostic paths')):
+            raw=history.encode(value);self.path.write_bytes(raw)
+            self.assertEqual(history.read(self.path),(raw,value))
+            self.assertEqual(history.merge(value,deepcopy(value)),value)
+        self.assertFalse(_absence_proof(proof))
+        self.assertNotIn('database_sha256',proof)
+        for changes in ({'provenance':'relative.json'},{'provenance':''},{'provenance':'/bad\0name'},
+                        {'row_sha256':'z'*64},{'row_sha256':'a'*63},{'kind':'retained-other-row'},
+                        {'database_sha256':'d'*64}):
+            changed=deepcopy(value);changed['tracks']['local']['proof']={**proof,**changes}
+            with self.subTest(changes=changes),self.assertRaises(ValueError):history.validate(changed,name=self.path.name)
+
     def test_read_refuses_duplicate_keys_wrong_name_nested_occupants_and_links(self):
         raw=history.encode(self.document)
         self.path.write_bytes(raw[:-1]+b',"tracks":{}}')
