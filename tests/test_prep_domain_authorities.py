@@ -55,6 +55,13 @@ class IndependentPrepAuthorities(unittest.TestCase):
         self.native.grid._requires_authority=True;self.native.grid._authority=None
         self.cue_authority=cues.CueLibraryAuthority(str(self.source),'synthetic-library',self.schema,True)
         self.grid_authority=grids.GridLibraryAuthority(str(self.source),'synthetic-library',self.schema,True)
+        # Selecting this new generated library invalidates the earlier fixture's
+        # version observation. Prepare its mocked installed version through the
+        # real API, without discovering applications on the test machine.
+        self.enterContext(mock.patch.object(self.native.shared,'_prepare_native_version'))
+        self.native.shared.configure(self.window.lib,True)
+        self.assertTrue(self.native.shared.set_native_version_observation(
+            (str(self.source),'synthetic-library'),rekordbox_tags.NATIVE_VERSION))
 
     def authority(self,domain):
         authority=getattr(self,domain+'_authority')
@@ -135,13 +142,15 @@ class IndependentPrepAuthorities(unittest.TestCase):
         forbidden=self.native.shared._cue_store_factory=mock.Mock(side_effect=AssertionError('No cue writer permission'))
         before=self.state();original=self.dat.read_bytes()
         self.assertEqual(self.controller.reason(self.tid,grid=True),'')
-        self.assertIn('Cue editing is not enabled',self.controller.reason(self.tid))
+        self.assertEqual(self.controller.reason(self.tid),'Checking library editing support…')
         self.assertTrue(self.controller.request_grid(self.tid,'shift',1));self.settled()
         after=self.state()
         self.assertEqual(after,before)
         self.assertNotEqual(self.dat.read_bytes(),original)
         self.assertEqual(read_grid(self.dat.read_bytes())[0].time_ms,read_grid(original)[0].time_ms+1)
         forbidden.assert_not_called()
+        self.assertIsNone(self.native.shared._cue_authority)
+        self.assertFalse((self.native.shared.data_root/'rekordbox-cue-authority.json').exists())
         store=self.native.grid._store_for(self.window.lib,self.window.lib.tracks_by_id[self.tid])
         self.assertEqual(store.cue_snapshot().cues,existing.cues)
         self.assertEqual(store.cue_snapshot().aggregate,existing.aggregate)
@@ -166,8 +175,10 @@ class IndependentPrepAuthorities(unittest.TestCase):
         self.assertEqual({t for t in before['tables'] if before['tables'][t]!=self.state()['tables'][t]},
                          {'djmdCue','contentCue','djmdContent','agentRegistry'})
         forbidden.assert_not_called()
-        self.assertIn('Grid editing is not enabled',self.controller.reason(self.tid,grid=True))
+        self.assertEqual(self.controller.reason(self.tid,grid=True),'Checking library editing support…')
         self.assertFalse(self.controller.request_grid(self.tid,'shift',1))
+        self.assertIsNone(self.native.grid._authority)
+        self.assertFalse((self.native.shared.data_root/'rekordbox-grid-authority.json').exists())
 
     def test_db_only_cue_save_preserves_unreadable_native_grid_and_private_cache(self):
         self.authority('cue');self.dat.write_bytes(b'corrupt native analysis; do not rewrite')

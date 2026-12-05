@@ -33,19 +33,31 @@ def _info_path(app: Path) -> Path:
     return app / "Contents" / "Info.plist"
 
 
-def stamp(app: Path, repo: Path) -> dict[str, str | bool]:
+def stamp(app: Path, repo: Path, *, build_number: str | None = None) -> dict[str, str | bool]:
     """Write signed-bundle provenance after PyInstaller and before signing."""
     info_path = _info_path(app)
     with info_path.open("rb") as handle:
         info = plistlib.load(handle)
     metadata = source_metadata(repo)
+    git_build = metadata['build']
+    manifest_path = app / "Contents" / "Resources" / "soundbox-build.json"
+    if build_number is not None:
+        import json
+        if (type(build_number) is not str or not build_number.isascii()
+                or not build_number.isdecimal() or build_number.startswith('0')
+                or int(build_number) <= int(str(git_build))):
+            raise ValueError('A local build number must be a canonical integer above the Git build')
+        if not manifest_path.exists() or json.loads(manifest_path.read_text()).get('profile') != 'personal':
+            raise ValueError('Explicit local build numbers require a personal package')
+        metadata = {**metadata, 'build': build_number}
     info.update({
         "CFBundleShortVersionString": metadata["version"],
         "CFBundleVersion": metadata["build"],
         "SoundboxSourceRevision": metadata["revision"],
         "SoundboxSourceDirty": metadata["dirty"],
+        "SoundboxGitBuild": git_build,
+        "SoundboxLocalBuild": build_number is not None,
     })
-    manifest_path = app / "Contents" / "Resources" / "soundbox-build.json"
     if manifest_path.exists():
         import json
         manifest = json.loads(manifest_path.read_text())
@@ -98,12 +110,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
     parser.add_argument("--stamp", action="store_true")
+    parser.add_argument('--build-number', help='Explicit fresh personal candidate number; retains Git provenance')
     parser.add_argument(
         "--repo", type=Path,
         default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()
+    if args.build_number is not None and not args.stamp:
+        parser.error('--build-number requires --stamp')
     if args.stamp:
-        metadata = stamp(args.app.resolve(), args.repo.resolve())
+        metadata = stamp(args.app.resolve(), args.repo.resolve(), build_number=args.build_number)
         state = "dirty" if metadata["dirty"] else "clean"
         print(
             f"Stamped Soundbox {metadata['version']} "

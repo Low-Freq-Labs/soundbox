@@ -19,6 +19,11 @@ from soundbox.rekordbox_grid import GridEdit, read_grid
 from soundbox.rekordbox_write import WriteProofError, assert_rekordbox_closed, _regular, _digest
 from .prep_state import PrepStateLane
 from .native_timing import phase
+from .task_owner import TaskOwner
+from soundbox import prep_grid_admission as grid_admission
+from soundbox.grid_edit_intents import GridOwner
+from soundbox.state_io import StateChangedError
+from soundbox.state_repository import VerificationChanged
 
 
 def _headline_bpm(track, fallback):
@@ -43,7 +48,8 @@ class PrepEditController(QObject):
         self._native_owner_not_before=0.0
         self._cue_stores=OrderedDict()
         try:
-            edits.validate(self.pending)
+            if self._owned_queue_capture() is None:
+                edits.validate(self.pending)
             self.tags.prep_priority=any(j['prepared'] is not None for j in self.pending)
         except ValueError:self.tags.prep_priority=True
         self.timer=QTimer(self); self.timer.setSingleShot(True)
@@ -51,6 +57,157 @@ class PrepEditController(QObject):
         self.tags.idle.connect(self.schedule)
         self.tags.changed.connect(self.schedule)
         self.state_lane=PrepStateLane(self)
+        self._grid_selections = {}
+        self._grid_capture_tasks = TaskOwner(self)
+        self._grid_load_pin = None
+        self._grid_capture_wanted = None
+        self._source_attention = {}
+        self._grid_capture_tasks.drained.connect(self._start_grid_capture)
+
+    def current_grid_owner(self, tid):
+        """Observe scalar load/source owners, even inside our reserved state lane."""
+        w = self.window
+        lib = w.lib
+        track = lib.tracks_by_id.get(tid) if lib else None
+        pb = w.player_bar
+        request = getattr(pb, '_load_request_token', None)
+        if (track is None or lib.source_kind != 'rekordbox-db' or pb.current_track() != tid
+                or str(track.path) != getattr(pb, '_src_path', None) or request is None):
+            return None
+        generation = getattr(pb, '_analysis_generation', 0)
+        pin = self._grid_load_pin
+        if pin is None or pin[0] is not request or pin[1] != generation:
+            pin = (request, generation, object())
+            self._grid_load_pin = pin
+        source = getattr(w, '_prep_source_occurrence', None)
+        if not callable(source):
+            return None
+        repository = w._state_repository
+        try:
+            return GridOwner(repository, repository.generation, repository.area.generation,
+                str(lib.source), lib.source_kind, lib.source_library_id, source(), pin[2], tid,
+                str(track.path), track.native_id, track.source_uuid, str(track.native_path))
+        except ValueError:
+            # Registration/playback may legitimately expose an intermediate
+            # binding. Optional prep readiness never vetoes that accepted load.
+            return None
+
+    def _owned_queue_capture(self):
+        w = self.window
+        owned = getattr(w, '_prep_owned_queue', None)
+        try:
+            capture = grid_admission.capture_queue(owned)
+        except (StateChangedError, AttributeError, TypeError):
+            return None
+        if w.settings.get(edits.KEY) is not capture.owned.queue:
+            return None
+        if getattr(w, '_state_repository', None) is not capture.owned.repository:
+            return None
+        return capture
+
+    def prepare_grid_selection(self, tid, load_request):
+        """Prepare one actual loaded job; only one worker and latest request live."""
+        self._grid_selections.clear()
+        if self.closing or self._grid_capture_tasks.stopping:
+            return
+        owner = self.current_grid_owner(tid)
+        capture = self._owned_queue_capture()
+        if owner is None or capture is None or self.window.player_bar._load_request_token is not load_request:
+            self._grid_capture_wanted = None
+            return
+        self._grid_capture_wanted = (tid, capture, owner)
+        self._start_grid_capture()
+
+    def _start_grid_capture(self):
+        if (self.closing or self._grid_capture_tasks.stopping or self._grid_capture_tasks.pending
+                or self._grid_capture_wanted is None):
+            return
+        tid, capture, owner = self._grid_capture_wanted
+        self._grid_capture_wanted = None
+        from .workers import OneShotTask
+        worker = OneShotTask(lambda: grid_admission.capture_selection(capture, owner))
+
+        def completed(task):
+            result = task.result
+            if isinstance(result, Exception) or self.closing:
+                return
+            current = self.current_grid_owner(tid)
+            if (self._owned_queue_capture() is not None
+                    and grid_admission.selection_owners_current(result, current)):
+                self._grid_selections.clear()
+                self._grid_selections[tid] = result
+        self._grid_capture_tasks.adopt(worker, completed)
+        worker.start()
+
+    def prepared_grid_selection(self, tid):
+        selection = self._grid_selections.get(tid)
+        capture = self._owned_queue_capture()
+        if (selection is None or capture is None or selection.capture.owned is not capture.owned
+                or not grid_admission.selection_owners_current(selection, self.current_grid_owner(tid))):
+            self._grid_selections.clear()
+            return None
+        return selection
+
+    def _source_job_owner(self, job):
+        w = self.window
+        source = getattr(w, '_prep_source_occurrence', None)
+        lib = w.lib
+        if not callable(source) or lib is None or lib.source_kind != 'rekordbox-db':
+            return None
+        repository = w._state_repository
+        track = lib.tracks_by_id.get(job['track_id'])
+        if track is None:
+            return None
+        return grid_admission.PrepJobOwner(repository, repository.generation, repository.area.generation,
+            str(lib.source), lib.source_kind, lib.source_library_id, source(), job['id'], job['track_id'],
+            job['path'], job.get('native_id', track.native_id), job.get('source_uuid', track.source_uuid),
+            job.get('native_path', str(track.native_path)))
+
+    def _source_job_current(self, owner):
+        w = self.window
+        lib = w.lib
+        repository = w._state_repository
+        track = lib.tracks_by_id.get(owner.track_id) if lib else None
+        source = getattr(w, '_prep_source_occurrence', None)
+        return (track is not None
+            and callable(source) and source() is owner.source_session
+            and repository is owner.repository and repository.generation == owner.repository_generation
+            and repository.area.generation == owner.area_generation
+            and (str(lib.source), lib.source_kind, lib.source_library_id, str(track.path),
+                 track.native_id, track.source_uuid, str(track.native_path))
+            == (owner.source, owner.source_kind, owner.library_id, owner.path,
+                owner.native_id, owner.track_uuid, owner.native_path))
+
+    @staticmethod
+    def _attention_key(owner):
+        return (id(owner.repository), owner.repository_generation, owner.area_generation,
+                owner.source, owner.library_id, owner.job_id)
+
+    def _job_needs_source_attention(self, job):
+        if not self._source_attention:
+            return False
+        w = self.window
+        lib = w.lib
+        if lib is None:
+            return False
+        repository = w._state_repository
+        key = (id(repository), repository.generation, repository.area.generation,
+               str(lib.source), lib.source_library_id, job['id'])
+        return key in self._source_attention
+
+    def _publish_grid_ack(self, ack):
+        self._grid_selections.clear()
+        selection = ack.selection
+        if (selection is not None
+                and grid_admission.selection_owners_current(selection, self.current_grid_owner(selection.owner.track_id))):
+            self._grid_selections[selection.owner.track_id] = selection
+        else:
+            self._grid_selections.pop(ack.job_owner.track_id, None)
+        tid = self.window.player_bar.current_track()
+        if tid and self.prepared_grid_selection(tid) is None:
+            request = getattr(self.window.player_bar, '_load_request_token', None)
+            if request is not None:
+                self.prepare_grid_selection(tid, request)
 
     @property
     def admission_pending(self):return self.state_lane.pending
@@ -96,7 +253,9 @@ class PrepEditController(QObject):
         if self.window._state_maintenance:return 'Restoring library state…'
         try:
             pending=self.pending
-            if (presentation and isinstance(pending,list) and len(pending)<=256
+            if self._owned_queue_capture() is not None:
+                pass
+            elif (presentation and isinstance(pending,list) and len(pending)<=256
                     and all(isinstance(job,dict) and isinstance(job.get('grid'),list)
                             and len(job['grid'])<=400000 for job in pending)):
                 # Every queue header, cue, operation and prepared request stays
@@ -132,10 +291,21 @@ class PrepEditController(QObject):
                 if type(flags) is int and flags & 0x80:return 'Analysis Lock is on in rekordbox'
                 controller=self.window.grid_controller
                 if controller._requires_authority and controller._authority is None:
-                    return 'Grid editing is not enabled for this rekordbox library'
-            elif self.tags._requires_cue_authority and self.tags._cue_authority is None:
-                return 'Cue editing is not enabled for this rekordbox library'
-        if grid and not self.grid_view(tid):return 'Load a track with a beat grid before editing it'
+                    reason = self.tags.native_permission_reason('grid')
+                    if reason:
+                        return reason
+            else:
+                authority_reason = getattr(self.tags, 'cue_authority_reason', None)
+                if callable(authority_reason):
+                    reason = authority_reason()
+                    if reason:
+                        return reason
+                elif self.tags._requires_cue_authority and self.tags._cue_authority is None:
+                    return 'Cue editing is not enabled for this rekordbox library'
+        if grid:
+            selected = self.prepared_grid_selection(tid) if not presentation else None
+            if selected is None and not self.grid_view(tid):
+                return 'Load a track with a beat grid before editing it'
         return ''
 
     def grid_view(self, tid):
@@ -143,11 +313,13 @@ class PrepEditController(QObject):
         job=self.job(tid)
         if job and not self._job_matches(job,w.lib,track):return None
         if job and job['grid']:
-            bpm=job['grid'][0][2]
+            selected = self.prepared_grid_selection(tid)
+            rows = selected.rows if selected is not None else job['grid']
+            bpm=rows[0][2]
             if (track and track.source_analysis_path and job['version']==2
                     and not any(op['kind']=='grid' and op['operation'] in ('bpm','double','halve') for op in job['operations'])):
                 bpm=_headline_bpm(track,bpm)
-            return job['grid'],bpm
+            return rows,bpm
         record=w._analysis_result(track) if track else None
         if track and track.source_analysis_path:
             pb=getattr(w,'player_bar',None)
@@ -233,6 +405,35 @@ class PrepEditController(QObject):
     def _request(self, tid, kind, operation, value=0, **cue):
         reason=self.reason(tid,grid=kind=='grid')
         if reason:self.window._flash_status(reason,10);return False
+        lane = getattr(self, 'state_lane', None)
+        prepared = getattr(self, 'prepared_grid_selection', None)
+        supports_fast = getattr(lane, 'supports_fast', None)
+        selection = prepared(tid) if callable(prepared) and callable(supports_fast) and supports_fast() else None
+        has_fast_pending = getattr(lane, 'fast_pending', None)
+        pending_fast = callable(has_fast_pending) and has_fast_pending(tid)
+        if kind == 'grid' and operation == 'shift' and selection is not None:
+            pending = lane.pending_shifts(tid)
+            gate = grid_admission.shift_gate(selection, value, pending)
+            if gate == 'noop':
+                return True
+            if gate == 'shift' and len(lane.logical_prefix(selection)) < 2048:
+                return lane.admit_shift(selection, str(uuid4()), value)
+        if kind == 'cue' and pending_fast and selection is not None:
+            return lane.admit_overlap_cue(tid, str(uuid4()), cue['page'], cue['slot'],
+                operation, cue.get('position'))
+        if pending_fast:
+            # Unsupported math and an optional stale cue capture retain the old
+            # ordered full-freeze route, after already accepted predecessors.
+            entry_owner = self.current_grid_owner(tid)
+            lane.drain()
+            if entry_owner is not None and not grid_admission._same_owner(
+                    entry_owner, self.current_grid_owner(tid), selected=True):
+                self.window._flash_status('Track changed while confirming earlier grid edits', 10)
+                return False
+            reason = self.reason(tid, grid=kind == 'grid')
+            if reason:
+                self.window._flash_status(reason, 10)
+                return False
         w=self.window; missing=object()
         # Request preparation copies the selected job/record and replaces only
         # these namespaces. Retain their original references for exact rollback
@@ -512,7 +713,9 @@ class PrepEditController(QObject):
         if self.state_lane.pending:
             self.state_lane.pump();return
         if self.closing or w._shutting_down or self.busy:return
-        try:edits.validate(self.pending)
+        try:
+            if self._owned_queue_capture() is None:
+                edits.validate(self.pending)
         except ValueError as exc:
             self.tags.prep_priority=True;self._status(str(exc));return
         self.tags.prep_priority=any(j['prepared'] is not None for j in self.pending)
@@ -520,10 +723,19 @@ class PrepEditController(QObject):
             if self.admission_error:
                 self._status('Prep edits need attention: '+self.admission_error);return
             self._status('');self.window._finish_edit_status(quiet=True);return
-        selected=next((j for j in self.pending if j['prepared'] is not None),None)
-        selected=selected or next((j for j in self.pending if not j['error'] and j['track_id'] not in self.errors),None)
+        if self.retry(obsolete_version_only=True):
+            return
+        selected=next((j for j in self.pending if j['prepared'] is not None and j['track_id'] not in self.errors
+                       and not self._job_needs_source_attention(j)),None)
+        selected=selected or next((j for j in self.pending if not j['error'] and j['track_id'] not in self.errors
+                                      and not self._job_needs_source_attention(j)),None)
         if selected is None:return
-        job=deepcopy(selected);tid=job['track_id']
+        owned_capture = (self._owned_queue_capture()
+            if (type(selected['version']) is int and selected['version'] == 2 and selected['native_ready']
+                and all(selected.get(key) for key in ('native_id', 'source_uuid', 'native_path'))) else None)
+        job = selected if owned_capture is not None else deepcopy(selected)
+        source_owner = self._source_job_owner(job)
+        tid=job['track_id']
         repair=(job['version']==1 and job['prepared'] is not None
                 and job['error']=='Saved prep readback differs from the intended component')
         if job['error'] and not repair:return
@@ -544,6 +756,8 @@ class PrepEditController(QObject):
         if job.get('identity_pending'):
             self._check_identity(job,lib,track);return
         op=job['operations'][0]
+        head_id = op['id']
+        operation_kind = op['kind']
         bare_cue = bool(op['kind']=='cue' and job['version']==2 and self._native_cues(track)
                         and not track.source_analysis_path)
         publisher=getattr(w,'native_analysis_controller',None)
@@ -556,12 +770,39 @@ class PrepEditController(QObject):
             self.timer.start(2000);return
         if track.imported or not track.source_analysis_path and not bare_cue:
             self.timer.start(2000);return
+        permission = None
+        domain = 'grid' if op['kind'] == 'grid' else 'cues'
+        needs_permission = ((self.window.grid_controller._requires_authority
+            if domain == 'grid' else self.tags._requires_cue_authority)
+            and self.tags.native_permission_intent_required(lib, domain))
+        if needs_permission:
+            index = next(index for index, pending in enumerate(self.pending) if pending is selected)
+            prefix = ('settings', edits.KEY, index)
+            expected = {prefix + (key,): job[key] for key in
+                ('source', 'library_id', 'track_id', 'native_id', 'source_uuid', 'native_path', 'prepared')}
+            expected[prefix + ('operations', 0)] = op
+            permission = self.tags.capture_native_permission_intent(lib, (domain,), expected)
         def work():
+            nonlocal job, op
+            if owned_capture is not None:
+                if not grid_admission.capture_current(owned_capture):
+                    raise StateChangedError('Prep source capture changed before worker admission')
+                job = selected.frozen_snapshot()
+                op = job['operations'][0]
+                if op['id'] != head_id or not grid_admission.capture_current(owned_capture):
+                    raise StateChangedError('Prep source head changed during worker snapshot')
             with phase('prep_source_guard'):
                 try:assert_rekordbox_closed()
                 except WriteProofError as exc:
                     if str(exc)=='Close rekordbox and its background agent before editing':return dict(waiting=True)
                     raise
+            if permission is not None:
+                try:
+                    permission()
+                except VerificationChanged:
+                    return dict(waiting=True)
+                except StateChangedError:
+                    return dict(permission_attention=True)
             with phase('prep_recovery'):
                 self.tags._recover_pending(lib)
             # A native cue operation owns DB cue rows only. Its independent
@@ -621,17 +862,90 @@ class PrepEditController(QObject):
             return result
         def completed(worker):
             self.busy=False
-            if worker.error:self._fail(tid,worker.error);return
+            if owned_capture is not None and (source_owner is None
+                    or not self._source_job_current(source_owner)
+                    or not grid_admission.capture_current(owned_capture)
+                    or w.settings.get(edits.KEY) is not owned_capture.owned.queue):
+                # Keep the original result/error for its original operation.
+                # A replacement source/queue must never receive a stale save.
+                self._last_source_result = (source_owner, worker.result, worker.error)
+                if source_owner is not None:
+                    self._source_attention[self._attention_key(source_owner)] = self._last_source_result
+                return
+            if worker.error:
+                if source_owner is not None and not self._source_job_current(source_owner):
+                    self._last_source_failure = (source_owner, worker.error)
+                    return
+                if owned_capture is not None and not grid_admission.capture_current(owned_capture):
+                    self.errors[tid] = str(worker.error)
+                    self._status('Prep source capture changed; original intention retained')
+                    return
+                self._fail(tid, worker.error)
+                return
             result=worker.result
+            if result.get('permission_attention'):
+                self.errors[tid] = 'Saved library changed; reload before retrying prep edits'
+                self.timer.stop()
+                self._status(self.errors[tid])
+                return
             if result.get('waiting'):
                 self._native_owner_not_before=time.monotonic()+2.0
                 self.timer.start(2000);return
             current=self.job(tid)
-            if not current or not current['operations'] or current['operations'][0]['id']!=op['id']:
+            if not current or not current['operations'] or current['operations'][0]['id']!=head_id:
                 self._fail(tid,'Prep queue changed while saving; intentions preserved');return
             latest=w.lib.tracks_by_id.get(tid) if w.lib else None
             if not latest or (str(w.lib.source),w.lib.source_library_id,latest.native_id,latest.source_uuid,str(latest.path))!=(str(lib.source),lib.source_library_id,track.native_id,track.source_uuid,str(track.path)):
                 self._fail(tid,'Prep saved in the original library; intentions preserved for reconciliation');return
+            if (owned_capture is not None and source_owner is not None and job['version'] == 2
+                    and self._owned_queue_capture() is not None and self.state_lane.supports_fast()
+                    and 'upgrade' not in result):
+                capture = self._owned_queue_capture()
+                kind = 'prepared' if 'prepared' in result else 'completed'
+                request = grid_admission.SourceAckRequest(capture, source_owner, op['id'], kind,
+                    grid_admission._frozen(job['prepared']),
+                    grid_admission._frozen(result['prepared']) if kind == 'prepared' else None,
+                    tuple(operation['id'] for operation in current['operations']))
+                self.busy = True
+
+                def native_saved(_ack):
+                    self.busy = False
+                    self.tags.prep_priority = any(j['prepared'] is not None for j in self.pending)
+                    if kind == 'completed':
+                        self.state_lane.acknowledge(job['id'], op['id'])
+                        fresh = w.lib.tracks_by_id[tid]
+                        w.lib.tracks_by_id[tid] = replace(fresh, bpm=f"{result['row']['BPM']/100:.2f}", **result['cue_fields'])
+                        self.tags.lib = w.lib
+                        self.refresh(tid, result, cue_only=op['kind'] == 'cue')
+                        if not self.pending:
+                            w.grid_controller.configure()
+                            w._cache_library()
+                    self.schedule()
+
+                def native_failed(error):
+                    self.busy = False
+                    if not self._source_job_current(source_owner):
+                        self._last_source_failure = (source_owner, error)
+                        return
+                    if getattr(error, 'durable', False):
+                        # The retained failed lane row owns this exact error and
+                        # StateCommit. Never encode an older GUI queue over it.
+                        self.errors[tid] = str(error)
+                        self._status('Prep was saved; reconciliation needs attention')
+                        w._flash_status(str(error), 15)
+                        return
+                    if isinstance(error, StateChangedError):
+                        self.errors[tid] = str(error)
+                        self._status('Prep acknowledgment needs reconciliation')
+                        return
+                    # The native intention is already durable. Keep this
+                    # transient failed ACK and exact observed owner for Retry;
+                    # a generic full save would replace that custody.
+                    self.errors[tid] = str(error)
+                    self._status('Prep acknowledgment could not be saved; retry when storage is available')
+                    w._flash_status(str(error), 15)
+                self.state_lane.save_native(request, native_saved, native_failed)
+                return
             previous=self.pending;queue=list(previous)
             index=next(i for i,j in enumerate(queue) if j['track_id']==tid)
             current=dict(queue[index]);queue[index]=current
@@ -670,24 +984,60 @@ class PrepEditController(QObject):
             saved()
         self.busy=True
         if not self.tags.run_prep_job(work,completed):self.busy=False;self.timer.start(2000)
-        else:self._status('Updating beatgrid…' if op['kind']=='grid' else 'Updating cue…')
+        else:self._status('Updating beatgrid…' if operation_kind=='grid' else 'Updating cue…')
 
-    def retry(self):
-        if self.admission_pending or self.busy:return
+    def retry(self, *, obsolete_version_only=False):
+        if self.admission_pending or self.busy:return False
+        if obsolete_version_only:
+            reason = getattr(self.tags, 'cue_authority_reason', None)
+            if not callable(reason) or reason():
+                return False
+            obsolete = 'This rekordbox version has no cue-write authority'
+            lib = self.window.lib
+            targets = {job['track_id'] for job in self.pending
+                if (job['error'] == obsolete or self.errors.get(job['track_id']) == obsolete)
+                and job['prepared'] is None and job['native_ready']
+                and all(operation['kind'] == 'cue' for operation in job['operations'])
+                and self._job_matches(job, lib, lib.tracks_by_id.get(job['track_id']))}
+            if not targets:
+                return False
+        else:
+            targets = {job['track_id'] for job in self.pending} | set(self.errors)
+        if any(self._job_needs_source_attention(job) for job in self.pending):
+            if not obsolete_version_only:
+                self.window._flash_status('Original prep result needs canonical reconciliation before retry', 15)
+            return False
         if self.state_lane.failed:
-            self.state_lane.retry();return
+            if not obsolete_version_only:
+                self.state_lane.retry()
+            return False
+        queue = [{**job, 'error': ''} if job['track_id'] in targets else job for job in self.pending]
+        def clear_errors():
+            for tid in targets:
+                self.errors.pop(tid, None)
+        if obsolete_version_only and queue == self.pending:
+            clear_errors()
+            self.schedule()
+            return True
         if self.state_lane.enabled and self.pending and all(job['version']==2 for job in self.pending):
-            queue=[{**job,'error':''} for job in self.pending]
             self.busy=True
             def saved():
-                self.errors.clear();self.busy=False;self.schedule()
+                clear_errors();self.busy=False;self.schedule()
             def failed(error):
                 self.busy=False
                 self.window._flash_status('Prep retry could not be saved: '+str(error),15)
-            self.state_lane.save(queue[0]['track_id'],queue,saved,failed);return
-        self.errors.clear();queue=[{**job,'error':''} for job in self.pending]
+            self.state_lane.save(next(job['track_id'] for job in queue if job['track_id'] in targets),
+                                 queue,saved,failed)
+            return True
         old=self.window.settings.get(edits.KEY,[]);self.window.settings[edits.KEY]=queue
-        if not self.window._save_state():self.window.settings[edits.KEY]=old;return
+        if not self.window._save_state():self.window.settings[edits.KEY]=old;return False
+        clear_errors()
         self.schedule()
+        return True
 
-    def stop(self):self.closing=True;self.timer.stop()
+    def stop(self):
+        self.closing = True
+        self.timer.stop()
+        self._grid_capture_wanted = None
+        self._grid_selections.clear()
+        self._grid_capture_tasks.drain()

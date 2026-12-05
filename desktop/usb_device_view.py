@@ -15,7 +15,7 @@ import os
 from pathlib import Path, PurePosixPath
 import stat
 
-from PySide6.QtCore import Qt, Signal, QTimer
+from PySide6.QtCore import QEvent, Qt, Signal, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView, QGridLayout, QLineEdit, QPushButton, QScrollArea, QStackedWidget,
     QTreeWidgetItem, QTreeWidgetItemIterator, QVBoxLayout, QWidget, QLabel, QHBoxLayout,
@@ -297,6 +297,8 @@ class UsbDevicePages(QWidget):
         self._states = {}
         self._view_key = ''
         self._restoring = False
+        self._view_restore_generation = 0
+        self._view_gesture_generation = 0
         self._view_save_timer = QTimer(self)
         self._view_save_timer.setSingleShot(True)
         self._view_save_timer.setInterval(120)
@@ -321,6 +323,18 @@ class UsbDevicePages(QWidget):
         self.playlist_tree.verticalScrollBar().valueChanged.connect(self._remember_scroll)
         self.overview_scroll.verticalScrollBar().valueChanged.connect(self._remember_scroll)
         self.stack.currentChanged.connect(self._remember_view)
+        for control in (self.playlist_tree, self.playlist_tree.viewport(),
+                        self.playlist_tree.verticalScrollBar(), self.overview_scroll,
+                        self.overview_scroll.viewport(), self.overview_scroll.verticalScrollBar()):
+            control.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        # Observe input before Qt handles it, including a wheel/key gesture at
+        # the end of a scroll range. Layout-only value changes are not gestures.
+        if (not self._restoring and event.type() in
+                (QEvent.Wheel, QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.TouchBegin)):
+            self._view_gesture_generation += 1
+        return super().eventFilter(watched, event)
 
     def set_page(self, index):
         index = max(0, min(len(USB_TABS)-1, index))
@@ -446,6 +460,8 @@ class UsbDevicePages(QWidget):
                         or getattr(profile,'kind','')!=getattr(self._delete_profile,'kind','')
                         or getattr(getattr(snapshot,'facts',None),'volume_uuid',None)
                         !=getattr(getattr(self._snapshot,'facts',None),'volume_uuid',None))
+        if snapshot is not self._snapshot or target_changed:
+            self._view_restore_generation += 1
         if target_changed:
             for control in self.findChildren(QComboBox):control.hidePopup()
         self._presentation_attachment=attachment
@@ -684,6 +700,7 @@ class UsbDevicePages(QWidget):
 
     def _remember_checked(self, *_args):
         if self._restoring or not self._view_key:return
+        self._view_gesture_generation += 1
         state=self._states.get(self._view_key)
         if not isinstance(state,dict):
             self._remember_view()
@@ -727,6 +744,7 @@ class UsbDevicePages(QWidget):
     def _remember_view(self, *_):
         if self._restoring or not self._view_key:
             return
+        self._view_gesture_generation += 1
         self._view_save_timer.stop()
         if getattr(self._snapshot, 'notice', ''):
             # The notice has no catalog rows. Retain the last real expansion
@@ -769,40 +787,62 @@ class UsbDevicePages(QWidget):
         self._view_save_timer.start()
 
     def _restore_view(self):
+        self._view_restore_generation += 1
         state = self._states.get(self._view_key,{})
         state = state if isinstance(state,dict) else {}
         key = self._view_key
-        iterator = QTreeWidgetItemIterator(self.playlist_tree)
-        while iterator.value():
-            item = iterator.value()
-            token = self._token(item)
-            if token in state.get('expanded',[]):
-                item.setExpanded(True)
-            playlist=item.data(0,Qt.UserRole)
-            if (token in state.get('checked',[]) and isinstance(playlist,CdjPlaylist)
-                    and (not playlist.folder or playlist.id not in self._folder_descendants)
-                    and item.flags() & Qt.ItemIsUserCheckable):
-                item.setCheckState(0,Qt.Checked)
-            if token and token == state.get('selected'):
-                self.playlist_tree.setCurrentItem(item)
-            iterator += 1
-        folders=state.get('folder_deletions',{})
-        if isinstance(folders,dict):
-            for identity,binding in folders.items():
-                terminals=self._folder_leaf_ids.get(identity,(identity,))
-                if (identity in self._folder_signatures and self._folder_signatures[identity]==binding and all(
-                        self._playlist_items[leaf].checkState(0)==Qt.Checked for leaf in terminals)):
-                    self._explicit_folders.add(identity)
-        self.set_page(int(state.get('page',0)))
+        restoring = self._restoring
+        self._restoring = True
+        try:
+            iterator = QTreeWidgetItemIterator(self.playlist_tree)
+            while iterator.value():
+                item = iterator.value()
+                token = self._token(item)
+                if token in state.get('expanded',[]):
+                    item.setExpanded(True)
+                playlist=item.data(0,Qt.UserRole)
+                if (token in state.get('checked',[]) and isinstance(playlist,CdjPlaylist)
+                        and (not playlist.folder or playlist.id not in self._folder_descendants)
+                        and item.flags() & Qt.ItemIsUserCheckable):
+                    item.setCheckState(0,Qt.Checked)
+                if token and token == state.get('selected'):
+                    self.playlist_tree.setCurrentItem(item)
+                iterator += 1
+            folders=state.get('folder_deletions',{})
+            if isinstance(folders,dict):
+                for identity,binding in folders.items():
+                    terminals=self._folder_leaf_ids.get(identity,(identity,))
+                    if (identity in self._folder_signatures and self._folder_signatures[identity]==binding and all(
+                            self._playlist_items[leaf].checkState(0)==Qt.Checked for leaf in terminals)):
+                        self._explicit_folders.add(identity)
+            self.set_page(int(state.get('page',0)))
+        finally:
+            self._restoring = restoring
+        restore_generation = self._view_restore_generation
+        gesture_generation = self._view_gesture_generation
+        snapshot = self._snapshot
+        attachment = self._presentation_attachment
+        profile_kind = getattr(self._delete_profile, 'kind', '')
+        states = self._states
+        playlist_scroll = int(state.get('scroll', 0))
+        overview_scroll = int(state.get('overview_scroll', 0))
+
         def scroll():
-            if self._view_key==key:
-                restoring = self._restoring
-                self._restoring = True
-                try:
-                    self.playlist_tree.verticalScrollBar().setValue(int(state.get('scroll',0)))
-                    self.overview_scroll.verticalScrollBar().setValue(int(state.get('overview_scroll',0)))
-                finally:
-                    self._restoring = restoring
+            if (self._view_restore_generation != restore_generation
+                    or self._view_gesture_generation != gesture_generation
+                    or self._snapshot is not snapshot
+                    or self._view_key != key
+                    or self._presentation_attachment != attachment
+                    or getattr(self._delete_profile, 'kind', '') != profile_kind
+                    or self._states is not states):
+                return
+            restoring = self._restoring
+            self._restoring = True
+            try:
+                self.playlist_tree.verticalScrollBar().setValue(playlist_scroll)
+                self.overview_scroll.verticalScrollBar().setValue(overview_scroll)
+            finally:
+                self._restoring = restoring
         QTimer.singleShot(0,self,scroll)
 
     def _expand_playlist(self, item):

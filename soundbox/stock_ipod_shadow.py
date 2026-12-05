@@ -229,6 +229,8 @@ def rebase_deleted_shadow(
     ithmb: Mapping[str, Mapping[str, int]], previous_witness: StockCatalogWitness | None,
     deleted_playlist_ids: Sequence[int],
     artwork_updates: Mapping[int, tuple[int, int, Mapping[str, int]]],
+    previous_artwork_links: Mapping[int, int] | None = None,
+    current_artwork_links: Mapping[int, int] | None = None,
 ) -> StockIpodShadow | None:
     """Renew a proven acceleration baseline after device-only playlist delete.
 
@@ -295,13 +297,19 @@ def rebase_deleted_shadow(
             dbid = int(key)
             if dbid not in retained_dbids:
                 continue
-            if dbid not in new_rows or int(original.get('image_id') or 0) != int(old_rows[dbid].get('mhiiLink') or 0):
+            if dbid not in new_rows:
+                return None
+            previous_image_id = (previous_artwork_links.get(dbid, 0)
+                if previous_artwork_links is not None else int(old_rows[dbid].get('mhiiLink') or 0))
+            current_image_id = (current_artwork_links.get(dbid, 0)
+                if current_artwork_links is not None else int(new_rows[dbid].get('mhiiLink') or 0))
+            if int(original.get('image_id') or 0) != previous_image_id:
                 return None
             row = deepcopy(original)
             update = artwork_updates.get(dbid)
             if update is not None:
                 image_id, source_size, offsets = update
-                if (image_id != int(new_rows[dbid].get('mhiiLink') or 0) or source_size < 0
+                if (image_id != current_image_id or source_size < 0
                         or any(type(name) is not str or type(offset) is not int or offset < 0
                                for name, offset in offsets.items())):
                     return None

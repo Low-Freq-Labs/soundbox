@@ -47,7 +47,8 @@ class ConversionAuthority:
 
 def load_authority(path,source,library_id):
     try:
-        _regular(Path(path));value=json.loads(Path(path).read_bytes())
+        from .native_permission_repository import read_authority_payload
+        value=json.loads(read_authority_payload(path,source,library_id,'conversion'))
         if value.pop('format',None)!=AUTHORITY_FORMAT:return None
         result=ConversionAuthority(**value)
         return result if (result.database,result.library_id)==(str(source),library_id) else None

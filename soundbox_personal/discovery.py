@@ -474,14 +474,22 @@ def _full(url: str) -> dict:
 
 
 @bounded_operation
-def fetch_by_search(artist: str, title: str, min_conf: float = MIN_CONFIDENCE) -> ArtResult | None:
+def fetch_by_search(artist: str, title: str, min_conf: float = MIN_CONFIDENCE,
+                    *, identity_artist: str | None = None) -> ArtResult | None:
     """Search SoundCloud for the track; return its cover only on a CONFIDENT, artist-
     accountable match (see _match_score). Artwork comes straight from the flat search
     result (no deep extract, which SoundCloud 403s). Runs up to two queries — the full
     cleaned title, and 'artist + core song' — because an artist's own upload often omits
-    the 'ARTIST -' prefix / bracket tags, so the plainer query surfaces it."""
+    the 'ARTIST -' prefix / bracket tags, so the plainer query surfaces it.
+
+    Contributor retries keep the full identity_artist for accountability while
+    using the contributor to orient a reversed working title's song core.
+    """
     clean = _clean_search_title(title)
     core = _core_title_for_artist(clean, artist)
+    # Individual contributors can broaden the queries, but an unrelated label
+    # still needs credits for the complete requested recording.
+    match_artist = artist if identity_artist is None else identity_artist
     na = _norm(artist)
     q1 = clean if (na and na in _norm(clean)) else " ".join(x for x in (artist, clean) if x)
     queries = [q1.strip()]
@@ -501,13 +509,19 @@ def fetch_by_search(artist: str, title: str, min_conf: float = MIN_CONFIDENCE) -
                 seen.add(key); cands.append(e)
 
     best, conf, rank = None, 0.0, (0, 0.0)
+    ambiguous = False
     for e in cands:
-        s = _match_score(clean, core, artist, e.get("title") or "", e.get("uploader") or "",
+        s = _match_score(clean, core, match_artist, e.get("title") or "", e.get("uploader") or "",
                          e.get("artists"))
-        candidate_rank = (_publisher_rank(artist, clean, e.get("uploader") or "", s), s)
+        candidate_rank = (_publisher_rank(match_artist, clean, e.get("uploader") or "", s), s)
         if candidate_rank > rank:
             conf, best, rank = s, e, candidate_rank
-    if not best or conf < min_conf:
+            ambiguous = False
+        elif best is not None and candidate_rank == rank:
+            # Repeated source URLs were already deduplicated across queries.
+            # Equal evidence for distinct uploads cannot choose by input order.
+            ambiguous = True
+    if not best or conf < min_conf or ambiguous:
         return None  # fall through to the artist avatar — never grab wrong art
     thumb = _best_thumb(best)
     if not thumb:
@@ -590,7 +604,9 @@ def fetch_best(artist: str, title: str) -> ArtResult | None:
             return result
     def search(name: str) -> ArtResult | None:
         try:
-            return fetch_by_search(name, title)
+            if name == artist:
+                return fetch_by_search(name, title)
+            return fetch_by_search(name, title, identity_artist=artist)
         except Exception:
             if clear_liked:
                 return None  # cached accountable likes survive online-search failure
@@ -689,9 +705,11 @@ def _liked_candidates(artist: str, title: str, *, allow_excerpt: bool = False) -
             score, reason = max((_review_score(clean, core, name, entry) for name, core in cores),
                                 default=(0.0, ""), key=lambda row: row[0])
         else:
-            score = max((_match_score(clean, core, name, entry.get("title") or "",
-                                     entry.get("uploader") or "", entry.get("artists"))
-                         for name, core in cores), default=0.0)
+            # A like is useful evidence, but cannot remove requested
+            # collaborators from an unrelated label's structured credits.
+            score = max((_match_score(clean, core, artist, entry.get("title") or "",
+                                      entry.get("uploader") or "", entry.get("artists"))
+                         for _name, core in cores), default=0.0)
         thumb = _best_thumb(entry)
         if score >= 0.60 and thumb:
             out.append({"title": entry["title"], "uploader": entry["uploader"],

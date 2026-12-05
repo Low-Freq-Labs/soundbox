@@ -30,6 +30,8 @@ from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QGridLayout, QHBoxLayout, QPushButton,
     QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
+from soundbox.mutation_domain import FrozenList
+
 from .choices import ComboBox as QComboBox, Menu as QMenu
 from .task_owner import TaskOwner
 from .analysis_fence import AnalysisWriteFence
@@ -1945,11 +1947,15 @@ class PlayerBar(QWidget):
         """Apply verified/session grid metadata without touching transport/waves."""
         if track_id != self._track_id or str(path) != self._src_path or beats is None:
             return False
-        rows = [list(r) for r in beats]
+        # Prepared rows are deeply immutable; presentation only reads their cells.
+        if type(beats) is FrozenList:
+            rows = beats
+        else:
+            rows = [list(r) for r in beats]
         self._live_grid = (rows, float(bpm or 0))
         self._bpm = float(bpm or 0)
         self._analysis_parts.update(self._with_live_grid({}))
-        self.wave.set_grid(rows)
+        self.wave.set_grid(rows, prepared_times=self._analysis_parts['_beat_times'])
         self._beat_grid = self.wave._beat_times
         result = self.player.set_grid(rows, self._analysis_generation)
         self._update_transport()

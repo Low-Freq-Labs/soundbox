@@ -65,6 +65,74 @@ class _SaveTask(_CommitTask):
         except Exception as exc:self.result=exc
 
 
+class _PrepLoadTask(QThread):
+    """Own freshly decoded prep data before any GUI or caller sees it."""
+    def __init__(self, repository):
+        super().__init__()
+        self.repository = repository
+        self.result = None
+        self.error = None
+
+    def run(self):
+        try:
+            from soundbox import prep_edits
+            from soundbox.prep_grid_admission import PrepCaptureIneligible, prepare_owned_queue
+            data = self.repository.load()
+            settings = data.get('settings') or {}
+            queue = settings.get(prep_edits.KEY)
+            owned = None
+            if queue is not None:
+                try:
+                    owned = prepare_owned_queue(queue, self.repository)
+                except PrepCaptureIneligible:
+                    pass  # Preserve malformed/legacy raw data for its existing refusal.
+            if owned is not None:
+                data['settings'] = {**settings, prep_edits.KEY: owned.queue}
+            self.result = data, owned
+        except Exception as error:
+            self.error = error
+
+
+def load_owned_prep_state(repository):
+    """Join private startup/Restore decoding; supplied initial_state never enters."""
+    worker = _PrepLoadTask(repository)
+    try:
+        worker.start()
+        # This producer has no GUI dependency. Preserve the old synchronous
+        # ingress boundary instead of dispatching timers on a partial window.
+        worker.wait()
+        if worker.error is not None:
+            raise worker.error
+        return worker.result
+    finally:
+        if worker.isRunning():
+            worker.wait()
+        worker.deleteLater()
+
+
+class _PrepCommitTask(QThread):
+    """Compose, encode, commit and prepare publication on the reserved lane."""
+    def __init__(self, repository, request, view_owner):
+        super().__init__()
+        self.repository = repository
+        self.request = request
+        self.view_owner = view_owner
+        self.commit = None
+        self.ack = None
+        self.error = None
+
+    def run(self):
+        try:
+            from soundbox.prep_grid_admission import bind_publication, prepare_captured_request
+            proof, prepared = prepare_captured_request(self.repository, self.request)
+            update = self.repository.prepare_prep_record_update(prepared.queue,
+                changed_id=self.request.job_owner.job_id, base=proof)
+            self.commit = self.repository.commit_prep_record_update(update)
+            self.ack = bind_publication(prepared, self.view_owner)
+        except Exception as error:
+            self.error = error
+
+
 def save_verified_state(window,library):
     """Carry a fresh readback through production saves; isolated hosts stay local."""
     save=getattr(window,'_save_verified_state',None)
@@ -315,6 +383,117 @@ class StateCommitter(QObject):
     def submit(self,replacements,removals,committed,failed,*,current=None,expected_queues=None,verified=None):
         return self._submit(replacements,removals,committed,failed,current=current,
                             expected_queues=expected_queues,verified=verified)
+
+    def submit_prep_grid(self, request, committed, failed, *, current):
+        """Reserve first; only a joined durable ACK can publish prepared prep."""
+        from soundbox import prep_edits
+        from soundbox.prep_grid_admission import (
+            CueRequest, ShiftRequest, SourceAckRequest, capture_queue, publish_prep_ack,
+        )
+        if type(request) not in (ShiftRequest, CueRequest, SourceAckRequest):
+            raise ValueError('Prepared prep commits require a closed request')
+        w = self.window
+        if self._active or getattr(w, '_state_publication', False):
+            return False
+        repository = w._state_repository
+        job_owner = request.job_owner
+
+        def is_current():
+            try:
+                return (job_owner.repository is repository
+                    and w._state_repository is repository
+                    and job_owner.repository_generation == repository.generation
+                    and job_owner.area_generation == repository.area.generation
+                    and current() is True)
+            except Exception:
+                LOG.exception('Could not verify prepared prep ownership')
+                return False
+
+        if not is_current():
+            failed(StateChangedError('Prep ownership changed before admission'))
+            return True
+        tags = w.tag_controller
+        token = object()
+        self.token = token
+        w._state_publication = True
+        if self._save_token is not None and self._save_token is getattr(tags, '_state_commit_token', None):
+            token = self._save_token
+            self.token = token
+            self._save_token = None
+        elif not tags.reserve_state_commit(token):
+            self.token = None
+            w._state_publication = False
+            return False
+
+        def durable_error(error, commit):
+            attention = StatePublicationChangedError(str(error))
+            attention.commit = commit
+            attention.__cause__ = error
+            return attention
+
+        def complete(task):
+            if self.token is not token:
+                return
+            try:
+                w._state_publication = False
+                if task.error is not None:
+                    failed(durable_error(task.error, task.commit) if task.commit is not None else task.error)
+                    return
+                if w._state_repository is not repository or not repository.current_commit(task.commit):
+                    failed(durable_error(StateChangedError('Canonical prep owner changed after saving'), task.commit))
+                    return
+                if not is_current():
+                    failed(durable_error(StateChangedError('Prep was saved; newer ownership was retained'), task.commit))
+                    return
+                try:
+                    previous = capture_queue(w._prep_owned_queue)
+                    owned = publish_prep_ack(task.ack, previous)
+                    w.settings[prep_edits.KEY] = owned.queue
+                    w._prep_owned_queue = owned
+                except Exception as error:
+                    failed(durable_error(error, task.commit))
+                    return
+                if task.commit.backup_warning:
+                    LOG.warning('Prep saved, but rotating backup failed: %s', task.commit.backup_warning)
+                self._continuation_token = token
+                try:
+                    committed(task.ack)
+                except Exception as error:
+                    failed(durable_error(error, task.commit))
+                finally:
+                    self._continuation_token = None
+            finally:
+                self.token = None
+                tags.release_state_commit(token)
+                self._schedule_preferences()
+
+        try:
+            view_owner = w.prep_controller.current_grid_owner(request.job_owner.track_id)
+            worker = _PrepCommitTask(repository, request, view_owner)
+            if self.owner.stopping:
+                # An admitted source result still needs worker preparation while
+                # teardown joins it; never fall back to GUI row encoding.
+                owner = TaskOwner(self)
+                w._oneshots = getattr(w, '_oneshots', [])
+                w._oneshots.append(worker)
+                owner.adopt(worker, complete)
+                worker.start()
+                try:
+                    owner.drain()
+                finally:
+                    w._oneshots.remove(worker)
+                    owner.deleteLater()
+            else:
+                self.owner.adopt(worker, complete)
+                worker.start()
+        except Exception:
+            if self.token is token:
+                self.token = None
+                w._state_publication = False
+                tags.release_state_commit(token)
+                self._schedule_preferences()
+            raise
+        return True
 
     def submit_prepared_cache(self,patch,payload,committed,failed,*,current):
         replacements,removals=patch.edits()

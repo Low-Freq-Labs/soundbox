@@ -3,6 +3,7 @@ from copy import deepcopy
 import hashlib
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -178,3 +179,107 @@ class LocalGridDesktop(_LocalGridFixture, unittest.TestCase):
             self.assertEqual(local_grid.effective_result(record)['bpm'],120)
         finally:
             win.shutdown(); win.close(); win.deleteLater(); self.app.processEvents()
+
+
+class LiveGridPreparedTimes(_LocalGridFixture, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def host(self, result=False):
+        from desktop.player import PlayerBar, WaveformBar
+
+        class InertDeck:
+            def __init__(self):
+                self.calls = []
+
+            def set_grid(self, rows, generation, *, pinned=True):
+                self.calls.append((rows, generation, pinned))
+                return result
+
+        wave = WaveformBar()
+        self.addCleanup(wave.deleteLater)
+        self.addCleanup(wave.close)
+        host = SimpleNamespace(_track_id='generated', _src_path=str(self.audio),
+            _analysis_generation=17, _analysis_parts={'_beat_times': [-999]},
+            _live_grid=None, _bpm=90, wave=wave, player=InertDeck(),
+            _update_transport=mock.Mock())
+        host._with_live_grid = lambda data: PlayerBar._with_live_grid(host, data)
+        return host
+
+    def test_refresh_reuses_fresh_private_times_with_exact_geometry_and_native_result(self):
+        from desktop.player import PlayerBar
+        host = self.host(result=False)
+        rows = [[2, 10, 128.0], [1, 20, 128.0], [4, 30, 128.0]]
+        original = deepcopy(rows)
+        columns = host.wave._rgb_columns
+        host.wave._memory_times = [15]
+        with mock.patch.object(host.wave, 'set_grid', wraps=host.wave.set_grid) as install:
+            self.assertFalse(PlayerBar.refresh_live_grid(host, 'generated', self.audio, rows, 128))
+        times = host._analysis_parts['_beat_times']
+        self.assertEqual(times, [10, 20, 30])
+        self.assertIs(install.call_args.kwargs['prepared_times'], times)
+        self.assertIs(host.wave._beat_times, times)
+        self.assertIs(host._beat_grid, times)
+        self.assertEqual(host.wave._beat_positions, [(10, 0, 2), (20, 1, 1), (30, 1, 4)])
+        self.assertEqual(host.wave._memory_times, [15])
+        self.assertIs(host.wave._rgb_columns, columns)
+        native_rows, generation, pinned = host.player.calls[0]
+        self.assertEqual(native_rows, original)
+        self.assertIs(native_rows, host._live_grid[0])
+        self.assertEqual((generation, pinned), (17, True))
+        host._update_transport.assert_called_once_with()
+        rows[0][1] = 999
+        self.assertEqual(host.wave._beats, original)
+        self.assertEqual(native_rows, original)
+
+    def test_successive_refresh_replaces_times_and_preserves_exact_generation_and_native_success(self):
+        from desktop.player import PlayerBar
+        host = self.host(result=True)
+        self.assertTrue(PlayerBar.refresh_live_grid(host, 'generated', self.audio,
+                                                   [[1, 10, 120]], 120))
+        prior_times = host.wave._beat_times
+        host._analysis_generation = 18
+        self.assertTrue(PlayerBar.refresh_live_grid(host, 'generated', self.audio,
+                                                   [[1, 30, 121], [2, 40, 121]], 121))
+        self.assertEqual(prior_times, [10])
+        self.assertIsNot(host.wave._beat_times, prior_times)
+        self.assertIs(host.wave._beat_times, host._analysis_parts['_beat_times'])
+        self.assertEqual(host.wave._beat_times, [30, 40])
+        self.assertEqual([(generation, pinned) for _, generation, pinned in host.player.calls],
+                         [(17, True), (18, True)])
+        self.assertEqual(host._update_transport.call_count, 2)
+
+    def test_mismatched_track_path_or_absent_beats_cannot_publish_times_or_native_work(self):
+        from desktop.player import PlayerBar
+        host = self.host()
+        before = host._analysis_parts
+        for tid, path, rows in (('other', self.audio, [[1, 10, 120]]),
+                                ('generated', self.root / 'other.wav', [[1, 10, 120]]),
+                                ('generated', self.audio, None)):
+            with self.subTest(track=tid, path=str(path), beats=rows), \
+                    mock.patch.object(host.wave, 'set_grid', wraps=host.wave.set_grid) as install:
+                self.assertFalse(PlayerBar.refresh_live_grid(host, tid, path, rows, 120))
+            install.assert_not_called()
+        self.assertIs(host._analysis_parts, before)
+        self.assertEqual(before, {'_beat_times': [-999]})
+        self.assertIsNone(host._live_grid)
+        self.assertEqual(host.player.calls, [])
+        host._update_transport.assert_not_called()
+
+    def test_late_analysis_keeps_live_rows_and_clear_unpins_exact_native_generation(self):
+        from desktop.player import PlayerBar
+        host = self.host()
+        PlayerBar.refresh_live_grid(host, 'generated', self.audio, [[1, 20, 128]], 128)
+        rows = host._live_grid[0]
+        late = host._with_live_grid({'beats': [[1, 0, 90]], '_beat_times': [0], '_detected_bpm': 90})
+        self.assertEqual(late['beats'], [[1, 20, 128]])
+        self.assertEqual(late['_beat_times'], [20])
+        self.assertEqual(late['_detected_bpm'], 128)
+        PlayerBar.clear_live_grid(host)
+        self.assertIsNone(host._live_grid)
+        self.assertNotIn('_beat_times', host._analysis_parts)
+        self.assertIs(host.player.calls[-1][0], rows)
+        self.assertEqual(host.player.calls[-1][1:], (17, False))
+        after_clear = {'beats': [[1, 0, 90]], '_beat_times': [0]}
+        self.assertIs(host._with_live_grid(after_clear), after_clear)

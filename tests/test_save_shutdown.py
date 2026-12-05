@@ -129,6 +129,22 @@ class SaveBeforeQuit(unittest.TestCase):
         self.assertEqual(self.window._pending_save_reason(), '')
         self.assertFalse(self.window._defer_quit_for_saves())
 
+    def test_quit_guard_callbacks_keep_explicit_main_window_dispatch(self):
+        self.window.settings = {'pending_prep_edits': [{'error': ''}]}
+        with mock.patch.object(self.window, '_pending_save_reason',
+                side_effect=AssertionError('Unexpected virtual pending gate')):
+            with mock.patch.object(self.window, '_defer_quit_for_saves',
+                    side_effect=AssertionError('Unexpected virtual defer gate')):
+                with mock.patch.object(self.window, 'close') as close:
+                    self.assertTrue(MainWindow._defer_quit_for_saves(self.window, auto_close=True))
+                    guard = self.window._quit_saves
+                    self.addCleanup(guard.timer.stop)
+                    self.assertTrue(guard.requested)
+                    self.window.settings['pending_prep_edits'].clear()
+                    guard.poll()
+                    self.assertFalse(guard.requested)
+                    close.assert_called_once_with()
+
     def test_grid_probe_is_read_only_but_a_waiting_or_active_grid_edit_is_a_save(self):
         self.window.grid_controller._active = ('probe', 'track')
         for kind in ('probe', 'grid'):

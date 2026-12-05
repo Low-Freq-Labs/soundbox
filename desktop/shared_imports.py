@@ -18,6 +18,8 @@ from soundbox.rekordbox_playlist_store import (PlaylistStore, load_authority as 
 from soundbox.native_registration_plan import validate_request as validate_registration_request
 from soundbox.native_media import metadata_identity_proof, METADATA_PENDING
 from soundbox.rekordbox_write import ConflictError,WriteProofError, assert_rekordbox_closed
+from soundbox.state_repository import StateChangedError, VerificationChanged
+from .native_permissions import capture_attention, attention_reason
 
 
 class _ConversionMetadataPending(Exception):pass
@@ -28,6 +30,8 @@ class SharedImportController(QObject):
         super().__init__(window)
         self.window=window;self.tags=window.tag_controller;self.closing=False;self.cancelling=False
         self.registration_factory=registration_factory;self.playlist_factory=playlist_factory
+        self._production_permission_admission = registration_factory is None and playlist_factory is None
+        self._permission_attention = None
         self._initial_loader=rekordbox_db.load_live;self._default_loader=loader is None
         self.loader=loader or rekordbox_db.load_live
         self.not_before=0.0
@@ -149,6 +153,11 @@ class SharedImportController(QObject):
     def pump(self):
         w=self.window
         if self.closing or self.cancelling or w._shutting_down or not self.pending:return
+        attention = attention_reason(w, self._permission_attention)
+        if attention:
+            self.timer.stop()
+            self.status(attention)
+            return
         error=self.queue_error()
         if error:self.status(error);return
         if (w._state_maintenance or getattr(w,'_state_publication',False) or self.tags.state_commit_owned
@@ -234,7 +243,10 @@ class SharedImportController(QObject):
             self.timer.start();return
         if not self.registration_factory and load_authority(self.tags.data_root/'rekordbox-registration-authority.json',
                 lib.source,lib.source_library_id) is None:
-            self.status('Import pending — native registration awaits library acceptance');return
+            reason = self.tags.native_permission_reason('registration')
+            if reason:
+                self.status(reason)
+                return
         expected={t['id']:w.settings.get('analysis_results',{}).get(analysis.result_key(t['path']),{}).get('sha256')
                   for t in job['tracks']}
         media_done=deepcopy(w.settings.get(media_conversion_jobs.DONE,{}))
@@ -272,11 +284,39 @@ class SharedImportController(QObject):
         transition_intents=([intent for intent in self._conversion_intents() if intent['id'] in operations]
             if recovery_only or job['request'] is None and not job.get('media_ready',False) else [])
         transitions={intent['id']:False for intent in transition_intents}
+        selected_values = {('settings', jobs.KEY, job_index): job}
+        domains = []
+        if self.registration_factory is None and self.tags.native_permission_intent_required(lib, 'registration'):
+            domains.append('registration')
+        if (self.playlist_factory is None and job['destination']['kind'] == 'native'
+                and self.tags.native_permission_intent_required(lib, 'playlists')):
+            domains.append('playlists')
+        permission = (self.tags.capture_native_permission_intent(lib, tuple(domains), selected_values)
+                      if domains else None)
+        conversion_permissions = {}
+        if self.registration_factory is None and not job.get('media_ready', False):
+            for item in job['tracks']:
+                path = Path(item['path'])
+                operation = str(uuid5(UUID(job['id']), str(path)))
+                track = lib.tracks_by_id.get(item['id'])
+                native = [dict(id=track.native_id, uuid=track.source_uuid)] if track and track.source_uuid else []
+                conversion_domains = []
+                if self.tags.native_permission_intent_required(lib, 'conversion'):
+                    conversion_domains.append('conversion')
+                if native and path.suffix.lower() != '.wav' and self.tags.native_permission_intent_required(lib, 'locator'):
+                    conversion_domains.append('locator')
+                if conversion_domains:
+                    locator_scope = dict(source=str(lib.source), library_id=lib.source_library_id,
+                        operation_id=operation, path=str(path), target=str(path.with_suffix('.wav')), native=native)
+                    conversion_permissions[operation] = self.tags.capture_native_permission_intent(
+                        lib, tuple(conversion_domains), selected_values, locator_scope=locator_scope)
         def guarded_work():
             try:assert_rekordbox_closed()
             except WriteProofError as exc:
                 if str(exc)=='Close rekordbox and its background agent before editing':return dict(waiting=True)
                 raise
+            if permission is not None:
+                permission()
             self.tags._recover_pending(lib)
             if recovery_only:
                 from soundbox.media_conversion_store import ConversionStore,load_authority as media_authority
@@ -319,6 +359,13 @@ class SharedImportController(QObject):
                         return dict(membership=self._playlist(lib).prepare_retry(job['membership']))
             if job['request'] is None and not job.get('media_ready',False):
                 from soundbox.media_conversion_store import ConversionStore,load_authority as media_authority
+                from soundbox import cdj_compatibility
+                for item in job['tracks']:
+                    path = Path(item['path'])
+                    operation = str(uuid5(UUID(job['id']), str(path)))
+                    prepare_permission = conversion_permissions.get(operation)
+                    if prepare_permission is not None and cdj_compatibility.inspect(path).get('status') == 'convert':
+                        prepare_permission()
                 authority=media_authority(self.tags.data_root/'rekordbox-media-conversion-authority.json',lib.source,lib.source_library_id)
                 if authority:
                     media=ConversionStore(authority,self.tags.data_root)
@@ -410,16 +457,29 @@ class SharedImportController(QObject):
             # Select only facts from this exact validated durable request. The
             # worker-scoped proof handles ctime-only drift; every store guard
             # still checks canonical identity, authority, source and payloads.
-            if job['request'] is None:return guarded_work()
-            validate_registration_request(job['request'])
             try:
+                if job['request'] is None:
+                    return guarded_work()
+                validate_registration_request(job['request'])
                 with metadata_identity_proof(claim['audio'] for claim in job['request']['tracks']):
                     return guarded_work()
+            except VerificationChanged:
+                return dict(permission_recheck=True)
+            except StateChangedError as exc:
+                return dict(permission_attention=str(exc))
             except ConflictError as exc:
                 if str(exc)!=METADATA_PENDING:raise
                 return dict(metadata_waiting=True)
         def completed(worker):
             self.conversion_tracks.clear()
+            if not worker.error and worker.result.get('permission_recheck'):
+                self.schedule()
+                return
+            if not worker.error and worker.result.get('permission_attention'):
+                self._permission_attention = capture_attention(w, worker.result['permission_attention'])
+                self.timer.stop()
+                self.status(worker.result['permission_attention'])
+                return
             if worker.error:
                 for intent in transition_intents:self.path_changes.settle(intent,unresolved=transitions[intent['id']])
                 self.fail(worker.error,job['id']);return
@@ -491,6 +551,11 @@ class SharedImportController(QObject):
                     w.settings[jobs.BINDINGS]=jobs.remember(w.settings.get(jobs.BINDINGS,[]),value['bindings'])
                 jobs.validate(queue)
                 w.settings[jobs.KEY]=queue[:job_index]+queue[job_index+1:] if value.get('done') else queue
+                publisher = getattr(w, 'native_analysis_controller', None)
+                if (self._production_permission_admission and value.get('done')
+                        and publisher is not None and 'library' in value):
+                    projected = jobs.project(value['library'], w.settings.get(jobs.BINDINGS, []), unavailable={})
+                    publisher.stage_accepted(tuple(item['id'] for item in job['tracks']), library=projected)
                 with phase('import_acknowledgement_save'):
                     from .state_commit import save_verified_state
                     if not save_verified_state(w,value.get('library')):raise OSError('Could not persist import progress; retry uses the same native receipts')
@@ -561,6 +626,10 @@ class SharedImportController(QObject):
         self.window._native_reconcile_source()
 
     def retry(self):
+        attention = attention_reason(self.window, self._permission_attention)
+        if attention:
+            self.status(attention)
+            return
         if self.queue_error() or not self.pending or self.tags.owned:return
         # Already prepared operations retain their identities. Stale/rolled-back
         # requests require reconciliation, never a blind regenerated append.

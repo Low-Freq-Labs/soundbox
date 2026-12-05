@@ -8,8 +8,10 @@ from itertools import chain
 import json
 import math
 import stat
+import threading
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,10 @@ from typing import Any
 from .state_io import StateChangedError, atomic_bytes, state_area
 from . import state_records
 from .mutation_domain import FrozenDict, FrozenList, ObservedDict, ObservedList
+from .prep_record_update import (
+    PrepRecordUpdate, PrepRecordCommit, _new_record_update, _is_record_update,
+    _new_record_commit, _owns_record_commit,
+)
 
 
 _MAX_STATE_BYTES = 64 * 1024**2
@@ -30,11 +36,16 @@ class VerificationChanged(StateChangedError):
     """Another canonical owner won during a worker check; capture and retry."""
 
 
+class SelectedValuesMismatch(StateChangedError):
+    """Fresh selected values differ after all canonical ownership guards pass."""
+
+
 StatePath = tuple[str, ...]
 StateReadPath = tuple[str | int, ...]
 _OBSERVED_TYPES: dict[type, type] = {ObservedDict: dict, ObservedList: list}
 _JSON_CONTAINER_TYPES = {**_OBSERVED_TYPES, FrozenDict: dict, FrozenList: list}
 _VERIFICATION_LEAF_LIMIT = 32
+_COMPILED_RECORD_LIST_PATH = ('settings', 'pending_prep_edits')
 
 
 def _read_paths(paths: Iterable[StateReadPath]) -> tuple[StateReadPath, ...]:
@@ -81,6 +92,21 @@ def _patch_paths(paths: Iterable[StatePath]) -> tuple[StatePath, ...]:
     return owned
 
 
+def _encode_patch_payload(rows, removed) -> bytes:
+    """Pure ordinary wire encoding, shared by both patch preparation routes."""
+    _patch_paths((*(path for path, _value in rows), *removed))
+    if not rows and not removed:
+        raise InvalidState('State patch has no changes')
+    try:
+        payload = json.dumps({'set': rows, 'remove': removed}, allow_nan=False,
+                             separators=(',', ':')).encode('utf-8')
+    except (TypeError, ValueError) as exc:
+        raise InvalidState('State patch values must be finite JSON data') from exc
+    if len(payload) > _MAX_STATE_BYTES:
+        raise InvalidState('State patch exceeds the state size limit')
+    return payload
+
+
 @dataclass(frozen=True)
 class StatePatch:
     """Small immutable intent, detached without visiting the durable document."""
@@ -116,6 +142,23 @@ class StateCommit:
     generation: int
     revision: int
     backup_warning: str = ''
+
+
+@dataclass(frozen=True)
+class _CompiledRecordPatch:
+    patch_ref: weakref.ReferenceType[StatePatch]
+    payload: bytes
+    token: _PatchToken
+    affected_list: list
+    recipe: list
+
+
+@dataclass(frozen=True)
+class _PreparedPrepRecordUpdate:
+    update_ref: weakref.ReferenceType[PrepRecordUpdate]
+    token: _PatchToken
+    affected_list: list
+    recipe: list
 
 
 @dataclass(frozen=True)
@@ -359,6 +402,9 @@ class StateRepository:
         # Equality witnesses never expose the private canonical values. Only
         # deeply immutable caller snapshots can retain a positive comparison.
         self._verification_leaves: dict[StateReadPath, tuple[Any, Any]] = {}
+        self._compiled_record_lock = threading.Lock()
+        self._compiled_record_patches: dict[int, _CompiledRecordPatch] = {}
+        self._prep_record_updates: dict[int, _PreparedPrepRecordUpdate] = {}
         self._record_specs: dict = {}
         self._namespace_costs: dict[str, int] = {}
         self._storage_active = False
@@ -383,12 +429,14 @@ class StateRepository:
 
     def load(self) -> dict:
         with self.area.lock:
+            self._clear_compiled_record_patches()
             try:
                 return self._load()
             finally:
                 # A lock-free capture made during loading must become obsolete
                 # after the complete new private baseline has been installed.
                 self._revision += 1
+                self._clear_compiled_record_patches()
 
     def _load(self) -> dict:
         with self.area.lock:
@@ -481,27 +529,312 @@ class StateRepository:
                 path.unlink()
 
     def prepare_patch(self, replacements: Mapping[StatePath, Any],
-                      removals: Iterable[StatePath] = ()) -> StatePatch:
-        """Freeze only changed leaves; safe for an admission thread without IO.
+                      removals: Iterable[StatePath] = (), *,
+                      base: StateVerification | None = None) -> StatePatch:
+        """Freeze only changed leaves; default admission performs no IO.
 
         The caller serializes publication admission. A competing load/save is
         harmless: its version change makes this recipe fail before publication.
         Complete validation, record checks and durability belong to commit_patch.
+        An explicit ``base`` is worker-only preparation: its fresh revision fences
+        take the area lock and inspect filesystem identity before/after encoding.
         """
-        token = _PatchToken(self._patch_owner, self.generation, self._revision)
+        if base is None:
+            token = _PatchToken(self._patch_owner, self.generation, self._revision)
+        else:
+            if type(base) is not StateVerification:
+                raise StateChangedError('State patch requires its captured revision')
+            token = base._token
+            with self.area.lock:
+                self._check_revision(token)
         rows = tuple(replacements.items())
         removed = tuple(removals)
-        _patch_paths((*(path for path, _value in rows), *removed))
-        if not rows and not removed:
-            raise InvalidState('State patch has no changes')
-        try:
-            payload = json.dumps({'set': rows, 'remove': removed}, allow_nan=False,
-                                 separators=(',', ':')).encode('utf-8')
-        except (TypeError, ValueError) as exc:
-            raise InvalidState('State patch values must be finite JSON data') from exc
-        if len(payload) > _MAX_STATE_BYTES:
-            raise InvalidState('State patch exceeds the state size limit')
+        payload = _encode_patch_payload(rows, removed)
+        if base is not None:
+            with self.area.lock:
+                self._check_revision(token)
         return StatePatch(token, payload)
+
+    def _clear_compiled_record_patches(self) -> None:
+        # Weakref callbacks can run on the GUI. This lock protects only the
+        # bounded registry; never hold it while releasing rows or doing IO.
+        replacement: dict[int, _CompiledRecordPatch] = {}
+        replacement_updates: dict[int, _PreparedPrepRecordUpdate] = {}
+        with self._compiled_record_lock:
+            retired = self._compiled_record_patches
+            retired_updates = self._prep_record_updates
+            self._compiled_record_patches = replacement
+            self._prep_record_updates = replacement_updates
+        retired.clear()
+        retired_updates.clear()
+
+    def _expire_compiled_record_patch(self, patch_id: int, reference) -> None:
+        retired = None
+        with self._compiled_record_lock:
+            entry = self._compiled_record_patches.get(patch_id)
+            if entry is not None and entry.patch_ref is reference:
+                retired = self._compiled_record_patches.pop(patch_id)
+        del retired
+
+    def _expire_prep_record_update(self, update_id: int, reference) -> None:
+        retired = None
+        with self._compiled_record_lock:
+            entry = self._prep_record_updates.get(update_id)
+            if entry is not None and entry.update_ref is reference:
+                retired = self._prep_record_updates.pop(update_id)
+        del retired
+
+    def _record_list_anchors(self, values: tuple, changed_id: str):
+        """Resolve exact cached immutable/private pairs at their OLD indices.
+
+        The caller holds the area lock at the original read token. Cache misses
+        are ordinary preparation, never a new comparison or renewed proof.
+        """
+        if not self._storage_active:
+            return None
+        found, before, _reachable = _read_value(self._document, _COMPILED_RECORD_LIST_PATH)
+        if not found or not isinstance(before, list):
+            return None
+        specification = self._record_specs.get(_COMPILED_RECORD_LIST_PATH[1])
+        if specification is None or specification.get('kind') != 'list':
+            return None
+        if any(not isinstance(row, dict) for row in before):
+            return None
+        old_ids = tuple(row.get('id') for row in before)
+        new_ids = tuple(row.get('id') for row in values)
+        if (any(type(key) is not str or not key for key in (*old_ids, *new_ids))
+                or len(set(old_ids)) != len(old_ids) or len(set(new_ids)) != len(new_ids)
+                or changed_id not in old_ids):
+            return None
+        changed_position = old_ids.index(changed_id)
+        if new_ids == old_ids:
+            replacement_position = changed_position
+        elif new_ids == old_ids[:changed_position] + old_ids[changed_position + 1:]:
+            replacement_position = None
+        else:
+            return None
+        old_positions = {key: index for index, key in enumerate(old_ids)}
+        recipe = list(values)
+        for position, value in enumerate(values):
+            if position == replacement_position:
+                continue
+            old_position = old_positions[value['id']]
+            private = before[old_position]
+            path = (*_COMPILED_RECORD_LIST_PATH, old_position)
+            witness = self._verification_leaves.get(path)
+            if witness is None or witness[0] is not value or witness[1] is not private:
+                return None
+            recipe[position] = private
+        return before, recipe, replacement_position
+
+    def prepare_record_list_patch(self, path: StatePath, values, *, changed_id: str,
+                                  base: StateVerification) -> StatePatch:
+        """Eager ordinary patch with an optional private prep-record recipe.
+
+        Only exact immutable input and cached unchanged record ownership can
+        avoid later decoding. Public payloads and edits remain ordinary JSON;
+        no private canonical record crosses the public preparation boundary.
+        """
+        if type(base) is not StateVerification:
+            raise StateChangedError('State patch requires its captured revision')
+        with self.area.lock:
+            self._check_revision(base._token)
+        public_values = tuple(values) if type(values) in (list, FrozenList) else values
+        compiled = None
+        if (type(path) is tuple and path == _COMPILED_RECORD_LIST_PATH and type(public_values) is tuple
+                and type(changed_id) is str and changed_id
+                and all(type(row) is FrozenDict for row in public_values)):
+            with self.area.lock:
+                self._check_revision(base._token)
+                compiled = self._record_list_anchors(public_values, changed_id)
+        # Encode only public inputs. An overridden public prepare_patch must
+        # never substitute a different wire payload beneath this private recipe.
+        payload = _encode_patch_payload(((path, public_values),), ())
+        patch = StatePatch(base._token, payload)
+        with self.area.lock:
+            self._check_revision(base._token)
+        if compiled is None:
+            return patch
+        before, recipe, replacement_position = compiled
+        if replacement_position is not None:
+            selected_payload = json.dumps(public_values[replacement_position], allow_nan=False,
+                                          separators=(',', ':')).encode('utf-8')
+            recipe[replacement_position] = json.loads(selected_payload)
+        with self.area.lock:
+            self._check_revision(base._token)
+            found, current, _reachable = _read_value(self._document, path)
+            if not found or current is not before:
+                raise StateChangedError('Compiled record list lost its original canonical owner')
+            repository_ref = weakref.ref(self)
+            patch_id = id(patch)
+
+            def expired(reference):
+                repository = repository_ref()
+                if repository is not None:
+                    repository._expire_compiled_record_patch(patch_id, reference)
+
+            entry = _CompiledRecordPatch(weakref.ref(patch, expired), patch._payload,
+                                         base._token, before, recipe)
+            replacement = {patch_id: entry}
+            replacement_updates: dict[int, _PreparedPrepRecordUpdate] = {}
+            with self._compiled_record_lock:
+                retired = self._compiled_record_patches
+                retired_updates = self._prep_record_updates
+                self._compiled_record_patches = replacement
+                self._prep_record_updates = replacement_updates
+            retired.clear()
+            retired_updates.clear()
+        return patch
+
+    def _prep_record_wire_bound(self, values: tuple, before: list,
+                                replacement_position: int | None, selected_size: int) -> int | None:
+        """Bound the ordinary compact wire using trusted per-position costs.
+
+        Record loading proved encode(parsed) == raw for the canonical ASCII
+        pretty encoding. Its saved cost is therefore at least the compact row
+        size. Uncertain metadata selects the exact ordinary eager path instead.
+        """
+        specification = self._record_specs.get(_COMPILED_RECORD_LIST_PATH[1])
+        if type(specification) is not dict or specification.get('kind') != 'list':
+            return None
+        entries = specification.get('entries')
+        if type(entries) is not list or len(entries) != len(before):
+            return None
+        for old_position, entry in enumerate(entries):
+            if (type(entry) is not list or len(entry) != 2 or entry[0] != str(old_position)
+                    or type(entry[1]) is not str or len(entry[1]) != 64
+                    or any(character not in '0123456789abcdef' for character in entry[1])):
+                return None
+        old_positions = {row['id']: index for index, row in enumerate(before)}
+        try:
+            bound = len(_encode_patch_payload(((_COMPILED_RECORD_LIST_PATH, ()),), ()))
+        except InvalidState:
+            return None
+        bound += max(0, len(values) - 1)
+        for position, value in enumerate(values):
+            if position == replacement_position:
+                bound += selected_size
+                continue
+            old_position = old_positions[value['id']]
+            entry = entries[old_position]
+            epoch = self._record_epochs.get(entry[1])
+            if (type(epoch) is not tuple or len(epoch) != 6
+                    or any(type(cell) is not int for cell in epoch)):
+                return None
+            raw_size = epoch[2]
+            cost = epoch[5]
+            if (type(raw_size) is not int or type(cost) is not int
+                    or raw_size < 0 or cost < raw_size):
+                return None
+            bound += cost
+        return bound
+
+    def prepare_prep_record_update(self, values, *, changed_id: str,
+                                   base: StateVerification) -> PrepRecordUpdate | StatePatch:
+        """Prepare a closed update, or an actual ordinary eager patch at P.
+
+        Only selected JSON is encoded on the closed path. The conservative wire
+        bound preserves the old patch quota; commit still checks complete state
+        costs, record epochs, manifest ownership and durable publication.
+        """
+        if type(base) is not StateVerification:
+            raise StateChangedError('State patch requires its captured revision')
+        with self.area.lock:
+            self._check_revision(base._token)
+        public_values = tuple(values) if type(values) in (list, FrozenList) else values
+        compiled = None
+        if (type(public_values) is tuple and type(changed_id) is str and changed_id
+                and all(type(row) is FrozenDict for row in public_values)):
+            with self.area.lock:
+                self._check_revision(base._token)
+                compiled = self._record_list_anchors(public_values, changed_id)
+        if compiled is None:
+            return self.prepare_record_list_patch(_COMPILED_RECORD_LIST_PATH, public_values,
+                changed_id=changed_id, base=base)
+        before, recipe, replacement_position = compiled
+        selected_payload = b''
+        if replacement_position is not None:
+            try:
+                selected_payload = json.dumps(public_values[replacement_position], allow_nan=False,
+                                              separators=(',', ':')).encode('utf-8')
+            except (TypeError, ValueError) as error:
+                if type(error) not in (TypeError, ValueError):
+                    raise
+                return self.prepare_record_list_patch(_COMPILED_RECORD_LIST_PATH, public_values,
+                    changed_id=changed_id, base=base)
+        with self.area.lock:
+            self._check_revision(base._token)
+            bound = self._prep_record_wire_bound(public_values, before, replacement_position, len(selected_payload))
+        if bound is None or bound > _MAX_STATE_BYTES or len(selected_payload) > _MAX_STATE_BYTES:
+            del selected_payload
+            return self.prepare_record_list_patch(_COMPILED_RECORD_LIST_PATH, public_values,
+                changed_id=changed_id, base=base)
+        if replacement_position is not None:
+            recipe[replacement_position] = json.loads(selected_payload)
+        with self.area.lock:
+            self._check_revision(base._token)
+            found, current, _reachable = _read_value(self._document, _COMPILED_RECORD_LIST_PATH)
+            if not found or current is not before:
+                raise StateChangedError('Prep record update lost its original canonical owner')
+            update = _new_record_update()
+            repository_ref = weakref.ref(self)
+            update_id = id(update)
+
+            def expired(reference):
+                repository = repository_ref()
+                if repository is not None:
+                    repository._expire_prep_record_update(update_id, reference)
+
+            entry = _PreparedPrepRecordUpdate(weakref.ref(update, expired), base._token, before, recipe)
+            replacement: dict[int, _CompiledRecordPatch] = {}
+            replacement_updates = {update_id: entry}
+            with self._compiled_record_lock:
+                retired = self._compiled_record_patches
+                retired_updates = self._prep_record_updates
+                self._compiled_record_patches = replacement
+                self._prep_record_updates = replacement_updates
+            retired.clear()
+            retired_updates.clear()
+        return update
+
+    def commit_prep_record_update(self, update: PrepRecordUpdate | StatePatch) -> PrepRecordCommit | StateCommit:
+        """Commit one owned prep recipe through the ordinary guarded save path."""
+        if isinstance(update, StatePatch):
+            try:
+                return self.commit_patch(update)
+            finally:
+                self._clear_compiled_record_patches()
+        with self.area.lock:
+            try:
+                if not _is_record_update(update):
+                    raise StateChangedError('Invalid prep record update ownership')
+                update_id = id(update)
+                with self._compiled_record_lock:
+                    entry = self._prep_record_updates.get(update_id)
+                if entry is None or entry.update_ref() is not update:
+                    raise StateChangedError('Prep record update is missing or no longer owns its recipe')
+                self._check_revision(entry.token)
+                found, affected, _reachable = _read_value(self._document, _COMPILED_RECORD_LIST_PATH)
+                if not found or affected is not entry.affected_list:
+                    raise StateChangedError('Prep record update differs from its original captured owner')
+                candidate = apply_state_patch(self._document, {_COMPILED_RECORD_LIST_PATH: entry.recipe})
+                self._save(candidate, complete=True)
+                self._revision += 1
+                return _new_record_commit(self._patch_owner, self.generation, self._revision,
+                                          str(self.backup_error) if self.backup_error else '')
+            finally:
+                self._clear_compiled_record_patches()
+
+    def _compiled_record_recipe(self, patch: StatePatch):
+        with self._compiled_record_lock:
+            entry = self._compiled_record_patches.get(id(patch))
+        if entry is None or entry.patch_ref() is not patch:
+            return None
+        found, affected, _reachable = _read_value(self._document, _COMPILED_RECORD_LIST_PATH)
+        if (type(patch) is not StatePatch or patch._payload is not entry.payload or patch._token is not entry.token
+                or not found or affected is not entry.affected_list):
+            raise StateChangedError('Compiled record patch differs from its original captured owner')
+        return entry.recipe
 
     def commit_patch(self, patch: StatePatch, *, library_cache: bytes | None = None) -> StateCommit:
         """Commit a previously admitted delta on the caller's ordered worker.
@@ -512,18 +845,26 @@ class StateRepository:
         the caller still owns its source observation and presentation proof.
         """
         with self.area.lock:
-            self._check_patch(patch)
-            if library_cache is not None:
-                from .libcache import _MAX_CACHE_BYTES
-                if type(library_cache) is not bytes or not 0 < len(library_cache) <= _MAX_CACHE_BYTES:
-                    raise InvalidState('Paired library cache must be bounded immutable bytes')
-                self._assert_library_cache_target()
-            replacements, removals = patch.edits()
-            candidate = apply_state_patch(self._document, replacements, removals)
-            self._save(candidate, complete=True, library_cache=library_cache)
-            self._revision += 1
-            return StateCommit(patch, self.generation, self._revision,
-                               str(self.backup_error) if self.backup_error else '')
+            try:
+                self._check_patch(patch)
+                if library_cache is not None:
+                    from .libcache import _MAX_CACHE_BYTES
+                    if type(library_cache) is not bytes or not 0 < len(library_cache) <= _MAX_CACHE_BYTES:
+                        raise InvalidState('Paired library cache must be bounded immutable bytes')
+                    self._assert_library_cache_target()
+                recipe = self._compiled_record_recipe(patch)
+                if recipe is None:
+                    replacements, removals = patch.edits()
+                else:
+                    replacements = {_COMPILED_RECORD_LIST_PATH: recipe}
+                    removals = ()
+                candidate = apply_state_patch(self._document, replacements, removals)
+                self._save(candidate, complete=True, library_cache=library_cache)
+                self._revision += 1
+                return StateCommit(patch, self.generation, self._revision,
+                                   str(self.backup_error) if self.backup_error else '')
+            finally:
+                self._clear_compiled_record_patches()
 
     def _check_patch(self, patch: StatePatch) -> None:
         if not isinstance(patch,StatePatch):raise StateChangedError('Invalid state patch ownership')
@@ -611,8 +952,11 @@ class StateRepository:
         if not stat.S_ISREG(mode):
             raise InvalidState('Paired library cache destination must be a regular file or absent')
 
-    def current_commit(self, result: StateCommit) -> bool:
+    def current_commit(self, result: StateCommit | PrepRecordCommit) -> bool:
         """Fence queued delivery without taking the state lock or reading files."""
+        if type(result) is PrepRecordCommit:
+            return (not self._publication_stale and self.generation == self.area.generation
+                    and _owns_record_commit(result, self._patch_owner, self.generation, self._revision))
         return (isinstance(result, StateCommit) and isinstance(result.patch, StatePatch)
                 and not self._publication_stale
                 and result.patch._token.owner == self._patch_owner
@@ -628,6 +972,38 @@ class StateRepository:
         """
         _read_paths((path,))
         return _read_value(self._document,path)[0]
+
+    def capture_selected_values(self, paths: Iterable[StateReadPath]
+                                ) -> tuple[StateVerification, dict[StateReadPath, Any]]:
+        """Detach selected canonical inputs on a worker at one exact revision.
+
+        The returned proof fences revision ownership, not an external GUI grid.
+        Domain callers still compare their own exact captured values. Supply this
+        same proof to ``prepare_patch(base=...)`` after worker composition; a
+        competing publication requires a new capture instead of silent renewal.
+        """
+        selected = _read_paths(paths)
+        with self.area.lock:
+            if self.generation != self.area.generation or not self.writable:
+                raise StateChangedError('Canonical state needs reload before selected capture')
+            token = _PatchToken(self._patch_owner, self.generation, self._revision)
+            self._check_revision(token)
+            document = self._document
+            epochs = dict(self._record_epochs)
+        values = {}
+        for path in selected:
+            found, value, reachable = _read_value(document, path)
+            if not reachable:
+                raise InvalidState('Selected capture crosses a non-container value')
+            if found:
+                values[path] = copy.deepcopy(value)
+        try:
+            state_records.validate_epochs(self.path, epochs)
+        except (OSError, ValueError) as exc:
+            raise StateChangedError('Canonical records changed during selected capture') from exc
+        with self.area.lock:
+            self._check_revision(token)
+        return StateVerification(token), values
 
     def verify_selected_values(self, expected: Mapping[StateReadPath, Any], *,
                                missing: Iterable[StateReadPath] = ()) -> StateVerification:
@@ -685,7 +1061,8 @@ class StateRepository:
         except (OSError, ValueError) as exc:drift = exc
         fence(positive if drift is None and not different else ())
         if drift is not None:raise StateChangedError('Canonical records changed during domain validation') from drift
-        if different:raise StateChangedError('Selected domain differs from saved canonical state')
+        if different:
+            raise SelectedValuesMismatch('Selected domain differs from saved canonical state')
         return StateVerification(token)
 
     def _prune_verification_leaves(self) -> None:
@@ -703,9 +1080,13 @@ class StateRepository:
 
     def save(self, changes: dict) -> None:
         with self.area.lock:
-            self._save(changes)
-            # Even a successful no-op is another serialized publication owner.
-            self._revision += 1
+            self._clear_compiled_record_patches()
+            try:
+                self._save(changes)
+                # Even a successful no-op is another serialized publication owner.
+                self._revision += 1
+            finally:
+                self._clear_compiled_record_patches()
 
     def _save(self, changes: dict, *, complete: bool = False, library_cache: bytes | None = None) -> None:
         with self.area.lock:

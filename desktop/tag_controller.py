@@ -15,6 +15,7 @@ from soundbox.rekordbox_cue_store import PilotCueStore, load_cue_authority
 from soundbox.rekordbox_cues import CueEdit
 from soundbox.rekordbox_grid_store import PilotGridStore, load_grid_authority
 from soundbox.rekordbox_write import WriteProofError, _regular
+from soundbox.state_repository import StateChangedError, VerificationChanged
 from soundbox.rekordbox_tags import (
     LiveTagStore, SelectedTagTrack, TagWriteRequest, load_authority,
 )
@@ -84,14 +85,26 @@ class TagEditController(TagAssignmentIntents, QObject):
         self._requires_authority = store_factory is None
         self._authority = None
         self._metadata_field_authorities = {}
+        self._metadata_profile_authorities = {}
+        self._metadata_save_candidates = {}
+        self._legacy_metadata_authority = None
         self._metadata_field_identity = None
+        self.metadata_permission_epoch = object()
+        self._metadata_permission_captures = {}
         self.checking = False
         self._ready = not self._requires_authority
         self._probe_error = ""
         self._loader = loader
         self._cue_store_factory = cue_store_factory or self._make_cue_store
         self._requires_cue_authority = cue_store_factory is None
+        self._production_source_observation = (store_factory is None
+            and cue_store_factory is None and loader is None)
         self._cue_authority = None
+        self._observed_native_version = None
+        self._native_version_scope = None
+        self._native_version_task = None
+        self._native_permission_candidate = None
+        self._native_support_refresh_epoch = object()
         self._cue_store = None
         self._cue_store_identity = None
         self._busy_kind = ''
@@ -245,9 +258,39 @@ class TagEditController(TagAssignmentIntents, QObject):
         self.verified = verified
         from soundbox import rekordbox_metadata_field_store as metadata_fields
         native_verified=bool(lib and verified and lib.source_kind=='rekordbox-db')
-        self._metadata_field_identity=identity if native_verified else None
+        permission_identity = identity if native_verified else None
+        if permission_identity != self._metadata_field_identity:
+            self.metadata_permission_epoch = object()
+            self._observed_native_version = None
+            self._native_version_scope = None
+            self._native_permission_candidate = None
+        self._metadata_field_identity = permission_identity
+        if self._native_permission_candidate is not None:
+            from soundbox.native_permission_admission import refresh_native_permissions
+            try:
+                self._native_permission_candidate = refresh_native_permissions(
+                    self.data_root, self._native_permission_candidate)
+            except (OSError, ValueError, TypeError, RuntimeError, WriteProofError):
+                self._native_permission_candidate = None
         self._metadata_field_authorities=(metadata_fields.load_authorities(self.data_root,lib.source,lib.source_library_id)
                                           if native_verified else {})
+        self._metadata_profile_authorities = (
+            metadata_fields.load_profile_authorities(self.data_root, lib.source, lib.source_library_id)
+            if native_verified else {})
+        from soundbox.rekordbox_metadata_store import load_authority as load_metadata_authority
+        self._legacy_metadata_authority = (load_metadata_authority(self.data_root / 'rekordbox-metadata-authority.json',
+            lib.source, lib.source_library_id) if native_verified else None)
+        from .metadata_source_permissions import candidates
+        self._metadata_save_candidates = (candidates(self.data_root, lib, self._metadata_profile_authorities)
+                                           if native_verified else {})
+        from soundbox.metadata_permission_lifecycle import capture_permission
+        captures = {}
+        for pair, authority in self._metadata_profile_authorities.items():
+            try:
+                captures[pair] = capture_permission(self.data_root, authority)
+            except (OSError, ValueError, TypeError, RuntimeError, WriteProofError):
+                continue  # Unproved revocation slots never disable ordinary browsing.
+        self._metadata_permission_captures = captures
         if not self.busy:
             from .tag_assignment_intents import restore_request
             self._pending = (restore_request(self.pending[0]['request'])
@@ -263,8 +306,142 @@ class TagEditController(TagAssignmentIntents, QObject):
             self._cue_authority = (load_cue_authority(self.data_root / 'rekordbox-cue-authority.json',
                                    Path(lib.source), lib.source_library_id)
                                    if lib and verified and lib.source_kind == 'rekordbox-db' else None)
+            if self._cue_authority is not None:
+                from soundbox.rekordbox_compatibility import native_versions_compatible
+                if (self.observed_native_version is not None
+                        and not native_versions_compatible(self._cue_authority.application_version,
+                                                          self.observed_native_version)):
+                    self._observed_native_version = None
+                    self._native_version_scope = None
+                QTimer.singleShot(0, self, self._prepare_native_version)
+        if native_verified and self._production_source_observation:
+            if self.observed_native_version is not None and self.native_version_reason():
+                self._observed_native_version = None
+                self._native_version_scope = None
+            QTimer.singleShot(0, self, self._prepare_native_version)
         self.changed.emit()
         self._schedule_tag_intent()
+
+    @property
+    def observed_native_version(self):
+        scope = (self._metadata_field_identity, self.metadata_permission_epoch)
+        return self._observed_native_version if self._native_version_scope == scope else None
+
+    def set_native_version_observation(self, identity, version, *, epoch=None):
+        if (not self.verified or self.lib is None or self.lib.source_kind != 'rekordbox-db'
+                or identity != self._metadata_field_identity
+                or epoch is not None and epoch is not self.metadata_permission_epoch
+                or type(version) is not str):
+            return False
+        self._observed_native_version = version
+        self._native_version_scope = (identity, self.metadata_permission_epoch)
+        self.changed.emit()
+        return True
+
+    def _prepare_native_version(self):
+        """Prepare app-family availability before pad input, without gesture IO."""
+        if (self.owner.stopping or self._closing or self._native_version_task is not None
+                or self._metadata_field_identity is None or not self.verified
+                or self.observed_native_version is not None):
+            return
+        from soundbox.rekordbox_installations import installed_version
+        identity, epoch = self._metadata_field_identity, self.metadata_permission_epoch
+        refresh_epoch = self._native_support_refresh_epoch
+        lib = self.lib
+
+        def observe():
+            from soundbox.native_permission_admission import observe_native_permissions
+            from soundbox.native_permission_catalog import DOMAINS
+            from soundbox.native_permission_repository import authority_from_slot, capture_slot
+            from soundbox.rekordbox_compatibility import is_rekordbox_6
+            version = installed_version()
+            candidate = None
+            try:
+                # Existing installations already have their domain checks. A
+                # copied-source qualification is needed only for a missing grant.
+                if (self._production_source_observation
+                        and is_rekordbox_6(version) and any(authority_from_slot(capture_slot(
+                        self.data_root, lib.source, lib.source_library_id, domain)) is None
+                        for domain in DOMAINS)):
+                    candidate = observe_native_permissions(self.data_root, lib.source,
+                        lib.source_library_id, DOMAINS, guard=lambda: None)
+            except (OSError, ValueError, TypeError, RuntimeError, WriteProofError):
+                # Existing accepted grants retain their own readiness/recovery
+                # path. A failed read observation cannot enable a new domain.
+                pass
+            return version, candidate
+
+        worker = _TagTask(observe, operation='native-compatibility')
+        self._native_version_task = worker
+
+        def finished(task):
+            self._native_version_task = None
+            if self.owner.stopping or self._closing:
+                return
+            version, candidate = ('', None) if task.error else task.result
+            accepted = (refresh_epoch is self._native_support_refresh_epoch
+                and self.set_native_version_observation(identity, version, epoch=epoch))
+            if accepted:
+                self._native_permission_candidate = candidate
+                if self._authority is None and not self.native_permission_reason('tags'):
+                    self._ready = True
+                self.changed.emit()
+            if not accepted:
+                QTimer.singleShot(0, self, self._prepare_native_version)
+
+        self._adopt_source_task(worker, finished)
+        worker.start()
+
+    def retry_native_support_after_refresh(self):
+        """An explicit source refresh can retry an earlier failed observation."""
+        if (not self._production_source_observation or not self.verified
+                or self._native_permission_candidate is not None):
+            return
+        self._native_support_refresh_epoch = object()
+        self._observed_native_version = None
+        self._native_version_scope = None
+        QTimer.singleShot(0, self, self._prepare_native_version)
+
+    def native_version_reason(self):
+        from soundbox.rekordbox_compatibility import is_rekordbox_6
+        version = self.observed_native_version
+        if version is None:
+            return 'Checking rekordbox compatibility before library edits…'
+        if not is_rekordbox_6(version):
+            return 'Native editing requires a supported rekordbox 6 library; refresh after changing versions'
+        return ''
+
+    def native_permission_reason(self, domain, capability=None):
+        from .native_permissions import reason
+        return reason(self, domain, capability)
+
+    def capture_native_permission_intent(self, lib, domains, selected_values, *, locator_scope=None):
+        from .native_permissions import capture_intent
+        return capture_intent(self, lib, domains, selected_values, locator_scope=locator_scope)
+
+    def native_permission_intent_required(self, lib, domain):
+        from .native_permissions import requires_intent
+        return requires_intent(self, lib, domain)
+
+    def cue_authority_reason(self):
+        """Use the same family policy as the writer, with prepared source facts."""
+        if not self._requires_cue_authority:
+            return ''
+        lib = self.lib
+        authority = self._cue_authority
+        if lib is None or not self.verified:
+            return 'Cue editing is not enabled for this rekordbox library'
+        if authority is None:
+            return self.native_permission_reason('cues')
+        if (authority.database, authority.library_id) != (str(lib.source), lib.source_library_id):
+            return 'Cue editing is not enabled for this rekordbox library'
+        version = self.observed_native_version
+        if version is None:
+            return 'Checking rekordbox compatibility before cue edits…'
+        from soundbox.rekordbox_compatibility import native_versions_compatible
+        if not native_versions_compatible(authority.application_version, version):
+            return 'Cue editing requires a supported rekordbox 6 library; refresh after changing versions'
+        return ''
 
     def readback_library(self, previous):
         """Fresh native musical state without repeating media resolution.
@@ -295,19 +472,80 @@ class TagEditController(TagAssignmentIntents, QObject):
 
     def metadata_fields_available(self, lib, names):
         """Prepared admission facts only; no source/config IO during a gesture."""
-        return bool(lib and lib is self.lib and self.verified and lib.source_kind=='rekordbox-db'
-            and self._metadata_field_identity==(str(lib.source),lib.source_library_id)
-            and set(names)<=set(self._metadata_field_authorities))
+        if (not lib or lib is not self.lib or not self.verified
+                or lib.source_kind != 'rekordbox-db'
+                or self._metadata_field_identity != (str(lib.source), lib.source_library_id)):
+            return False
+        if type(names) is dict:
+            return all((field, profile) in self.metadata_save_capabilities(lib)
+                       for field, profile in names.items())
+        if set(names) <= {'title', 'artist'} and self._legacy_metadata_authority is None:
+            return set(names) <= {field for field, _profile in self.metadata_save_capabilities(lib)}
+        return set(names) <= set(self._metadata_field_authorities)
+
+    def metadata_save_capabilities(self, lib):
+        if (lib is not self.lib or self.native_version_reason()
+                or not self.metadata_profile_identity_current(lib)):
+            return {}
+        return {**self._metadata_save_candidates, **self._metadata_profile_authorities}
+
+    def metadata_profile_identity_current(self, lib):
+        return bool(lib and lib is self.lib and self.verified and lib.source_kind == 'rekordbox-db'
+                    and self._metadata_field_identity == (str(lib.source), lib.source_library_id))
+
+    def select_metadata_save_profiles(self, lib, track, names, capabilities):
+        if not self.metadata_profile_identity_current(lib):
+            raise WriteProofError('Refresh the native library before saving metadata')
+        from .metadata_source_permissions import select_profiles
+        return select_profiles(track, names, capabilities)
+
+    def prepare_metadata_save_permissions(self, lib, save, *, area, guard):
+        if not self.metadata_profile_identity_current(lib):
+            raise WriteProofError('The selected metadata source changed')
+        from soundbox import rekordbox_metadata_field_store as metadata_fields
+        missing = tuple((row['field'], row['profile']) for row in save['fields']
+            if metadata_fields.load_current_authority(self.data_root, lib.source, lib.source_library_id,
+                row['field'], profile=row['profile']) is None)
+        if missing:
+            from soundbox.metadata_save_admission import prepare_save_permissions
+            prepare_save_permissions(self.data_root, lib.source, lib.source_library_id, missing,
+                                     area=area, guard=guard)
 
     def make_metadata_field_store(self, lib, field):
         """Fresh permission and physical-source guards belong on the worker."""
         if lib is not self.lib or not self.metadata_fields_available(lib,(field,)):
             raise WriteProofError('Refresh the native library before saving metadata')
         from soundbox import rekordbox_metadata_field_store as metadata_fields
-        authority=metadata_fields.load_authority(self.data_root/metadata_fields.authority_filename(field),
+        authority=metadata_fields.load_current_authority(self.data_root,
                                                lib.source,lib.source_library_id,field)
         if authority is None:raise WriteProofError('Saving this field is unavailable for this library')
         return metadata_fields.SourceMetadataFieldStore(authority,self.data_root)
+
+    def metadata_profile_capabilities(self, lib):
+        """Return prepared exact-pair permissions without gesture-time IO."""
+        if (not lib or lib is not self.lib or not self.verified
+                or lib.source_kind != 'rekordbox-db'
+                or self._metadata_field_identity != (str(lib.source), lib.source_library_id)):
+            return {}
+        return dict(self._metadata_profile_authorities)
+
+    def metadata_permission_capture(self, lib, field, profile):
+        """Prepared exact slot ownership; never recapture a newer gesture's grant."""
+        if (field, profile) not in self.metadata_profile_capabilities(lib):
+            return None
+        return self._metadata_permission_captures.get((field, profile))
+
+    def make_metadata_profile_store(self, lib, field, *, profile):
+        """Reload the requested profile's permission on the source worker."""
+        if not self.metadata_profile_identity_current(lib):
+            raise WriteProofError('Refresh the native library before saving this metadata profile')
+        from soundbox import rekordbox_metadata_field_store as metadata_fields
+        authority = metadata_fields.load_current_authority(
+            self.data_root,
+            lib.source, lib.source_library_id, field, profile=profile)
+        if authority is None:
+            raise WriteProofError('Saving this metadata profile is unavailable for this library')
+        return metadata_fields.SourceMetadataFieldStore(authority, self.data_root)
 
     def _make_cue_store(self, lib, track_id):
         authority = load_cue_authority(self.data_root / 'rekordbox-cue-authority.json',
@@ -378,15 +616,24 @@ class TagEditController(TagAssignmentIntents, QObject):
             if authority is None:
                 raise RuntimeError('Metadata recovery needs its accepted library authority; evidence preserved')
             SourceMetadataStore(authority, self.data_root).recover()
-        elif record.get('format') == 'soundbox-native-metadata-field-v1':
+        elif record.get('format') in ('soundbox-native-metadata-field-v1', 'soundbox-native-metadata-field-v2',
+                                     'soundbox-native-metadata-field-v3', 'soundbox-native-metadata-field-v4',
+                                     'soundbox-native-metadata-field-v5'):
             from soundbox import rekordbox_metadata_field_store as metadata_fields
-            request=record.get('request')
-            if type(request) is not dict:raise RuntimeError('Invalid metadata field recovery; evidence preserved')
-            field=request.get('field')
+            request = record.get('request')
+            if type(request) is not dict:
+                raise RuntimeError('Invalid metadata field recovery; evidence preserved')
+            field = request.get('field')
             try:
-                authority=metadata_fields.load_authority(self.data_root/metadata_fields.authority_filename(field),
-                                                       lib.source,lib.source_library_id,field)
-            except WriteProofError:authority=None
+                profile = metadata_fields.request_profile(request)
+                expected_format = metadata_fields.profile_formats(profile)[0]
+                if record['format'] != expected_format or record.get('profile') != profile:
+                    raise WriteProofError('Metadata recovery request and journal profiles differ')
+                authority = metadata_fields.load_current_authority(
+                    self.data_root,
+                    lib.source, lib.source_library_id, field, profile=profile)
+            except WriteProofError:
+                authority = None
             if authority is None:
                 raise RuntimeError('Metadata field recovery needs its separately accepted field authority; evidence preserved')
             metadata_fields.SourceMetadataFieldStore(authority,self.data_root).recover()
@@ -459,8 +706,14 @@ class TagEditController(TagAssignmentIntents, QObject):
         from soundbox import rekordbox_metadata_field_store as metadata_fields
         from soundbox.media_conversion_store import load_authority as load_conversion_authority
         from soundbox.rekordbox_locator_store import load_authority as load_locator_authority
+        from soundbox.native_recovery_scope import pending_read_scopes
         source = Path(source)
-        recovered=set()
+        recovered = set()
+        # Journal scope can survive removal of every permission/queued intent.
+        # It routes only the original spelling; domain recovery reloads its grant.
+        for scope in pending_read_scopes(source, self.data_root):
+            self._recover_pending(SimpleNamespace(source=source, source_library_id=scope.library_id))
+            recovered.add(scope.library_id)
         for filename, loader in (('rekordbox-cue-authority.json', load_cue_authority),
                                  ('rekordbox-tag-authority.json', load_authority),
                                  ('rekordbox-tag-definition-authority.json', load_definition_authority),
@@ -476,10 +729,10 @@ class TagEditController(TagAssignmentIntents, QObject):
                                  ('rekordbox-media-locator-authority.json', load_locator_authority),
                                  ('rekordbox-analysis-authority.json', load_analysis_authority),
                                  ('rekordbox-cbr-analysis-authority.json', load_cbr_authority),
-                                 *((metadata_fields.authority_filename(field),
-                                    lambda path,source,library_id,field=field:
-                                    metadata_fields.load_authority(path,source,library_id,field))
-                                   for field in metadata_fields.AUTHORITY_FIELDS)):
+                                 *((metadata_fields.authority_filename(field, profile=profile),
+                                    lambda path, source, library_id, field=field, profile=profile:
+                                    metadata_fields.load_authority(path, source, library_id, field, profile=profile))
+                                   for field, profile in metadata_fields.PROFILE_PAIRS)):
             path = self.data_root / filename
             if not path.exists() and not path.is_symlink():
                 continue
@@ -525,7 +778,9 @@ class TagEditController(TagAssignmentIntents, QObject):
         if not selected_ids:
             return 'Select tracks to edit tags'
         if self._requires_authority and self._authority is None:
-            return 'Tag editing is not enabled for this rekordbox library'
+            reason = self.native_permission_reason('tags')
+            if reason:
+                return reason
         if self._requires_authority and self._tag_intent_owner is None:
             return 'Tag editing requires its durable application owner'
         if any((t := lib.tracks_by_id.get(tid)) is None or t.imported or not t.source_uuid
@@ -633,8 +888,21 @@ class TagEditController(TagAssignmentIntents, QObject):
         assignment = self._tag_recency_assignments.get(request.operation_id,
             captured[1] if captured is not None and captured[0] == request.operation_id else None)
         durable_ack = self.durable_assignment_ack
+        permission = None
+        if (self._requires_authority and self._tag_intent_owner is not None
+                and self.native_permission_intent_required(lib, 'tags')):
+            from .tag_assignment_intents import KEY
+            permission = self.capture_native_permission_intent(lib, ('tags',),
+                {('settings', KEY): self.pending})
 
         def save():
+            if permission is not None:
+                try:
+                    permission()
+                except VerificationChanged:
+                    return dict(waiting=True)
+                except StateChangedError:
+                    return dict(permission_attention=True)
             with phase('recovery'):
                 self._recover_pending(lib)
             with phase('selected_paths'):
@@ -676,8 +944,9 @@ class TagEditController(TagAssignmentIntents, QObject):
         lib = self.lib
         if not lib or not self.verified or lib.source_kind != 'rekordbox-db':
             return 'Refresh a rekordbox database to edit cues'
-        if self._requires_cue_authority and self._cue_authority is None:
-            return 'Cue editing is not enabled for this rekordbox library'
+        authority_reason = self.cue_authority_reason()
+        if authority_reason:
+            return authority_reason
         track = lib.tracks_by_id.get(track_id)
         if (not track or track.imported or not track.source_uuid or track.source_cues is None
                 or not track.source_cue_revision):

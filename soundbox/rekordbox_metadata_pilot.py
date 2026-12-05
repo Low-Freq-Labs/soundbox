@@ -91,6 +91,12 @@ class _PilotLease(metadata._Lease):
         self.store = store
         NativeTransactionLease.__init__(self, store.authority, store.root)
 
+    def _native_version(self):
+        observed = super()._native_version()
+        if observed != PILOT_VERSION:
+            raise WriteProofError('The frozen metadata pilot requires its exact native reference version')
+        return observed
+
     def grid_snapshot(self):
         raise WriteProofError('Metadata pilot infrastructure has no grid API')
 

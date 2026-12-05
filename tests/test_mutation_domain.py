@@ -271,4 +271,164 @@ class MutationDomains(unittest.TestCase):
         self.assertGreater(live.revision,before)
 
 
+class DescendantFrozenSnapshots(unittest.TestCase):
+    def test_cached_tree_reuses_exact_child_without_installing_row_caches(self):
+        child = domain.observe({'grid': [[1, 39, 128.0], [2, 508, 128.0]]})
+        row_attributes = [set(vars(row)) for row in child['grid']]
+        cached = child.frozen_snapshot()
+        parent = domain.observe({'job': child})
+        result = parent.frozen_snapshot()
+        self.assertIs(result['job'], cached)
+        self.assertIs(result['job']['grid'], cached['grid'])
+        self.assertEqual([set(vars(row)) for row in child['grid']], row_attributes)
+        self.assertNotIn('_frozen_cache', vars(child['grid']))
+        self.assertIs(parent.frozen_snapshot(), result)
+
+    def test_nested_alias_before_and_after_cached_child_preserves_topology(self):
+        for alias_first in (False, True):
+            with self.subTest(alias_first=alias_first):
+                child = domain.observe({'grid': [[1, 39, 128.0]], 'other': [7]})
+                cached = child.frozen_snapshot()
+                entries = [('job', child), ('row', child['grid'][0]), ('grid', child['grid'])]
+                if alias_first:
+                    entries.reverse()
+                parent = domain.observe(dict(entries))
+                frozen = parent.frozen_snapshot()
+                self.assertIs(frozen['row'], frozen['job']['grid'][0])
+                self.assertIs(frozen['grid'], frozen['job']['grid'])
+                self.assertEqual(frozen['job'], cached)
+                self.assertIsNot(frozen['job']['grid'], child['grid'])
+
+    def test_outer_alias_attached_after_child_cache_does_not_need_child_revision_change(self):
+        child = domain.observe({'grid': [[1, 39, 128.0]]})
+        cached = child.frozen_snapshot()
+        before = child.revision
+        parent = domain.observe({'alias': child['grid'][0], 'job': child})
+        self.assertEqual(child.revision, before)
+        self.assertIs(child.frozen_snapshot(), cached)
+        frozen = parent.frozen_snapshot()
+        self.assertIs(frozen['alias'], frozen['job']['grid'][0])
+        self.assertEqual(child.revision, before)
+
+    def test_independently_cached_jobs_sharing_a_row_keep_alias_in_either_order(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                row = domain.observe([1, 39, 128.0])
+                first = domain.observe({'name': 'A', 'grid': [row]})
+                second = domain.observe({'name': 'B', 'grid': [row]})
+                first_cached = first.frozen_snapshot()
+                second_cached = second.frozen_snapshot()
+                self.assertIsNot(first_cached['grid'][0], second_cached['grid'][0])
+                children = [second, first] if reverse else [first, second]
+                parent = domain.observe(children)
+                frozen = parent.frozen_snapshot()
+                self.assertIsNot(frozen[0], frozen[1])
+                self.assertIs(frozen[0]['grid'][0], frozen[1]['grid'][0])
+                self.assertEqual([job['name'] for job in frozen], [job['name'] for job in children])
+
+    def test_equal_distinct_containers_are_not_deduplicated_by_value(self):
+        first = domain.observe({'grid': [[1, 39, 128.0]]})
+        second = domain.observe({'grid': [[1, 39, 128.0]]})
+        first_cached, second_cached = first.frozen_snapshot(), second.frozen_snapshot()
+        frozen = domain.observe([first, second]).frozen_snapshot()
+        self.assertIs(frozen[0], first_cached)
+        self.assertIs(frozen[1], second_cached)
+        self.assertEqual(frozen[0], frozen[1])
+        self.assertIsNot(frozen[0]['grid'], frozen[1]['grid'])
+        self.assertIsNot(frozen[0]['grid'][0], frozen[1]['grid'][0])
+
+    def test_stale_descendant_cache_cannot_replace_new_values(self):
+        child = domain.observe({'grid': [[1, 39, 128.0]]})
+        prior = child.frozen_snapshot()
+        parent = domain.observe({'job': child, 'row': child['grid'][0]})
+        child['grid'][0][1] = 40
+        frozen = parent.frozen_snapshot()
+        self.assertEqual(prior['grid'][0][1], 39)
+        self.assertEqual(frozen['job']['grid'][0][1], 40)
+        self.assertIsNot(frozen['job'], prior)
+        self.assertIs(frozen['row'], frozen['job']['grid'][0])
+
+    def test_odd_cached_descendant_never_publishes_a_parent_snapshot(self):
+        child = domain.observe({'grid': [[1, 39, 128.0]]})
+        prior = child.frozen_snapshot()
+        parent = domain.observe({'job': child})
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+
+        def incoming():
+            entered.set()
+            if not release.wait(3):
+                raise RuntimeError('Descendant mutation fixture timeout')
+            yield ('new', 7)
+
+        def mutate():
+            try:
+                child.update(incoming())
+            except Exception as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=mutate)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            self.assertEqual(child.revision % 2, 1)
+            with self.assertRaises(domain.MutationChanged):
+                parent.frozen_snapshot()
+        finally:
+            release.set()
+            worker.join()
+        self.assertEqual(errors, [])
+        self.assertNotIn('new', prior)
+        self.assertEqual(parent.frozen_snapshot()['job']['new'], 7)
+
+    def test_descendant_change_during_parent_freeze_preserves_start_finish_fence(self):
+        child = domain.observe({'grid': [[1, 39, 128.0]]})
+        child.frozen_snapshot()
+        parent = domain.observe({'job': child})
+        entered, release = threading.Event(), threading.Event()
+        outcomes = []
+        original = domain._freeze
+
+        def held(value, memo):
+            if value is child:
+                entered.set()
+                if not release.wait(3):
+                    raise RuntimeError('Descendant snapshot fixture timeout')
+            return original(value, memo)
+
+        def freeze():
+            try:
+                outcomes.append(parent.frozen_snapshot())
+            except Exception as error:
+                outcomes.append(error)
+
+        with mock.patch.object(domain, '_freeze', new=held):
+            worker = threading.Thread(target=freeze)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                child['grid'][0][1] = 40
+            finally:
+                release.set()
+                worker.join()
+        self.assertEqual(len(outcomes), 1)
+        self.assertIsInstance(outcomes[0], domain.MutationChanged)
+        self.assertEqual(parent.frozen_snapshot()['job']['grid'][0][1], 40)
+
+    def test_public_deepcopy_remains_mutable_detached_and_alias_preserving(self):
+        raw = {'grid': [[1, 39, 128.0]]}
+        child = domain.observe(raw)
+        cached = child.frozen_snapshot()
+        parent = domain.observe({'job': child, 'row': child['grid'][0]})
+        parent.frozen_snapshot()
+        raw['grid'][0][1] = 999
+        copied = deepcopy(parent)
+        self.assertIs(type(copied), dict)
+        self.assertIs(type(copied['job']['grid']), list)
+        self.assertIs(copied['row'], copied['job']['grid'][0])
+        copied['row'][1] = 40
+        self.assertEqual(child['grid'][0][1], 39)
+        self.assertEqual(cached['grid'][0][1], 39)
+
+
 if __name__=='__main__':unittest.main()

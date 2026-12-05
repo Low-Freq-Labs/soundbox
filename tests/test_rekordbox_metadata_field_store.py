@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from soundbox import metadata_fields, rekordbox_metadata_field_store as fields
+from soundbox import rekordbox_hot_cue_profile as analysed
 from soundbox import rekordbox_metadata_store as legacy, rekordbox_metadata_pilot as pilot
 from soundbox.rekordbox_write import _connect, _digest, _owned_inactive_journal
 from soundbox.rekordbox_write import ConflictError, RecoveryRequired, WriteProofError
@@ -26,6 +27,234 @@ _FIXTURES = dict(year=scalar_fixture.ScalarPilot, release_date=scalar_fixture.Re
     hot_cue_auto_load=scalar_fixture.HotCueAutoLoadPilot, key=scalar_fixture.KeyPilot,
     lyricist=scalar_fixture.LyricistPilot, album=album_fixture.AlbumPilot,
     genre=genre_fixture.GenrePilot, label=label_fixture.LabelPilot)
+
+
+class AnalysedFieldStore(unittest.TestCase):
+    def fixture(self):
+        case = text_fixture.NativeMetadataStore()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        self.enterContext(mock.patch.object(text_fixture.cues, '_installed_version', return_value=fields.APPLICATION_VERSION))
+        reference = json.loads((Path(__file__).parent / 'fixtures' /
+            'native-hot-cue-auto-load-analysed-688.json').read_bytes())['cases'][0]
+        audio = case.root / 'generated.wav'
+        audio.write_bytes(b'generated audio must stay exact')
+        values = dict(reference['target_before'], FileType=11, ServiceID=0, ContentLink=14,
+                      AlbumID='', FolderPath=str(audio), ReleaseYear=0)
+        case.mutate('UPDATE djmdContent SET ' + ','.join('"' + key + '"=?' for key in values)
+                    + " WHERE ID='1'", tuple(values.values()))
+        case.mutate("UPDATE agentRegistry SET int_1=? WHERE registry_id='localUpdateCount'",
+                    (reference['counter_before'],))
+        case.mutate("INSERT INTO djmdContent(ID,Title,UUID,FolderPath,rb_local_deleted) "
+                    "VALUES ('2','Untouched','foreign-uuid','/synthetic/other.wav',0)")
+        authority = fields.FieldAuthority(str(case.database), '123', case.schema,
+            'hot_cue_auto_load', analysed.PROFILE, accepted=True, format=fields.AUTHORITY_FORMAT_V2)
+        writer = fields.SourceMetadataFieldStore(authority, case.root / 'data')
+        request = dict(operation_id='a' * 32, library_id='123', track_id='1', track_uuid=text_fixture.UUID,
+            path=str(audio), field='hot_cue_auto_load', expected='on', raw_expected='on', value='',
+            timestamp=reference['target_after']['updated_at'], format=analysed.REQUEST_FORMAT,
+            profile=analysed.PROFILE)
+        return case, writer, request
+
+    def test_generated_encrypted_both_native_windows_preserve_other_rows_audio_xml_and_companions(self):
+        case, writer, first = self.fixture()
+        references = json.loads((Path(__file__).parent / 'fixtures' /
+            'native-hot-cue-auto-load-analysed-688.json').read_bytes())['cases']
+        companions = {}
+        for suffix in ('.DAT', '.EXT', '.2EX'):
+            path = case.root / ('generated' + suffix)
+            path.write_bytes(b'opaque companion ' + suffix.encode())
+            companions[path] = path.read_bytes()
+        xml = writer.xml.read_bytes()
+        audio = Path(first['path']).read_bytes()
+        for index, reference in enumerate(references):
+            request = dict(first, operation_id=str(index + 1) * 32,
+                expected=reference['target_before']['HotCueAutoLoad'],
+                raw_expected=reference['target_before']['HotCueAutoLoad'],
+                value=reference['target_after']['HotCueAutoLoad'], timestamp=reference['target_after']['updated_at'])
+            before = case.state()
+            connection = _connect(case.database, readonly=True)
+            try:
+                old = fields._snapshot(connection, request)
+            finally:
+                connection.close()
+            saved = writer.apply(request)
+            self.assertEqual(saved, dict(old['target'], **reference['target_after']))
+            after = case.state()
+            self.assertEqual({table for table in before['tables'] if before['tables'][table] != after['tables'][table]},
+                             {'djmdContent', 'agentRegistry'})
+            self.assertEqual(before['schema'], after['schema'])
+            self.assertEqual(before['metadata'], after['metadata'])
+            self.assertEqual(case.mutate("SELECT Title,UUID FROM djmdContent WHERE ID='2'"),
+                             [('Untouched', 'foreign-uuid')])
+            self.assertEqual(writer.xml.read_bytes(), xml)
+            self.assertEqual(Path(first['path']).read_bytes(), audio)
+            self.assertEqual({path: path.read_bytes() for path in companions}, companions)
+            with mock.patch.object(writer, '_apply_rows', side_effect=AssertionError('Receipt replay wrote SQL')):
+                self.assertEqual(writer.apply(request), saved)
+            self.assertEqual(case.state(), after)
+            record = json.loads(writer._receipt_path(request['operation_id']).read_bytes())
+            self.assertEqual((record['format'], record['profile']), (fields.FORMAT_V2, analysed.PROFILE))
+
+    def test_v1_v2_permissions_coexist_without_default_lookup_or_ambiguous_selection(self):
+        case, writer, _request = self.fixture()
+        old = replace(writer.authority, profile=fields.profile_for('hot_cue_auto_load'), format=fields.AUTHORITY_FORMAT)
+        for authority in (old, writer.authority):
+            path = case.root / 'data' / fields.authority_filename(authority.field, profile=authority.profile)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(asdict(authority)))
+        self.assertEqual(fields.load_authorities(case.root / 'data', case.database, '123'),
+                         {'hot_cue_auto_load': old})
+        catalog = fields.load_profile_authorities(case.root / 'data', case.database, '123')
+        self.assertEqual(catalog, {('hot_cue_auto_load', old.profile): old,
+                                  ('hot_cue_auto_load', analysed.PROFILE): writer.authority})
+        with self.assertRaises(WriteProofError):
+            fields.select_profiles(('hot_cue_auto_load',), catalog)
+        self.assertEqual(fields.select_profiles(('hot_cue_auto_load',),
+            {('hot_cue_auto_load', analysed.PROFILE): writer.authority}), {'hot_cue_auto_load': analysed.PROFILE})
+        for catalog in ({}, {('hot_cue_auto_load', 'unknown'): writer.authority}):
+            with self.assertRaises(WriteProofError):
+                fields.select_profiles(('hot_cue_auto_load',), catalog)
+        self.assertEqual(fields.profile_for('hot_cue_auto_load'), pilot.HOT_CUE_AUTO_LOAD_FIELD_PROFILE)
+        with self.assertRaises(WriteProofError):
+            replace(writer.authority, format=fields.AUTHORITY_FORMAT)
+
+    def test_request_and_journal_profile_substitution_refuse_without_sql_or_evidence_loss(self):
+        case, writer, request = self.fixture()
+        before = case.state()
+        for change in ({'format': fields.FORMAT}, {'profile': pilot.HOT_CUE_AUTO_LOAD_FIELD_PROFILE},
+                       {'field': 'year'}, {'raw_expected': 'ON'}):
+            with self.subTest(change=change), self.assertRaises(WriteProofError):
+                writer.apply(dict(request, **change))
+            self.assertEqual(case.state(), before)
+        old_request = {key: value for key, value in request.items() if key not in ('format', 'profile')}
+        with self.assertRaises(WriteProofError):
+            writer.apply(old_request)
+        writer.apply(request)
+        path = writer._receipt_path(request['operation_id'])
+        original = path.read_bytes()
+        record = json.loads(original)
+        for change in ({'format': fields.FORMAT}, {'profile': pilot.HOT_CUE_AUTO_LOAD_FIELD_PROFILE}):
+            path.write_text(json.dumps({**record, **change}))
+            with self.assertRaises(RecoveryRequired):
+                writer.apply(request)
+        path.write_bytes(original)
+
+    def test_v2_retirement_requires_exact_canonical_proof_and_replays_without_sql(self):
+        case, writer, request = self.fixture()
+        saved = writer.apply(request)
+        entry = writer.retirement_entry(request)
+        self.assertEqual(set(entry), {'format', 'source', 'library_id', 'request', 'proof_sha256', 'marker_sha256'})
+        self.assertEqual(entry['format'], fields.RETIREMENT_FORMAT_V2)
+        self.assertEqual(entry['request']['profile'], analysed.PROFILE)
+        repository = StateRepository(case.root / 'canonical/library.json')
+        repository.load()
+        path = ('settings', 'ack')
+        repository.save({'settings': {'ack': entry}})
+        proof = repository.verify_selected_values({path: entry})
+        fields.retire_acknowledged_receipt(case.root / 'data', entry, repository=repository,
+            verification=proof, acknowledgement_path=path)
+        marker = json.loads(writer._receipt_path(request['operation_id']).read_bytes())
+        self.assertEqual((marker['format'], marker['profile']), (fields.ACK_FORMAT_V2, analysed.PROFILE))
+        with mock.patch.object(writer, '_apply_rows', side_effect=AssertionError('Retired ACK replay wrote SQL')):
+            self.assertEqual(writer.apply(request), saved)
+        with self.assertRaises(RecoveryRequired):
+            fields.validate_retirement(dict(entry, format=fields.RETIREMENT_FORMAT))
+
+    def test_v2_inactive_journal_recognition_binds_exact_source_entity_and_payload(self):
+        from soundbox.rekordbox_write import _inactive_journal_proof
+        case, writer, request = self.fixture()
+        writer.apply(request)
+        journal = case.database.with_name('master.db-journal')
+        journal.write_bytes(b'\0' * 512)
+        receipt = writer.root / 'last-result.json'
+        record = json.loads(receipt.read_bytes())
+        self.assertEqual(record['format'], fields.FORMAT_V2)
+        record['inactive_sqlite_journal'] = _inactive_journal_proof(case.database)
+        receipt.write_text(json.dumps(record))
+        self.assertTrue(_owned_inactive_journal(case.database, writer.root, '123'))
+        self.assertFalse(_owned_inactive_journal(case.database, writer.root, '456'))
+        for changes in ({'format': 'unknown-v2'}, {'source_file_id': [0, 0]}, {'outcome': 'pending'}):
+            receipt.write_text(json.dumps({**record, **changes}))
+            self.assertFalse(_owned_inactive_journal(case.database, writer.root, '123'))
+        receipt.write_text(json.dumps(record))
+        journal.write_bytes(b'\0' * 513)
+        self.assertFalse(_owned_inactive_journal(case.database, writer.root, '123'))
+
+    def test_new_noop_assertions_keep_explicit_profile_and_fresh_envelope(self):
+        case, _writer, request = self.fixture()
+        assertion = dict(field='hot_cue_auto_load', profile=analysed.PROFILE,
+                         expected='on', raw_expected='on', value='on', catalog=None)
+        fields._assertion_shapes([assertion])
+        connection = _connect(case.database, readonly=True)
+        try:
+            fields._assert_observations(connection, request, [assertion])
+        finally:
+            connection.close()
+        with self.assertRaises(WriteProofError):
+            fields._assertion_shapes([{**assertion, 'profile': pilot.HOT_CUE_AUTO_LOAD_FIELD_PROFILE}])
+        case.mutate("UPDATE djmdContent SET ServiceID=1 WHERE ID='1'")
+        connection = _connect(case.database, readonly=True)
+        try:
+            with self.assertRaises(WriteProofError):
+                fields._assert_observations(connection, request, [assertion])
+        finally:
+            connection.close()
+
+    def test_profile_readback_observer_is_bounded_readonly_and_refuses_mismatch_or_recovery(self):
+        case, writer, request = self.fixture()
+        before = case.state()
+        selected = dict(ID='1', UUID=request['track_uuid'], FolderPath=request['path'],
+                        HotCueAutoLoad='on', ReleaseYear=0)
+        observed = writer.observe_profile_eligibility('1', request['track_uuid'], request['path'],
+                                                     selected_raw=selected)
+        self.assertEqual(set(observed), set(analysed.ELIGIBILITY_COLUMNS))
+        self.assertEqual(observed['Analysed'], 105)
+        self.assertEqual(observed['ServiceID'], 0)
+        self.assertEqual(case.state(), before)
+        self.assertFalse(writer.journal.exists())
+        self.assertFalse((writer.root / 'baseline.db').exists())
+        self.assertFalse(writer._receipt_path(request['operation_id']).exists())
+        for values in ({'HotCueAutoLoad': 'ON'}, {'HotCueAutoLoad': 'on', 'ReleaseYear': '0'}):
+            with self.subTest(values=values), self.assertRaises((ConflictError, WriteProofError)):
+                writer.observe_profile_eligibility('1', request['track_uuid'], request['path'],
+                                                   selected_raw={**selected, **values})
+        with self.assertRaises((ConflictError, WriteProofError)):
+            writer.observe_profile_eligibility('1', 'foreign-uuid', request['path'], selected_raw=selected)
+        writer.journal.parent.mkdir(parents=True, exist_ok=True)
+        writer.journal.write_bytes(b'pending recovery evidence')
+        with self.assertRaises((RecoveryRequired, WriteProofError)):
+            writer.observe_profile_eligibility('1', request['track_uuid'], request['path'], selected_raw=selected)
+        self.assertEqual(writer.journal.read_bytes(), b'pending recovery evidence')
+        self.assertEqual(case.state(), before)
+
+    def test_real_child_process_interruption_keeps_v2_recovery_and_exact_counter(self):
+        program = '''import json,os,sys
+from dataclasses import asdict
+from pathlib import Path
+from soundbox import rekordbox_metadata_field_store as f,rekordbox_metadata_store as m,rekordbox_cue_store as c
+c._closed=lambda:None;c._installed_version=lambda:f.APPLICATION_VERSION
+store=f.SourceMetadataFieldStore(f.FieldAuthority(**json.loads(sys.argv[1])),Path(sys.argv[2]))
+m._fault=lambda phase:os._exit(73) if phase==sys.argv[4] else None
+store.apply(json.loads(sys.argv[3]))
+raise SystemExit('Expected transaction interruption was not reached')
+'''
+        for phase in ('before-commit', 'after-commit'):
+            with self.subTest(phase=phase):
+                case, writer, request = self.fixture()
+                result = subprocess.run([sys.executable, '-c', program, json.dumps(asdict(writer.authority)),
+                    str(case.root / 'data'), json.dumps(request), phase], capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 73, result.stderr)
+                self.assertTrue(writer.journal.is_file())
+                self.assertEqual(json.loads(writer.journal.read_bytes())['format'], fields.FORMAT_V2)
+                fresh = fields.SourceMetadataFieldStore(writer.authority, case.root / 'data')
+                self.assertEqual(fresh.recover(), 'committed' if phase == 'after-commit' else 'rolled-back')
+                self.assertEqual(fresh.apply(request)['HotCueAutoLoad'], '')
+                state = case.state()
+                self.assertEqual(fresh.apply(request)['HotCueAutoLoad'], '')
+                self.assertEqual(case.state(), state)
+                self.assertEqual(case.mutate("SELECT int_1 FROM agentRegistry WHERE registry_id='localUpdateCount'"),
+                                 [(383295,)])
 
 
 class OrdinaryTextStore(unittest.TestCase):
@@ -344,7 +573,7 @@ class OrdinaryFieldStore(unittest.TestCase):
         raw = case.case.mutate('SELECT "' + column + '" FROM djmdContent WHERE ID=?', ('1',))[0][0]
         schema = case.schema if hasattr(case, 'schema') else case.case.schema
         authority = fields.FieldAuthority(str(case.database), '123', schema, name,
-            next(iter(metadata_fields.field_contract(name).profiles)), accepted=True)
+            fields.profile_for(name), accepted=True)
         writer = fields.SourceMetadataFieldStore(authority, case.data)
         request = {**request, 'raw_expected': raw}
         if name in ('key', 'color'):
@@ -382,7 +611,7 @@ class OrdinaryFieldStore(unittest.TestCase):
             with self.subTest(constructor=constructor), self.assertRaises(WriteProofError):
                 constructor(other, case.data)
         for changes in ({'field': 'title'}, {'profile': pilot.RATING_FIELD_PROFILE},
-                        {'application_version': '6.8.7.0303'}, {'accepted': 1}):
+                        {'application_version': '7.0.0'}, {'application_version': '6.8'}, {'accepted': 1}):
             with self.subTest(changes=changes), self.assertRaises(WriteProofError):
                 replace(writer.authority, **changes)
         authority_path = case.root / 'authority.json'
@@ -751,7 +980,8 @@ class FieldPermissions(unittest.TestCase):
         invalid=[None,[],{**value,'accepted':False},{**value,'accepted':1},
             {**value,'format':legacy.AUTHORITY_FORMAT},{**value,'format':pilot.FORMAT},
             {**value,'database':str(self.root/'foreign/master.db')},{**value,'library_id':'456'},
-            {**value,'application_version':'6.8.7.0303'},{**value,'profile':legacy.RETIREMENT_PROFILE},
+            {**value,'application_version':'7.0.0'},{**value,'application_version':'6.8'},
+            {**value,'profile':legacy.RETIREMENT_PROFILE},
             {**value,'field':'rating'},{**value,'extra':True}]
         invalid.extend({key:item for key,item in value.items() if key!=missing} for missing in value)
         for data in invalid:
@@ -762,6 +992,34 @@ class FieldPermissions(unittest.TestCase):
             self.path.write_text(raw);self.assertIsNone(fields.load_authority(self.path,self.source,'123','year'))
         for field in ('../year','unknown',None):
             with self.assertRaises(WriteProofError):fields.authority_filename(field)
+
+    def test_older_six_grants_keep_exact_version_format_bytes_and_entity_for_every_record_family(self):
+        representatives = {}
+        for field, profile in fields.PROFILE_PAIRS:
+            authority_format = fields.profile_formats(profile)[2]
+            representatives.setdefault(authority_format, (field, profile))
+        self.assertEqual(set(representatives), {
+            fields.AUTHORITY_FORMAT, fields.AUTHORITY_FORMAT_V2,
+            fields.AUTHORITY_FORMAT_V3, fields.AUTHORITY_FORMAT_V4, fields.AUTHORITY_FORMAT_V5})
+        for authority_format, (field, profile) in representatives.items():
+            with self.subTest(format=authority_format, field=field):
+                authority = fields.FieldAuthority(str(self.source), '123', 'a' * 64,
+                    field, profile, True, application_version='6.8.7.0303', format=authority_format)
+                path = self.root / fields.authority_filename(field, profile=profile)
+                original = (json.dumps(asdict(authority), indent=2) + '\n').encode()
+                path.write_bytes(original)
+                before = path.stat()
+                with mock.patch('soundbox.rekordbox_write._connect',
+                                side_effect=AssertionError('Permission loading opened native SQL')):
+                    loaded = fields.load_authority(path, self.source, '123', field, profile=profile)
+                    self.assertEqual(loaded, authority)
+                    self.assertEqual(fields.load_current_authority(self.root, self.source,
+                        '123', field, profile=profile), authority)
+                after = path.stat()
+                self.assertEqual((loaded.application_version, loaded.format), ('6.8.7.0303', authority_format))
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual((after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns),
+                                 (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns))
 
     def test_prepared_catalog_only_observes_accepted_fields_and_never_creates_or_follows_files(self):
         self.assertEqual(fields.load_authorities(self.root,self.source,'123'),{})

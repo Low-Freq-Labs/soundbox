@@ -7,7 +7,7 @@ from functools import wraps
 import weakref
 
 from PySide6.QtCore import QEvent, QModelIndex, QObject, QPersistentModelIndex, Qt, Slot
-from PySide6.QtWidgets import QAbstractItemDelegate, QApplication, QLineEdit, QWidget
+from PySide6.QtWidgets import QAbstractItemDelegate, QApplication, QComboBox, QLineEdit, QWidget
 from shiboken6 import isValid
 
 
@@ -24,12 +24,14 @@ class Target:
 
 def target_for(window, view, index, *, ordinal=None):
     """Bind the song and occurrence independently of its current row number."""
-    from .model import COLUMNS
+    from .model import COLUMNS, _METADATA_EDITABLE
     from .trees import ARTIST_TRACK_ROLE
     library = getattr(window, 'lib', None)
-    if library is None or not index.isValid() or index.column() not in (0, 1):
+    if library is None or not index.isValid() or not 0 <= index.column() < len(COLUMNS):
         return None
     if view is getattr(window, 'table', None) and index.model() is window.model:
+        if COLUMNS[index.column()][0] not in {'title', 'artist'} | _METADATA_EDITABLE:
+            return None
         if index.row() >= len(window.model._rows):
             return None
         row = window.model._rows[index.row()]
@@ -40,6 +42,8 @@ def target_for(window, view, index, *, ordinal=None):
                 ordinal = sum(r.get('id') == identity for r in window.model._rows[:index.row()])
             occurrence = (*occurrence, ordinal)
     elif view is getattr(window, 'artists_view', None) and index.model() is view.model():
+        if index.column() not in (0, 1):
+            return None
         identity = index.siblingAtColumn(0).data(ARTIST_TRACK_ROLE)
         occurrence = ('artist-track', identity)
     else:
@@ -72,6 +76,25 @@ def _seat(window, view):
                       for index in selection.selectedRows()))
 
 
+def _editor_value(editor):
+    return editor.currentData() if isinstance(editor, QComboBox) else editor.text()
+
+
+def _editor_modified(editor):
+    if isinstance(editor, QComboBox):
+        return bool(getattr(editor, '_inline_choice_modified', False))
+    return editor.isModified()
+
+
+def _context_current(editor, context=None):
+    context = context if context is not None else getattr(editor, '_inline_metadata_context', None)
+    if context is None:
+        return True
+    reference = getattr(editor, '_inline_metadata_model', None)
+    model = reference() if reference is not None else None
+    return model is not None and model.context_is_current(context)
+
+
 @dataclass
 class Draft:
     target: Target
@@ -82,8 +105,21 @@ class Draft:
     modified: bool
     caption: str
     revision: tuple
+    metadata_context: object = None
 
     def apply(self, editor):
+        if self.metadata_context is not None:
+            if not _context_current(editor, self.metadata_context):
+                return False
+            if isinstance(editor, QComboBox) and editor.findData(self.text) < 0:
+                return False
+            editor._inline_metadata_context = self.metadata_context
+        if isinstance(editor, QComboBox):
+            previous = editor.blockSignals(True)
+            editor.setCurrentIndex(editor.findData(self.text))
+            editor.blockSignals(previous)
+            editor._inline_choice_modified = self.modified
+            return True
         editor.setText(self.text)
         if self.selection_start >= 0 and self.selection_length:
             start, length = self.selection_start, self.selection_length
@@ -93,6 +129,7 @@ class Draft:
         else:
             editor.setCursorPosition(self.cursor)
         editor.setModified(self.modified)
+        return True
 
 
 @dataclass
@@ -234,7 +271,14 @@ class InlineDrafts(QObject):
                           self.sequence, str(index.siblingAtColumn(0).data(Qt.DisplayRole) or target.local_id))
         self.sessions[id(editor)] = session
         editor.installEventFilter(self)
-        editor.textEdited.connect(lambda _text, value=session: setattr(value, 'revision', value.revision + 1))
+        def changed(_value):
+            session.revision += 1
+            if isinstance(editor, QComboBox):
+                editor._inline_choice_modified = True
+        if isinstance(editor, QComboBox):
+            editor.currentIndexChanged.connect(changed)
+        else:
+            editor.textEdited.connect(changed)
         return session
 
     def matches(self, session, index=None):
@@ -246,24 +290,29 @@ class InlineDrafts(QObject):
         session = self.sessions.get(id(editor))
         if session is None:
             return True
-        if session.seeded and editor.isModified():
+        if session.seeded and _editor_modified(editor):
             return False
         draft = self.retained.get(session.target)
         if not session.seeded and draft is not None and self.matches(session, index):
-            draft.apply(editor)
-            session.seeded = True
-            return False
+            if draft.apply(editor):
+                session.seeded = True
+                return False
         session.seeded = True
         return True
 
     @staticmethod
     def capture(session):
         editor = session.editor()
-        if editor is None or not isValid(editor) or not editor.isModified():
+        if editor is None or not isValid(editor) or not _editor_modified(editor):
             return None
+        if isinstance(editor, QComboBox):
+            return Draft(session.target, _editor_value(editor), 0, -1, 0, True,
+                         session.caption, (session.sequence, session.revision),
+                         getattr(editor, '_inline_metadata_context', None))
         return Draft(session.target, editor.text(), editor.cursorPosition(), editor.selectionStart(),
                      editor.selectionLength(), editor.isModified(), session.caption,
-                     (session.sequence, session.revision))
+                     (session.sequence, session.revision),
+                     getattr(editor, '_inline_metadata_context', None))
 
     def keep(self, draft):
         previous = self.retained.get(draft.target) if draft is not None else None
@@ -292,13 +341,15 @@ class InlineDrafts(QObject):
         if session is None:
             yield True
             return
-        if not self.matches(session, index):
+        if not self.matches(session, index) or not _context_current(editor):
             self.keep(self.capture(session))
             session.ended = True
             self.window._flash_status('The song changed; your unsaved edit was kept', 10)
             yield False
             return
-        session.expected_value = editor.text().strip()
+        session.expected_value = _editor_value(editor)
+        if session.target.field in ('title', 'artist'):
+            session.expected_value = session.expected_value.strip()
         attempt = self.capture(session)
         session.ended = True
         previous, self.committing = self.committing, session
@@ -314,8 +365,11 @@ class InlineDrafts(QObject):
     def result(self, field, identity, value, accepted):
         from .model import _EDIT_MAX
         session = self.committing
+        expected = session.expected_value if session is not None else None
+        if session is not None and field in _EDIT_MAX:
+            expected = expected[:_EDIT_MAX[field]].rstrip()
         if (session is not None and (field, identity) == (session.target.field, session.target.local_id)
-                and value == session.expected_value[:_EDIT_MAX[field]].rstrip()
+                and value == expected
                 and self.same_song(session.target)):
             session.accepted = bool(accepted)
 
@@ -330,9 +384,14 @@ class InlineDrafts(QObject):
 
     def find(self, view, target):
         if view is self.window.table:
+            from .model import COLUMNS
+            column = next((at for at, specification in enumerate(COLUMNS)
+                           if specification[0] == target.field), None)
+            if column is None:
+                return QModelIndex()
             for row, value in enumerate(self.window.model._rows):
                 if value.get('id') == target.local_id:
-                    index = self.window.model.index(row, 0 if target.field == 'title' else 1)
+                    index = self.window.model.index(row, column)
                     if target_for(self.window, view, index) == target and not view.isRowHidden(row):
                         return index
         else:
@@ -370,7 +429,8 @@ class InlineDrafts(QObject):
             for session, editor, draft, context, seat, focused, sequence, gesture, focus_revision in captured:
                 if session.ended:
                     continue
-                if editor is not None and isValid(editor) and self.matches(session):
+                if (editor is not None and isValid(editor) and self.matches(session)
+                        and _context_current(editor)):
                     continue
                 self.keep(draft)
                 if editor is not None and isValid(editor) and id(editor) in self.sessions:
@@ -404,7 +464,7 @@ class InlineDrafts(QObject):
 def owner_for(view, index, editor):
     window = view.window()
     target = target_for(window, view, index)
-    if target is None or not isinstance(editor, QLineEdit):
+    if target is None or not isinstance(editor, (QLineEdit, QComboBox)):
         return None
     owner = vars(window).get('_inline_drafts')
     if owner is None:

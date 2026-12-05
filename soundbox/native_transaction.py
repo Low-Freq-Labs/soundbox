@@ -22,7 +22,10 @@ from .rekordbox_write import (
     _identity, _owned_inactive_journal, _quote, _regular,
 )
 from .rekordbox_tags import _schema
+from .native_source_ownership import NativeSourceOwnership, source_writer_ownership
+from .native_recovery_scope import guard_writer_recovery
 from .operation_control import checkpoint, copied_operation_contexts
+from .rekordbox_compatibility import native_versions_compatible
 
 
 class _EvidenceSession:
@@ -183,11 +186,14 @@ class NativeTransactionLease:
         self._last_counter: int | None = None
         self._backup_proof: tuple | None = None
         self._backup_sha = ''
+        self._source_ownership: NativeSourceOwnership | None = None
 
     def _guard_other_recovery(self):
         _guard_grid_recovery(self.root, self.journal)
 
     def _guard(self):
+        if self._source_ownership is not None:
+            self._source_ownership.verify()
         if (not self.database.is_absolute() or self.database != self.database.resolve()
                 or self.database.name != 'master.db' or self.database.is_relative_to('/Volumes')):
             raise WriteProofError('Cue writes require the explicitly enabled local database')
@@ -205,8 +211,8 @@ class NativeTransactionLease:
             p = self.root / name
             if p.exists() or p.is_symlink():
                 _regular(p)
-        if self._native_version() != self.authority.application_version:
-            raise WriteProofError('This rekordbox version has no cue-write authority')
+        if not native_versions_compatible(self.authority.application_version, self._native_version()):
+            raise WriteProofError('This rekordbox version is not supported for native library edits')
         self._assert_native_closed()
         if self.journal.exists():
             self._record()  # validate evidence before admitting hot-journal recovery
@@ -214,18 +220,24 @@ class NativeTransactionLease:
     @contextmanager
     def _lock(self):
         self._guard()
-        fd = os.open(self.root / 'writer.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        try:
-            _regular(self.root / 'writer.lock')
+        with source_writer_ownership(self.database) as source_owner:
+            self._source_ownership = source_owner
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise WriteProofError('Another rekordbox operation is finishing') from exc
-            with _private_evidence_session(self.root, source_device=self.database.stat().st_dev):
-                self._guard()
-                yield
-        finally:
-            os.close(fd)
+                guard_writer_recovery(self.database, self.root, self.authority.library_id)
+                fd = os.open(self.root / 'writer.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                try:
+                    _regular(self.root / 'writer.lock')
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError as exc:
+                        raise WriteProofError('Another rekordbox operation is finishing') from exc
+                    with _private_evidence_session(self.root, source_device=self.database.stat().st_dev):
+                        self._guard()
+                        yield
+                finally:
+                    os.close(fd)
+            finally:
+                self._source_ownership = None
 
     def _connect(self):
         from .native_cipher import key_connection
@@ -238,11 +250,15 @@ class NativeTransactionLease:
                                  isolation_level=None, timeout=0.5)
         try:
             key_connection(conn)
+            if self._source_ownership is not None:
+                self._source_ownership.verify()
             conn.execute('PRAGMA trusted_schema=OFF')
             conn.execute('PRAGMA synchronous=FULL')
             if (_identity(conn) != (self.authority.library_id, '6000')
                     or _schema(conn) != self.authority.schema_sha256):
                 raise ConflictError('The enabled rekordbox identity/schema changed')
+            if self._source_ownership is not None:
+                self._source_ownership.verify()
             return conn
         except BaseException:
             conn.close()

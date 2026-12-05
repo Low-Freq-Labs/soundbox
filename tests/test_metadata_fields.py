@@ -6,14 +6,38 @@ import unittest
 
 from soundbox import metadata_fields as fields, native_metadata_plan as text_plan
 from soundbox import rekordbox_scalar_pilot as scalar
+from soundbox import rekordbox_hot_cue_profile as analysed
 from soundbox.rekordbox_write import WriteProofError
 
 
 def profile(name):
-    return next(iter(fields.field_contract(name).profiles)) if name not in ('title', 'artist') else text_plan.UNICODE_PROFILE
+    if name in ('title', 'artist'):
+        return text_plan.UNICODE_PROFILE
+    return {
+        'album': fields.ALBUM_FIELD_PROFILE, 'genre': fields.GENRE_FIELD_PROFILE,
+        'label': fields.LABEL_FIELD_PROFILE, 'year': fields.YEAR_FIELD_PROFILE,
+        'release_date': fields.RELEASE_DATE_FIELD_PROFILE, 'comments': fields.COMMENTS_FIELD_PROFILE,
+        'play_count': fields.PLAY_COUNT_FIELD_PROFILE, 'rating': fields.RATING_FIELD_PROFILE,
+        'color': fields.COLOR_FIELD_PROFILE, 'hot_cue_auto_load': fields.HOT_CUE_AUTO_LOAD_FIELD_PROFILE,
+        'key': fields.KEY_FIELD_PROFILE, 'lyricist': fields.LYRICIST_FIELD_PROFILE,
+    }[name]
 
 
 class MetadataFieldContracts(unittest.TestCase):
+    def test_analysed_switch_codec_requires_explicit_profile_and_preserves_raw_noops(self):
+        for before, display, after in (('on', 'On', 'on'), ('ON', 'On', 'ON'),
+                                      ('', 'Off', ''), ('on', 'Off', ''), ('', 'On', 'ON')):
+            prepared = fields.prepare_save_values({'hotCueAutoLoad': display},
+                {'HotCueAutoLoad': before}, profiles={'hot_cue_auto_load': analysed.PROFILE})
+            self.assertEqual(prepared['hot_cue_auto_load']['value'], after)
+            self.assertEqual(prepared['hot_cue_auto_load']['raw_expected'], before)
+        with self.assertRaises(WriteProofError):
+            fields.prepare_save_values({'hotCueAutoLoad': 'Off'}, {'HotCueAutoLoad': 'ON'},
+                                       profiles={'hot_cue_auto_load': analysed.PROFILE})
+        with self.assertRaises(WriteProofError):
+            fields.prepare_save_values({'hotCueAutoLoad': 'On'}, {'HotCueAutoLoad': ''},
+                                       profiles={'hot_cue_auto_load': scalar.HOT_CUE_AUTO_LOAD_FIELD_PROFILE})
+
     def test_raw_observations_never_guess_missing_null_zero_or_display_types(self):
         for name in ('year', 'rating', 'play_count', 'color', 'hot_cue_auto_load', 'key', 'album', 'label'):
             column = fields.field_contract(name).column

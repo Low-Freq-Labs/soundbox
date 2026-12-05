@@ -44,6 +44,8 @@ class ImportMetadataCancellation(unittest.TestCase):
         self.enterContext(mock.patch('desktop.metadata_controller.native.load_authority',return_value=object()))
         self.w.lib=Library({},[],str(self.root/'master.db'),source_kind='rekordbox-db',source_library_id='123')
         self.w.tag_controller.configure(self.w.lib,True)
+        self.assertTrue(self.w.tag_controller.set_native_version_observation(
+            (str(self.w.lib.source), self.w.lib.source_library_id), metadata.NATIVE_VERSION))
         self.path=self.root/'import.wav';self.path.write_bytes(b'generated import identity')
         self.track=Track('sb-import','Original','Artist',self.path.as_uri(),imported=True)
         self.w.lib.tracks_by_id[self.track.track_id]=self.track

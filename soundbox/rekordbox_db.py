@@ -453,6 +453,11 @@ def _read_tracks(db, source: Path | None = None,
                  full_audio: bool = False,
                  tag_times: dict[str, dict[str, float]] | None = None,
                  resolve_media_paths: bool = True) -> dict[str, Track]:
+    from .rekordbox_hot_cue_profile import ELIGIBILITY_COLUMNS
+
+    # Prepared profile selection needs exact cells from this same private
+    # snapshot. Missing cells stay absent; observations grant no authority.
+    metadata_columns = tuple(dict.fromkeys((*_METADATA_COLUMNS, *ELIGIBILITY_COLUMNS)))
     cues_by_track = _read_cues(db)
     out: dict[str, Track] = {}
     share = (source or REKORDBOX_DB).expanduser().parent / 'share'
@@ -513,7 +518,7 @@ def _read_tracks(db, source: Path | None = None,
                 if resolve_media_paths else _lexical_analysis_path(share,getattr(c,"AnalysisDataPath","") or "")) or ""),
             source_cues=cues_by_track.get(str(c.ID), []),
             source_uuid=str(getattr(c, "UUID", "") or ""),
-            source_metadata_raw={**{column:getattr(c,column) for column in _METADATA_COLUMNS if hasattr(c,column)},
+            source_metadata_raw={**{column:getattr(c,column) for column in metadata_columns if hasattr(c,column)},
                 **{'djmd'+name+'.UUID':getattr(actor,'UUID') for name in ('Artist','Album','Genre','Label')
                    if (actor:=getattr(c,name,None)) is not None and hasattr(actor,'UUID')}},
             source_tag_ids=assigned_tags,

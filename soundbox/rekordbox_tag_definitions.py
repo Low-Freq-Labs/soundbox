@@ -224,7 +224,8 @@ def request_for(library_id, category_id, category_uuid, name, *, now=None, final
 
 def load_authority(path: Path, source: Path, library_id: str):
     try:
-        data = _read_json(path, 64 * 1024)
+        from .native_permission_repository import read_authority_payload
+        data = json.loads(read_authority_payload(path, source, library_id, 'tag-create'))
         if data.get('format') != AUTHORITY_FORMAT:
             return None  # Never reinterpret an old assignment/other authority.
         data['pilot_operation_ids'] = tuple(data.get('pilot_operation_ids', ()))
@@ -239,7 +240,8 @@ def load_authority(path: Path, source: Path, library_id: str):
 
 def load_deletion_authority(path: Path, source: Path, library_id: str):
     try:
-        data = _read_json(path, 64 * 1024)
+        from .native_permission_repository import read_authority_payload
+        data = json.loads(read_authority_payload(path, source, library_id, 'tag-delete'))
         if data.get('format') != DELETE_AUTHORITY_FORMAT:
             return None
         data['pilot_operation_ids'] = tuple(data.get('pilot_operation_ids', ()))

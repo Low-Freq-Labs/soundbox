@@ -242,7 +242,8 @@ class TagAssignmentIntents:
         if not lib or not self.verified or (str(lib.source), lib.source_library_id) != (job['source'], job['library_id']):
             return
         if self._requires_authority and self._authority is None:
-            return
+            if self.native_permission_reason('tags'):
+                return
         request = restore_request(job['request'])
         self._tag_waiting = False
         self._pending = request
@@ -252,6 +253,14 @@ class TagAssignmentIntents:
         self.busy = False;self._busy_kind = '';self.last_operation = 'tags'
         if not self.pending or self.pending[0] != job:
             self._pending = None;self.idle.emit()
+            return
+        if isinstance(worker.result, dict) and worker.result.get('permission_attention') and not worker.error:
+            self._tag_ack_conflict = True
+            self._probe_error = 'Saved library changed; reload before retrying My Tag edits'
+            self._pending = None
+            self._tag_timer.stop()
+            self.changed.emit()
+            self.idle.emit()
             return
         if isinstance(worker.result, dict) and worker.result.get('waiting') and not worker.error:
             self._tag_waiting = True

@@ -722,6 +722,127 @@ class TestSyncEndToEnd(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             sync_mod.run(self.lib, self.lib.playlists, bad_target, dry_run=True)
 
+    def test_absent_nested_root_exports_exact_payloads_and_preserves_sources(self):
+        self.target = self.root / 'nested' / 'export' / 'USB'
+        before = {path.name: path.read_bytes() for path in self.src.iterdir() if path.is_file()}
+        report = sync_mod.run(self.lib, self.lib.playlists, self.target, dry_run=False)
+        self.assertFalse(any(row.errors for row in report.playlists))
+        rows = manifest.load(self.target)['files']
+        media = {row['source']: path for path, row in rows.items() if row['kind'] == 'track'}
+        self.assertEqual(len(media), 2)
+        for source, relative in media.items():
+            self.assertEqual((self.target / relative.lstrip('/')).read_bytes(), Path(source).read_bytes())
+        self.assertEqual(before, {path.name: path.read_bytes()
+                                 for path in self.src.iterdir() if path.is_file()})
+
+    def test_arriving_empty_or_populated_root_before_exclusive_mkdir_is_preserved(self):
+        original_mkdir = os.mkdir
+        for populated in (False, True):
+            with self.subTest(populated=populated):
+                self.target = self.root / ('populated' if populated else 'empty')
+                arrival = []
+
+                def mkdir(path, mode=0o777, *, dir_fd=None):
+                    if path == self.target.name and dir_fd is not None and not arrival:
+                        original_mkdir(path, mode, dir_fd=dir_fd)
+                        if populated:
+                            (self.target / 'foreign').write_bytes(b'unrelated contents')
+                        info = self.target.stat()
+                        arrival.append((info.st_dev, info.st_ino))
+                    return original_mkdir(path, mode, dir_fd=dir_fd)
+
+                with mock.patch.object(sync_mod.os, 'mkdir', mkdir), self.assertRaises(FileExistsError):
+                    sync_mod.run(self.lib, self.lib.playlists, self.target, dry_run=False)
+                self.assertEqual(len(arrival), 1)
+                current = self.target.stat()
+                self.assertEqual((current.st_dev, current.st_ino), arrival[0])
+                self.assertEqual(sorted(path.name for path in self.target.iterdir()),
+                                 ['foreign'] if populated else [])
+                if populated:
+                    self.assertEqual((self.target / 'foreign').read_bytes(), b'unrelated contents')
+
+    def test_arriving_symlink_at_root_mkdir_is_preserved_without_writes_through_it(self):
+        outside = self.root / 'foreign-target'
+        outside.mkdir()
+        sentinel = outside / 'sentinel'
+        sentinel.write_bytes(b'foreign directory')
+        original_mkdir = os.mkdir
+        injected = []
+
+        def mkdir(path, mode=0o777, *, dir_fd=None):
+            if path == self.target.name and dir_fd is not None and not injected:
+                os.symlink(outside, path, dir_fd=dir_fd, target_is_directory=True)
+                injected.append(True)
+            return original_mkdir(path, mode, dir_fd=dir_fd)
+
+        with mock.patch.object(sync_mod.os, 'mkdir', mkdir), self.assertRaises(FileExistsError):
+            sync_mod.run(self.lib, self.lib.playlists, self.target, dry_run=False)
+        self.assertEqual(injected, [True])
+        self.assertTrue(self.target.is_symlink())
+        self.assertEqual(list(outside.iterdir()), [sentinel])
+        self.assertEqual(sentinel.read_bytes(), b'foreign directory')
+
+    def test_root_replacement_after_first_open_refuses_without_repinning(self):
+        original_open = os.open
+        retired = self.root / 'our-created-root'
+        injected = []
+
+        def opened(path, flags, mode=0o777, *, dir_fd=None):
+            descriptor = original_open(path, flags, mode, dir_fd=dir_fd)
+            if path == self.target.name and dir_fd is not None and not injected:
+                self.target.rename(retired)
+                self.target.mkdir()
+                (self.target / 'foreign').write_bytes(b'keep replacement')
+                injected.append(True)
+            return descriptor
+
+        with mock.patch.object(sync_mod.os, 'open', opened), self.assertRaises(RuntimeError):
+            sync_mod.run(self.lib, self.lib.playlists, self.target, dry_run=False)
+        self.assertEqual(injected, [True])
+        self.assertEqual(list(retired.iterdir()), [])
+        self.assertEqual([path.name for path in self.target.iterdir()], ['foreign'])
+        self.assertEqual((self.target / 'foreign').read_bytes(), b'keep replacement')
+
+    def test_raw_parent_alias_redirect_during_creation_preserves_foreign_parent(self):
+        first, second = self.root / 'first-parent', self.root / 'second-parent'
+        first.mkdir()
+        second.mkdir()
+        sentinel = second / 'sentinel'
+        sentinel.write_bytes(b'foreign parent')
+        alias = self.root / 'requested-parent'
+        alias.symlink_to(first, target_is_directory=True)
+        self.target = alias / 'USB'
+        original_mkdir = os.mkdir
+        injected = []
+
+        def mkdir(path, mode=0o777, *, dir_fd=None):
+            result = original_mkdir(path, mode, dir_fd=dir_fd)
+            if path == 'USB' and dir_fd is not None and not injected:
+                alias.unlink()
+                alias.symlink_to(second, target_is_directory=True)
+                injected.append(True)
+            return result
+
+        with mock.patch.object(sync_mod.os, 'mkdir', mkdir), self.assertRaises((OSError, RuntimeError)):
+            sync_mod.run(self.lib, self.lib.playlists, self.target, dry_run=False)
+        self.assertEqual(injected, [True])
+        self.assertEqual(list(second.iterdir()), [sentinel])
+        self.assertEqual(sentinel.read_bytes(), b'foreign parent')
+        self.assertEqual(list((first / 'USB').iterdir()), [])
+
+    def test_existing_root_desktop_session_keeps_identity_and_foreign_contents(self):
+        self.target.mkdir()
+        sentinel = self.target / 'foreign'
+        sentinel.write_bytes(b'keep existing root')
+        identity = self.target.stat().st_dev, self.target.stat().st_ino
+        session = sync_mod.DeviceSession(self.target, [self.src / 'good1.flac'], create=False)
+        self.assertEqual(session.mount_identity, identity)
+        report = sync_mod.run(self.lib, self.lib.playlists, self.target,
+                              dry_run=False, _session=session)
+        self.assertFalse(any(row.errors for row in report.playlists))
+        self.assertEqual(sentinel.read_bytes(), b'keep existing root')
+        self.assertEqual(session.mount_identity, identity)
+
     def test_device_session_rejects_remount_and_symlink_escape(self):
         self.target.mkdir()
         session = sync_mod.DeviceSession(

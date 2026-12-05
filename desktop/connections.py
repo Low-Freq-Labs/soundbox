@@ -6,7 +6,7 @@ from threading import Event
 from PySide6.QtCore import QStandardPaths, QThread, QTimer, QUrl, Signal, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QVBoxLayout, QWidget,
 )
 
@@ -49,6 +49,27 @@ class RekordboxSection(QWidget):
             buttons.addWidget(button)
         buttons.addStretch()
         layout.addLayout(buttons)
+        permissions = QHBoxLayout()
+        self.permission_choices = QComboBox()
+        self.permission_choices.setObjectName('MetadataPermissionChoices')
+        self.permission_choices.setMinimumContentsLength(24)
+        self.revoke_permission = QPushButton('Revoke selected permission')
+        self.revoke_permission.setObjectName('RevokeMetadataPermission')
+        self.revoke_permission.setCursor(Qt.PointingHandCursor)
+        self.revoke_permission.clicked.connect(self._revoke_permission)
+        permissions.addWidget(self.permission_choices)
+        permissions.addWidget(self.revoke_permission)
+        permissions.addStretch()
+        layout.addLayout(permissions)
+        self.permission_note = QLabel(
+            'Revocation turns off this permission. Other approved editing paths remain available.')
+        self.permission_note.setWordWrap(True)
+        self.permission_note.setObjectName('SettingsSub')
+        self.permission_note.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.permission_note)
+        self._permission_options = ()
+        self._permission_callback = None
+        self.set_permission_state((), None)
 
     def set_state(self, status, database_path, source, *, busy=False, custom=False):
         self.status.setText(status)
@@ -57,6 +78,32 @@ class RekordboxSection(QWidget):
         for button in self.controls:
             button.setEnabled(not busy)
         self.controls[1].setEnabled(not busy and custom)
+
+    def set_permission_state(self, options, callback, *, busy=False, message=''):
+        """Consume prepared grants only; displaying the card performs no IO."""
+        options = tuple(options)
+        selected = self.permission_choices.currentData()
+        if options != self._permission_options:
+            self.permission_choices.clear()
+            for label, pair in options:
+                self.permission_choices.addItem(label, pair)
+            for index in range(self.permission_choices.count()):
+                if self.permission_choices.itemData(index) == selected:
+                    self.permission_choices.setCurrentIndex(index)
+                    break
+            self._permission_options = options
+        if not options and self.permission_choices.count() == 0:
+            self.permission_choices.addItem('No enabled field permissions', None)
+        self._permission_callback = callback
+        self.permission_choices.setEnabled(bool(options) and not busy)
+        self.revoke_permission.setEnabled(bool(options) and callback is not None and not busy)
+        self.permission_note.setText(message or
+            'Revocation turns off this permission. Other approved editing paths remain available.')
+
+    def _revoke_permission(self):
+        pair = self.permission_choices.currentData()
+        if pair is not None and self._permission_callback is not None:
+            self._permission_callback(*pair)
 
 
 class CredentialsDialog(QDialog):

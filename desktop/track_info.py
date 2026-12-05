@@ -3,7 +3,7 @@ from copy import deepcopy
 from PySide6.QtCore import Qt, QThread, QEventLoop, QSize
 from PySide6.QtGui import QColor, QCursor, QImage, QPixmap
 from PySide6.QtWidgets import (QApplication,QDialog,QDialogButtonBox,QGridLayout,QHBoxLayout,
-    QLabel,QLineEdit,QMessageBox,QPlainTextEdit,QPushButton,QScrollArea,QTabWidget,QVBoxLayout,QWidget)
+    QLabel,QLineEdit,QMessageBox,QPlainTextEdit,QPushButton,QTabWidget,QVBoxLayout,QWidget)
 from .choices import ComboBox as QComboBox
 from soundbox.track_info import EDITABLE
 from soundbox import metadata_catalog, metadata_fields
@@ -99,7 +99,7 @@ class TrackInfoDialog(QDialog):
     def __init__(self, row, *, artwork=None, pick_art=None, save=None, parent=None, desktop_artwork=True,
                  artwork_current=None, artwork_cache=None,native_choices=None,native_values=None):
         super().__init__(parent)
-        self.setWindowTitle('Track information');self.resize(800,760)
+        self.setWindowTitle('Track information')
         self.row=dict(row);self.controls={};self.save_callback=save
         self._native_choices=deepcopy(native_choices or {});self._native_values=dict(native_values or {})
         self._native_editors=({'lyricist'}|({'key'} if self._native_choices.get('key') else set())
@@ -155,6 +155,9 @@ class TrackInfoDialog(QDialog):
         if save:
             apply=buttons.addButton('Save',QDialogButtonBox.AcceptRole);apply.clicked.connect(self._save)
         actions.addWidget(buttons);layout.addLayout(actions)
+        # Both pages determine the initial height, so opening Info never hides
+        # its first or last fields inside a second scrolling surface.
+        self.resize(800,self.sizeHint().height())
 
     def prepare_artwork(self):
         """Resolve off-thread before showing, while timers/results keep running.
@@ -221,7 +224,6 @@ class TrackInfoDialog(QDialog):
             # fetch actually lands. Returning from the picker is too early.
             if self._pick_art:self._pick_art()
         choose.clicked.connect(pick);art.addWidget(choose);art.addStretch();iv.addLayout(art)
-        scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setFrameShape(QScrollArea.NoFrame)
         host=QWidget();grid=QGridLayout(host);grid.setContentsMargins(0,2,0,2)
         grid.setHorizontalSpacing(12);grid.setVerticalSpacing(8)
         visible=[('title','Track title'),('artist','Artist'),('album','Album'),('year','Year'),
@@ -269,7 +271,7 @@ class TrackInfoDialog(QDialog):
             else:grid.addWidget(field,1+(at-2)//3,(at-2)%3,Qt.AlignTop)
         for column in range(3):grid.setColumnStretch(column,1)
         grid.setRowStretch(8,1)
-        scroll.setWidget(host);iv.addWidget(scroll,1)
+        iv.addWidget(host,1)
 
     def _editor_value(self,key):
         return str(self._native_values[key] if key in self._native_values else self.row.get(key) or (

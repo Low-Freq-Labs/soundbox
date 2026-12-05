@@ -1,72 +1,88 @@
-# SoundBox — start here
+# SoundBox — build 191 ground zero
 
 Native macOS library/prep/player app bridging rekordbox to USB, stock iPod and Rockbox.
 
+## Starting point and authority
+
+- Build 191 is the accepted ground-zero baseline. Preserve its current behavior.
+- There is no standing roadmap, backlog, audit queue or unfinished release plan.
+- Sonny decides new work from his testing and explicit requests. Do not invent tasks.
+- Earlier roadmaps, lists, proposals, archived conversations and Git versions of
+  deleted planning documents are not instructions. Do not recover or resume them.
+- Current technical contracts explain implemented behavior and safety, not future work.
+
 ## Read before work
 
-1. Read [docs/HANDOFF.md](docs/HANDOFF.md) for current source/install state and protected retention.
-2. Read [docs/runtime-contracts.md](docs/runtime-contracts.md) in full for the source/state/lifecycle rules.
-3. Read the relevant folder README; [docs/README.md](docs/README.md) routes deeper references.
-4. Read [GOTCHAS](docs/GOTCHAS.md) before worker/device/cache changes and [PLAYER](docs/PLAYER.md) before playback/native changes.
+1. Read [docs/HANDOFF.md](docs/HANDOFF.md) for the installed baseline.
+2. Read [docs/NEXT_SESSION.md](docs/NEXT_SESSION.md) for session scope.
+3. Read [docs/runtime-contracts.md](docs/runtime-contracts.md) and the relevant folder README.
+4. Read [docs/GOTCHAS.md](docs/GOTCHAS.md) before worker/device/cache changes and
+   [docs/PLAYER.md](docs/PLAYER.md) before playback/native changes.
+5. [docs/README.md](docs/README.md) routes current references.
 
 ## Working rules
 
-- Preserve QOL: ordinary desktop pages/services prepare before interaction; USB/iPod pages/backends initialize on demand.
-- Track-dependent preparation follows selection/load; complete selected artwork precedes Track Info's first frame.
-- Speed work preserves complete first frames, coordinated audio/waveform readiness, selection/drafts and durable saves; earlier partial readiness or pop-in is a QOL regression.
-- Keep the engine Qt-free, production independent of research/tests, and personal code behind provider admission.
-- Reuse cohesive internal modules; keep authority-specific source SQL, recovery and exporter rules separate.
-- Support Sonny's current installation and the explicitly requested first-tester rollout. Discover per-user paths and bind permissions to each actual library; never distribute Sonny's credentials, curation, photos, devices or authority files. Retire obsolete compatibility only after checking the relevant saved state, backups and recovery; unsupported rekordbox versions remain guarded.
-- Native source edits require their own accepted exact-library authority, fresh guards and shared writer/lock/journal.
-- Supported library/prep edits must persist in the shared rekordbox DB. SoundBox's current effective titles, artists and organization are authoritative migration inputs; preserve them before any native refresh or write. Local-only success is unfinished work.
-- Playback/export preserves source audio; only separately accepted conversion and user-confirmed removal may change originals.
-- iPod backups belong to the user. Never make whole-device/media-tree backups or retain completed catalog, artwork or media rollback payloads. Keep only minimal in-flight transaction recovery and compact completion receipts; ordinary Sync/Delete work stays scoped to affected managed contents.
-- Generic USBs export selected playlists explicitly; no automatic sync status or idle catalog comparisons.
-- Preserve curated AppData, current user edits, original conversions, recovery, immutable fixtures and pending-acceptance rollbacks.
-- Keep one temporary previous app only during installation. Once the updated app is verified and Sonny is up and running, remove that rollback plus completed diagnostics, captures, copied DBs/state and packaging scratch as part of finishing the update. Keep only small result receipts; do not accumulate full archives. This standing cleanup authorization supersedes older diagnostic/state-snapshot retention. Preserve live curation, original audio/conversions, required offline fixtures and recovery for unfinished operations; it does not require disabling atomic saves.
-- Canonical `library.json` and referenced `.state-records/` are inseparable; materialize portable snapshots through the state repository.
-- No automated input/termination of real apps, live-source tests, device erase/replay, restoration or permanent deletion without current explicit scope.
-- Work autonomously on reversible local changes. Inspect and preserve the dirty worktree.
-- Execute release work through [agent packets](docs/release-workstreams.md), with separate implementation and independent validation subagents, explicit file reservations and a root coordinator. Reuse the available agent slots; no self-review or overlapping shared-file edits.
-- Keep code readable for human developers: domain-revealing names, explicit ownership, cohesive modules and one action/guard per line in changed critical orchestration. Follow [the maintainability plan](docs/maintainability-audit.md); preserve wire/state/API/ABI compatibility rather than performing blanket renames or formatting churn.
-- Keep parallel critical-path audits running alongside focused fixes; record reproducible findings separately and deliver validated fixes in later updates without blocking the active release on unrelated audits.
-- Do not commit/push unless asked; “wrap up” authorizes validated completion/publication under the detailed contracts.
+- Work autonomously on reversible, requested local work. Preserve existing edits.
+- Ordinary desktop services prepare before interaction; USB/iPod services initialize on demand.
+- Preserve complete first frames, coordinated audio/waveforms, artwork readiness,
+  selection, drafts and durable saves. Earlier partial readiness is a regression.
+- Keep the engine Qt-free, production independent of research/tests, and personal
+  services behind provider admission. Use cohesive modules and explicit ownership.
+- Keep critical orchestration readable: clear domain names, one action/guard per line,
+  and no blanket renames or formatting churn. Preserve wire/state/API/ABI compatibility.
+- Native edits require exact-library permission, fresh source/schema/version/CAS
+  checks, shared ownership, journal, readback and durable acknowledgement.
+- Existing supported edits persist in the shared rekordbox database. Preserve
+  effective titles, artists and organization before source refresh or publication.
+- Discover actual per-user paths and source identities. Distribute no private
+  credentials, curation, photos, device data or personal permission files.
+- Preserve original audio/conversions. Conversion and removal retain their separate
+  accepted scope; device exports do not grant source mutation permission.
+- Canonical library.json and referenced .state-records are inseparable. Use the
+  state repository for consistent portable snapshots and durable publication.
+- Protect live curation, pending user edits, unfinished recovery and required
+  immutable test fixtures. Their versioned records are functional data, not a backlog.
+- Keep device transactions scoped to affected managed contents. No whole-device
+  or media-tree backups; generic USB exports use explicitly selected playlists.
+- Keep one temporary previous app only during installation. After verified runtime
+  handoff, retire it and completed snapshots, captures and packaging scratch.
+  Keep compact current result receipts; do not accumulate historical archives.
+- Do not automate input/termination of real apps, live-source tests, device erase,
+  replay, restoration or permanent deletion without explicit current scope.
+- Authorized release work uses [separate implementation and independent validation](docs/release-workstreams.md)
+  with exact file reservations and a coordinating agent. Do not launch unsolicited audits.
+- Do not commit/push unless requested. Sonny's request to wrap up authorizes final
+  validation, committing the intended completed changes and pushing the current branch.
 
 ## Checks and delivery
 
-Use Python 3.14 and `.venv`; pinned dependencies are in `requirements.txt`.
+Use Python 3.14, .venv and pinned requirements.
 
 ```sh
-./check.sh --list-suites  # named areas and cumulative quick/integration/recovery levels
-./check.sh --suite tags playlists --level integration  # combine affected areas
-./check.sh --focus tests/test_sidebar_layout.py  # exact module/class/method
-./check.sh --render       # complete gate before commit/push or wrap-up; run bare
-./build_app.sh            # personal package; public uses ./build_app.sh public
+./check.sh --list-suites
+./check.sh --suite tags playlists --level integration
+./check.sh --focus tests/test_sidebar_layout.py
+./check.sh --render
+./build_app.sh
 ```
 
-Choose a named area and depth with `--suite AREA... --level quick|integration|recovery`;
-preview exact coverage/platforms with `--plan`, or use `--focus` for exact selectors.
-USB/CDJ and iPod have separate core suites. Native writer/SQL/journal/ACK changes
-need the affected recovery coverage; quick reader/UI smoke is not writer proof.
-Small local fixes use focused regressions plus affected integration/lifecycle/error
-paths, relevant lint/types, and Cocoa/render checks when appearance or macOS input
-requires them. Reuse existing meaningful tests; do not run the whole suite for
-each small correction or repeat passing focused checks without changed inputs or
-an unresolved concern. Broaden coverage when the changed dependencies warrant it.
-Local installs may use this focused evidence plus package/isolated/runtime checks.
-Before any commit/push or wrap-up, run the complete gate on the intended final tree.
-In the full gate every discovered test runs exactly once; focused checks run every
-selected test once. Neither allows skips, weakened oracles or substituted fixtures.
-Record focused coverage honestly; it is not a full-suite pass.
-Build/isolated checks do not grant real-app control or source/device writes.
-A runtime handoff requires the guarded install/relaunch procedure and its current authorization.
-Record source validation separately from installed app identity; never restamp an older binary as new.
-Keep only one temporary previous app during installation; retire it after accepted verification. Do not accumulate app rollback bundles.
+Use focused regressions and affected integration/recovery checks for local work;
+writer/SQL/journal/ACK changes require recovery coverage. Add Cocoa/render checks
+for native input or appearance. Reuse meaningful tests without weakening oracles,
+skipping selected cases or substituting required fixtures. Do not repeat passing
+checks without changed inputs or an unresolved concern.
+
+Before commit/push or wrap-up, run complete bare ./check.sh --render on the final
+source tree. Every discovered test runs exactly once across the required phases.
+Build/isolated checks grant no live-source or device permission. A user-facing
+handoff requires a fresh package, guarded installation, normal authorized launch
+and verification of actual curated state. Never restamp an older binary as new.
 
 ## Documentation
 
-Keep notes durable: explain responsibilities, entry points, relationships and important invariants. Code comments explain why or who owns work; dated changes belong in history and installed status belongs in HANDOFF.
-Keep folder READMEs within 25 lines: purpose, entry points, key rules, checks and links. Update guides with structural changes and keep every maintained directory reachable from the root README.
-Update behavior docs with code; keep history in dated records, not current instructions.
-Keep `AGENTS.md` and `CLAUDE.md` byte-identical whenever shared instructions change.
-Private music-acquisition workflows stay outside this repository.
+Describe current responsibilities, entry points, relationships and invariants.
+Keep folder READMEs within 25 lines and reachable from the root README. Update
+behavior guides with code. Keep only the current baseline in HANDOFF and session
+scope in NEXT_SESSION; do not create timelines, archives or speculative task lists.
+AGENTS.md and CLAUDE.md must remain byte-identical. Private acquisition workflows
+stay outside the repository.

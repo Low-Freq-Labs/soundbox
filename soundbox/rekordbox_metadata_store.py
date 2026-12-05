@@ -173,7 +173,8 @@ def _read_json(path,limit=_MAX_RECORD):
 
 def load_authority(path,source,library_id):
     try:
-        data=_read_json(Path(path),65536)
+        from .native_permission_repository import read_authority_payload
+        data=json.loads(read_authority_payload(path,source,library_id,'metadata'))
         if data.get('format')!=AUTHORITY_FORMAT:return None
         data['pilot_operation_ids']=tuple(data.get('pilot_operation_ids',()))
         authority=MetadataAuthority(**data)
@@ -466,8 +467,7 @@ class SourceMetadataStore:
     @staticmethod
     def _plan_for(snapshot,request,*,profile=PROFILE):return _plan(snapshot,request,profile=profile)
 
-    @staticmethod
-    def _value_for(snapshot,field):return _value(snapshot,field)
+    def _value_for(self,snapshot,field):return _value(snapshot,field)
 
     @staticmethod
     def _apply_rows(conn,changes,field,*,profile=PROFILE):return _apply(conn,changes,field,profile=profile)

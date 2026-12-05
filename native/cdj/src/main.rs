@@ -8,6 +8,7 @@ mod preferences;
 mod upgrade;
 mod analysis;
 mod saved_analysis;
+mod inspect_projection;
 
 fn local(root: &Path, path: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let path = path.canonicalize()?;
@@ -65,18 +66,7 @@ fn inspect(root: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
         for kind in [16,17,18] {classic_browse.push(soundbox_cdj::browse_rows(&bytes,kind)?);}
     }
     let mut statement = conn.prepare("SELECT c.content_id, c.masterContentId, c.path, c.analysisDataFilePath, c.masterDbId, c.title, COALESCE(a.name,''), c.bpmx100, c.length, COALESCE(k.name,''), c.bitrate, COALESCE(g.name,''), c.dateAdded, COALESCE(i.path,''), COALESCE(c.fileSize,0), COALESCE(c.cueUpdateCount,0), COALESCE(c.analysisDataUpdateCount,0), COALESCE(c.informationUpdateCount,0), COALESCE(al.name,''), c.releaseYear, c.releaseDate, c.djComment, c.djPlayCount, c.rating, COALESCE(l.name,''), c.color_id, c.kuvoDeliveryComment, c.isHotCueAutoLoadOn, c.isKuvoDeliverStatusOn, c.dateCreated, c.samplingRate, c.bitDepth, COALESCE(ly.name,''), COALESCE((SELECT group_concat(t.name,', ') FROM myTag_content m JOIN myTag t ON t.myTag_id=m.myTag_id WHERE m.content_id=c.content_id),'') FROM content c LEFT JOIN artist a ON a.artist_id=c.artist_id_artist LEFT JOIN key k ON k.key_id=c.key_id LEFT JOIN genre g ON g.genre_id=c.genre_id LEFT JOIN image i ON i.image_id=c.image_id LEFT JOIN album al ON al.album_id=c.album_id LEFT JOIN label l ON l.label_id=c.label_id LEFT JOIN artist ly ON ly.artist_id=c.artist_id_lyricist ORDER BY c.content_id")?;
-    let tracks = statement.query_map([], |r| {
-        let mut info=serde_json::Map::new();
-        for (key,at) in [("album",18),("year",19),("releaseDate",20),("comments",21),("playCount",22),("rating",23),
-                ("label",24),("color",25),("message",26),("dateCreated",29),("sampleRate",30),("bitDepth",31),("lyricist",32),("myTags",33)] {
-            let value=r.get::<_,rusqlite::types::Value>(at)?;
-            let text=match value {rusqlite::types::Value::Integer(v)=>v.to_string(),rusqlite::types::Value::Text(v)=>v,_=>String::new()};
-            info.insert(key.to_owned(),json!(text));
-        }
-        info.insert("hotCueAutoLoad".into(),json!(if r.get::<_,Option<i64>>(27)?.unwrap_or(0)!=0{"On"}else{"Off"}));
-        info.insert("publishInfo".into(),json!(if r.get::<_,Option<i64>>(28)?.unwrap_or(0)!=0{"On"}else{"Off"}));
-        info.insert("size".into(),json!(r.get::<_,i64>(14)?.to_string()));
-        Ok(json!({"id":r.get::<_,i64>(0)?,"source_id":r.get::<_,i64>(1)?,"audio":r.get::<_,String>(2)?,"analysis":r.get::<_,String>(3)?,"master_db_id":r.get::<_,i64>(4)?,"title":r.get::<_,String>(5)?,"artist":r.get::<_,String>(6)?,"bpm":r.get::<_,i64>(7)?,"duration":r.get::<_,i64>(8)?,"key":r.get::<_,String>(9)?,"bitrate":r.get::<_,i64>(10)?,"genre":r.get::<_,String>(11)?,"date_added":r.get::<_,String>(12)?,"artwork":r.get::<_,String>(13)?,"file_size":r.get::<_,i64>(14)?,"cue_update_count":r.get::<_,i64>(15)?,"analysis_data_update_count":r.get::<_,i64>(16)?,"information_update_count":r.get::<_,i64>(17)?,"info":info}))})?.collect::<Result<Vec<_>,_>>()?;
+    let tracks = statement.query_map([], inspect_projection::track_row)?.collect::<Result<Vec<_>,_>>()?;
     let slots=|rows:&[rbl_onelibrary::settings::MenuSlot]|rows.iter().map(|r|json!([r.id,r.menu_item,r.name,r.seq,r.visible])).collect::<Vec<_>>();
     let preferences=json!({"name":settings.device_name,"plus":settings.background_color_type,"classic":classic_background,
         "categories":slots(&settings.categories),"sorts":slots(&settings.sorts),"sub_column":settings.sub_column,

@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 from soundbox import onboarding, rekordbox_db
 from soundbox.native_reader_process import NativeReaderProcess
 from soundbox.rekordbox_metadata_store import load_authority
+from soundbox.rekordbox_write import RecoveryRequired
 from .task_owner import TaskOwner
 
 
@@ -30,7 +31,14 @@ def configured_artwork():
     return any('artwork.search' in module['actions'] for module in manifest['modules'])
 
 
-def read_preview(path):
+def read_preview(path, *, data_root=None):
+    if data_root is not None:
+        from soundbox.native_recovery_scope import pending_read_scopes
+        scopes = pending_read_scopes(Path(path).expanduser(), Path(data_root))
+        if scopes:
+            # Setup has no authority-bound recovery owner. The ordinary saved
+            # library must reconcile its own transaction before previewing it.
+            raise RecoveryRequired('The selected native library has unfinished SoundBox recovery')
     with tempfile.TemporaryDirectory(prefix='soundbox-setup-reader-') as root:
         reader = NativeReaderProcess(Path(root))
         try:
@@ -43,31 +51,53 @@ def cleaning_status(root, library):
     authority = load_authority(Path(root) / 'rekordbox-metadata-authority.json',
                                library.source, library.source_library_id)
     if authority is None:
-        return False, 'You can open this library. Cleanup needs a compatibility check before it can save changes.'
+        from soundbox.native_permission_admission import observe_native_permissions
+        try:
+            candidate = observe_native_permissions(root, library.source, library.source_library_id,
+                ('metadata',), guard=lambda: None)
+            support = candidate.support_for('metadata')
+            if support is not None and support.state in ('enabled', 'absent', 'other-library'):
+                return True, ''
+        except (OSError, ValueError, TypeError, RuntimeError):
+            pass
+        return False, 'You can open this library. Close rekordbox and choose the library again to check cleanup support.'
     return True, ''
 
 
 class _PreviewWorker(QThread):
-    def __init__(self, path, reader):
+    def __init__(self, path, reader, status):
         super().__init__()
         self.path, self.reader = path, reader
         self.result, self.error = None, False
+        self.recovery_required = False
+        self.status_reader = status
+        self.cleaning_status = (False, 'Cleanup isn’t available for this library yet.')
 
     def run(self):
         try:
             self.result = self.reader(self.path)
+            try:
+                self.cleaning_status = self.status_reader(self.result.library)
+            except Exception:
+                pass
+        except RecoveryRequired:
+            self.error = True
+            self.recovery_required = True
         except Exception:
             # User-facing setup never exposes native SQL, credentials or traces.
             self.error = True
 
 
 class FirstLaunchDialog(QDialog):
-    def __init__(self, root, *, reader=read_preview, status=cleaning_status,
+    def __init__(self, root, *, reader=None, status=cleaning_status,
                  candidate=None, commit=None, artwork_available=True, parent=None):
         super().__init__(parent)
         self.setWindowTitle('Welcome to SoundBox')
         self.setMinimumSize(610, 520)
-        self.root, self.reader, self.status_reader = Path(root), reader, status
+        self.root = Path(root)
+        self.reader = (reader if reader is not None else
+                       lambda path, data_root=self.root: read_preview(path, data_root=data_root))
+        self.status_reader = status
         self.commit = commit
         self.artwork_available = artwork_available
         self.preview = None
@@ -208,7 +238,8 @@ class FirstLaunchDialog(QDialog):
         self.library_location.setText(str(path))
         self.choose_button.setEnabled(False)
         self.next_button.setEnabled(False)
-        worker = _PreviewWorker(Path(path), self.reader)
+        worker = _PreviewWorker(Path(path), self.reader,
+            lambda library: self.status_reader(self.root, library))
         self._worker = worker
 
         def retired(captured):
@@ -219,13 +250,13 @@ class FirstLaunchDialog(QDialog):
                 return
             self.choose_button.setEnabled(True)
             if captured.error or captured.result is None:
-                self.library_status.setText('Couldn’t read this library. Open rekordbox once, close it, then try choosing the library again.')
+                if captured.recovery_required:
+                    self.library_status.setText('Unfinished SoundBox recovery needs attention before this library can be previewed. Its recovery files are preserved.')
+                else:
+                    self.library_status.setText('Couldn’t read this library. Open rekordbox once, close it, then try choosing the library again.')
                 return
             result = captured.result
-            try:
-                enabled, reason = self.status_reader(self.root, result.library)
-            except Exception:
-                enabled, reason = False, 'Cleanup isn’t available for this library yet.'
+            enabled, reason = captured.cleaning_status
             self.preview = result
             self.library_status.setText(f'{result.library.track_count:,} tracks · {len(result.library.playlists):,} playlists')
             self.clean.setEnabled(enabled)

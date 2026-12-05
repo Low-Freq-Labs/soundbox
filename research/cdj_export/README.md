@@ -2,13 +2,15 @@
 
 Offline prototype/reference tools; production uses `native/cdj` and `soundbox.cdj_*`.
 
-- [Prototype map](PROTOTYPE.md): codecs, comparisons, settings and playlist research.
-- [Reference handoff](RBXPORT_HANDOFF.md) · [Export parity](EXPORT_PARITY.md)
+- `devicesql.py` / `rows.py` / `tracks.py`: explicit copied-catalog decoding and row inspection.
+- `fixture_export.py` / `export_compare.py`: generated export inputs and structural comparisons.
+- `playlist_*`: captured playlist requests, transactions and replay validation.
+- `mysettings_codec.py` / `mysettings_fields.json`: preserved player-settings bytes and field mapping.
 - [rbxport_adapter](rbxport_adapter/README.md): local fixture adapter to the production library.
+- `late_arrival_probe.py` / `recovery_arrival_probe.py`: opt-in generated filesystem diagnostics.
 
-The old Python PDB candidate was rejected by hardware; shared read/write bugs are documented.
 Research cannot provision native authority or write a device through production permissions.
-Historical pilot approvals are not replay authorization. Private captures remain ignored.
+Publication and replay require current explicit scope. Private captures remain ignored.
 
 Run the synthetic bridge/codec suites through the root `./check.sh`.
-See [current CDJ contract](../../docs/cdj-usb-export.md) and [handoff](../../docs/HANDOFF.md).
+See the [current CDJ contract](../../docs/cdj-usb-export.md) and [production renderer](../../native/cdj/RENDERER.md).

@@ -86,8 +86,9 @@ class GridLibraryAuthority:
 
 def load_grid_authority(path: Path, source: Path, library_id: str) -> GridLibraryAuthority | None:
     try:
-        _regular(path)
-        authority = GridLibraryAuthority(**json.loads(path.read_bytes()))
+        from .native_permission_repository import read_authority_payload
+        raw = read_authority_payload(path, source, library_id, 'grid')
+        authority = GridLibraryAuthority(**json.loads(raw))
         if authority.database != str(source) or authority.library_id != library_id:
             return None
         return authority

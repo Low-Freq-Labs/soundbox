@@ -21,10 +21,11 @@ from .rekordbox_cues import (CueEdit, CueIdentities, CueSnapshot, plan_cue_edit,
 from .rekordbox_tags import NATIVE_VERSION, _file_sha, _installed_version, _schema
 from .rekordbox_write import (
     ConflictError, RecoveryRequired, WriteProofError, assert_rekordbox_closed, encrypted_backup,
-    _cell, _identity, _inactive_journal_proof, _json, _quote, _regular,
+    _cell, _identity, _inactive_journal_proof, _json, _quote,
 )
 from .state_io import atomic_bytes, sync_dir
 from .native_transaction import NativeTransactionLease
+from .rekordbox_compatibility import is_rekordbox_6
 from . import rekordbox_prep_read as prep_read
 
 _FORMAT = 'soundbox-native-cues-v1'
@@ -53,8 +54,9 @@ class CueLibraryAuthority:
 
 def load_cue_authority(path: Path, source: Path, library_id: str) -> CueLibraryAuthority | None:
     try:
-        _regular(path)
-        authority = CueLibraryAuthority(**json.loads(path.read_bytes()))
+        from .native_permission_repository import read_authority_payload
+        raw = read_authority_payload(path, source, library_id, 'cues')
+        authority = CueLibraryAuthority(**json.loads(raw))
         if authority.database != str(source) or authority.library_id != library_id:
             return None
         return authority
@@ -77,7 +79,7 @@ class CueWriteAuthority:
                 or not Path(self.database).is_absolute()
                 or len(self.schema_sha256) != 64
                 or any(c not in '0123456789abcdef' for c in self.schema_sha256)
-                or self.application_version != NATIVE_VERSION):
+                or not is_rekordbox_6(self.application_version)):
             raise WriteProofError('Invalid pilot cue-write authority')
 
 

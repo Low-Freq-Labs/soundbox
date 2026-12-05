@@ -10,7 +10,12 @@ from PySide6.QtCore import QTimer
 
 from soundbox import metadata_catalog, metadata_fields as fields, metadata_save as saves, shared_imports, source_truth
 from soundbox import rekordbox_metadata_field_store as native
+from soundbox import rekordbox_hot_cue_profile as analysed_switch
+from soundbox import rekordbox_ordinary_scalar as ordinary
+from soundbox import rekordbox_ordinary_related as ordinary_related
+from soundbox import rekordbox_ordinary_text as ordinary_text
 from soundbox.rekordbox_write import RecoveryRequired, WriteProofError, assert_rekordbox_closed, _digest
+from soundbox.state_repository import StateChangedError, VerificationChanged
 
 FORMAT = 'soundbox-native-metadata-save-job-v1'
 TOKENS = 'metadata_field_tokens'
@@ -39,8 +44,7 @@ def validate_job(job):
                 for key in ('local_id', 'native_id', 'track_uuid', 'path'))):
         raise ValueError('Metadata Save wrapper differs from its complete source/song owner')
     for row in save['fields']:
-        if row['profile'] != native.profile_for(row['field']):
-            raise ValueError('Complete metadata Saves need their independently admitted field profile')
+        native.validate_profile(row['field'], row['profile'])
         if row['request'] is not None and 'raw_expected' not in row['request']:
             raise ValueError('Complete metadata Saves cannot dispatch historical text requests')
     return save
@@ -75,6 +79,9 @@ def display_fields(job):
         contract = fields.field_contract(row['field'])
         value = fields.display_value(row['field'], row['value'])
         if row['field'] == 'key':
+            if row['value'] == '0':
+                result[contract.editor] = ''
+                continue
             selected = [item for item in row['catalog'] if item['ID'] == row['value']]
             if len(selected) != 1:raise WriteProofError('Selected native Key display is unavailable')
             value = metadata_catalog.label('key', selected[0])
@@ -114,8 +121,8 @@ def presentation_queue(controller, track):
 
 
 def raw_track(track):
-    columns = {field.column for field in fields.FIELDS} | {fields.related_uuid_column(field.name)
-               for field in fields.FIELDS if field.encoding=='related'}
+    columns = ({field.column for field in fields.FIELDS} | {fields.related_uuid_column(field.name)
+               for field in fields.FIELDS if field.encoding=='related'} | set(ordinary.ELIGIBILITY_COLUMNS))
     raw = {column:track.source_metadata_raw[column] for column in columns if column in track.source_metadata_raw}
     return {**raw, 'ID': track.native_id, 'UUID': track.source_uuid,
             'FolderPath': track.source_native_path or str(track.path)}
@@ -133,10 +140,17 @@ def confirmed_assertions(save):
         catalog = (metadata_catalog.selected({row['field']:row['catalog']},row['field'],result['raw_value'],row['value'])
                    if row['catalog'] is not None else None)
         assertions.append(dict(field=row['field'],raw_expected=result['raw_value'],expected=row['value'],value=row['value'],catalog=catalog))
+        if row['profile'] in (analysed_switch.PROFILE, ordinary.PROFILE, ordinary_related.PROFILE, ordinary_text.PROFILE):
+            assertions[-1]['profile'] = row['profile']
         related_uuid = saves.result_related_uuid(row,result['raw_value'])
         if related_uuid is not None:assertions[-1]['related_uuid']=related_uuid
-    assertions.extend({key:deepcopy(row[key]) for key in ('field','raw_expected','expected','value','catalog')}
-                      for row in save['fields'][save['cursor']:] if row['noop'])
+    for row in save['fields'][save['cursor']:]:
+        if row['noop']:
+            assertion = {key: deepcopy(row[key]) for key in ('field', 'raw_expected', 'expected', 'value', 'catalog')}
+            assertion['raw_expected'] = saves.assertion_raw(save, row)
+            if row['profile'] in (analysed_switch.PROFILE, ordinary.PROFILE, ordinary_related.PROFILE, ordinary_text.PROFILE):
+                assertion['profile'] = row['profile']
+            assertions.append(assertion)
     return tuple(assertions)
 
 
@@ -151,33 +165,98 @@ class _Publication:
 
 
 class MetadataSaveController:
-    def __init__(self, controller, factory, *, available=None):
+    def __init__(self, controller, factory, *, available=None, profile_factory=None,
+                 profile_capabilities=None, profile_selector=None, permission_preparer=None):
         self.controller = controller; self.factory = factory; self.available=available
+        self.profile_factory = profile_factory
+        self.profile_capabilities = profile_capabilities
+        self.profile_selector = profile_selector
+        self.permission_preparer = permission_preparer
 
     def admits_text(self, changes):
-        return self.factory is not None and (self.available is None or self.available(self.controller.window.lib,tuple(changes)))
+        return (self.factory is not None or self.profile_factory is not None) and (self.available is None or self.available(self.controller.window.lib,tuple(changes)))
+
+    def _legacy_store(self, lib, field, profile):
+        """Adapt only the established default profile to the old factory API."""
+        if self.factory is None or profile != native.profile_for(field):
+            raise WriteProofError('This profile needs its explicit metadata factory')
+        return self.factory(lib, field)
+
+    def _profiles(self, lib, track, names):
+        capabilities = (self.profile_capabilities(lib) if self.profile_capabilities is not None else
+                        {(name, native.profile_for(name)): None for name in names})
+        if self.profile_selector is not None:
+            if self.profile_factory is None:
+                raise WriteProofError('Explicit generated profile selection needs its own factory')
+            selected = self.profile_selector(lib, track, tuple(names), capabilities)
+            if type(selected) is not dict or set(selected) != set(names):
+                raise WriteProofError('Explicit metadata selection lost its complete field catalog')
+            for name, profile in selected.items():
+                native.validate_profile(name, profile)
+                if (name, profile) not in capabilities:
+                    raise WriteProofError('Explicit metadata selection exceeds its declared capabilities')
+        else:
+            selected = native.select_profiles(names, capabilities)
+        if analysed_switch.PROFILE in selected.values():
+            # Only complete copied-reader observations can prepare this profile;
+            # old caches and missing cells remain unavailable until refresh.
+            analysed_switch.validate_eligibility(track.source_metadata_raw)
+        return selected
 
     def _store(self, lib, field, save):
         """A factory cannot redirect an intent to an identically keyed copy."""
-        store=self.factory(lib,field)
+        matches = [row for row in save['fields'] if row['field'] == field]
+        if len(matches) != 1:
+            raise WriteProofError('Metadata store needs its exact Save field owner')
+        profile = matches[0]['profile']
+        store = (self.profile_factory(lib, field, profile=profile) if self.profile_factory is not None
+                 else self._legacy_store(lib, field, profile))
         from soundbox.rekordbox_analysis_store import shared_root
         if (not isinstance(store,native.SourceMetadataFieldStore)
                 or str(store.database)!=save['scope']['source']
                 or store.authority.database!=save['scope']['source']
                 or store.authority.library_id!=save['scope']['library_id']
-                or store.authority.field!=field or store.authority.profile!=native.profile_for(field)
+                or store.authority.field!=field or store.authority.profile!=profile
                 or store.root!=shared_root(self.controller.tags.data_root,lib.source,lib.source_library_id)):
             raise WriteProofError('Complete metadata Save lost its exact source/field transaction owner')
         store._accepted()
         return store
 
+    def _stores_for_save(self, lib, save):
+        """Reload every requested permission before dispatch or acknowledgement."""
+        return {row['field']: self._store(lib, row['field'], save) for row in save['fields']}
+
+    def _profile_readback(self, save, raw, stores):
+        profiles = {analysed_switch.PROFILE: analysed_switch, ordinary.PROFILE: ordinary,
+                    ordinary_related.PROFILE: ordinary_related}
+        selected_profiles = {row['profile']: row['field'] for row in save['fields'] if row['profile'] in profiles}
+        if not selected_profiles:return raw
+        selected_raw = {key: raw[key] for key in ('ID', 'UUID', 'FolderPath')}
+        for row in save['fields']:
+            contract = fields.field_contract(row['field'])
+            selected_raw[contract.column] = fields.raw_value(row['field'], raw)
+        binding = save['binding']
+        result = dict(raw)
+        for profile, field in selected_profiles.items():
+            eligibility = stores[field].observe_profile_eligibility(
+                binding['native_id'], binding['track_uuid'], binding['path'], selected_raw=selected_raw)
+            if type(eligibility) is not dict or set(eligibility) != set(profiles[profile].ELIGIBILITY_COLUMNS):
+                raise WriteProofError('Profile observation returned an unknown eligibility envelope')
+            if any(column in result and not fields.same_raw(result[column], value)
+                   for column, value in eligibility.items()):
+                raise WriteProofError('The native metadata eligibility changed during readback')
+            result.update(eligibility)
+        return result
+
     def enqueue(self, track_id, changes, *, catalogs=None, observations=None):
         c = self.controller; w = c.window
-        if self.factory is None:
+        if self.factory is None and self.profile_factory is None:
             w._flash_status('Saving these fields is unavailable for this library', 12)
             return False
         try:
             if type(changes) is not dict or not changes:raise ValueError('A complete metadata Save is required')
+            if getattr(c, 'permission_change_pending', False):
+                raise ValueError('Finishing a metadata permission change')
             if c.queue_error():raise ValueError(c.queue_error())
             if (c.closing or w._shutting_down or w._state_maintenance or getattr(w, '_state_publication', False)
                     or c._state_commit_pending):raise ValueError('Library operation in progress')
@@ -213,7 +292,7 @@ class MetadataSaveController:
                 if not fields.same_raw(fields.raw_value(contract.name, selected_raw),
                                        fields.raw_value(contract.name, current_raw)):
                     raise ValueError('The song information changed; reopen Track information before saving')
-            profiles = {contracts[editor].name: native.profile_for(contracts[editor].name) for editor in changes}
+            profiles = self._profiles(lib, track, [contracts[editor].name for editor in changes])
             if self.available is not None and not self.available(lib,profiles):
                 raise WriteProofError('Saving these fields is unavailable for this library')
             info = w.settings.get('track_info', {}); prior_tokens = w.settings.get(TOKENS, {})
@@ -255,7 +334,7 @@ class MetadataSaveController:
 
     def pump(self, job):
         c = self.controller; w = c.window
-        if self.factory is None:
+        if self.factory is None and self.profile_factory is None:
             c.fail(job, 'Saving these fields is unavailable for this library'); return
         repository = getattr(w, '_state_repository', None)
         if repository is None:
@@ -282,7 +361,7 @@ class MetadataSaveController:
                     and c.tags.verified
                     and not c.closing and not w._shutting_down and not w._state_maintenance)
 
-        def work():
+        def perform_work():
             if not current():raise WriteProofError('The complete metadata Save owner changed')
             try:assert_rekordbox_closed()
             except WriteProofError as error:
@@ -290,6 +369,10 @@ class MetadataSaveController:
                 raise
             proof = repository.verify_selected_values({path: save})
             if not current() or not repository.current_verification(proof):return dict(recheck=True)
+            if self.permission_preparer is not None:
+                self.permission_preparer(lib, save, area=repository.area,
+                    guard=lambda: self._require_owner(current, repository, proof, path, save))
+            stores = self._stores_for_save(lib, save)
             # The explicit factory may reconcile only this Save's own journal.
             # Normal startup authority discovery remains independently guarded.
             from soundbox.rekordbox_analysis_store import shared_root
@@ -297,20 +380,20 @@ class MetadataSaveController:
             journal = shared_root(c.tags.data_root, lib.source, lib.source_library_id) / 'transaction.json'
             if journal.exists() or journal.is_symlink():
                 record = _read_json(journal)
-                if record.get('format') == native.FORMAT:
+                if record.get('format') in native.FORMATS:
                     request = record.get('request')
                     matches = [row for row in save['fields'] if row['request'] is not None
                                and _digest(row['request']) == _digest(request)]
                     if len(matches) != 1:
                         raise WriteProofError('Another metadata operation needs recovery before this Save')
-                    store = self._store(lib,matches[0]['field'],save)
+                    store = stores[matches[0]['field']]
                     store.recover()
             c.tags._recover_pending(lib)
             if capture:
                 requests = {}; preceding = []
                 for row in save['fields']:
                     if row['noop']:continue
-                    store = self._store(lib,row['field'],save)
+                    store = stores[row['field']]
                     requests[row['field']] = store.capture_request(job['native_id'], job['track_uuid'], job['path'],
                         row['field'], row['value'], row['expected'], raw_expected=row['raw_expected'], operation_id=row['operation_id'],
                         preceding=tuple(preceding),
@@ -324,7 +407,7 @@ class MetadataSaveController:
             if not current() or not repository.current_verification(proof):return dict(recheck=True)
             written = None; retirement = None
             if not row['noop']:
-                store = self._store(lib,row['field'],save)
+                store = stores[row['field']]
                 if not current() or not repository.current_verification(proof):return dict(recheck=True)
                 following = tuple(item['request'] for item in save['fields'][save['cursor']+1:] if not item['noop'])
                 assertions = confirmed_assertions(save)
@@ -341,15 +424,33 @@ class MetadataSaveController:
                        (job['native_id'], job['track_uuid'], job['path'])]
             if len(matches) != 1:raise WriteProofError('Metadata readback needs one exact native song')
             track = matches[0]; raw = raw_track(track)
+            stores = self._stores_for_save(lib, save)
+            raw = self._profile_readback(save, raw, stores)
             return dict(library=library, track=track, raw=raw, written=written if written is not None else raw,
                         names=related_names(track), retirement=retirement,
                         pin_index=source_truth.prepare_pin_index(library))
+
+        def work():
+            try:
+                return perform_work()
+            except VerificationChanged:
+                return dict(recheck=True)
+            except StateChangedError as error:
+                return dict(state_attention=str(error))
 
         def completed(worker):
             if not current():return
             if worker.error:
                 c.fail(job, worker.error); return
             result = worker.result
+            if result.get('state_attention'):
+                # A failure report must not republish stale GUI roots over the
+                # newer canonical intent that stopped this source operation.
+                c._state_commit_error = 'Saved library changed; reload before retrying metadata edits'
+                c.timer.stop()
+                c._release_readback_group()
+                c.status(c._state_commit_error, attention=True)
+                return
             if result.get('waiting'):
                 c.not_before = time.monotonic() + 2
                 c.status('Metadata pending — quit rekordbox to save', attention=True); c.schedule(); return
@@ -433,17 +534,25 @@ class MetadataSaveController:
         c = self.controller; c._release_readback_group(); c.not_before = 0
         c.status('Metadata saves pending' if c.pending else ''); c.schedule()
 
+    @staticmethod
+    def _require_owner(current, repository, proof, path, save):
+        if not current() or not repository.current_verification(proof):
+            raise WriteProofError('The selected metadata Save owner changed')
+        fresh = repository.verify_selected_values({path: save})
+        if not current() or not repository.current_verification(fresh):
+            raise WriteProofError('The durable metadata Save changed before permission publication')
+
 
 def validate_retirement(entry):
     if not isinstance(entry, dict):raise RecoveryRequired('Invalid metadata receipt retirement intention')
-    if entry.get('format') == native.RETIREMENT_FORMAT:return native.validate_retirement(entry)
+    if entry.get('format') in (native.RETIREMENT_FORMAT, native.RETIREMENT_FORMAT_V2, native.RETIREMENT_FORMAT_V3, native.RETIREMENT_FORMAT_V4, native.RETIREMENT_FORMAT_V5):return native.validate_retirement(entry)
     from soundbox.rekordbox_metadata_store import validate_retirement as legacy
     return legacy(entry)
 
 
 def retire_receipt(controller, entry, index):
     from .metadata_controller import ACKS
-    if entry.get('format') == native.RETIREMENT_FORMAT:
+    if entry.get('format') in (native.RETIREMENT_FORMAT, native.RETIREMENT_FORMAT_V2, native.RETIREMENT_FORMAT_V3, native.RETIREMENT_FORMAT_V4, native.RETIREMENT_FORMAT_V5):
         repository = controller.window._state_repository
         path = ('settings', ACKS, index, 'entry')
         proof = repository.verify_selected_values({path: entry})

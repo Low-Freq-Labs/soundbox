@@ -26,6 +26,7 @@ from typing import Any
 
 from .preparation_inventory import PreparationInventory, signature
 from .operation_control import checkpoint
+from .stock_artwork_links import NativeArtworkReference, NativeArtworkReferences
 
 PROFILE = "ma446-video-rgb565-v1"
 FORMATS: dict[int, tuple[int, int]] = {
@@ -252,6 +253,7 @@ class RenderedStockArtwork:
     updated_dbids: tuple[int, ...] = ()
     profile: str = PROFILE
     preserved_links: tuple[tuple[int, int, int], ...] = ()
+    preserved_fallback_links: tuple[NativeArtworkReference, ...] = ()
 
     @property
     def bytes_to_copy(self) -> int:
@@ -757,12 +759,16 @@ def _preserve_artwork(reference: bytes, rendered: bytes, updated: set[int], *, r
     return bytes(output)+body
 
 
-def _artwork_links(tracks, existing):
+def _artwork_links(tracks, existing, native_references=None, reference=b''):
     """Capture explicit native MHIT links, independently of MHII's first owner.
 
     Music may point several tracks at one image. Its stored song ID remains
     unchanged even when the original owner no longer uses that image.
     """
+    captured = {row.dbid: row for row in native_references.tracks} if native_references else {}
+    reference_sha256 = hashlib.sha256(reference).hexdigest() if reference else ''
+    if native_references and reference_sha256 != native_references.artwork_database_sha256:
+        raise StockArtworkError('ArtworkDB changed from its captured reference graph')
     references: dict[int, set[int]] = {}
     native: dict[int, tuple[int, int, int]] = {}
     seen = set()
@@ -772,6 +778,15 @@ def _artwork_links(tracks, existing):
             raise StockArtworkError('Artwork tracks have duplicate database identities')
         seen.add(dbid)
         image_id = int(getattr(track, 'mhii_link', 0) or 0)
+        raw = (image_id, int(getattr(track, 'artwork_count', 0) or 0),
+               int(getattr(track, 'artwork_size', 0) or 0))
+        observation = captured.get(dbid)
+        if observation is not None and raw != (observation.raw_link, observation.count, observation.size):
+            raise StockArtworkError('Track artwork fields changed from their captured reference graph')
+        if not image_id and raw[1]:
+            if observation is None or observation.kind != 'song-id-fallback':
+                raise StockArtworkError('Song-ID artwork fallback requires captured header evidence')
+            image_id = observation.image_id
         if not image_id:
             continue
         slot = existing.get(image_id)
@@ -779,7 +794,8 @@ def _artwork_links(tracks, existing):
             raise StockArtworkError(
                 f'Existing artwork link {image_id} for track {dbid} is invalid')
         references.setdefault(image_id, set()).add(dbid)
-        native[dbid] = (dbid, image_id, slot.song_id)
+        if raw[0]:
+            native[dbid] = (dbid, image_id, slot.song_id)
     return references, native
 
 
@@ -787,6 +803,23 @@ def _retained_links(tracks, native):
     return tuple(sorted(native[dbid] for track in tracks
         if (dbid := int(getattr(track, 'dbid', 0) or 0)) in native
         and int(getattr(track, 'mhii_link', 0) or 0) == native[dbid][1]))
+
+
+def _effective_artwork_id(track, native_references):
+    raw_link = int(getattr(track, 'mhii_link', 0) or 0)
+    if raw_link or native_references is None:
+        return raw_link
+    dbid = int(getattr(track, 'dbid', 0) or 0)
+    return native_references.get(dbid, 0)
+
+
+def _retained_fallbacks(tracks, native_references):
+    if native_references is None:
+        return ()
+    current = {int(getattr(track, 'dbid', 0) or 0): track for track in tracks}
+    return tuple(row for row in native_references.tracks
+        if row.kind == 'song-id-fallback' and row.dbid in current
+        and int(getattr(current[row.dbid], 'mhii_link', 0) or 0) == 0)
 
 
 def parse_stock_artwork_slots(data: bytes) -> dict[int, StockArtworkSlot]:
@@ -911,12 +944,25 @@ def validate_stock_artwork(
                     for dbid, image_id, song_id in rendered.preserved_links}
     if len(native_links) != len(rendered.preserved_links):
         raise StockArtworkError('Preserved artwork link witnesses are ambiguous')
+    fallback = {row.dbid: row for row in rendered.preserved_fallback_links}
+    if len(fallback) != len(rendered.preserved_fallback_links):
+        raise StockArtworkError('Preserved fallback artwork witnesses are ambiguous')
     linked: dict[int, set[int]] = {}
     for track in tracks:
         image_id = int(getattr(track, "mhii_link", 0) or 0)
-        if not image_id:
-            continue
         dbid = int(getattr(track, "dbid", 0) or 0)
+        if not image_id and dbid in fallback:
+            row = fallback[dbid]
+            if (row.header_size != 624 or row.raw_link != 0 or row.count != 1
+                    or row.song_id != dbid or row.kind != 'song-id-fallback'
+                    or int(getattr(track, 'artwork_count', 0) or 0) != row.count
+                    or int(getattr(track, 'artwork_size', 0) or 0) != row.size):
+                raise StockArtworkError('Preserved fallback artwork changed its raw fields')
+            image_id = row.image_id
+        if not image_id:
+            if int(getattr(track, 'artwork_count', 0) or 0):
+                raise StockArtworkError('Art-bearing zero link lacks fallback evidence')
+            continue
         if (
             (image_id not in image_entries
              or image_entries[image_id] != dbid
@@ -925,6 +971,8 @@ def validate_stock_artwork(
         ):
             raise StockArtworkError("MHIT artwork link does not match its MHII song ID")
         linked.setdefault(image_id, set()).add(dbid)
+    if any(row.dbid not in linked.get(row.image_id, ()) for row in fallback.values()):
+        raise StockArtworkError('Preserved fallback artwork is absent')
     if any(dbid not in linked.get(image_id, ()) or image_entries.get(image_id) != song_id
            for (dbid, image_id), song_id in native_links.items()):
         raise StockArtworkError('Preserved artwork link changed its native identity')
@@ -964,6 +1012,7 @@ def render_stock_artwork(
     *,
     cache: StockArtworkCache,
     existing_artwork_dir: str | Path,
+    native_references: NativeArtworkReferences | None = None,
 ) -> RenderedStockArtwork | None:
     """Plan the selected pixel profile and update staged TrackInfo links."""
     profile = cache.profile
@@ -980,7 +1029,8 @@ def render_stock_artwork(
     reference, existing_slots, _files = read_stock_artwork_slots(artwork_dir)
     if reference and _database_profile(reference) != profile:
         raise StockArtworkError('Existing artwork belongs to a different pixel profile')
-    references, native_links = _artwork_links(tracks, existing_slots)
+    references, native_links = _artwork_links(tracks, existing_slots, native_references, reference)
+    effective_ids = {row.dbid: row.image_id for row in native_references.tracks} if native_references else {}
     existing = _read_existing_artwork(str(artwork_db_path), str(artwork_dir))
     originals: dict[int, PreparedStockArtwork] = {}
 
@@ -999,7 +1049,7 @@ def render_stock_artwork(
         dbid = int(getattr(track, "dbid", 0) or 0)
         if not dbid or dbid in artwork_for_dbid:
             continue
-        link = int(getattr(track, "mhii_link", 0) or 0)
+        link = _effective_artwork_id(track, effective_ids)
         if link:
             artwork_for_dbid[dbid] = preserved(link)
 
@@ -1013,7 +1063,7 @@ def render_stock_artwork(
         prepared = artwork_for_dbid.get(dbid)
         if prepared is None:
             continue
-        old_id = int(getattr(track, "mhii_link", 0) or 0)
+        old_id = _effective_artwork_id(track, effective_ids)
         old = existing_slots.get(old_id)
         keep_old = old is not None and all(
             prepared.payload(fid).sha256 == preserved(old_id).payload(fid).sha256
@@ -1027,9 +1077,9 @@ def render_stock_artwork(
                                 _files.get(format_id, (0, 0))[0])
 
     reserved_ids = {
-        int(getattr(track, "mhii_link", 0) or 0)
+        _effective_artwork_id(track, effective_ids)
         for track in tracks
-        if int(getattr(track, "mhii_link", 0) or 0) > 0
+        if _effective_artwork_id(track, effective_ids) > 0
     }
     used_ids: set[int] = set()
     next_id = 100
@@ -1099,7 +1149,8 @@ def render_stock_artwork(
             cache_keys[image_id] = cache_key
         entries_by_id[image_id].track_dbids.append(dbid)
         final_references.setdefault(image_id, []).append(dbid)
-        track.mhii_link = image_id
+        if not keep_old or int(getattr(track, 'mhii_link', 0) or 0):
+            track.mhii_link = image_id
         if not keep_old:
             track.artwork_count = 1
             track.artwork_size = source_size
@@ -1149,6 +1200,7 @@ def render_stock_artwork(
         profile=profile,
         updated_dbids=tuple(sorted(prepared_by_dbid)),
         preserved_links=_retained_links(tracks, native_links),
+        preserved_fallback_links=_retained_fallbacks(tracks, native_references),
     )
     validate_stock_artwork(rendered, tracks)
     return rendered
@@ -1161,6 +1213,7 @@ def render_incremental_stock_artwork(
     existing_artwork_dir: str | Path,
     known_artwork: dict[str, dict[str, Any]] | None = None,
     expected_artwork_database: bytes | None = None,
+    native_references: NativeArtworkReferences | None = None,
 ) -> RenderedStockArtwork | None:
     """Render an ArtworkDB while touching only currently unreferenced slots.
 
@@ -1186,7 +1239,8 @@ def render_incremental_stock_artwork(
         raise StockArtworkError('Prepared artwork belongs to a different pixel profile')
     if set(file_state) != set(formats):
         raise StockArtworkError("Incremental artwork files are incomplete")
-    references, native_links = _artwork_links(tracks, existing)
+    references, native_links = _artwork_links(tracks, existing, native_references, reference)
+    effective_ids = {row.dbid: row.image_id for row in native_references.tracks} if native_references else {}
 
     known = known_artwork or {}
     current_ids = set(existing)
@@ -1282,7 +1336,7 @@ def render_incremental_stock_artwork(
 
     for track in tracks:
         dbid = int(getattr(track, "dbid", 0) or 0)
-        old_id = int(getattr(track, "mhii_link", 0) or 0)
+        old_id = _effective_artwork_id(track, effective_ids)
         old = existing.get(old_id)
         prepared = prepared_by_dbid.get(dbid)
         known_row = known.get(str(dbid)) or {}
@@ -1381,7 +1435,8 @@ def render_incremental_stock_artwork(
                 or old.source_size != source_size or old.offsets != tuple(sorted(offsets.items()))):
             updated_dbids.append(dbid)
             updated_images.add(image_id)
-        track.mhii_link = image_id
+        if not keep_old or int(getattr(track, 'mhii_link', 0) or 0):
+            track.mhii_link = image_id
         if not keep_old:
             track.artwork_count = 1
             track.artwork_size = source_size
@@ -1433,6 +1488,7 @@ def render_incremental_stock_artwork(
         profile=profile,
         updated_dbids=tuple(updated_dbids),
         preserved_links=_retained_links(tracks, native_links),
+        preserved_fallback_links=_retained_fallbacks(tracks, native_references),
     )
     validate_stock_artwork(rendered, tracks)
     return rendered

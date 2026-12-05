@@ -25,6 +25,9 @@ from .rekordbox_write import (
     _owned_inactive_journal, _inactive_journal_proof, _quote, _regular,
 )
 from .state_io import atomic_bytes, sync_dir
+from .native_source_ownership import NativeSourceOwnership, source_writer_ownership
+from .native_recovery_scope import guard_writer_recovery
+from .rekordbox_compatibility import is_rekordbox_6, native_versions_compatible
 
 NATIVE_VERSION = "6.8.7.0303"
 _FORMAT = "soundbox-native-mytag-v1"
@@ -47,6 +50,7 @@ class TagWriteAuthority:
                 or not Path(self.database).is_absolute()
                 or len(self.schema_sha256) != 64
                 or any(c not in '0123456789abcdef' for c in self.schema_sha256)
+                or not is_rekordbox_6(self.application_version)
                 or type(self.synced_removal) is not bool
                 or type(self.pilot_track_id) is not str or type(self.pilot_tag_id) is not str
                 or bool(self.pilot_track_id) != bool(self.pilot_tag_id)):
@@ -132,6 +136,7 @@ class LiveTagStore:
         if self.root.stat().st_mode & 0o077:
             raise WriteProofError('Tag recovery directory must be private')
         self.journal = self.root / 'transaction.json'
+        self._source_ownership: NativeSourceOwnership | None = None
         self._backed_up = False
         self._last_counter: int | None = None
         self._baseline_proof = None
@@ -242,6 +247,8 @@ class LiveTagStore:
             raise RecoveryRequired('Tag recovery record is damaged; evidence preserved') from exc
 
     def _guard(self):
+        if self._source_ownership is not None:
+            self._source_ownership.verify()
         a = self.authority
         if (not self.database.is_absolute() or self.database != self.database.resolve()
                 or self.database.name != 'master.db'
@@ -261,7 +268,7 @@ class LiveTagStore:
         if self.root.is_symlink() or self.root != self.root.resolve():
             raise WriteProofError('Recovery directory changed')
         _guard_grid_recovery(self.root, self.journal)
-        if a.application_version != NATIVE_VERSION or _installed_version() != NATIVE_VERSION:
+        if not native_versions_compatible(a.application_version, _installed_version()):
             raise WriteProofError('This rekordbox version has not passed tag-write acceptance')
         _assert_closed()
         if self.journal.exists():
@@ -270,17 +277,23 @@ class LiveTagStore:
     @contextmanager
     def _lock(self) -> Iterator[None]:
         self._guard()
-        fd = os.open(self.root / 'writer.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        try:
-            _regular(self.root / 'writer.lock')
+        with source_writer_ownership(self.database) as source_owner:
+            self._source_ownership = source_owner
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise WriteProofError('Another tag operation is finishing') from exc
-            self._guard()
-            yield
-        finally:
-            os.close(fd)
+                guard_writer_recovery(self.database, self.root, self.authority.library_id)
+                fd = os.open(self.root / 'writer.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                try:
+                    _regular(self.root / 'writer.lock')
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError as exc:
+                        raise WriteProofError('Another tag operation is finishing') from exc
+                    self._guard()
+                    yield
+                finally:
+                    os.close(fd)
+            finally:
+                self._source_ownership = None
 
     def _connect(self):
         from .native_cipher import key_connection
@@ -294,6 +307,8 @@ class LiveTagStore:
                                  isolation_level=None, timeout=0.5)
         try:
             key_connection(conn)
+            if self._source_ownership is not None:
+                self._source_ownership.verify()
             conn.execute('PRAGMA trusted_schema=OFF')
             conn.execute('PRAGMA synchronous=FULL')
             identity = _identity(conn)
@@ -301,6 +316,8 @@ class LiveTagStore:
                 raise ConflictError('The enabled rekordbox library identity changed')
             if _schema(conn) != self.authority.schema_sha256:
                 raise ConflictError('The enabled rekordbox schema changed')
+            if self._source_ownership is not None:
+                self._source_ownership.verify()
             return conn
         except BaseException:
             conn.close()
@@ -600,8 +617,8 @@ class LiveTagStore:
 def load_authority(path: Path, source: Path, library_id: str) -> TagWriteAuthority | None:
     """A source picker/cache never manufactures write authority."""
     try:
-        _regular(path)
-        data = json.loads(path.read_bytes())
+        from .native_permission_repository import read_authority_payload
+        data = json.loads(read_authority_payload(path, source, library_id, 'tags'))
         authority = TagWriteAuthority(**data)
         if authority.database != str(source) or authority.library_id != library_id:
             return None

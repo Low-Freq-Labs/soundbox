@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import plistlib
 
+from .rekordbox_compatibility import is_rekordbox_6
+
 
 @dataclass(frozen=True)
 class RekordboxInstallation:
@@ -52,6 +54,21 @@ def installed_rekordbox(*, application_roots=None) -> tuple[RekordboxInstallatio
 
 
 def installed_version() -> str:
-    """A single observed version; mixed versions fail closed instead of guessing."""
+    """Observe a version; only compatible RB6 installations share a representative.
+
+    A singleton retains its actual version for diagnostics, including RB7.
+    Multiple valid RB6 versions use the newest numeric observation. Mixed majors
+    or unknown formats remain unavailable; this grants no library permission.
+    """
     versions = {item.version for item in installed_rekordbox()}
-    return next(iter(versions)) if len(versions) == 1 else ''
+    if len(versions) == 1:
+        return next(iter(versions))
+    if not versions or not all(is_rekordbox_6(version) for version in versions):
+        return ''
+
+    def ordering(version):
+        parts = tuple(int(part) for part in version.split('.'))
+        numeric_version = parts + (0,) * (4 - len(parts))
+        return numeric_version, version
+
+    return max(versions, key=ordering)

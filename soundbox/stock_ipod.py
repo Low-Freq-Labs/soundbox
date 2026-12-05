@@ -72,9 +72,12 @@ from .rockbox_media import (
     PlannedRockboxMedia,
     RockboxMediaCache,
 )
+from .stock_artwork_links import (NativeArtworkLinkError, NativeArtworkReferences,
+    prepare_native_artwork_references, track_header_offsets)
 from .stock_artwork import (
     RenderedStockArtwork,
     StockArtworkCache,
+    parse_stock_artwork_slots,
     render_incremental_stock_artwork,
     render_stock_artwork,
 )
@@ -441,6 +444,7 @@ class StockIpodDeletePlan:
     artwork_database_sha256_before: str = ""
     identity_key: str = ""
     serial_number: str = ""
+    artwork_links_before: tuple[tuple[int, int], ...] = ()
 
     @property
     def bytes_to_delete(self) -> int:
@@ -1170,45 +1174,41 @@ def _allocate_location(
     raise StockIpodError(f"Could not allocate a unique iPod filename for {source_hash}")
 
 
+def _captured_artwork_references(captured: StockIpodNativeCapture) -> NativeArtworkReferences:
+    """Bind effective references to the exact metadata pair already captured."""
+    try:
+        slots = parse_stock_artwork_slots(captured.artwork_database) if captured.artwork_database else {}
+        return prepare_native_artwork_references(captured.database, captured.artwork_database, slots)
+    except (NativeArtworkLinkError, ValueError, RuntimeError) as exc:
+        raise StockIpodError(str(exc)) from exc
+
+
+def _validate_rendered_artwork_references(database: bytes, rendered: RenderedStockArtwork | None) -> None:
+    """Reparse final native bytes rather than granting authority to TrackInfo."""
+    if rendered is None:
+        return
+    try:
+        graph = prepare_native_artwork_references(database, rendered.artwork_db,
+            parse_stock_artwork_slots(rendered.artwork_db))
+    except (NativeArtworkLinkError, ValueError, RuntimeError) as exc:
+        raise StockIpodError(str(exc)) from exc
+    current = {row.dbid: row for row in graph.tracks}
+    for expected in rendered.preserved_fallback_links:
+        if current.get(expected.dbid) != expected:
+            raise StockIpodError('Rendered native fallback artwork changed its captured reference')
+
+
+def _preserved_artwork_dbids(rendered: RenderedStockArtwork) -> frozenset[int]:
+    return frozenset(dbid for dbid, _image, _song in rendered.preserved_links) | frozenset(
+        row.dbid for row in rendered.preserved_fallback_links)
+
+
 def _track_header_offsets(data: bytes) -> dict[int, tuple[int, int]]:
-    """Walk native chunks, never search opaque strings for MHIT magic."""
-    if len(data) < 24 or data[:4] != b'mhbd':
-        raise StockIpodError('Invalid catalog root while preserving audio formats')
-    cursor = struct.unpack_from('<I', data, 4)[0]
-    count = struct.unpack_from('<I', data, 0x14)[0]
-    result = {}
-    for _ in range(count):
-        if cursor + 16 > len(data) or data[cursor:cursor + 4] != b'mhsd':
-            raise StockIpodError('Invalid catalog dataset while preserving audio formats')
-        header, size, kind = struct.unpack_from('<III', data, cursor + 4)
-        end = cursor + size
-        if header < 16 or size < header or end > len(data):
-            raise StockIpodError('Invalid catalog dataset size')
-        if kind == 1:
-            start = cursor + header
-            if start + 12 > end or data[start:start + 4] != b'mhlt':
-                raise StockIpodError('Catalog track list is unavailable')
-            list_header, tracks = struct.unpack_from('<II', data, start + 4)
-            item = start + list_header
-            if list_header < 12 or item > end:
-                raise StockIpodError('Catalog track list framing is invalid')
-            for _track in range(tracks):
-                if item + 0x78 > end or data[item:item + 4] != b'mhit':
-                    raise StockIpodError('Catalog track header is invalid')
-                track_header, track_size = struct.unpack_from('<II', data, item + 4)
-                if track_header < 0x78 or track_size < track_header or item + track_size > end:
-                    raise StockIpodError('Catalog track header size is unsupported')
-                dbid = struct.unpack_from('<Q', data, item + 0x70)[0]
-                if not dbid or dbid in result:
-                    raise StockIpodError('Catalog audio-format identity is ambiguous')
-                result[dbid] = (item, track_header)
-                item += track_size
-            if item != end:
-                raise StockIpodError('Catalog track list has trailing bytes')
-        cursor = end
-    if cursor != len(data):
-        raise StockIpodError('Catalog dataset inventory is incomplete')
-    return result
+    """Keep the historical native header walk and its domain error contract."""
+    try:
+        return track_header_offsets(data)
+    except NativeArtworkLinkError as exc:
+        raise StockIpodError(str(exc)) from exc
 
 
 def _preserve_catalog_audio_headers(original: bytes, rendered: bytes, *, catalog_only: bool) -> bytes:
@@ -1902,6 +1902,7 @@ def plan_stock_ipod_catalog_update(
     artwork_dir = root / "iPod_Control" / "Artwork"
     artwork_before = []
     if prepared and stock_art_cache is not None:
+        native_references = _captured_artwork_references(captured)
         if captured.artwork_database is not None:
             artwork_before.append(StockArtworkBefore(
                 Path("iPod_Control/Artwork/ArtworkDB"), len(captured.artwork_database),
@@ -1910,7 +1911,8 @@ def plan_stock_ipod_catalog_update(
             # fresh ArtworkDB without reading their pixel/audio payloads.
             artwork = render_incremental_stock_artwork(
                 infos, prepared, existing_artwork_dir=artwork_dir,
-                expected_artwork_database=captured.artwork_database)
+                expected_artwork_database=captured.artwork_database,
+                native_references=native_references)
         else:
             # Full new-art rendering reads no previous pixels. Capture any
             # pre-existing format files before rendering, never a newer occupant.
@@ -1920,7 +1922,8 @@ def plan_stock_ipod_catalog_update(
                     artwork_before.append(StockArtworkBefore(
                         Path("iPod_Control/Artwork") / name, path.stat().st_size, _sha256(path)))
             artwork = render_stock_artwork(
-                infos, prepared, cache=stock_art_cache, existing_artwork_dir=artwork_dir)
+                infos, prepared, cache=stock_art_cache, existing_artwork_dir=artwork_dir,
+                native_references=native_references)
         try:
             after_art = capture_stock_ipod_native(root, include_artwork=True)
         except StockIpodCaptureError as exc:
@@ -1954,6 +1957,7 @@ def plan_stock_ipod_catalog_update(
         [_playlist_info(row, id_to_dbid) for row in smart_raw], smart_raw,
         str(master.get("Title") or "iPod"), capabilities, catalog_only=True, write_format=write_format,
         metadata_fields=changed_fields)
+    _validate_rendered_artwork_references(rendered, artwork)
     out_tracks = get_ipod_tracks(checked)
     out_by_dbid = {int(row.get("dbid") or 0): row for row in out_tracks}
     if len(out_tracks) != len(tracks) + len(copies) or set(out_by_dbid) != set(info_by_dbid):
@@ -3002,11 +3006,9 @@ def plan_stock_ipod_sync(
     planning.advance(label='Prepared song and playlist records')
     timings.mark('metadata')
     planning.report('Preparing cover art', force=True)
-    pruned_had_art = any(
-        int(raw.get("mhiiLink") or 0)
-        for raw in parsed_tracks
-        if int(raw.get("dbid") or 0) in pruned_dbids
-    )
+    native_references = _captured_artwork_references(captured) if stock_art_cache is not None or pruned_dbids else None
+    effective_links = {row.dbid: row.image_id for row in native_references.tracks} if native_references else {}
+    pruned_had_art = any(effective_links.get(dbid, 0) for dbid in pruned_dbids)
     prepared_by_dbid = {}
     if art_cache is not None and stock_art_cache is not None:
         for source, track in first_track_for_source.items():
@@ -3023,6 +3025,7 @@ def plan_stock_ipod_sync(
             prepared_by_dbid,
             existing_artwork_dir=root / "iPod_Control" / "Artwork",
             known_artwork=shadow.artwork,
+            native_references=native_references,
         )
         # The fast shadow path may trust unchanged disposable cache metadata,
         # because those bytes are never written. Every segment the renderer
@@ -3039,6 +3042,7 @@ def plan_stock_ipod_sync(
             prepared_by_dbid,
             cache=stock_art_cache,
             existing_artwork_dir=root / "iPod_Control" / "Artwork",
+            native_references=native_references,
         )
     managed_artwork_paths = _native_artwork_paths(captured, write_format, stock_art_cache)
     artwork_delete_paths = tuple(
@@ -3046,7 +3050,7 @@ def plan_stock_ipod_sync(
         if (
             pruned_had_art
             and rendered_artwork is None
-            and not any(int(info.mhii_link or 0) for info in track_infos)
+            and not any(int(info.mhii_link or 0) or effective_links.get(int(info.dbid), 0) for info in track_infos)
             and (root / relative).is_file()
         )
     )
@@ -3057,6 +3061,7 @@ def plan_stock_ipod_sync(
         original, track_infos, regular, smart, smart_raw,
         str(master_raw.get("Title") or "iPod"), capabilities, write_format=write_format,
         metadata_fields={row.dbid: row.fields for row in metadata_updates})
+    _validate_rendered_artwork_references(rendered, rendered_artwork)
     output_tracks = get_ipod_tracks(check)
     output_by_track_id = {
         int(raw.get("trackID") or 0): int(raw.get("dbid") or 0)
@@ -3269,7 +3274,7 @@ def plan_stock_ipod_sync(
         for dbid in slot.track_dbids or (slot.song_id,):
             info = info_by_dbid.get(dbid)
             if (dbid not in tracked_dbids or info is None
-                    or int(info.mhii_link or 0) != slot.image_id):
+                    or (int(info.mhii_link or 0) or effective_links.get(dbid, 0)) != slot.image_id):
                 continue
             shadow_art_row: dict[str, Any] = dict(
                 (shadow.artwork if shadow else {}).get(str(dbid)) or {})
@@ -3323,8 +3328,7 @@ def plan_stock_ipod_sync(
             previous_database=original,
             previous_artwork_sha256=captured.artwork_database_sha256,
             available_playlists=extra_playlists,
-            preserved_artwork_dbids=frozenset(
-                dbid for dbid, _image_id, _song_id in rendered_artwork.preserved_links
+            preserved_artwork_dbids=frozenset(dbid for dbid in _preserved_artwork_dbids(rendered_artwork)
                 if dbid not in prepared_by_dbid) if rendered_artwork is not None else frozenset())
         candidate_witness = comparison.witness
         catalog_warning = comparison.warning
@@ -4568,9 +4572,10 @@ def plan_stock_ipod_playlist_delete(
     if capabilities is None or int(capabilities.checksum) != write_format.checksum_scheme:
         raise StockIpodError("The observed stock database format is unavailable or unsafe")
 
-    remaining_has_art = any(int(raw.get("mhiiLink") or 0) for raw in retained_raw_tracks)
-    deleted_has_art = any(
-        int(raw_by_dbid[dbid].get("mhiiLink") or 0) for dbid in deleted_dbids)
+    native_references = _captured_artwork_references(captured)
+    effective_links = {row.dbid: row.image_id for row in native_references.tracks}
+    remaining_has_art = any(effective_links.get(int(raw.get('dbid') or 0), 0) for raw in retained_raw_tracks)
+    deleted_has_art = any(effective_links.get(dbid, 0) for dbid in deleted_dbids)
     rendered_artwork: RenderedStockArtwork | None = None
     if remaining_has_art and deleted_has_art:
         checkpoint()
@@ -4585,6 +4590,7 @@ def plan_stock_ipod_playlist_delete(
             {},
             existing_artwork_dir=root / "iPod_Control" / "Artwork",
             expected_artwork_database=captured.artwork_database,
+            native_references=native_references,
         )
     managed_artwork_paths = _native_artwork_paths(captured, write_format, stock_art_cache)
     artwork_delete_paths = tuple(
@@ -4616,6 +4622,7 @@ def plan_stock_ipod_playlist_delete(
         capabilities,
         write_format=write_format,
     )
+    _validate_rendered_artwork_references(rendered, rendered_artwork)
     output_tracks = get_ipod_tracks(check)
     output_by_dbid = {int(raw.get("dbid") or 0): raw for raw in output_tracks}
     if len(output_tracks) != len(retained_raw_tracks):
@@ -4681,8 +4688,7 @@ def plan_stock_ipod_playlist_delete(
             if rendered_artwork is not None else ''
             if Path('iPod_Control/Artwork/ArtworkDB') in artwork_delete_paths
             else captured.artwork_database_sha256),
-        preserved_artwork_dbids=frozenset(dbid for dbid, _image_id, _song_id in
-            rendered_artwork.preserved_links) if rendered_artwork is not None else frozenset())
+        preserved_artwork_dbids=_preserved_artwork_dbids(rendered_artwork) if rendered_artwork is not None else frozenset())
     planning_session.revalidate()
     checkpoint()
     phase_progress('Preparing iPod playlists', 1, 1, '')
@@ -4717,6 +4723,7 @@ def plan_stock_ipod_playlist_delete(
         shadow_ithmb_before=shadow_ithmb_before,
         catalog_witness_before=catalog_witness,
         artwork_database_sha256_before=captured.artwork_database_sha256,
+        artwork_links_before=tuple(sorted(effective_links.items())),
         identity_key=identity_key,
         serial_number=serial_number,
     )
@@ -4800,7 +4807,10 @@ def _finish_deleted_baselines(plan: StockIpodDeletePlan, session: DeviceSession,
                     artwork_sha256=captured.artwork_database_sha256,
                     ithmb=_stock_ithmb_tokens(session, captured.artwork_database),
                     previous_witness=plan.catalog_witness_before,
-                    deleted_playlist_ids=plan.playlist_ids, artwork_updates=updates)
+                    deleted_playlist_ids=plan.playlist_ids, artwork_updates=updates,
+                    previous_artwork_links=dict(plan.artwork_links_before),
+                    current_artwork_links={row.dbid: row.image_id
+                        for row in _captured_artwork_references(captured).tracks})
             shadow_updated = plan.shadow_store.replace_if_current(plan.shadow_before, renewed)
             if not shadow_updated:
                 shadow_warning = 'The optional fast Sync baseline changed during deletion; it was left untouched.'

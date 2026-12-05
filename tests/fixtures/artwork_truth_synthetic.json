@@ -1,0 +1,172 @@
+{
+  "schema": 1,
+  "provenance": "Invented offline artwork truth; root reviewed labels before implementation. No actual accounts, covers or scorer-generated labels.",
+  "queries": [
+    {
+      "id": "Q01", "artist": "Amber Circuit",
+      "title": "Amber Circuit - Glass Signal (FINAL v7) [140 BPM] 24bit WAV",
+      "clean": "Amber Circuit - Glass Signal", "core": "Glass Signal",
+      "required_queries": ["Amber Circuit - Glass Signal"],
+      "forbidden_terms": ["FINAL", "v7", "140", "BPM", "24bit", "WAV"]
+    },
+    {
+      "id": "Q02", "artist": "Amber Circuit", "title": "Glass Signal - Amber Circuit",
+      "clean": "Glass Signal - Amber Circuit", "core": "Glass Signal",
+      "first_query": "Glass Signal - Amber Circuit",
+      "required_queries": ["Amber Circuit Glass Signal"]
+    },
+    {
+      "id": "Q03", "artist": "Amber Circuit",
+      "title": "Amber Circuit - Glass Signal (Quartz Relay Remix)",
+      "clean": "Amber Circuit - Glass Signal (Quartz Relay Remix)", "core": "Glass Signal",
+      "required_queries": ["Amber Circuit - Glass Signal (Quartz Relay Remix)", "Quartz Relay Glass Signal"]
+    },
+    {
+      "id": "Q04", "artist": "Écho Atelier", "title": "Écho Atelier - Cité (Quartz Relay Edit)",
+      "clean": "Écho Atelier - Cité (Quartz Relay Edit)", "core": "Cité",
+      "required_queries": ["Écho Atelier - Cité (Quartz Relay Edit)", "Quartz Relay Cité"]
+    },
+    {
+      "id": "Q05", "artist": "Amber Circuit feat. Copper Lantern",
+      "title": "Amber Circuit feat. Copper Lantern - Glass Signal",
+      "clean": "Amber Circuit feat. Copper Lantern - Glass Signal", "core": "Glass Signal",
+      "required_queries": ["Amber Circuit feat. Copper Lantern - Glass Signal"]
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "T01", "artist": "Amber Circuit", "title": "Amber Circuit - Glass Signal",
+      "general": [{"id": "good", "title": "Glass Signal", "uploader": "Amber Circuit"}],
+      "expected": {"kind": "cover", "id": "good"}
+    },
+    {
+      "id": "T02", "artist": "Amber Circuit", "title": "Amber Circuit - Glass Signal",
+      "general": [{"id": "wrong", "title": "Glass Signal", "uploader": "Velvet Harbour"}],
+      "expected": {"kind": "abstain"}
+    },
+    {
+      "id": "T03", "artist": "Amber Circuit", "title": "Amber Circuit - Glass Signal",
+      "general": [{"id": "wrong", "title": "Silver Weather", "uploader": "Amber Circuit"}],
+      "expected": {"kind": "abstain"}
+    },
+    {
+      "id": "T04", "artist": "Quartz Relay", "title": "Glass Signal (Quartz Relay Remix)",
+      "general": [
+        {"id": "original", "title": "Glass Signal", "uploader": "Amber Circuit"},
+        {"id": "wrong", "title": "Glass Signal (Copper Lantern Remix)", "uploader": "Copper Lantern"},
+        {"id": "good", "title": "Glass Signal (Quartz Relay Remix)", "uploader": "Quartz Relay"}
+      ],
+      "expected": {"kind": "cover", "id": "good"}, "minimum_queries": 2
+    },
+    {
+      "id": "T05", "artist": "Amber Circuit", "title": "Amber Circuit - Glass Signal",
+      "general": [{"id": "wrong", "title": "Glass Signal (Quartz Relay Remix)", "uploader": "Quartz Relay"}],
+      "expected": {"kind": "abstain"}
+    },
+    {
+      "id": "T06", "artist": "Quartz Relay", "title": "Glass Signal (Quartz Relay Remix)",
+      "general": [{"id": "wrong", "title": "Glass Signal (Copper Lantern Remix)", "uploader": "Copper Lantern"}],
+      "expected": {"kind": "abstain"}
+    },
+    {
+      "id": "T07", "artist": "Amber Circuit", "title": "Glass Signal VIP",
+      "general": [
+        {"id": "original", "title": "Glass Signal", "uploader": "Amber Circuit"},
+        {"id": "good", "title": "Glass Signal VIP", "uploader": "Amber Circuit"}
+      ],
+      "expected": {"kind": "cover", "id": "good"},
+      "remove_control": {"id": "good", "expected": {"kind": "abstain"}}
+    },
+    {
+      "id": "T08", "artist": "Amber Circuit feat. Copper Lantern", "title": "Glass Signal",
+      "general": [{"id": "good", "title": "Glass Signal", "uploader": "Linen Archive",
+                   "artists": ["Amber Circuit", "Copper Lantern"]}],
+      "expected": {"kind": "cover", "id": "good"}
+    },
+    {
+      "id": "T09", "artist": "Amber Circuit feat. Copper Lantern", "title": "Glass Signal",
+      "general": [{"id": "wrong", "title": "Glass Signal", "uploader": "Linen Archive",
+                   "artists": ["Amber Circuit"]}],
+      "expected": {"kind": "abstain"}, "liked_only_control": true,
+      "collaborator_control": {"id": "collaborator-own", "title": "Glass Signal", "uploader": "Amber Circuit"},
+      "reversed_collaborator_control": "Glass Signal - Amber Circuit"
+    },
+    {
+      "id": "T10", "artist": "Écho Atelier", "title": "Écho Atelier - Cité",
+      "general": [{"id": "good", "title": "Cite\u0301", "uploader": "E\u0301cho Atelier"}],
+      "expected": {"kind": "cover", "id": "good"}
+    },
+    {
+      "id": "T11", "artist": "Amber Circuit", "title": "Amber Circuit - Glass Signal",
+      "general": [{"id": "excerpt", "title": "Glass Signal (Preview)", "uploader": "Amber Circuit"}],
+      "expected": {"kind": "abstain"}, "manual": {"excerpt": ["excerpt"]},
+      "excerpt_markers": ["Preview", "Clip", "Snippet", "Teaser"]
+    },
+    {
+      "id": "T12", "artist": "Amber Circuit", "title": "Amber Circuit - Glass Signal",
+      "general": [{"id": "set", "title": "Amber Circuit live at Generated Hall - Glass Signal and other tracks - 60 minute mix", "uploader": "Amber Circuit"}],
+      "expected": {"kind": "abstain"}
+    },
+    {
+      "id": "T13", "artist": "Amber Circuit", "title": "Go",
+      "general": [
+        {"id": "one", "title": "Go", "uploader": "Amber Circuit"},
+        {"id": "two", "title": "Go", "uploader": "Amber Circuit"}
+      ],
+      "expected": {"kind": "abstain"}, "permutations": true,
+      "single_upload_control": true, "duplicate_source_control": true
+    },
+    {
+      "id": "T14", "artist": "Unknown Artist", "title": "Glass Signal",
+      "general": [{"id": "wrong", "title": "Glass Signal", "uploader": "Unknown Artist"}],
+      "profile": {"id": "wrong-profile", "artist": "Unknown Artist"},
+      "expected": {"kind": "abstain"}, "no_lookup": true
+    },
+    {
+      "id": "P01", "artist": "Amber Circuit", "title": "Amber Circuit - Glass Signal",
+      "general": [{"id": "own", "title": "Glass Signal", "uploader": "Amber Circuit"}],
+      "liked": [{"id": "liked-repost", "title": "Amber Circuit - Glass Signal", "uploader": "Patchwork Repost"}],
+      "expected": {"kind": "cover", "id": "own"}, "manual": {"first": "own"}
+    },
+    {
+      "id": "P02", "artist": "Quartz Relay", "title": "Glass Signal (Quartz Relay Remix)",
+      "general": [{"id": "editor", "title": "Glass Signal (Quartz Relay Remix)", "uploader": "Quartz Relay"}],
+      "liked": [{"id": "liked-original-owner", "title": "Glass Signal (Quartz Relay Remix)", "uploader": "Amber Circuit"}],
+      "expected": {"kind": "cover", "id": "editor"}
+    },
+    {
+      "id": "P03", "artist": "Amber Circuit", "title": "Amber Circuit - Glass Signal",
+      "liked": [{"id": "liked-label", "title": "Glass Signal", "uploader": "Linen Archive", "artists": ["Amber Circuit"]}],
+      "general_error": "synthetic offline search",
+      "expected": {"kind": "cover", "id": "liked-label"}
+    },
+    {
+      "id": "P04", "artist": "Amber Circuit", "title": "Amber Circuit - Glass Signal",
+      "general": [{"id": "general", "title": "Glass Signal", "uploader": "Amber Circuit"}],
+      "liked": [
+        {"id": "ambiguous-one", "title": "Glass Signal", "uploader": "Amber Circuit"},
+        {"id": "ambiguous-two", "title": "Glass Signal", "uploader": "Amber Circuit"}
+      ],
+      "expected": {"kind": "cover", "id": "general"},
+      "never_download": ["ambiguous-one", "ambiguous-two"]
+    },
+    {
+      "id": "P05", "artist": "Amber Circuit", "title": "Amber Circuit - Glass Signal",
+      "general": [{"id": "blocked", "title": "Amber Circuit - Glass Signal", "uploader": "Amber Circuit", "account": "blocked"}],
+      "excluded": ["blocked"], "seller_control": true,
+      "expected": {"kind": "abstain"}, "manual": {"absent": ["blocked"]}
+    },
+    {
+      "id": "P06", "artist": "Amber Circuit", "title": "Amber Circuit - Glass Signal",
+      "general": [{"id": "wrong", "title": "Glass Signal", "uploader": "Velvet Harbour"}],
+      "profile": {"id": "artist-profile", "artist": "Amber Circuit"},
+      "expected": {"kind": "profile", "id": "artist-profile"},
+      "track_cover_abstention": true
+    },
+    {
+      "id": "P07", "artist": "Halovector", "title": "Halovector - Bend n Glow (Halovector Edit)",
+      "general": [{"id": "alternate", "title": "Bendin n Glowin", "uploader": "Halovector's Archive"}],
+      "expected": {"kind": "abstain"}, "manual": {"possible": ["alternate"]}
+    }
+  ]
+}

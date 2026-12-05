@@ -131,7 +131,9 @@ class GridEditController(QObject):
         if not lib or not self.shared.verified or lib.source_kind != 'rekordbox-db':
             return 'Refresh a rekordbox library to edit its grid'
         if self._requires_authority and self._authority is None:
-            return 'Grid editing is not enabled for this rekordbox library'
+            reason = self.shared.native_permission_reason('grid')
+            if reason:
+                return reason
         if (not track or track.imported or not track.source_uuid
                 or not track.source_analysis_path or not track.source_cue_revision):
             return 'Load an analyzed rekordbox track to edit its grid'
@@ -169,11 +171,19 @@ class GridEditController(QObject):
             track = self._track(tid)
             if (track and track.source_analysis_path and self._requires_authority
                     and not getattr(self._authority, 'manual_bpm_accepted', False)):
-                return 'Manual BPM editing awaits native acceptance for this library'
+                if self._authority is not None:
+                    return 'Manual BPM editing awaits native acceptance for this library'
+                reason = self.shared.native_permission_reason('grid', 'constant-grid-manual-bpm')
+                if reason:
+                    return reason
             rows = self.view(tid)[0]
             return '' if len({r[2] for r in rows}) == 1 else 'Manual BPM requires a constant-tempo grid'
         if self._requires_authority and not getattr(self._authority, 'manual_bpm_accepted', False):
-            return 'Manual BPM editing awaits native acceptance for this library'
+            if self._authority is not None:
+                return 'Manual BPM editing awaits native acceptance for this library'
+            reason = self.shared.native_permission_reason('grid', 'constant-grid-manual-bpm')
+            if reason:
+                return reason
         snapshot = self._snapshots.get(tid)
         if snapshot is not None:
             if snapshot.content_file is None:

@@ -57,7 +57,8 @@ class RegistrationAuthority:
 
 def load_authority(path,source,library_id):
     try:
-        path=Path(path);_regular(path);data=json.loads(path.read_bytes())
+        from .native_permission_repository import read_authority_payload
+        data=json.loads(read_authority_payload(path,source,library_id,'registration'))
         if data.pop('format',None)!=AUTHORITY_FORMAT:return None
         data['file_types']=tuple(data.get('file_types',()))
         authority=RegistrationAuthority(**data)

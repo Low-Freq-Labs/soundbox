@@ -224,7 +224,7 @@ from pathlib import Path
 from soundbox import rekordbox_metadata_field_store as f,rekordbox_metadata_store as m,rekordbox_cue_store as c
 c._closed=lambda:None;c._installed_version=lambda:f.APPLICATION_VERSION
 raw=json.loads(Path(sys.argv[1]).read_bytes())
-authority=f.load_authority(Path(sys.argv[1]),Path(raw['database']),raw['library_id'],'year')
+authority=f.load_authority(Path(sys.argv[1]),Path(raw['database']),raw['library_id'],raw['field'],profile=raw['profile'])
 assert authority is not None
 store=f.SourceMetadataFieldStore(authority,Path(sys.argv[2]))
 m._fault=lambda phase:os._exit(73) if phase==sys.argv[4] else None
@@ -240,14 +240,17 @@ raise SystemExit('Process-loss boundary was not reached')
         from desktop import metadata_save_controller as jobs
         from desktop.metadata_controller import KEY
         from soundbox import metadata_save
+        from soundbox import metadata_fields
         from soundbox.state_repository import StateRepository,read_state
         scope=dict(source=str(self.source),kind='rekordbox-db',library_id='123')
         binding=dict(local_id='1',native_id='1',track_uuid=self.request['track_uuid'],path=self.request['path'])
-        overlays,_=metadata_save.capture_overlays({}, {}, '1', ('year',))
-        save=metadata_save.build(scope,binding,{'year':str(self.request['value'])},
-            {'ReleaseYear':self.request['raw_expected']},profiles={'year':self.store.authority.profile},overlays=overlays)
+        field = self.request['field']
+        contract = metadata_fields.field_contract(field)
+        overlays,_=metadata_save.capture_overlays({}, {}, '1', (contract.editor,))
+        save=metadata_save.build(scope,binding,{contract.editor:metadata_fields.display_value(field,self.request['value'])},
+            {contract.column:self.request['raw_expected']},profiles={field:self.store.authority.profile},overlays=overlays)
         save['fields'][0]['operation_id']=self.request['operation_id']
-        save=metadata_save.freeze_requests(save,{'year':self.request})
+        save=metadata_save.freeze_requests(save,{field:self.request})
         job=dict(format=jobs.FORMAT,id=save['id'],source=scope['source'],library_id='123',**binding,
                  field='save',value='',request=save,retry=False,error='')
         repository=StateRepository(self.data/'library.json');repository.load()
@@ -314,3 +317,72 @@ raise SystemExit('Process-loss boundary was not reached')
                     dispatch.assert_not_called()
                 self.assertIsNone(result);self.assertIn('accepted field authority',error);read.assert_not_called()
                 self.assertEqual({path:path.read_bytes() for path in evidence},evidence)
+
+    def use_analysed_profile(self):
+        from soundbox import rekordbox_metadata_field_store as native
+        case, store, request = field_fixture.AnalysedFieldStore.fixture(self)
+        self.source = case.database
+        self.data = case.root / 'data'
+        self.store, self.request = store, request
+        self.controller = TagEditController(self.data, self.window, store_factory=lambda _: None)
+        self.authority = self.data / native.authority_filename('hot_cue_auto_load', profile=store.authority.profile)
+        self.authority.parent.mkdir(parents=True, exist_ok=True)
+        self.authority.write_text(json.dumps(asdict(store.authority)))
+        return case
+
+    def analysed_process_loss_then_refresh(self, phase, *, stale_bare=False):
+        from soundbox import rekordbox_metadata_field_store as native
+        case = self.use_analysed_profile()
+        before = case.state()
+        self.crash(phase)
+        if stale_bare:
+            authority = replace(self.store.authority, library_id='456', format=native.AUTHORITY_FORMAT,
+                                profile=native.profile_for('hot_cue_auto_load'))
+            (self.data / native.authority_filename('hot_cue_auto_load')).write_text(json.dumps(asdict(authority)))
+        observed = []
+
+        def read(source, **options):
+            self.assertFalse(self.store.journal.exists())
+            observed.append(case.state())
+            return Library({}, [], source, source_kind='rekordbox-db', source_library_id='123')
+
+        self.assertIsNone(self.controller.lib)
+        self.assertFalse(self.controller.verified)
+        with mock.patch.object(native.SourceMetadataFieldStore, 'apply',
+                               side_effect=AssertionError('Startup replay dispatched new SQL')):
+            for _ in range(2):
+                result, error = self.refresh(read)
+                self.assertFalse(error, error)
+                self.assertIsNotNone(result)
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(observed[0], observed[1])
+        if phase == 'before-commit':
+            self.assertEqual(observed[0], before)
+        else:
+            self.assertEqual(case.mutate("SELECT HotCueAutoLoad FROM djmdContent WHERE ID='1'"), [('',)])
+            self.assertEqual(case.mutate("SELECT int_1 FROM agentRegistry WHERE registry_id='localUpdateCount'"),
+                             [(383295,)])
+
+    def test_analysed_v2_permission_recovers_real_precommit_loss_without_verified_library(self):
+        self.analysed_process_loss_then_refresh('before-commit')
+
+    def test_analysed_v2_permission_recovers_real_commit_loss_after_stale_bare_root(self):
+        self.analysed_process_loss_then_refresh('after-commit', stale_bare=True)
+
+    def test_removed_analysed_permission_blocks_pending_v2_even_with_accepted_bare_permission(self):
+        from soundbox import rekordbox_metadata_field_store as native
+        self.use_analysed_profile()
+        self.crash('after-commit')
+        self.saved_intent()
+        evidence = {path: path.read_bytes() for path in (self.source, self.store.journal,
+                    self.store.root / 'baseline.db', self.store.root / 'baseline.json')}
+        self.authority.unlink()
+        bare = replace(self.store.authority, format=native.AUTHORITY_FORMAT,
+                       profile=native.profile_for('hot_cue_auto_load'))
+        (self.data / native.authority_filename('hot_cue_auto_load')).write_text(json.dumps(asdict(bare)))
+        read = mock.Mock(side_effect=AssertionError('Unreconciled v2 source was read'))
+        result, error = self.refresh(read)
+        self.assertIsNone(result)
+        self.assertIn('accepted field authority', error)
+        read.assert_not_called()
+        self.assertEqual({path: path.read_bytes() for path in evidence}, evidence)

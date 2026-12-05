@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+import json
+from dataclasses import dataclass
+from typing import Callable
 from collections import defaultdict, deque
 
 from PySide6.QtCore import QAbstractTableModel, QMimeData, Qt, Signal
@@ -28,12 +31,69 @@ COLUMNS: list[tuple[str, str, bool]] = [
     ("dateAdded", "Date Added", True),
 ]
 from soundbox.track_info import FIELDS as INFO_FIELDS
-COLUMNS.extend((key,label,True) for key,label in INFO_FIELDS)
+COLUMNS.extend((key,label,True) for key,label in INFO_FIELDS
+               if key not in ('hotCueAutoLoad', 'publishInfo'))
 
 _RIGHT = {"bpm", "time", "bitrate"}
 
 
 _EDITABLE = {"title", "artist"}
+
+# These columns already have native Track Info contracts. The composition root
+# supplies prepared editability and original raw/catalog facts; model flags do
+# not discover a source or manufacture write permission.
+_METADATA_EDITABLE = frozenset(('album', 'genre', 'year', 'comments',
+    'rating', 'label', 'color', 'key'))
+
+
+@dataclass(frozen=True, init=False)
+class InlineMetadataContext:
+    field: str
+    track_id: str
+    value: str
+    display_value: str
+    choices: tuple[tuple[str, str], ...]
+    display_values: tuple[tuple[str, str], ...]
+    owner: object
+    _catalogs: bytes | None
+    _observations: bytes | None
+
+    def __init__(self, field, track_id, value, display_value='', choices=(),
+                 display_values=(), catalogs=None, observations=None, owner=None):
+        if (field not in _METADATA_EDITABLE or type(track_id) is not str or not track_id
+                or type(value) is not str or type(display_value) is not str):
+            raise ValueError('Invalid inline metadata field binding')
+        for name, rows in (('choices', choices), ('display_values', display_values)):
+            if (type(rows) not in (tuple, list) or any(type(row) not in (tuple, list)
+                    or len(row) != 2 or any(type(cell) is not str for cell in row) for row in rows)
+                    or len({row[0] for row in rows}) != len(rows)):
+                raise ValueError('Inline metadata choices need unique exact string tokens')
+            object.__setattr__(self, name, tuple(tuple(row) for row in rows))
+        if field == 'key' and any(token not in dict(self.display_values) for token, _caption in self.choices):
+            raise ValueError('Native Key choices need their exact prepared row display')
+        for name, observed in (('_catalogs', catalogs), ('_observations', observations)):
+            if observed is not None and not isinstance(observed, dict):
+                raise ValueError('Inline metadata observations must be detached JSON objects')
+            raw = (json.dumps(observed, ensure_ascii=False, allow_nan=False,
+                              separators=(',', ':')).encode() if observed is not None else None)
+            object.__setattr__(self, name, raw)
+        for name, item in (('field', field), ('track_id', track_id), ('value', value),
+                           ('display_value', display_value), ('owner', owner)):
+            object.__setattr__(self, name, item)
+
+    @property
+    def catalogs(self):
+        return json.loads(self._catalogs) if self._catalogs is not None else None
+
+    @property
+    def observations(self):
+        return json.loads(self._observations) if self._observations is not None else None
+
+    def row_value(self, value: str) -> str:
+        if self.choices and value not in dict(self.choices):
+            raise ValueError('The selected metadata token is not in its prepared choices')
+        return dict(self.display_values).get(value, value)
+
 
 # These are fixed Qt roles. Resolve the binding's enum aliases once rather than
 # on every delegate request; most paint roles have no custom value at all.
@@ -152,6 +212,11 @@ class TrackModel(QAbstractTableModel):
         self._filter = ""
         self._sort: tuple[str, bool] | None = None  # (row key, descending) — view-only
         self._sort_dirty = False
+        self.metadata_editable: Callable[[str, str], bool] | None = None
+        self.metadata_context: Callable[[str, str], InlineMetadataContext | None] | None = None
+        self.metadata_context_current: Callable[[InlineMetadataContext], bool] | None = None
+        self._committing_metadata_context: InlineMetadataContext | None = None
+        self._metadata_commit_result: bool | None = None
 
     def set_rows(self, rows: list[dict]) -> None:
         self._all_rows = list(rows)
@@ -337,26 +402,98 @@ class TrackModel(QAbstractTableModel):
                 return _RIGHT_ALIGNMENT
         return None
 
+    @property
+    def committing_metadata_context(self) -> InlineMetadataContext | None:
+        return self._committing_metadata_context
+
+    def context_is_current(self, context: InlineMetadataContext) -> bool:
+        return (type(context) is InlineMetadataContext
+                and self.metadata_context_current is not None
+                and self.metadata_context_current(context) is True)
+
+    def metadata_edit_context(self, index) -> InlineMetadataContext | None:
+        if not index.isValid() or not 0 <= index.row() < len(self._rows):
+            return None
+        field = COLUMNS[index.column()][0]
+        if field not in _METADATA_EDITABLE or self.metadata_context is None:
+            return None
+        identity = self._rows[index.row()].get('id', '')
+        context = self.metadata_context(identity, field)
+        if (type(context) is not InlineMetadataContext
+                or (context.field, context.track_id) != (field, identity)
+                or not self.context_is_current(context)):
+            return None
+        return context
+
+    def _can_edit(self, index) -> bool:
+        if not index.isValid() or not 0 <= index.row() < len(self._rows):
+            return False
+        field = COLUMNS[index.column()][0]
+        if field in _EDITABLE:
+            return True
+        return (field in _METADATA_EDITABLE and self.metadata_editable is not None
+                and self.metadata_editable(self._rows[index.row()].get('id', ''), field) is True)
+
+    def confirm_metadata_edit(self, context: InlineMetadataContext, accepted: bool) -> None:
+        if context is self._committing_metadata_context and type(accepted) is bool:
+            self._metadata_commit_result = accepted
+
+    def set_metadata_data(self, index, value, context: InlineMetadataContext) -> bool:
+        previous = self._committing_metadata_context
+        previous_result = self._metadata_commit_result
+        self._committing_metadata_context = context
+        self._metadata_commit_result = None
+        try:
+            return self.setData(index, value, Qt.EditRole)
+        finally:
+            self._committing_metadata_context = previous
+            self._metadata_commit_result = previous_result
+
     def setData(self, index, value, role=Qt.EditRole):
-        if not index.isValid() or role != Qt.EditRole:
+        if role != Qt.EditRole or not self._can_edit(index):
             return False
         key = COLUMNS[index.column()][0]
-        if key not in _EDITABLE:
-            return False
-        v = str(value).strip()[:_EDIT_MAX.get(key, 255)].rstrip()
         row = self._rows[index.row()]
-        track_id = row.get("id", "")
+        track_id = row.get('id', '')
+        metadata = key not in _EDITABLE
+        if metadata:
+            context = self._committing_metadata_context
+            if context is None:
+                context = self.metadata_edit_context(index)
+                if context is None:
+                    return False
+                return self.set_metadata_data(index, value, context)
+            if ((context.field, context.track_id) != (key, track_id)
+                    or not self.context_is_current(context) or type(value) is not str):
+                return False
+            if value == context.value:
+                return True
+            try:
+                displayed = context.row_value(value)
+            except ValueError:
+                return False
+            # The existing synchronous handler confirms durable intent admission.
+            # Rejected fields never receive an optimistic native-success echo.
+            self.cell_edited.emit(key, track_id, value)
+            # Admission may advance the repository's generation. The owner
+            # confirms its own save after checking the resulting source owner.
+            if self._metadata_commit_result is not True:
+                return False
+            v = displayed
+        else:
+            v = str(value).strip()[:_EDIT_MAX.get(key, 255)].rstrip()
         column = index.column()
         for candidate in self._all_rows:
-            if candidate is row or track_id and candidate.get("id") == track_id:
+            if candidate is row or track_id and candidate.get('id') == track_id:
                 candidate[key] = v
-                candidate.pop("_hay", None)
-        self.cell_edited.emit(key, track_id, v)
+                candidate.pop('_hay', None)
+        if not metadata:
+            self.cell_edited.emit(key, track_id, v)
         if self._filter or self._sort and self._sort[0] == key:
             self._apply_filter()
         else:
             for position, candidate in enumerate(self._rows):
-                if candidate is row or track_id and candidate.get("id") == track_id:
+                if candidate is row or track_id and candidate.get('id') == track_id:
                     current = self.index(position, column)
                     self.dataChanged.emit(current, current, [Qt.DisplayRole, Qt.EditRole])
         return True
@@ -371,7 +508,7 @@ class TrackModel(QAbstractTableModel):
         f = super().flags(index)
         if index.isValid():
             f |= Qt.ItemIsDragEnabled
-            if COLUMNS[index.column()][0] in _EDITABLE:  # double-click to edit
+            if self._can_edit(index):  # prepared edit admission, never source IO
                 f |= Qt.ItemIsEditable
         return f
 

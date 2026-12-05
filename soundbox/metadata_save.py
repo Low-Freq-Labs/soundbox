@@ -10,6 +10,9 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from . import metadata_catalog, metadata_fields as fields, metadata_provenance, rekordbox_metadata_store as legacy
+from . import rekordbox_hot_cue_profile as analysed_switch
+from . import rekordbox_ordinary_scalar as ordinary
+from . import rekordbox_ordinary_related as related
 from .rekordbox_write import WriteProofError
 
 FORMAT = 'soundbox-native-metadata-save-v1'
@@ -82,8 +85,18 @@ def _same_song(left, right):
         for key in ('native_id', 'track_uuid', 'path'))
 
 
+def _modern_artist_album(rows):
+    selected = {row['field']: row for row in rows if row['field'] in ('artist', 'album')}
+    return (set(selected) == {'artist', 'album'}
+            and selected['artist']['profile'] == legacy.ALBUM_PROFILE
+            and selected['album']['profile'] == related.PROFILE)
+
+
 def _causal_transition(row, previous):
     if row['field'] == 'hot_cue_auto_load':
+        if row['profile'] == analysed_switch.PROFILE:
+            analysed_switch.validate_transition(previous['value'], row['value'], allow_noop=True)
+            return
         # An initially unchanged On must not strand an older committed Off
         # during ACK/rebase. Check its eventual raw predecessor at admission.
         fields.prepare_save_values({'hotCueAutoLoad': fields.display_value(
@@ -94,13 +107,22 @@ def _causal_transition(row, previous):
 def build(scope, binding, changes, observations, *, profiles, overlays, related_names=None, predecessors=(), catalogs=None, curation=None):
     """Build the entire detached gesture, refusing before any state publication."""
     _binding(scope, binding)
-    values = fields.prepare_save_values(changes, observations, profiles=profiles, related_names=related_names)
     if type(overlays) is not dict or set(overlays) != set(changes):
         raise WriteProofError('Every metadata field needs its captured overlay ownership')
     if type(predecessors) not in (list, tuple):
         raise WriteProofError('Metadata predecessors must be an ordered frozen FIFO')
     for prior in predecessors:
         validate(prior)
+    latest = {}
+    identity = dict(scope=scope, binding=binding)
+    for prior in predecessors:
+        if _same_song(identity, prior):
+            for row in prior['fields'][prior['cursor']:]:
+                latest[row['field']] = (prior['id'], row)
+    causal_values = {name: row['value'] for name, (_, row) in latest.items()
+                     if name == analysed_switch.FIELD and profiles.get(name) == analysed_switch.PROFILE}
+    values = fields.prepare_save_values(changes, observations, profiles=profiles,
+        related_names=related_names, causal_values=causal_values)
     curation={} if curation is None else curation
     if type(curation) is not dict or set(curation)-{'title','artist'}:
         raise WriteProofError('Unknown legacy metadata curation snapshot')
@@ -114,13 +136,18 @@ def build(scope, binding, changes, observations, *, profiles, overlays, related_
                                   if name in metadata_catalog.TABLES else None),curation=deepcopy(curation.get(name))))
     result = dict(format=FORMAT, id=uuid4().hex, scope=deepcopy(scope), binding=deepcopy(binding),
                   fields=rows, cursor=0, results=[], error='')
-    for prior in predecessors:
-        if _same_song(result, prior):
-            for pending in prior['fields'][prior['cursor']:]:
-                for row in rows:
-                    if row['field'] == pending['field']:
-                        _causal_transition(row, pending)
-                        row['predecessor'] = dict(save_id=prior['id'], operation_id=pending['operation_id'])
+    for row in rows:
+        if row['field'] in latest:
+            save_id, pending = latest[row['field']]
+            _causal_transition(row, pending)
+            row['predecessor'] = dict(save_id=save_id, operation_id=pending['operation_id'])
+    changed = {row['field'] for row in rows if not row['noop'] or row['predecessor'] is not None}
+    if 'artist' in changed and _modern_artist_album(rows):
+        artist = next(row for row in rows if row['field'] == 'artist')
+        album = next(row for row in rows if row['field'] == 'album')
+        if rows.index(artist) > rows.index(album):
+            rows.remove(artist)
+            rows.insert(rows.index(album), artist)
     validate(result)
     return result
 
@@ -132,7 +159,8 @@ def _validate_request(save, row, request):
     else:
         from .rekordbox_metadata_field_store import validate_request
         validate_request(request, field=name, profile=row['profile'])
-        if not fields.same_raw(request['raw_expected'], row['raw_expected']):
+        if (not fields.same_raw(request['raw_expected'], row['raw_expected'])
+                and not _causal_empty_album(save, row, request)):
             raise WriteProofError('Captured metadata raw predecessor differs from the complete Save')
         if name in metadata_catalog.TABLES and not metadata_catalog.same_rows(request['catalog_expected'],row['catalog']):
             raise WriteProofError('Captured native catalog differs from the approved Save selection')
@@ -141,6 +169,38 @@ def _validate_request(save, row, request):
                     path=save['binding']['path'], field=name, expected=row['expected'], value=row['value'])
     if any(not fields.same_raw(request[key], value) for key, value in expected.items()):
         raise WriteProofError('Captured metadata request differs from the complete Save')
+
+
+def _causal_empty_album(save, row, request):
+    """Retain NULL observation while freezing its exact Artist-caused empty ID."""
+    if (row['field'] != 'album' or not _modern_artist_album(save['fields'])
+            or row['raw_expected'] is not None or row['expected'] != ''
+            or request['expected'] != '' or not fields.same_raw(request['raw_expected'], '')):
+        return False
+    artist = next(candidate for candidate in save['fields'] if candidate['field'] == 'artist')
+    order = [candidate['field'] for candidate in save['fields']]
+    captured = artist['request']
+    return (order.index('artist') < order.index('album') and not artist['noop']
+            and captured is not None and 'album_expected' in captured
+            and captured['album_expected'] is None)
+
+
+def assertion_raw(save, row):
+    """Return a no-op's raw cell after its acknowledged exact Artist prefix."""
+    if (not row['noop'] or row['field'] != 'album'
+            or not _causal_empty_album(save, row, dict(expected='', raw_expected=''))):
+        return row['raw_expected']
+    artist_index = next(at for at, candidate in enumerate(save['fields'])
+                        if candidate['field'] == 'artist')
+    if artist_index >= save['cursor'] or artist_index >= len(save['results']):
+        return row['raw_expected']
+    artist = save['fields'][artist_index]
+    result = save['results'][artist_index]
+    if (type(result) is not dict or set(result) != {'operation_id', 'raw_value'}
+            or result['operation_id'] != artist['operation_id']):
+        raise WriteProofError('The Album no-op lost its exact acknowledged Artist prefix')
+    _verify_result(artist, result['raw_value'], save=save)
+    return ''
 
 
 def validate(save):
@@ -166,11 +226,19 @@ def validate(save):
         observations = {contract.column: row['raw_expected']}
         # Re-run the same full value/predecessor contract on persisted records;
         # schema-shaped but semantically altered raw IDs cannot pass reload.
-        prepared = fields.prepare_save_values({contract.editor: fields.display_value(contract.name, row['value'])
+        if contract.name == analysed_switch.FIELD and row['profile'] == analysed_switch.PROFILE and row['predecessor'] is not None:
+            if not fields.same_raw(row['raw_expected'], row['expected']):
+                raise WriteProofError('Dependent metadata switch lost its opening raw predecessor')
+            prepared = {contract.name: dict(expected=row['expected'], value=row['value'])}
+        else:
+            prepared = fields.prepare_save_values({contract.editor: fields.display_value(contract.name, row['value'])
                                    if contract.encoding not in ('related', 'catalog') else row['value']},
-            observations, profiles={contract.name: row['profile']}, related_names={contract.name: row['expected']})
+                observations, profiles={contract.name: row['profile']}, related_names={contract.name: row['expected']})
         if not fields.same_raw(prepared[contract.name]['expected'], row['expected']):
             raise WriteProofError('Metadata predecessor text differs from its raw observed cell')
+        if (contract.name == analysed_switch.FIELD and row['profile'] == analysed_switch.PROFILE
+                and not fields.same_raw(prepared[contract.name]['value'], row['value'])):
+            raise WriteProofError('Metadata switch result differs from its exact profile encoding')
         _overlay(row['overlay'])
         if row['curation'] is not None:
             if contract.name not in ('title','artist'):
@@ -203,17 +271,18 @@ def validate(save):
         raise WriteProofError('A dependent metadata Save cannot capture or acknowledge before its predecessor')
     changed = {row['field'] for row in save['fields'] if not row['noop'] or row['predecessor'] is not None}
     if {'artist', 'album'} <= changed:
-        # Artist v5 can bookkeep the existing Album; Album replaces that related
-        # identity. Individually valid initial requests do not prove their serial
-        # composition, and Album first can invalidate a captured v3 Artist save.
-        # Keep this whole gesture guarded until a full dependency-chain planner
-        # proves both windows before any earlier field can write.
-        raise WriteProofError('Combined Artist and Album changes require their separately proved transition chain')
+        order = [row['field'] for row in save['fields']]
+        if not _modern_artist_album(save['fields']) or order.index('artist') > order.index('album'):
+            raise WriteProofError('Combined Artist and Album changes require their ordered modern transition chain')
+    if 'artist' in changed and _modern_artist_album(save['fields']):
+        order = [row['field'] for row in save['fields']]
+        if order.index('artist') > order.index('album'):
+            raise WriteProofError('The modern Artist dependency must precede its Album no-op')
     for row, result in zip(save['fields'], save['results']):
         if (type(result) is not dict or set(result) != {'operation_id', 'raw_value'}
                 or result['operation_id'] != row['operation_id']):
             raise WriteProofError('Metadata completion prefix lost its exact field operation')
-        _verify_result(row, result['raw_value'])
+        _verify_result(row, result['raw_value'], save=save)
     return save
 
 
@@ -230,14 +299,17 @@ def validate_fifo(pending):
             raise WriteProofError('Duplicate metadata Save or operation identity')
         for row in save['fields']:
             latest = None
+            latest_row = None
             for predecessor in prior:
                 if _same_song(save, predecessor):
                     for previous in predecessor['fields'][predecessor['cursor']:]:
                         if previous['field'] == row['field']:
-                            _causal_transition(row, previous)
                             latest = dict(save_id=predecessor['id'], operation_id=previous['operation_id'])
+                            latest_row = previous
             if row['predecessor'] != latest:
                 raise WriteProofError('Metadata Save lost its exact preceding same-field operation')
+            if latest_row is not None:
+                _causal_transition(row, latest_row)
         seen.add(save['id'])
         operations.update(row['operation_id'] for row in save['fields'])
         prior.append(save)
@@ -332,13 +404,16 @@ def durable_next_field(save, repository, path):
     return row, proof
 
 
-def _verify_result(row, raw):
+def _verify_result(row, raw, *, save=None):
     name = row['field']
     contract = fields.field_contract(name)
     fields.raw_value(name, {contract.column: raw})
     if contract.encoding == 'related':
         if row['noop']:
-            required = row['raw_expected']
+            required = assertion_raw(save, row) if save is not None else row['raw_expected']
+        elif row['profile'] == related.PROFILE:
+            from .rekordbox_metadata_field_store import protocol_request
+            required = related.result_raw(protocol_request(row['request']))
         elif name in ('album', 'genre', 'label'):
             required = row['request'][name + '_seed']['ID']
         elif row['request']['artist_seed'] is not None:
@@ -363,6 +438,9 @@ def result_related_uuid(row, raw):
     """A captured own seed/pin identifies a related result beyond its row ID."""
     if fields.field_contract(row['field']).encoding!='related' or row['request'] is None or raw in (None,''):
         return None
+    if row['profile'] == related.PROFILE:
+        from .rekordbox_metadata_field_store import protocol_request
+        return related.result_uuid(protocol_request(row['request']))
     return row['request'][row['field']+'_pins'].get(raw)
 
 
@@ -390,6 +468,18 @@ def acknowledge(save, *, scope, binding, observed_raw, written_raw, related_name
         if type(native_row) is not dict or any(not fields.same_raw(native_row.get(key), value)
                                               for key, value in expected_identity.items()):
             raise WriteProofError('Native metadata row belongs to another song identity/path')
+    if any(item['profile'] == analysed_switch.PROFILE for item in save['fields']):
+        analysed_switch.validate_eligibility(observed_raw)
+    if any(item['profile'] == ordinary.PROFILE for item in save['fields']):
+        ordinary.validate_eligibility(observed_raw)
+    if any(item['profile'] == related.PROFILE for item in save['fields']):
+        related.validate_eligibility(observed_raw)
+    if row['profile'] == analysed_switch.PROFILE and not row['noop']:
+        analysed_switch.validate_eligibility(written_raw)
+    if row['profile'] == ordinary.PROFILE and not row['noop']:
+        ordinary.validate_eligibility(written_raw)
+    if row['profile'] == related.PROFILE and not row['noop']:
+        related.validate_eligibility(written_raw)
     # A later field cannot complete the gesture while fresh readback already
     # contradicts an earlier acknowledged part of that same Save.
     for previous, result in zip(save['fields'], save['results']):
@@ -410,7 +500,7 @@ def acknowledge(save, *, scope, binding, observed_raw, written_raw, related_name
     written = fields.raw_value(name, written_raw)
     if not fields.same_raw(actual, written):
         raise WriteProofError('Native metadata readback differs from the exact writer result')
-    _verify_result(row, actual)
+    _verify_result(row, actual, save=save)
     _verify_related_uuid(row,actual,observed_raw)
     if name in metadata_catalog.TABLES:
         selected = metadata_catalog.selected(observed_catalogs,name,row['raw_expected'],row['value'])

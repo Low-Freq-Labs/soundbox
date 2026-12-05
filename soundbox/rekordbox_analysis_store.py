@@ -33,6 +33,7 @@ from .media_probe import read_media_header
 from .cdj_usb import run_renderer
 from .immutable_plan_proof import verify_once
 from .native_transaction import hash_evidence
+from .rekordbox_compatibility import is_rekordbox_6, native_versions_compatible
 
 FORMAT = 'soundbox-native-analysis-v1'
 PLAN_FORMAT = 'soundbox-native-analysis-plan-v1'
@@ -67,7 +68,8 @@ class AnalysisAuthority:
 
 def load_authority(path,source,library_id):
     try:
-        _regular(Path(path));body=json.loads(Path(path).read_bytes())
+        from .native_permission_repository import read_authority_payload
+        body=json.loads(read_authority_payload(path,source,library_id,'wav-analysis'))
         if body.pop('format',None)!=AUTHORITY_FORMAT:return None
         a=AnalysisAuthority(**body)
         return a if (a.database,a.library_id)==(str(source),library_id) else None
@@ -214,7 +216,8 @@ def prepare(authority, track_id, track_uuid, result, output, *, data_root, opera
     output=Path(output).absolute();data_root=Path(data_root).absolute();_paths(source,output,data_root)
     if output.name!=operation_id:raise WriteProofError('Analysis plan must retain its durable operation identity')
     assert_rekordbox_closed();_regular(source)
-    if _installed_version()!=authority.application_version:raise WriteProofError('Analysis application version changed')
+    if not native_versions_compatible(authority.application_version, _installed_version()):
+        raise WriteProofError('Analysis application version changed')
     root=shared_root(data_root,source,authority.library_id)
     if (root/'transaction.json').exists() or (root/'grid-transaction').exists():raise RecoveryRequired('Pending native edit')
     xml=source.with_name('masterPlaylists6.xml');_regular(xml);xml_bytes=xml.read_bytes()
@@ -276,7 +279,7 @@ def load_plan(folder):
     for name in (*PAYLOADS,'plan.json'): _regular(folder/name)
     raw_plan = (folder/'plan.json').read_bytes()
     record = json.loads(raw_plan)
-    if (record['format'] != PLAN_FORMAT or record['application_version'] != NATIVE_VERSION
+    if (record['format'] != PLAN_FORMAT or not is_rekordbox_6(record['application_version'])
             or record.get('source_write_authority') is not False):
         raise WriteProofError('Unknown saved-components plan/version')
     _uuid(record['operation_id']); _paths(Path(record['source']),folder,Path(record['data_root']))

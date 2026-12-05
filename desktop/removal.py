@@ -12,6 +12,8 @@ from PySide6.QtWidgets import QMessageBox
 from soundbox import shared_imports,rekordbox_removal_plan,rekordbox_db,native_identity,graveyard,graveyard_history,imports
 from soundbox.rekordbox_removal_store import RemovalStore,load_authority,confirmation
 from soundbox.rekordbox_write import _regular,ConflictError,WriteProofError
+from soundbox.state_repository import StateChangedError, VerificationChanged
+from .native_permissions import capture_attention, attention_reason
 from .devices import human
 from .state_commit import save_verified_state
 
@@ -31,6 +33,7 @@ class RemovalController(QObject):
     def __init__(self,window,*,factory=None,review=None,collection_enabled=False,collection_loader=None):
         super().__init__(window);self.window=window;self.tags=window.tag_controller
         self.factory=factory;self.review=review or self.confirm;self.preparing=False;self.closing=False
+        self._permission_attention = None
         # Native-only removal remains unavailable until its paired Restore path
         # has an independently established preservation contract.
         self.collection_enabled=collection_enabled is True
@@ -155,9 +158,17 @@ class RemovalController(QObject):
 
     def reason(self,ids):
         w=self.window;ids=set(ids)
+        attention = attention_reason(w, self._permission_attention)
+        if attention:
+            return attention
         if not w.lib or w.lib.source_kind!='rekordbox-db' or not self.tags.verified:return 'Load the verified rekordbox library first'
         if w._state_maintenance or not w._state_repository.writable:return 'Library state is not writable'
         if self.closing or w._shutting_down:return 'Finishing library work…'
+        if self.factory is None and load_authority(self.tags.data_root/'rekordbox-removal-authority.json',
+                                                   w.lib.source, w.lib.source_library_id) is None:
+            reason = self.tags.native_permission_reason('removal')
+            if reason:
+                return reason
         for key,field in (('pending_prep_edits','track_id'),):
             if any(j.get(field) in ids and j.get('error') for j in w.settings.get(key,[])):
                 return 'A selected song has a save error; resolve it before deleting'
@@ -213,8 +224,20 @@ class RemovalController(QObject):
         area=w._state_repository.area;data_root=self.tags.data_root;loader=self.collection_loader
         if prior and (set(prior['ids'])!=set(ids) or prior.get('native_only',False)!=native_only):prior=None
         prepared_store=None
+        permission = None
+        if self.factory is None and self.tags.native_permission_intent_required(lib, 'removal'):
+            index = next(index for index, row in enumerate(w.settings[REVIEW]) if row['id'] == job['id'])
+            permission = self.tags.capture_native_permission_intent(
+                lib, ('removal',), {('settings', REVIEW, index): job})
         def work():
             nonlocal prepared_store
+            if permission is not None:
+                try:
+                    permission()
+                except VerificationChanged:
+                    return dict(permission_recheck=True)
+                except StateChangedError as exc:
+                    return dict(permission_attention=str(exc))
             self.tags._recover_pending(lib)
             absent=set(ids)-entries.keys()
             if absent:
@@ -248,6 +271,14 @@ class RemovalController(QObject):
             return {**prepared,'skipped':skipped,'before_library':self._readback(lib) if not native_only else None}
         def finished(worker):
             self.preparing=False
+            if not worker.error and worker.result.get('permission_recheck'):
+                self.schedule()
+                return
+            if not worker.error and worker.result.get('permission_attention'):
+                self._permission_attention = capture_attention(w, worker.result['permission_attention'])
+                self.timer.stop()
+                self.status(worker.result['permission_attention'])
+                return
             if worker.error:
                 for current in w.settings.get(REVIEW,[]):
                     if current['id']==job['id']:current['error']=worker.error
@@ -389,6 +420,11 @@ class RemovalController(QObject):
     def pump(self,*,retry=False):
         w=self.window;job=deepcopy(w.settings.get(KEY));reviews=w.settings.get(REVIEW,[])
         if self.closing or w._shutting_down:return
+        attention = attention_reason(w, self._permission_attention)
+        if attention:
+            self.timer.stop()
+            self.status(attention)
+            return
         if self.preparing or self.tags.source_job_owned or w._refresh_worker is not None or w._device_operation_owned():
             self.schedule();return
         if w.lib is None or not self.tags.verified or w._state_maintenance:
@@ -437,7 +473,18 @@ class RemovalController(QObject):
         lib=w.lib
         area=w._state_repository.area;data_root=self.tags.data_root;loader=self.collection_loader
         if (str(lib.source),lib.source_library_id)!=(job['source'],job['library_id']):self.status('Deletion belongs to the original library; switch back to finish');return
+        permission = None
+        if self.factory is None and self.tags.native_permission_intent_required(lib, 'removal'):
+            permission = self.tags.capture_native_permission_intent(
+                lib, ('removal',), {('settings', KEY): job})
         def work():
+            if permission is not None:
+                try:
+                    permission()
+                except VerificationChanged:
+                    return dict(permission_recheck=True)
+                except StateChangedError as exc:
+                    return dict(permission_attention=str(exc))
             self.tags._recover_pending(lib)
             store=self.store(lib)
             path=Path(job['folder'])/'plan.json';_regular(path);raw=path.read_bytes();plan=json.loads(raw)
@@ -449,6 +496,14 @@ class RemovalController(QObject):
                 return self._collection_readback(store,plan,job,loader,data_root,area,lib)
             return {**result,'library':self._readback(lib)}
         def finished(worker):
+            if not worker.error and worker.result.get('permission_recheck'):
+                self.schedule()
+                return
+            if not worker.error and worker.result.get('permission_attention'):
+                self._permission_attention = capture_attention(w, worker.result['permission_attention'])
+                self.timer.stop()
+                self.status(worker.result['permission_attention'])
+                return
             if worker.error:
                 if self._fail(job,worker.error):w._resume_analysis_jobs()
                 return

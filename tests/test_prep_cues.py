@@ -35,6 +35,20 @@ class CueEditingInterface(unittest.TestCase):
             time.sleep(.005)
         self.assertTrue(condition())
 
+    def startup_scope(self, root, name='source'):
+        """Owned routing facts for mocked dispatch; this file is not SQLite."""
+        source = Path(root).resolve() / name / 'master.db'
+        source.parent.mkdir(mode=0o700)
+        source.write_bytes(b'generated dispatch-only source ' + name.encode())
+        lib = library()
+        lib.source = source
+        return lib
+
+    def routing_header(self, lib, format_name, **values):
+        info = Path(lib.source).stat()
+        return dict(format=format_name, source=str(lib.source), library_id=lib.source_library_id,
+                    source_file_id=[info.st_dev, info.st_ino], **values)
+
     def test_empty_press_requests_creation_and_release_cannot_preview_new_cue(self):
         panel = CuePanel()
         panel.set_loaded(True)
@@ -368,8 +382,9 @@ class CueEditingInterface(unittest.TestCase):
         from dataclasses import asdict
         from soundbox.rekordbox_cue_store import CueLibraryAuthority
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            lib = library()
+            root = Path(td).resolve()
+            lib = self.startup_scope(root)
+            foreign = self.startup_scope(root, 'foreign')
             permission = CueLibraryAuthority(str(lib.source), lib.source_library_id, 'a' * 64, True)
             (root / 'rekordbox-cue-authority.json').write_text(json.dumps(asdict(permission)))
             recovered = []
@@ -380,13 +395,13 @@ class CueEditingInterface(unittest.TestCase):
             controller = TagEditController(root, cue_store_factory=factory)
             self.assertIsNone(controller.lib)  # startup has no trusted cache/library yet
             journal = controller._write_root(lib) / 'transaction.json'
-            journal.parent.mkdir(parents=True)
-            journal.write_text(json.dumps(dict(format='soundbox-native-cues-v1', track_id='previous-target')))
+            journal.parent.mkdir(parents=True, mode=0o700)
+            journal.write_text(json.dumps(self.routing_header(lib, 'soundbox-native-cues-v1', track_id='previous-target')))
             controller.recover_before_read(Path(lib.source))
             self.assertEqual(recovered, ['verified-prior-operation'])
             self.assertEqual(factory.call_args.args[1], 'previous-target')
             factory.reset_mock()
-            controller.recover_before_read(Path('/unaccepted/master.db'))
+            controller.recover_before_read(Path(foreign.source))
             factory.assert_not_called()
             controller.shutdown()
 
@@ -395,11 +410,12 @@ class CueEditingInterface(unittest.TestCase):
         from types import SimpleNamespace
         from soundbox import rekordbox_cbr_analysis_store as cbr
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td);lib=library();controller=TagEditController(root)
+            root=Path(td).resolve();lib=self.startup_scope(root);controller=TagEditController(root)
+            foreign=self.startup_scope(root,'foreign')
             authority=SimpleNamespace(library_id=lib.source_library_id)
             (root/'rekordbox-cbr-analysis-authority.json').write_text(json.dumps(dict(library_id=lib.source_library_id)))
-            journal=controller._write_root(lib)/'transaction.json';journal.parent.mkdir(parents=True)
-            journal.write_text(json.dumps(dict(format=cbr.FORMAT,plan_folder=str(root/'cbr-plan'))))
+            journal=controller._write_root(lib)/'transaction.json';journal.parent.mkdir(parents=True,mode=0o700)
+            journal.write_text(json.dumps(self.routing_header(lib,cbr.FORMAT,plan_folder=str(root/'cbr-plan'))))
             original=journal.read_bytes()
             def permission(path,source,library_id):
                 return authority if str(source)==str(lib.source) and library_id==lib.source_library_id else None
@@ -408,7 +424,7 @@ class CueEditingInterface(unittest.TestCase):
                 controller.recover_before_read(Path(lib.source))
                 store.assert_called_once_with(authority,str(root/'cbr-plan'))
                 store.return_value.recover.assert_called_once_with()
-                store.reset_mock();controller.recover_before_read(Path('/foreign/master.db'));store.assert_not_called()
+                store.reset_mock();controller.recover_before_read(Path(foreign.source));store.assert_not_called()
             with mock.patch.object(cbr,'load_authority',return_value=None), \
                     mock.patch.object(cbr,'CBRAnalysisStore') as store, \
                     self.assertRaisesRegex(RuntimeError,'no accepted library permission'):
@@ -419,23 +435,26 @@ class CueEditingInterface(unittest.TestCase):
         import json
         from types import SimpleNamespace
         from soundbox import rekordbox_analysis_store as wav,rekordbox_cbr_analysis_store as cbr
+        from soundbox.rekordbox_write import RecoveryRequired
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td);lib=library();controller=TagEditController(root)
+            root=Path(td).resolve();lib=self.startup_scope(root);controller=TagEditController(root)
             authority=SimpleNamespace(library_id=lib.source_library_id)
             (root/'rekordbox-analysis-authority.json').write_text(json.dumps(dict(library_id=lib.source_library_id)))
-            journal=controller._write_root(lib)/'transaction.json';journal.parent.mkdir(parents=True)
-            journal.write_text(json.dumps(dict(format=wav.FORMAT,plan_folder=str(root/'legacy-plan'))))
+            journal=controller._write_root(lib)/'transaction.json';journal.parent.mkdir(parents=True,mode=0o700)
+            journal.write_text(json.dumps(self.routing_header(lib,wav.FORMAT,plan_folder=str(root/'legacy-plan'))))
             with mock.patch.object(wav,'load_authority',return_value=authority), \
                     mock.patch.object(wav,'AnalysisStore') as store, \
                     mock.patch.object(cbr,'CBRAnalysisStore') as cbr_store:
                 controller.recover_before_read(Path(lib.source))
                 store.assert_called_once_with(authority,str(root/'legacy-plan'))
                 store.return_value.recover.assert_called_once_with();cbr_store.assert_not_called()
-                journal.write_text(json.dumps(dict(format='unaccepted-analysis-profile')))
+                journal.write_text(json.dumps(self.routing_header(lib,'unaccepted-analysis-profile')))
                 original=journal.read_bytes();store.reset_mock()
-                with self.assertRaisesRegex(RuntimeError,'Unrecognized rekordbox recovery'):
+                with self.assertRaisesRegex(RecoveryRequired,'^Unrecognized shared native recovery scope; evidence preserved$'):
                     controller.recover_before_read(Path(lib.source))
                 store.assert_not_called();self.assertEqual(journal.read_bytes(),original)
+                with self.assertRaisesRegex(RuntimeError,'Unrecognized rekordbox recovery state'):
+                    controller._recover_pending(lib)
             controller.shutdown()
 
     def _check_media_startup_recovery(self, kind, phase, mode='delete'):
@@ -558,32 +577,49 @@ else:
         from soundbox import media_conversion_store as media,rekordbox_locator_store as locator
         for kind in ('conversion','locator'):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
-                root=Path(td);lib=library();controller=TagEditController(root)
+                root=Path(td).resolve();lib=self.startup_scope(root);controller=TagEditController(root)
+                foreign=self.startup_scope(root,'foreign')
+                source_bytes=Path(lib.source).read_bytes();foreign_bytes=Path(foreign.source).read_bytes()
                 try:
                     authority=(media.ConversionAuthority(str(lib.source),lib.source_library_id,'a'*64,'0'*64,True)
                                if kind=='conversion' else locator.LocatorAuthority(str(lib.source),lib.source_library_id,'a'*64,'0'*64,('1',)))
                     path=root/f'rekordbox-media-{kind}-authority.json'
                     path.write_text(json.dumps(dict(format=f'soundbox-media-{kind}-authority-v1',**asdict(authority))))
-                    journal=controller._write_root(lib)/'transaction.json';journal.parent.mkdir(parents=True)
-                    journal.write_bytes(b'{"format":"unknown-media-recovery"}');original=journal.read_bytes()
-                    worker=RefreshWorker(Path(lib.source));worker.preflight=controller.recover_before_read
-                    with mock.patch('desktop.workers.rekordbox_db.load_live') as reader, \
-                            mock.patch.object(sqlcipher,'connect',side_effect=AssertionError('No source SQL')) as connection:
-                        worker.run();reader.assert_not_called();connection.assert_not_called()
-                        self.assertIn('Unrecognized rekordbox recovery state',worker.error)
-                        with mock.patch.object(controller,'_recover_pending') as dispatch:
-                            controller.recover_before_read(Path('/foreign/master.db'));dispatch.assert_not_called()
-                        connection.assert_not_called()
-                    self.assertEqual(journal.read_bytes(),original)
-                    # Foreign and invalid permissions disable writes without blocking ordinary browsing.
-                    body=json.loads(path.read_bytes());body['library_id']='another-library'
-                    body['database']='/foreign/master.db'
-                    for permission in (body,{'format':'invalid-authority-format'}):
-                        path.write_text(json.dumps(permission))
-                        with mock.patch('desktop.workers.rekordbox_db.load_live',return_value=lib) as reader:
+                    journal=controller._write_root(lib)/'transaction.json';journal.parent.mkdir(parents=True,mode=0o700)
+                    journal.write_text(json.dumps(self.routing_header(lib,'unknown-media-recovery')))
+                    original=journal.read_bytes()
+                    accepted=json.loads(path.read_bytes())
+                    foreign_permission={**accepted,'library_id':'another-library','database':str(foreign.source)}
+                    invalid={'format':'invalid-authority-format'}
+                    # Unknown recovery blocks reads independently of a grant.
+                    # Permission removal cannot hide the shared journal.
+                    for permission in (accepted,foreign_permission,invalid,None):
+                        if permission is None:path.unlink()
+                        else:path.write_text(json.dumps(permission))
+                        permission_bytes=path.read_bytes() if path.exists() else None
+                        with mock.patch('desktop.workers.rekordbox_db.load_live') as reader, \
+                                mock.patch.object(sqlcipher,'connect',side_effect=AssertionError('No source SQL')) as connection, \
+                                mock.patch.object(controller,'_recover_pending') as dispatch:
+                            worker=RefreshWorker(Path(lib.source));worker.preflight=controller.recover_before_read
+                            worker.run();reader.assert_not_called();connection.assert_not_called();dispatch.assert_not_called()
+                            self.assertEqual(worker.error,
+                                'RecoveryRequired: Unrecognized shared native recovery scope; evidence preserved')
+                        self.assertEqual(journal.read_bytes(),original)
+                        self.assertEqual(path.read_bytes() if path.exists() else None,permission_bytes)
+                        self.assertEqual(Path(lib.source).read_bytes(),source_bytes)
+                        self.assertEqual(Path(foreign.source).read_bytes(),foreign_bytes)
+                    # Retire only this generated unknown-journal fixture. With
+                    # a clean namespace foreign/invalid grants do not veto reads.
+                    journal.unlink()
+                    for permission in (foreign_permission,invalid):
+                        path.write_text(json.dumps(permission));permission_bytes=path.read_bytes()
+                        with mock.patch('desktop.workers.rekordbox_db.load_live',return_value=lib) as reader, \
+                                mock.patch.object(sqlcipher,'connect',side_effect=AssertionError('No source SQL')) as connection:
                             worker=RefreshWorker(Path(lib.source));worker.preflight=controller.recover_before_read
                             worker.run();reader.assert_called_once_with(Path(lib.source));self.assertEqual(worker.error,'')
-                    self.assertEqual(journal.read_bytes(),original)
+                            connection.assert_not_called()
+                        self.assertEqual(path.read_bytes(),permission_bytes)
+                        self.assertFalse(journal.exists())
                 finally:controller.shutdown()
 
     def test_refresh_recovers_before_read_and_stops_when_recovery_is_unknown(self):

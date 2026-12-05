@@ -11,6 +11,8 @@ from dataclasses import dataclass
 import io
 
 from .ipod_export_witness import stored_metadata
+from .stock_artwork import parse_stock_artwork_slots
+from .stock_artwork_links import prepare_native_artwork_references
 from .stock_ipod_capture import StockIpodNativeCapture
 from .stock_ipod_catalog_state import StockCatalogWitness
 from .stock_ipod_shadow import StockIpodShadow
@@ -93,6 +95,9 @@ def observe_linked_catalog(witness: StockCatalogWitness, captured: StockIpodNati
                 or occurrences != tuple(dbid for _local, dbid in binding.members)):
             changes.add(binding.key)
     metadata = {}
+    reference_graph = prepare_native_artwork_references(captured.database, captured.artwork_database,
+        parse_stock_artwork_slots(captured.artwork_database) if captured.artwork_database else {})
+    effective_links = {row.dbid: row.image_id for row in reference_graph.tracks}
     artwork = {}
     local_counts = Counter(row.local_id for row in witness.rows)
     dbid_counts = Counter(row.dbid for row in witness.rows)
@@ -106,7 +111,7 @@ def observe_linked_catalog(witness: StockCatalogWitness, captured: StockIpodNati
         if str(actual.get('location') or '') != row.location:
             raise ValueError('Observed linked song location changed')
         metadata[pair] = stored_metadata(actual)
-        artwork[row.dbid] = int(actual.get('mhiiLink') or 0)
+        artwork[row.dbid] = effective_links.get(row.dbid, 0)
     return LinkedCatalogObservation(frozenset(changes), frozenset(live_keys),
         frozenset(local for local, _dbid in wanted), frozenset(dbid for _local, dbid in wanted),
         metadata, artwork)

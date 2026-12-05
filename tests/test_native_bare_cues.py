@@ -127,7 +127,11 @@ class BareNativeCues(unittest.TestCase):
         audio=track.path.read_bytes()
         controller=self.case.controller
         self.assertTrue(controller.request_cue(self.tid,'hot',0,'add',777))
-        self.case.wait(lambda:not controller.pending and not self.native.shared.busy)
+        # This real writer opens nine keyed connections and durably backs up,
+        # applies and reads back SQL. Its bounded IO settlement wait is not a
+        # product-latency assertion or the synthetic planners' shorter budget.
+        self.case.wait(lambda:not controller.pending and not self.native.shared.busy,
+                       timeout_seconds=20)
         fresh=cue_store.PilotCueStore(authority,store.root).snapshot()
         self.assertEqual((fresh.cues[0]['ContentID'],fresh.cues[0]['InMsec']),('2',777))
         self.assertEqual(rekordbox_db.cue_snapshot_fields(fresh)['source_cues'][0]['position_ms'],777)

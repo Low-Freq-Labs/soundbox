@@ -20,7 +20,7 @@ from desktop.workers import _OneShotArt
 from soundbox import artencode
 from soundbox.artwork import ArtCache, ArtResult
 from soundbox.library import Library, Track
-from soundbox.state_repository import StateRepository
+from soundbox.state_repository import StateRepository, read_state
 from tests.test_save_shutdown import _Window
 
 
@@ -124,6 +124,118 @@ class ArtworkRequestOwnership(unittest.TestCase):
         self.assertEqual((w.art_cache.root/'chosen.jpg').read_bytes(),artencode.ensure_device_safe(newer.data))
         self.release.set();self.settle()
         self.assertEqual((w.art_cache.root/'chosen.jpg').read_bytes(),artencode.ensure_device_safe(newer.data))
+
+    def preference_writer(self):
+        from desktop.state_commit import StateCommitter
+        from desktop.tag_controller import TagEditController
+
+        w = self.window
+        w.tag_controller = TagEditController(self.root / 'source-state', w,
+                                              store_factory=lambda _source: None)
+        w._state_committer = StateCommitter(w)
+        w._settings_dirty_keys = set()
+        self.addCleanup(w.tag_controller.owner.drain)
+        self.addCleanup(w._state_committer.owner.drain)
+        return w._state_committer
+
+    def save_preferences(self, committer, values):
+        w = self.window
+        w.settings.update(values)
+        w._settings_dirty_keys.update(values)
+        self.assertTrue(w._flush_settings_preferences())
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(loop.quit)
+        committer.owner.drained.connect(loop.quit)
+        timer.start(3000)
+        if committer.preferences_pending:
+            loop.exec()
+        committer.owner.drained.disconnect(loop.quit)
+        self.assertFalse(committer.preferences_pending)
+        self.assertIsNone(committer.preferences_error)
+        saved = read_state(w._state_repository.path)['settings']
+        for key, value in values.items():
+            self.assertEqual(saved[key], value)
+
+    def test_accepted_manual_choice_survives_durable_theme_and_column_preferences(self):
+        w = self.window
+        committer = self.preference_writer()
+        w.art_cache = w.art_cache.for_library(w.lib)
+        w.art_cache.store_ok('chosen', picture('red'))
+        old_cover = w.art_cache.cover_snapshot('chosen').data
+        curation = {'chosen': 'Preserved title'}
+        w._state_repository.save({'title_overrides': curation})
+        repository = w._state_repository
+        generations = (repository.generation, repository.area.generation)
+        revision = repository.capture_save_revision().revision
+        blue = picture('blue')
+        self.held(blue)
+
+        self.save_preferences(committer, {'theme_accent': '#2468ac'})
+        self.save_preferences(committer, {'columns_state': 'generated-column-geometry'})
+        self.assertIs(w._state_repository, repository)
+        self.assertEqual((repository.generation, repository.area.generation), generations)
+        self.assertGreater(repository.capture_save_revision().revision, revision)
+        self.assertTrue(w._art_requests.manual_pending('chosen'))
+        self.assertEqual(w.art_cache.cover_snapshot('chosen').data, old_cover)
+
+        self.release.set()
+        self.settle()
+        self.assertEqual(w.art_cache.cover_snapshot('chosen').data,
+                         artencode.ensure_device_safe(blue.data))
+        self.assertEqual(read_state(repository.path), {
+            'settings': {'theme_accent': '#2468ac',
+                         'columns_state': 'generated-column-geometry'},
+            'title_overrides': curation,
+        })
+        w._flash_status.assert_called_once_with('Art set ✓', 5)
+
+    def test_preference_save_does_not_allow_artwork_to_cross_repository_replacement(self):
+        w = self.window
+        committer = self.preference_writer()
+        self.held(picture('blue'))
+        self.save_preferences(committer, {'theme_accent': '#2468ac'})
+        previous = w._state_repository
+        replacement = StateRepository(previous.path)
+        replacement.load()
+        self.assertEqual((replacement.generation, replacement.area.generation),
+                         (previous.generation, previous.area.generation))
+        w._state_repository = replacement
+        canonical = read_state(replacement.path)
+        cover = w.art_cache.cover_snapshot('chosen').data
+
+        self.release.set()
+        self.settle()
+        self.assertEqual(w.art_cache.cover_snapshot('chosen').data, cover)
+        self.assertEqual(read_state(replacement.path), canonical)
+        w._flash_status.assert_called_once_with('Artwork target changed; choose the image again', 8)
+
+    def test_durable_preferences_do_not_revive_manual_choice_after_generated_restore(self):
+        from soundbox import backup
+
+        w = self.window
+        committer = self.preference_writer()
+        w.art_cache = w.art_cache.for_library(w.lib)
+        w.art_cache.store_ok('chosen', picture('red'))
+        restored_cover = w.art_cache.cover_snapshot('chosen').data
+        self.save_preferences(committer, {'theme_accent': '#111111'})
+        output = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'backup.zip'
+        backup.export_backup(self.root, output)
+        self.held(picture('blue'))
+        self.save_preferences(committer, {'theme_accent': '#2468ac'})
+        generation = w._state_repository.area.generation
+
+        # Exercise the engine fence directly. Ordinary UI Restore separately
+        # drains accepted manual choices before publishing its replacement.
+        backup.restore_backup(self.root, output)
+        self.assertEqual(w._state_repository.area.generation, generation + 1)
+        self.release.set()
+        self.settle()
+        current = ArtCache(self.root / 'art').for_library(w.lib)
+        self.assertEqual(current.cover_snapshot('chosen').data, restored_cover)
+        self.assertEqual(read_state(w._state_repository.path)['settings']['theme_accent'], '#111111')
+        w._flash_status.assert_called_once_with('Artwork target changed; choose the image again', 8)
 
     def test_bound_source_aba_discards_old_manual_completion_without_touching_new_choice(self):
         w = self.window

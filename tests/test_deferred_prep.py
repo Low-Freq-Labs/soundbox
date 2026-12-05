@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import os
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -98,10 +99,16 @@ class DurablePrep(unittest.TestCase):
         if self.gate:self.gate.set()
         self.controller.stop();self.native.shared.shutdown();self.window.close();self.window.deleteLater();self.app.processEvents()
 
-    def wait(self, condition):
-        for _ in range(1000):
-            if condition():return
-            QTest.qWait(5)
+    def wait(self, condition, *, timeout_seconds=None):
+        if timeout_seconds is None:
+            for _ in range(1000):
+                if condition():return
+                QTest.qWait(5)
+        else:
+            deadline = time.monotonic() + timeout_seconds
+            while time.monotonic() < deadline:
+                if condition():return
+                QTest.qWait(5)
         self.fail('Deferred prep did not settle: '+repr(self.controller.pending))
 
     def test_cues_and_grid_wait_for_native_owner_then_confirm_exactly(self):

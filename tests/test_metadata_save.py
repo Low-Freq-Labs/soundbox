@@ -7,6 +7,7 @@ from unittest import mock
 
 from soundbox import metadata_fields as fields, metadata_save as saves
 from soundbox import native_metadata_plan as text_plan, rekordbox_metadata_store as legacy
+from soundbox import rekordbox_hot_cue_profile as analysed
 from soundbox.state_repository import StateRepository, StateChangedError, read_state
 from soundbox.rekordbox_write import ConflictError, WriteProofError, _connect
 
@@ -21,7 +22,16 @@ def native_row(values):
 
 
 def profile(name):
-    return text_plan.UNICODE_PROFILE if name in ('title', 'artist') else next(iter(fields.field_contract(name).profiles))
+    if name in ('title', 'artist'):
+        return text_plan.UNICODE_PROFILE
+    return {
+        'album': fields.ALBUM_FIELD_PROFILE, 'genre': fields.GENRE_FIELD_PROFILE,
+        'label': fields.LABEL_FIELD_PROFILE, 'year': fields.YEAR_FIELD_PROFILE,
+        'release_date': fields.RELEASE_DATE_FIELD_PROFILE, 'comments': fields.COMMENTS_FIELD_PROFILE,
+        'play_count': fields.PLAY_COUNT_FIELD_PROFILE, 'rating': fields.RATING_FIELD_PROFILE,
+        'color': fields.COLOR_FIELD_PROFILE, 'hot_cue_auto_load': fields.HOT_CUE_AUTO_LOAD_FIELD_PROFILE,
+        'key': fields.KEY_FIELD_PROFILE, 'lyricist': fields.LYRICIST_FIELD_PROFILE,
+    }[name]
 
 
 def build(changes, raw, *, info=None, tokens=None, related_names=None, predecessors=(), catalogs=None):
@@ -55,6 +65,88 @@ def freeze(save):
 
 
 class CompleteMetadataSave(unittest.TestCase):
+    def analysed_observation(self, value):
+        return native_row(dict(HotCueAutoLoad=value, Analysed=105, FileType=11,
+            ServiceID=0, ContentLink=14, AlbumID='', DeliveryControl='on', usn=None,
+            rb_data_status=0, rb_local_data_status=0, rb_local_deleted=0, rb_local_synced=0))
+
+    def analysed_save(self, display, raw='on', *, predecessors=()):
+        overlays, _tokens = saves.capture_overlays({}, {}, BINDING['local_id'], ('hotCueAutoLoad',))
+        return saves.build(SCOPE, BINDING, {'hotCueAutoLoad': display}, {'HotCueAutoLoad': raw},
+            profiles={'hot_cue_auto_load': analysed.PROFILE}, overlays=overlays,
+            predecessors=predecessors)
+
+    def analysed_request(self, save):
+        row = save['fields'][0]
+        return dict(format=analysed.REQUEST_FORMAT, profile=analysed.PROFILE,
+            operation_id=row['operation_id'], library_id=SCOPE['library_id'],
+            track_id=BINDING['native_id'], track_uuid=BINDING['track_uuid'],
+            path=BINDING['path'], field='hot_cue_auto_load', expected=row['expected'],
+            raw_expected=row['raw_expected'], value=row['value'],
+            timestamp='2026-12-03 01:59:01.369 +00:00')
+
+    def test_analysed_latest_causal_result_encodes_uppercase_and_ack_alone_rebases(self):
+        first = self.analysed_save('Off')
+        first = saves.freeze_requests(first, {'hot_cue_auto_load': self.analysed_request(first)})
+        second = self.analysed_save('On', predecessors=[first])
+        row = second['fields'][0]
+        self.assertEqual((row['raw_expected'], row['expected'], row['value']), ('on', 'on', 'ON'))
+        self.assertEqual(row['predecessor'], dict(save_id=first['id'],
+            operation_id=first['fields'][0]['operation_id']))
+        saves.validate_fifo([first, second])
+        with self.assertRaises(WriteProofError):
+            saves.freeze_requests(second, {'hot_cue_auto_load': self.analysed_request(second)})
+        repository = self.repository()
+        repository.save({'settings': {'test_metadata_saves': {'save': second}}})
+        with self.assertRaises(WriteProofError):
+            saves.durable_next_field(second, repository, PATH)
+        original = deepcopy(second)
+        ack, _, _ = saves.acknowledge(first, scope=SCOPE, binding=BINDING,
+            observed_raw=self.analysed_observation(''), written_raw=self.analysed_observation(''),
+            related_names={}, info={}, tokens={})
+        rebased = saves.resolve_predecessor(second, ack)
+        self.assertEqual(second, original)
+        row = rebased['fields'][0]
+        self.assertEqual((row['raw_expected'], row['expected'], row['value']), ('', '', 'ON'))
+        self.assertEqual(row['operation_id'], original['fields'][0]['operation_id'])
+        self.assertIsNone(row['predecessor'])
+        ready = saves.freeze_requests(rebased, {'hot_cue_auto_load': self.analysed_request(rebased)})
+        self.assertEqual(saves.next_field(ready)['request']['profile'], analysed.PROFILE)
+
+    def test_analysed_latest_on_refuses_later_off_before_admission(self):
+        first = self.analysed_save('Off')
+        second = self.analysed_save('On', predecessors=[first])
+        with self.assertRaises(WriteProofError):
+            self.analysed_save('Off', predecessors=[first, second])
+        third = self.analysed_save('On', predecessors=[first, second])
+        self.assertEqual(third['fields'][0]['predecessor']['save_id'], second['id'])
+        saves.validate_fifo([first, second, third])
+        for invalid in ([first, third], [second, first], [first, third, second]):
+            with self.assertRaises(WriteProofError):
+                saves.validate_fifo(invalid)
+
+    def test_analysed_noop_preserves_raw_and_new_request_cannot_borrow_old_profile(self):
+        for raw in ('on', 'ON'):
+            save = self.analysed_save('On', raw)
+            self.assertTrue(save['fields'][0]['noop'])
+            self.assertEqual(save['fields'][0]['value'], raw)
+            saves.freeze_requests(save, {})
+        save = self.analysed_save('Off')
+        request = self.analysed_request(save)
+        for changes in ({'profile': fields.HOT_CUE_AUTO_LOAD_FIELD_PROFILE}, {'format': 'v1'},
+                        {'raw_expected': 'ON'}, {'value': 'on'}):
+            with self.subTest(changes=changes), self.assertRaises(WriteProofError):
+                saves.freeze_requests(save, {'hot_cue_auto_load': {**request, **changes}})
+
+    def test_analysed_noop_ack_checks_fresh_full_eligibility_envelope(self):
+        save = saves.freeze_requests(self.analysed_save('On'), {})
+        observed = self.analysed_observation('on')
+        for key, value in (('Analysed', 0), ('ServiceID', 1), ('DeliveryControl', '')):
+            changed = dict(observed, **{key: value})
+            with self.subTest(key=key), self.assertRaises(WriteProofError):
+                saves.acknowledge(save, scope=SCOPE, binding=BINDING,
+                    observed_raw=changed, written_raw=changed, related_names={}, info={}, tokens={})
+
     def repository(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         repository = StateRepository(root / 'library.json')

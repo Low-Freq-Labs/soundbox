@@ -7,4 +7,4 @@ This renderer does not authorize source publication or accept a new codec/profil
 Keep private media and generated packets outside tracked source.
 
 Use the root `./check.sh` for the integrated proof tests and locked helper builds.
-Read [proof boundaries](../PROOFS.md) before invoking standalone tooling.
+Read the [source boundaries](../../../docs/rekordbox-prep.md) before invoking standalone tooling.

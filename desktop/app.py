@@ -413,6 +413,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if callable(bind_provider):
             bind_provider(data_dir)
         self._state_repository = repository if repository is not None else StateRepository(self._data_file)
+        self._prep_owned_queue = None
         if self._state_repository.path != self._data_file:
             raise ValueError('Initial repository belongs to a different SoundBox state area')
         self._state_maintenance = False
@@ -571,8 +572,13 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                                                   save_local=self._save_local_grid)
         # Apply saved chrome before building thousands of child widgets. Loading
         # state again later would also lose the repository's recovery receipt.
-        self._initial_state = (initial_state if initial_state is not None
-                               else self._state_repository.load())
+        if initial_state is None:
+            from .state_commit import load_owned_prep_state
+            self._initial_state, self._prep_owned_queue = load_owned_prep_state(self._state_repository)
+        else:
+            # Public initial_state can retain caller-owned aliases. Only the
+            # private repository producer may establish prepared prep custody.
+            self._initial_state = initial_state
         self.settings.update(self._initial_state.get('settings') or {})
         self._prepare_library_processes()
         self._apply_theme_color(self.settings.get('theme_accent'), save=False)
@@ -582,6 +588,12 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.native_analysis_controller = NativeAnalysisController(self)
         self.prep_controller = PrepEditController(self)
         self.metadata_controller = MetadataController(self)
+        from .metadata_permission_controller import MetadataPermissionController
+        from .metadata_permission_host import MetadataPermissionWindowHost
+        self.metadata_permission_host = MetadataPermissionWindowHost(self)
+        self.metadata_permission_controller = MetadataPermissionController(self.metadata_permission_host, self)
+        self.tag_controller.idle.connect(self.metadata_permission_controller.pump)
+        self.tag_controller.changed.connect(self.metadata_permission_controller.pump)
         self.graveyard_controller = GraveyardController(self)
         from .graveyard_presentation import GraveyardPresentation
         self.graveyard_presentation=GraveyardPresentation(self)
@@ -879,7 +891,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             del self._initial_state
         else:
             self._state_repository = StateRepository(self._data_file)
-            data = self._state_repository.load()
+            from .state_commit import load_owned_prep_state
+            data, self._prep_owned_queue = load_owned_prep_state(self._state_repository)
         self.art_cache.read_only = not self._state_repository.writable
         self._configure_art_sources()
         recovery = self._state_repository.recovery
@@ -1069,6 +1082,17 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                                                 expected_queues=expected_queues)
         except (OSError,ValueError,TypeError) as exc:
             failed(exc);return True
+
+    def _commit_prep_grid(self, request, committed, failed, *, current):
+        """Forward one closed prep command to its worker-owned canonical lane."""
+        from .state_commit import StateCommitter
+        if self._state_committer is None:
+            self._state_committer = StateCommitter(self)
+        try:
+            return self._state_committer.submit_prep_grid(request, committed, failed, current=current)
+        except (OSError, ValueError, TypeError) as error:
+            failed(error)
+            return True
 
     # ---------- settings ----------
 
@@ -1987,6 +2011,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         def started():
             if not navigation.start(sequence):
                 return
+            prep = getattr(self, 'prep_controller', None)
+            prepare_grid = getattr(prep, 'prepare_grid_selection', None)
+            if callable(prepare_grid):
+                prepare_grid(t.track_id, load_request)
             if capture_autoplay:
                 self._install_autoplay_context(navigation.committed)
             elif audition:
@@ -2216,8 +2244,14 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
 
     @observe_inline_commit
     def _on_cell_edited(self, field: str, track_id: str, value: str):
-        if not track_id or field not in ('title','artist'):
+        if not track_id:
             return False
+        if field not in ('title', 'artist'):
+            from .inline_metadata import save
+            context = self.model.committing_metadata_context
+            accepted = save(self, context, field, track_id, value)
+            self.model.confirm_metadata_edit(context, accepted)
+            return accepted
         controller=getattr(self,'metadata_controller',None)
         if controller is not None and self.lib and self.lib.source_kind=='rekordbox-db':
             accepted=controller.enqueue(track_id,{field:value or ''})
@@ -3089,10 +3123,14 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.table.setObjectName("TrackTable")
         self.model = TrackModel()
         self.model.setParent(self.table)
+        from . import inline_metadata
+        self.model.metadata_editable = lambda track_id, field: inline_metadata.editable(self, track_id, field)
+        self.model.metadata_context = lambda track_id, field: inline_metadata.capture(self, track_id, field)
+        self.model.metadata_context_current = lambda context: inline_metadata.current(self, context)
         self.table.setModel(self.model)
         self.model.modelReset.connect(self._update_player_navigation)
         self.model.layoutChanged.connect(self._update_player_navigation)
-        self.model.cell_edited.connect(self._on_cell_edited)  # inline Title/Artist edits
+        self.model.cell_edited.connect(self._on_cell_edited)
         self.table.setItemDelegate(CellEditDelegate(self.table))  # pre-filled editors
         # No keypress/double-click editing — a stray Space would wipe a cell. The
         # ONLY way in is the right-click menu (which calls self.table.edit()).
@@ -3479,6 +3517,15 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._art_restart = True
             self._art_worker.stop()
 
+    def _prep_source_occurrence(self):
+        """Keep same-source refreshes; a real departure/reentry gets a new owner."""
+        scope = source_scope(self.lib) if self.lib is not None else None
+        if (not hasattr(self, '_prep_source_session')
+                or scope != getattr(self, '_prep_source_scope', None)):
+            self._prep_source_scope = scope
+            self._prep_source_session = object()
+        return self._prep_source_session
+
     def _apply_loaded_library(self, *, already_projected=False,prepared_native_ids=None,
                               reset_navigation=False):
         """Prepare the loaded source without replacing the current device page.
@@ -3486,6 +3533,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         Source selection explicitly resets navigation; ordinary readback and
         metadata acknowledgements retain the user's latest presentation choice.
         """
+        MainWindow._prep_source_occurrence(self)
         from soundbox.metadata_cleanup_policy import choice_for
         self.lib.metadata_cleanup_enabled = choice_for(self.settings, self.lib) == 'clean'
         # A fresh library can have different add-times than the one it replaces
@@ -3921,6 +3969,35 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             status = "Not loaded · choose a database or XML export"
         section.set_state(status, str(self._rekordbox_database_path()), source,
                           busy=busy, custom=bool(self.settings.get("rekordbox_db_path")))
+        permissions = getattr(self, 'metadata_permission_controller', None)
+        host = getattr(self, 'metadata_permission_host', None)
+        if permissions is None or host is None:
+            return
+        owner = host.capture_permission_owner()
+        capabilities = host.permission_capabilities(owner) if owner is not None else {}
+        labels = dict(title='Title', artist='Artist', album='Album', genre='Genre', label='Label',
+                      year='Year', release_date='Release date', comments='Comments',
+                      play_count='DJ play count', rating='Rating', color='Color',
+                      hot_cue_auto_load='Hot Cue Auto Load', key='Key', lyricist='Lyricist')
+        from soundbox.rekordbox_hot_cue_profile import PROFILE as analysed_profile
+        options = []
+        for field, profile in capabilities:
+            label = labels[field]
+            if field in ('title', 'artist'):
+                label += ' — bare local tracks'
+            elif field == 'hot_cue_auto_load':
+                label += ' — analysed WAV' if profile == analysed_profile else ' — bare local tracks'
+            options.append((label, (field, profile)))
+        callback = (lambda field, profile, captured=owner:
+                    self._revoke_metadata_permission(field, profile, captured)) if owner is not None else None
+        message = ('Finishing accepted saves before revocation…' if permissions.pending else permissions.error)
+        section.set_permission_state(options, callback, busy=permissions.pending, message=message)
+
+    def _revoke_metadata_permission(self, field, profile, owner):
+        if not self.metadata_permission_host.permission_owner_current(owner):
+            self._flash_status('Library changed; select its current permission again', 8)
+            return False
+        return self.metadata_permission_controller.request_revoke(field, profile)
 
     def _choose_rekordbox_database(self):
         if self._source_selection_reason():
@@ -3999,6 +4076,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             if result is not None:
                 accepted = self._on_refresh_done(result, metadata_changed_ids=getattr(w,'metadata_changed_ids',()),
                                                  selection_path=selection)
+                if accepted:
+                    self.tag_controller.retry_native_support_after_refresh()
                 if not accepted and selection is not None:
                     error = 'Database selection could not be saved; the previous library is retained.'
             if error:
@@ -9033,7 +9112,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         menu = QMenu(self)
         binding = capture_tracks(self, ids)
         clicked = capture_tracks(self, (tid,))
-        if key in ("title", "artist"):
+        if self.model.flags(idx) & Qt.ItemIsEditable:
             menu.addAction("Edit", self._table_menu_edit(idx))
         if key == "artist":
             cur_artist = self.model._rows[idx.row()].get("artist") or ""
@@ -9230,7 +9309,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         idx = self.table.currentIndex()
         if not idx.isValid():
             return
-        col = idx.column() if COLUMNS[idx.column()][0] in ("title", "artist") else 0
+        col = idx.column() if self.model.flags(idx) & Qt.ItemIsEditable else 0
         self._table_edit_at(self.model.index(idx.row(), col))
 
     def _copy_filenames(self, ids: list[str]):
@@ -10810,6 +10889,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if hasattr(self,'_remember_stock_device_view'):
             self._remember_stock_device_view()
         self._shutting_down = True
+        permissions = getattr(self, 'metadata_permission_controller', None)
+        if permissions is not None:
+            permissions.close()
         presentation=getattr(self,'graveyard_presentation',None)
         if presentation is not None:presentation.stop()
         self._device_preparation_owner=None
@@ -10941,6 +11023,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         """Quit admission only: ordinary editing and source pumps stay open."""
         if getattr(self, '_shutting_down', False):
             return ''
+        permissions = vars(self).get('metadata_permission_controller')
+        if permissions is not None and permissions.pending:
+            permissions.pump()
+            return 'Finishing a metadata permission change — SoundBox remains open'
         pages=vars(self).get('usb_device_pages')
         if pages is not None and pages._unadmitted_settings:
             return 'USB changes need Retry or Discard before closing — SoundBox remains open'
@@ -11078,7 +11164,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return False
         if auto_close and guard is None:
             from .quit_saves import QuitSaves
-            guard = self._quit_saves = QuitSaves(self)
+            guard = QuitSaves(self,
+                pending_save_reason=lambda *, retained: MainWindow._pending_save_reason(self, retained=retained),
+                defer_quit_for_saves=lambda: MainWindow._defer_quit_for_saves(self))
+            self._quit_saves = guard
         if guard is not None:guard.defer(requested=auto_close)
         message = ('Checking saved edits before closing…' if guard is not None and guard.checkpoint is not None
                    else reason.replace('SoundBox remains open','closing when ready')

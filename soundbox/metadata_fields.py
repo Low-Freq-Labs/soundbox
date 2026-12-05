@@ -8,6 +8,9 @@ from dataclasses import dataclass
 from datetime import date
 
 from . import native_metadata_plan as text_plan
+from . import rekordbox_hot_cue_profile as analysed_switch
+from . import rekordbox_ordinary_scalar as ordinary
+from . import rekordbox_ordinary_related as related
 from .rekordbox_metadata_pilot import (
     ALBUM_FIELD_PROFILE, GENRE_FIELD_PROFILE, LABEL_FIELD_PROFILE,
     YEAR_FIELD_PROFILE, RELEASE_DATE_FIELD_PROFILE, COMMENTS_FIELD_PROFILE,
@@ -30,18 +33,18 @@ class Field:
 FIELDS = (
     Field('title', 'title', 'Title', text_plan.PROFILES),
     Field('artist', 'artist', 'ArtistID', text_plan.PROFILES, 'related'),
-    Field('album', 'album', 'AlbumID', frozenset((ALBUM_FIELD_PROFILE,)), 'related'),
-    Field('genre', 'genre', 'GenreID', frozenset((GENRE_FIELD_PROFILE,)), 'related'),
-    Field('label', 'label', 'LabelID', frozenset((LABEL_FIELD_PROFILE,)), 'related'),
-    Field('year', 'year', 'ReleaseYear', frozenset((YEAR_FIELD_PROFILE,)), 'integer'),
+    Field('album', 'album', 'AlbumID', frozenset((ALBUM_FIELD_PROFILE, related.PROFILE)), 'related'),
+    Field('genre', 'genre', 'GenreID', frozenset((GENRE_FIELD_PROFILE, related.PROFILE)), 'related'),
+    Field('label', 'label', 'LabelID', frozenset((LABEL_FIELD_PROFILE, related.PROFILE)), 'related'),
+    Field('year', 'year', 'ReleaseYear', frozenset((YEAR_FIELD_PROFILE, ordinary.PROFILE)), 'integer'),
     Field('release_date', 'releaseDate', 'ReleaseDate', frozenset((RELEASE_DATE_FIELD_PROFILE,))),
-    Field('comments', 'comments', 'Commnt', frozenset((COMMENTS_FIELD_PROFILE,))),
+    Field('comments', 'comments', 'Commnt', frozenset((COMMENTS_FIELD_PROFILE, ordinary.PROFILE))),
     Field('play_count', 'playCount', 'DJPlayCount', frozenset((PLAY_COUNT_FIELD_PROFILE,)), 'integer'),
-    Field('rating', 'rating', 'Rating', frozenset((RATING_FIELD_PROFILE,)), 'integer'),
-    Field('color', 'color', 'ColorID', frozenset((COLOR_FIELD_PROFILE,)), 'catalog'),
+    Field('rating', 'rating', 'Rating', frozenset((RATING_FIELD_PROFILE, ordinary.PROFILE)), 'integer'),
+    Field('color', 'color', 'ColorID', frozenset((COLOR_FIELD_PROFILE, ordinary.PROFILE)), 'catalog'),
     Field('hot_cue_auto_load', 'hotCueAutoLoad', 'HotCueAutoLoad',
-          frozenset((HOT_CUE_AUTO_LOAD_FIELD_PROFILE,)), 'switch'),
-    Field('key', 'key', 'KeyID', frozenset((KEY_FIELD_PROFILE,)), 'catalog'),
+          frozenset((HOT_CUE_AUTO_LOAD_FIELD_PROFILE, analysed_switch.PROFILE)), 'switch'),
+    Field('key', 'key', 'KeyID', frozenset((KEY_FIELD_PROFILE, ordinary.PROFILE)), 'catalog'),
     Field('lyricist', 'lyricist', 'Lyricist', frozenset((LYRICIST_FIELD_PROFILE,))),
 )
 _BY_NAME = {field.name: field for field in FIELDS}
@@ -167,14 +170,21 @@ def validate_value(name, value, *, profile, expected=False):
     """Validate protocol values; related protocols still require raw ID CAS."""
     field = field_contract(name)
     _profile(field, profile)
-    if expected and name in ('title', 'artist'):
+    if profile == ordinary.PROFILE:
+        ordinary.validate_value(name, value, expected=expected)
+    elif profile == related.PROFILE:
+        related.validate_value(name, value, expected=expected)
+    elif expected and name in ('title', 'artist'):
         # Historical requests frame the captured predecessor independently of
         # the desired text profile. An empty/Unicode/padded prior Title must not
         # acquire new desired-value restrictions when old requests reconstruct.
         if type(value) is not str or len(value) > 4096 or '\0' in value:
             raise WriteProofError('Invalid captured native metadata text')
     elif name in SCALAR_VALIDATORS:
-        SCALAR_VALIDATORS[name](value, expected=expected)
+        if name == analysed_switch.FIELD and profile == analysed_switch.PROFILE:
+            analysed_switch.validate_value(value)
+        else:
+            SCALAR_VALIDATORS[name](value, expected=expected)
     else:
         # Artist/title legacy profiles and their reset behavior stay separate
         # from the new bare ASCII related-row profiles.
@@ -183,7 +193,7 @@ def validate_value(name, value, *, profile, expected=False):
                         unicode=unicode)
 
 
-def decode_editor_changes(changes, *, profiles):
+def decode_editor_changes(changes, *, profiles, raw_predecessors=None):
     """Decode a complete Save before returning any intent.
 
     Title/Artist values here are resolved native intentions. Their existing
@@ -203,19 +213,26 @@ def decode_editor_changes(changes, *, profiles):
         if type(value) is not str or '\0' in value or len(value) > 4096:
             raise WriteProofError('Invalid metadata editor value')
         if field.encoding == 'integer':
+            if value == '' and profiles.get(field.name) == ordinary.PROFILE:
+                value = '0'
             if not value.isascii() or not value.isdecimal() or len(value) > 10 or str(int(value)) != value:
                 raise WriteProofError('Metadata integer display must be canonical decimal text')
             value = int(value)
         elif field.encoding == 'switch':
             if value not in ('On', 'Off'):
                 raise WriteProofError('Invalid Hot Cue Auto Load display value')
-            value = 'on' if value == 'On' else ''
+            if profiles.get(field.name) == analysed_switch.PROFILE:
+                if type(raw_predecessors) is not dict or field.name not in raw_predecessors:
+                    raise WriteProofError('Analysed switch encoding needs its exact raw predecessor')
+                value = analysed_switch.encode_switch(value, raw_predecessors[field.name])
+            else:
+                value = 'on' if value == 'On' else ''
         validate_value(field.name, value, profile=profiles.get(field.name))
         result[field.name] = value
     return result
 
 
-def prepare_save_values(changes, observations, *, profiles, related_names=None):
+def prepare_save_values(changes, observations, *, profiles, related_names=None, causal_values=None):
     """Preflight every desired value and raw predecessor, or refuse the whole Save.
 
     Related protocols compare names today; carry the independently observed raw
@@ -223,7 +240,16 @@ def prepare_save_values(changes, observations, *, profiles, related_names=None):
     or unknown related name is reconstructed from a displayed row or overlay.
     Full row/profile planning and durable queue admission must follow before SQL.
     """
-    decoded = decode_editor_changes(changes, profiles=profiles)
+    causal_values = {} if causal_values is None else causal_values
+    if type(causal_values) is not dict:
+        raise WriteProofError('Metadata causal values require their exact latest field predecessors')
+    raw_predecessors = {}
+    if type(changes) is dict:
+        for editor in changes:
+            field = _BY_EDITOR.get(editor)
+            if field is not None:
+                raw_predecessors[field.name] = causal_values.get(field.name, raw_value(field.name, observations))
+    decoded = decode_editor_changes(changes, profiles=profiles, raw_predecessors=raw_predecessors)
     related_names = {} if related_names is None else related_names
     if type(related_names) is not dict:
         raise WriteProofError('Observed related metadata names are required')
@@ -233,18 +259,24 @@ def prepare_save_values(changes, observations, *, profiles, related_names=None):
         raw = raw_value(name, observations)
         expected = raw
         if field.encoding == 'related':
-            if raw not in (None, ''):
+            ordinary_related = profiles[name] == related.PROFILE
+            empty = related.empty_raw(name, raw) if ordinary_related else raw in (None, '')
+            if not empty:
                 _native_id(raw)
                 if name not in related_names or type(related_names[name]) is not str:
                     raise WriteProofError('The related native name is unavailable; refresh before saving')
                 expected = related_names[name]
             else:
                 expected = ''
-            if (name == 'album' and raw is None or name == 'genre' and raw in (None, '')
+            if not ordinary_related and (name == 'album' and raw is None or name == 'genre' and raw in (None, '')
                     or name == 'label' and raw == ''):
                 raise WriteProofError('The raw related predecessor is outside its measured profile')
+            if ordinary_related:
+                related.validate_predecessor(name, expected, raw)
         validate_value(name, expected, profile=profiles[name], expected=True)
-        if name == 'hot_cue_auto_load' and value == 'on' and not same_raw(raw, value):
+        if name == analysed_switch.FIELD and profiles[name] == analysed_switch.PROFILE:
+            analysed_switch.validate_transition(raw_predecessors[name], value, allow_noop=True)
+        elif name == 'hot_cue_auto_load' and value == 'on' and not same_raw(raw, value):
             # The bare reference measures Off only. The independently observed
             # analysed checkbox writes uppercase ON; it cannot validate a bare
             # lowercase On transition. Same-value readback remains harmless.

@@ -226,7 +226,7 @@ class TagPopupBrowsing(unittest.TestCase):
         win.lib = replace(win.lib, source_kind='rekordbox-db', source_library_id='library',
             source_tags=self.tags, tracks_by_id={key:replace(track, source_tag_ids=[], source_uuid='uuid-' + key)
                                                for key, track in win.lib.tracks_by_id.items()})
-        controller = SimpleNamespace(lib=win.lib, reason=mock.Mock(return_value=''),
+        controller = SimpleNamespace(lib=win.lib, verified=True, reason=mock.Mock(return_value=''),
             selected_tags=mock.Mock(return_value=[set()]), request=mock.Mock(return_value=True),
             probe=mock.Mock(), footer_status_text='', status_text='')
         definitions = SimpleNamespace(reason=lambda:'', deletion_reason=lambda:'', rename_reason=lambda:'',

@@ -93,13 +93,91 @@ def _destination_key(path: str) -> str:
     return unicodedata.normalize("NFD", normalized).casefold()
 
 
+@contextmanager
+def _create_absent_export_root(
+        requested: Path, expected: Path, sources: list[Path],
+) -> Iterator[os.stat_result]:
+    """Create only absent components, retaining the first opened root identity.
+
+    mkdir has no returned entity descriptor. A replacement before its first
+    no-follow open remains an unresolved boundary; later observations must not
+    repin the root or remove an uncertain occupant.
+    """
+    assert_target_safe(requested, sources)
+    if requested.resolve() != expected:
+        raise RuntimeError('Export target changed before root creation')
+    parent = expected
+    missing = []
+    while True:
+        try:
+            observed = parent.lstat()
+        except FileNotFoundError:
+            missing.append(parent.name)
+            parent = parent.parent
+            continue
+        if not stat_mod.S_ISDIR(observed.st_mode):
+            raise RuntimeError('Export root parent is not a real directory')
+        break
+    if not missing:
+        raise RuntimeError(f'Device target appeared during export planning: {expected}')
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    descriptor = os.open(parent, flags)
+    try:
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != (observed.st_dev, observed.st_ino):
+            raise RuntimeError('Export root parent changed before creation')
+        for component in reversed(missing):
+            current = parent.lstat()
+            if (not stat_mod.S_ISDIR(current.st_mode)
+                    or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)):
+                raise RuntimeError('Export root parent changed during creation')
+            if requested.resolve() != expected:
+                raise RuntimeError('Export target alias changed during root creation')
+            # EEXIST is a conflict, including an arriving link or directory.
+            os.mkdir(component, dir_fd=descriptor)
+            child = os.open(component, flags, dir_fd=descriptor)
+            try:
+                created = os.fstat(child)
+                named = os.stat(component, dir_fd=descriptor, follow_symlinks=False)
+                if (not stat_mod.S_ISDIR(created.st_mode)
+                        or not stat_mod.S_ISDIR(named.st_mode)
+                        or created.st_dev != opened.st_dev
+                        or (created.st_dev, created.st_ino) != (named.st_dev, named.st_ino)):
+                    raise RuntimeError('Created export directory changed before identity pin')
+            except BaseException:
+                os.close(child)
+                raise
+            os.close(descriptor)
+            descriptor = child
+            opened = created
+            parent = parent / component
+        yield opened
+    finally:
+        os.close(descriptor)
+
+
 class DeviceSession:
     """Pinned, revalidated authority for one mounted export target."""
 
     def __init__(
             self, target: Path, sources: list[Path], *, create: bool = True,
-            allow_external_roots: bool = False):
+            allow_external_roots: bool = False, require_absent: bool = False,
+            expected_target: Path | None = None):
         requested = target.expanduser()
+        self._allow_external_roots = bool(allow_external_roots)
+        if require_absent:
+            if not create:
+                raise ValueError('Absent export root admission requires creation')
+            expected = expected_target if expected_target is not None else requested.resolve()
+            with _create_absent_export_root(requested, expected, sources) as created:
+                self.target = expected
+                self._device = created.st_dev
+                self._inode = created.st_ino
+                assert_target_safe(requested, sources)
+                if requested.resolve(strict=True) != self.target:
+                    raise RuntimeError('Export target alias changed after root creation')
+                self.revalidate()
+            return
         # A generic explicit export folder may not exist yet. Creating exactly
         # that target is the session's first and only pre-identity write.
         if create:
@@ -112,7 +190,6 @@ class DeviceSession:
         stat = self.target.stat()
         self._device = stat.st_dev
         self._inode = stat.st_ino
-        self._allow_external_roots = bool(allow_external_roots)
 
     @property
     def mount_identity(self) -> tuple[int, int]:
@@ -1053,7 +1130,8 @@ def run(
     live progress bar. should_cancel() is polled before each file; if it returns
     True the copy stops cleanly (files already copied are kept).
     """
-    target = target.expanduser().resolve()
+    requested_target = target.expanduser()
+    target = requested_target.resolve()
     if concise_playlists is None:
         concise_playlists = rockbox_media_cache is not None or (target / '.rockbox').is_dir()
     if concise_playlists:
@@ -1095,9 +1173,10 @@ def run(
         if target.exists():
             raise RuntimeError(f"Device target appeared during export planning: {target}")
         session = DeviceSession(
-            target,
+            requested_target,
             [*guard_paths, *[path for pf in files.values()
-             for path in (pf.canonical_source, pf.source)]])
+             for path in (pf.canonical_source, pf.source)]],
+            require_absent=True, expected_target=target)
         validate_inputs = None  # The one admission check preceded root creation.
     managed_files = {
         str(path): dict(row)

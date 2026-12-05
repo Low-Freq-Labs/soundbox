@@ -321,11 +321,21 @@ class RawMetadataObservations(unittest.TestCase):
                     +' WHERE ID=?',(*changes.values(),'1'))
             finally:connection.close()
         update(values)
+        connection = _connect(source, readonly=True)
+        try:
+            eligibility_columns = ('Analysed', 'FileType', 'ServiceID', 'ContentLink', 'usn',
+                'DeliveryControl', 'rb_data_status', 'rb_local_data_status',
+                'rb_local_deleted', 'rb_local_synced')
+            eligibility = dict(zip(eligibility_columns, connection.execute(
+                'SELECT ' + ','.join('"' + name + '"' for name in eligibility_columns)
+                + " FROM djmdContent WHERE ID='1'").fetchone(), strict=True))
+        finally:
+            connection.close()
         reader=NativeReaderProcess(root/'reader');self.addCleanup(reader.close)
         before=sha256(source.read_bytes()).hexdigest()
         first=reader.read_preview(source)
         track=first.tracks_by_id['1']
-        expected={'Title':'日本語 - Song',**values}
+        expected={'Title':'日本語 - Song',**values, **eligibility}
         self.assertEqual(track.source_metadata_raw,expected)
         self.assertIs(type(track.source_metadata_raw['Rating']),int)
         self.assertEqual((track.year,track.rating,track.info['hotCueAutoLoad']),('','','Off'))

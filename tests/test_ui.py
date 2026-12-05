@@ -8282,7 +8282,27 @@ class ImportedFiles(unittest.TestCase):
         self._td.cleanup()
 
     def test_import_joins_collection(self):
-        _win._import_files([str(self.f1), str(self.f2)])
+        import time
+        from PySide6.QtTest import QTest
+
+        # This module shares a window. Retire earlier imports' queued 500-ms
+        # passes and join their worker before asserting the idle rearm path.
+        # An owned pass intentionally keeps the periodic timer stopped.
+        _finish_import_probes(self)
+        quiet_after = time.monotonic() + 0.6
+        deadline = time.monotonic() + 5
+        while time.monotonic() < quiet_after or _win._wf_fill_worker is not None:
+            self.assertLess(time.monotonic(), deadline, 'Earlier waveform preparation did not retire')
+            worker = _win._wf_fill_worker
+            if worker is not None:
+                worker.requestInterruption()
+                worker.wait(10)
+            QTest.qWait(10)  # deliver finished, actual join and queued rescan
+        self.assertIsNone(_win._wf_fill_worker)
+        _win._waveform_recheck_timer.stop()
+        with mock.patch.object(_win, '_arm_waveform_rechecks', wraps=_win._arm_waveform_rechecks) as arm:
+            _win._import_files([str(self.f1), str(self.f2)])
+        arm.assert_called_once_with()
         self.assertEqual(len(_win.imported), 2)
         names = [t.name for t in _win._collection_tracks()]
         self.assertIn("Rezz Live @ Red Rocks 2026", names)

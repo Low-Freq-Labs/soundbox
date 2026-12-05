@@ -10,6 +10,8 @@ from soundbox import rekordbox_tag_definitions as definitions
 from soundbox import rekordbox_tag_order as tag_order
 from soundbox import rekordbox_tag_rename as tag_rename
 from soundbox.rekordbox_write import WriteProofError, assert_rekordbox_closed
+from soundbox.state_repository import StateChangedError, VerificationChanged
+from .native_permissions import capture_attention, attention_reason
 from .tag_controller import device_blocks_library_work
 from .source_intent_admission import SourceIntentAdmission, SourceQueueAcknowledgement
 
@@ -26,7 +28,10 @@ class TagDefinitionController(QObject):
         self.deletion_factory = deletion_store_factory
         self.order_factory = order_store_factory
         self.rename_factory = rename_store_factory
+        self._production_permission_admission = all(factory is None for factory in (
+            store_factory, deletion_store_factory, order_store_factory, rename_store_factory))
         self.loader = loader
+        self._permission_attention = None
         self.closing = False
         # Creation and ordering share the same ACK-to-publication handoff;
         # a durable queue removal cannot expose an older catalog to new input.
@@ -114,6 +119,9 @@ class TagDefinitionController(QObject):
 
     def reason(self):
         w = self.window
+        attention = attention_reason(w, self._permission_attention)
+        if attention:
+            return attention
         if self.publication_retry_pending:return self._creation_publication_error
         if self.queue_error():
             return self.queue_error()
@@ -130,6 +138,8 @@ class TagDefinitionController(QObject):
         if not self.factory and definitions.load_authority(
                 self.tags.data_root / 'rekordbox-tag-definition-authority.json',
                 Path(lib.source), lib.source_library_id) is None:
+            if self._production_permission_admission:
+                return self.tags.native_permission_reason('tag-create', definitions.NATIVE_CREATE_PROFILE.profile)
             return 'Creating tags is not enabled for this library yet'
         return ''
 
@@ -350,6 +360,9 @@ class TagDefinitionController(QObject):
 
     def rename_reason(self,tag_id=None,tag_uuid=None):
         w=self.window;lib=w.lib
+        attention = attention_reason(w, self._permission_attention)
+        if attention:
+            return attention
         if tag_id is not None and self.pending_creation(tag_id,tag_uuid):
             return self.pending_creation_reason(tag_id,tag_uuid)
         if self.queue_error():return self.queue_error()
@@ -364,6 +377,8 @@ class TagDefinitionController(QObject):
             return 'Finish or discard this tag’s pending assignments before renaming it'
         if not self.rename_factory and tag_rename.load_authority(
                 self.tags.data_root/tag_rename.AUTHORITY_FILE,Path(lib.source),lib.source_library_id) is None:
+            if self._production_permission_admission:
+                return self.tags.native_permission_reason('tag-rename', tag_rename.NATIVE_RENAME_PROFILE.profile)
             return 'Native tag renaming awaits separate acceptance for this library'
         return ''
 
@@ -380,6 +395,9 @@ class TagDefinitionController(QObject):
 
     def order_reason(self,*,pending=True):
         w=self.window;lib=w.lib
+        attention = attention_reason(w, self._permission_attention)
+        if attention:
+            return attention
         if self.publication_retry_pending:return self._creation_publication_error
         if self.queue_error():return self.queue_error()
         if self.ack.error:return 'Finishing the saved tag change acknowledgement'
@@ -402,6 +420,8 @@ class TagDefinitionController(QObject):
             return 'The source tag identities or order changed; refresh before dragging again'
         if not self.order_factory and tag_order.load_authority(
                 self.tags.data_root/'rekordbox-tag-order-authority.json',Path(lib.source),lib.source_library_id) is None:
+            if self._production_permission_admission:
+                return self.tags.native_permission_reason('tag-order', tag_order.NATIVE_ORDER_PROFILE.profile)
             return 'Native tag reordering awaits separate acceptance for this library'
         return ''
 
@@ -473,6 +493,9 @@ class TagDefinitionController(QObject):
 
     def deletion_reason(self):
         w = self.window
+        attention = attention_reason(w, self._permission_attention)
+        if attention:
+            return attention
         if self.queue_error():
             return self.queue_error()
         if any(self._ordering(job['request']) for job in self.pending):
@@ -488,7 +511,10 @@ class TagDefinitionController(QObject):
         if not self.deletion_factory and definitions.load_deletion_authority(
                 self.tags.data_root / 'rekordbox-tag-definition-delete-authority.json',
                 Path(lib.source), lib.source_library_id) is None:
-            return 'Deleting tags is not enabled for this library yet'
+            reason = (self.tags.native_permission_reason('tag-delete', definitions.NATIVE_HISTORY_DELETE_PROFILE.profile)
+                      if self._production_permission_admission else 'Deleting tags is not enabled for this library yet')
+            if reason:
+                return reason
         if not lib.source_tags and not any(self._deleting(job['request']) for job in self.pending):
             return 'There are no My Tags to delete'
         return ''
@@ -601,6 +627,16 @@ class TagDefinitionController(QObject):
         if (job['source'], job['library_id']) != (str(lib.source), lib.source_library_id):
             self.status('Switch to the original library to finish its tag change')
             return
+        domain, factory = (
+            ('tag-rename', self.rename_factory) if self._renaming(job['request']) else
+            ('tag-order', self.order_factory) if self._ordering(job['request']) else
+            ('tag-delete', self.deletion_factory) if self._deleting(job['request']) else
+            ('tag-create', self.factory))
+        permission = None
+        if (self._production_permission_admission and factory is None
+                and self.tags.native_permission_intent_required(lib, domain)):
+            permission = self.tags.capture_native_permission_intent(
+                lib, (domain,), {('settings', QUEUE, 0): job})
 
         def work():
             try:
@@ -609,6 +645,13 @@ class TagDefinitionController(QObject):
                 if str(exc) == 'Close rekordbox and its background agent before editing':
                     return dict(waiting=True)
                 raise
+            if permission is not None:
+                try:
+                    permission()
+                except VerificationChanged:
+                    return dict(permission_recheck=True)
+                except StateChangedError as exc:
+                    return dict(permission_attention=str(exc))
             self.tags._recover_pending(lib)
             if self._renaming(job['request']):
                 authority=tag_rename.load_authority(self.tags.data_root/tag_rename.AUTHORITY_FILE,
@@ -640,6 +683,14 @@ class TagDefinitionController(QObject):
         def completed(worker):
             if (submitted_scope[1:]!=self.admission._context()[1:]
                     or not self.admission.current_owner()):return
+            if not worker.error and worker.result.get('permission_recheck'):
+                self.schedule()
+                return
+            if not worker.error and worker.result.get('permission_attention'):
+                self._permission_attention = capture_attention(w, worker.result['permission_attention'])
+                self.timer.stop()
+                self.status(worker.result['permission_attention'])
+                return
             if worker.error:
                 self.fail(worker.error, job)
                 return
@@ -725,6 +776,10 @@ class TagDefinitionController(QObject):
         self.window._flash_status(message, 12)
 
     def retry(self):
+        attention = attention_reason(self.window, self._permission_attention)
+        if attention:
+            self.status(attention)
+            return False
         if self.publication_retry_pending and not self.ack.pending:
             # A gesture captured during the source write can still need its
             # own canonical admission. Finish that exact tail before the

@@ -454,6 +454,75 @@ class DeviceNavigationPublication(unittest.TestCase):
                     self.assertEqual(w.lib.tracks_by_id['2'].name, 'Fresh saved title')
                     self.assertIs(w.device_content_stack.currentWidget(), pages)
 
+    def pending_usb_restore(self):
+        _item, pages, tree = self.select_device('generic_usb', scrollable=True)
+        bar = tree.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 5)
+        pages._remember_view()
+        pages._states[pages._view_key]['scroll'] = 5
+        pages._restore_view()
+        return pages, tree, bar
+
+    def apply_usb_snapshot(self, pages, snapshot, *, attachment=None, profile=None):
+        pages.set_snapshot(snapshot, name='Generated USB',
+            profile=profile or self.window._device_profiles[self.window._current_device_path],
+            free=500, drift=None, attachment=attachment)
+
+    def test_same_snapshot_noop_keeps_positive_pending_scroll_restore(self):
+        pages, tree, bar = self.pending_usb_restore()
+        selected = tree.currentItem()
+        snapshot = pages._snapshot
+        with mock.patch('desktop.usb_device_view.QTreeWidgetItemIterator',
+                        side_effect=AssertionError('No-op snapshot traversed rows')):
+            self.apply_usb_snapshot(pages, snapshot,
+                                    attachment=pages._presentation_attachment)
+            self.app.processEvents()
+        self.assertEqual(bar.value(), 5)
+        self.assertIs(tree.currentItem(), selected)
+
+    def test_same_snapshot_changed_attachment_aba_cancels_old_restore(self):
+        pages, _tree, bar = self.pending_usb_restore()
+        snapshot = pages._snapshot
+        attachment = pages._presentation_attachment
+        chosen = bar.value()
+        self.apply_usb_snapshot(pages, snapshot, attachment=('replacement', 2))
+        self.apply_usb_snapshot(pages, snapshot, attachment=attachment)
+        self.app.processEvents()
+        self.assertEqual(bar.value(), chosen)
+
+    def test_same_snapshot_changed_role_aba_cancels_old_restore(self):
+        pages, _tree, bar = self.pending_usb_restore()
+        snapshot = pages._snapshot
+        profile = pages._delete_profile
+        chosen = bar.value()
+        self.apply_usb_snapshot(pages, snapshot,
+            profile=SimpleNamespace(kind='ipod_usb', has_stock_ipod=True,
+                                    has_rockbox=False, cdj_export=True))
+        self.apply_usb_snapshot(pages, snapshot, profile=profile)
+        self.app.processEvents()
+        self.assertEqual(bar.value(), chosen)
+
+    def test_same_view_snapshot_roundtrip_keeps_latest_queued_restore(self):
+        pages, _tree, bar = self.pending_usb_restore()
+        original = pages._snapshot
+        incoming = replace(original)
+        self.apply_usb_snapshot(pages, incoming)
+        bar.setValue(12)
+        self.apply_usb_snapshot(pages, original)
+        self.app.processEvents()
+        self.assertEqual(bar.value(), 12)
+
+    def test_source_refresh_and_newer_usb_gesture_keep_current_selection(self):
+        pages, tree, bar = self.pending_usb_restore()
+        QTest.keyClick(tree, Qt.Key_End)
+        selected = tree.currentItem()
+        chosen = bar.value()
+        self.window._publish_metadata_library(self.fresh(), ('2',))
+        self.app.processEvents()
+        self.assertIs(tree.currentItem(), selected)
+        self.assertEqual(bar.value(), chosen)
+        self.assertIs(self.window.device_content_stack.currentWidget(), pages)
+
     def test_late_source_result_keeps_the_newer_selected_device_and_settings_page(self):
         w = self.window
         self.select_device('stock_ipod', '/synthetic/OLD')

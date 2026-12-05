@@ -11,6 +11,8 @@ from uuid import uuid4
 from PySide6.QtCore import QObject, QTimer
 
 from .task_owner import DeferredCall
+from .native_permissions import capture_attention, attention_reason
+from soundbox.state_repository import StateChangedError, VerificationChanged
 
 from soundbox import analysis, analysis_jobs, local_grid, track_analysis
 from soundbox.native_media import metadata_identity_proof, METADATA_PENDING
@@ -127,6 +129,8 @@ class NativeAnalysisController(QObject):
     def __init__(self,window,*,factory=None):
         super().__init__(window);self.window=window;self.tags=window.tag_controller
         self.factory=factory;self.closing=False;self.active='';self.not_before=0.0
+        self._production_permission_admission = factory is None
+        self._permission_attention = None
         self._grid_revalidated=set()
         self._detection_reconciled=set()
         self._discovery_observation=None
@@ -202,9 +206,60 @@ class NativeAnalysisController(QObject):
         job=index.get((str(lib.source or ''),str(lib.source_library_id or ''),track.track_id))
         return job is not None and analysis_jobs.matches(job,lib,track)
 
-    def discover(self):
+    def stage_accepted(self, accepted_ids, *, library=None):
+        """Stage only an accepted result's native job in its caller's next save."""
+        w = self.window
+        lib = library or w.lib
+        if lib is None or lib.source_kind != 'rekordbox-db' or not self.tags.verified:
+            return False
+        if w.lib is None or (str(lib.source), lib.source_library_id) != (str(w.lib.source), w.lib.source_library_id):
+            raise WriteProofError('Analysis publication belongs to another selected source')
+        queue = list(self.pending)
+        validate(queue)
+        queued = {job['local_id'] for job in queue if
+                  (job['source'], job['library_id']) == (str(lib.source), lib.source_library_id)}
+        done = w.settings.get(DONE, {})
+        for tid in dict.fromkeys(accepted_ids):
+            track = lib.tracks_by_id.get(tid)
+            if (track is None or tid in queued or track.imported or track.source_analysis_path
+                    or not track.source_uuid or tid in lib.source_binding_issues):
+                continue
+            record = analysis.saved_result(w.settings.get('analysis_results', {}), track)
+            profile = publication_route(track.path)
+            if not record or profile is None:
+                continue
+            effective = local_grid.effective_result(record)
+            if not effective.get('beats') or effective.get('bpm') is None or effective.get('key') is None:
+                continue
+            identity = dict(source=str(lib.source), library_id=lib.source_library_id,
+                            local_id=tid, native_id=track.native_id, uuid=track.source_uuid)
+            if done.get(completion_key({**identity, 'profile': profile})) == digest(record):
+                continue
+            if len(queue) >= 256:
+                raise WriteProofError('Native analysis publication queue is full; retain the accepted result')
+            job = dict(id=str(uuid4()), **identity, record=deepcopy(record), error='')
+            if profile == cbr.PROFILE:
+                job['profile'] = profile
+            queue.append(job)
+            queued.add(tid)
+        if queue == self.pending:
+            return False
+        validate(queue)
+        w.settings[KEY] = queue
+        return True
+
+    def discover(self, *, accepted_ids=()):
         """Explicit inventory invalidation; status-only wakeups are filtered."""
         if self.closing:return
+        w = self.window
+        before = w.settings.get(KEY)
+        if accepted_ids and self.stage_accepted(accepted_ids) and not w._save_state():
+            if before is None:
+                w.settings.pop(KEY, None)
+            else:
+                w.settings[KEY] = before
+            self.status('Analysis publication intention could not be saved')
+            return False
         if self._discover() is False:
             self._discovery_observation=None
         else:self._discovery_observation=self._discovery_inputs()
@@ -212,11 +267,19 @@ class NativeAnalysisController(QObject):
     def _discover(self):
         w=self.window
         if self.closing or not w.lib or not self.tags.verified:return
+        attention = attention_reason(w, self._permission_attention)
+        if attention:
+            self.status(attention)
+            return
         try:validate(self.pending)
         except (ValueError,WriteProofError):return
         permissions={profile:publication(profile).load_authority(self.tags.data_root/publication(profile).authority_file,
                      w.lib.source,w.lib.source_library_id) for profile in (INITIAL_WAV_PROFILE,cbr.PROFILE)}
-        if not any(permission is not None for permission in permissions.values()) and self.factory is None:return
+        explicit_profiles = {profile: self._production_permission_admission and self.factory is None and
+            self.tags.native_permission_intent_required(w.lib, 'cbr-analysis' if profile == cbr.PROFILE else 'wav-analysis')
+            for profile in permissions}
+        if (not any(permission is not None for permission in permissions.values())
+                and self.factory is None):return
         queued={j['local_id'] for j in self.selected_pending};queue=list(self.pending);revalidated=[]
         # Older builds rejected valid adaptive grids after exact packet equality
         # had already passed. Revalidate that one obsolete refusal once per
@@ -242,7 +305,10 @@ class NativeAnalysisController(QObject):
             if not record:continue
             profile=publication_route(track.path)
             if profile is None:continue
-            if permissions[profile] is None and self.factory is None:continue
+            if permissions[profile] is None and self.factory is None:
+                continue
+            if self.factory is None and explicit_profiles[profile]:
+                continue  # Scoped grants never opt other saved results into publication.
             identity=dict(source=str(w.lib.source),library_id=w.lib.source_library_id,
                 local_id=tid,native_id=track.native_id,uuid=track.source_uuid)
             effective=local_grid.effective_result(record)
@@ -263,6 +329,11 @@ class NativeAnalysisController(QObject):
         from .tag_controller import device_blocks_library_work
         w=self.window
         if self.closing or w._shutting_down or not self.pending:return
+        attention = attention_reason(w, self._permission_attention)
+        if attention:
+            self.timer.stop()
+            self.status(attention)
+            return
         try:validate(self.pending)
         except (ValueError,WriteProofError) as exc:self.fail(str(exc));return
         pending=self.selected_pending
@@ -321,14 +392,38 @@ class NativeAnalysisController(QObject):
             self.fail('Analysis belongs to a different source identity',job['id']);return
         profile=job.get('profile',INITIAL_WAV_PROFILE);backend=publication(profile)
         authority=backend.load_authority(self.tags.data_root/backend.authority_file,w.lib.source,w.lib.source_library_id)
-        if authority is None and self.factory is None:self.fail('Native analysis awaits library acceptance',job['id']);return
+        domain = 'cbr-analysis' if profile == cbr.PROFILE else 'wav-analysis'
+        if authority is None and self.factory is None:
+            if not self._production_permission_admission:
+                self.fail('Native analysis awaits library acceptance', job['id'])
+                return
+            reason = self.tags.native_permission_reason(domain, profile)
+            if reason:
+                self.status(reason)
+                return
+        permission = None
+        if (self._production_permission_admission and self.factory is None
+                and self.tags.native_permission_intent_required(lib, domain)):
+            index = next(index for index, row in enumerate(self.pending) if row['id'] == job['id'])
+            permission = self.tags.capture_native_permission_intent(
+                lib, (domain,), {('settings', KEY, index): job})
         confirmed=tuple(w.settings.get(RECEIPTS,[]))
         payload=publication_record(job['record'])
         def work():
+            nonlocal authority
             try:assert_rekordbox_closed()
             except WriteProofError as exc:
                 if str(exc)=='Close rekordbox and its background agent before editing':return dict(waiting=True)
                 raise
+            if permission is not None:
+                try:
+                    permission()
+                except VerificationChanged:
+                    return dict(permission_recheck=True)
+                except StateChangedError as exc:
+                    return dict(permission_attention=str(exc))
+                authority = backend.load_authority(self.tags.data_root / backend.authority_file,
+                                                  lib.source, lib.source_library_id)
             self.tags._recover_pending(lib)
             if self.factory:
                 return dict(detection_pending=True) if reconcile_only else self.factory(job)
@@ -377,6 +472,14 @@ class NativeAnalysisController(QObject):
             return result
         def completed(worker):
             self.active=''
+            if not worker.error and worker.result.get('permission_recheck'):
+                self.schedule()
+                return
+            if not worker.error and worker.result.get('permission_attention'):
+                self._permission_attention = capture_attention(w, worker.result['permission_attention'])
+                self.timer.stop()
+                self.status(worker.result['permission_attention'])
+                return
             if worker.error:
                 if worker.error==METADATA_PENDING:
                     self.not_before=time.monotonic()+2
@@ -454,6 +557,10 @@ class NativeAnalysisController(QObject):
         if can_continue:self.schedule()
 
     def retry(self):
+        attention = attention_reason(self.window, self._permission_attention)
+        if attention:
+            self.status(attention)
+            return
         try:validate(self.pending)
         except (ValueError,WriteProofError) as exc:self.fail(str(exc));return
         old=self.pending;eligible={j['id'] for j in self.selected_pending}

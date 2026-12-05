@@ -205,8 +205,13 @@ class UsbViewScrollState(unittest.TestCase):
     def test_deferred_restore_preserves_both_saved_scroll_positions(self):
         playlist = self.pages.playlist_tree.verticalScrollBar()
         overview = self.pages.overview_scroll.verticalScrollBar()
+        self.pages.overview_scroll.widget().setMinimumHeight(3000)
+        self.pages.set_page(0)
+        self.app.processEvents()
+        self.assertGreater(playlist.maximum(), 200)
+        self.assertGreater(overview.maximum(), 300)
+        self.events.clear()
         self.pages._restoring = True
-        overview.setRange(0, 1000)
         playlist.setValue(0)
         overview.setValue(0)
         saved = self.pages._states['fixture']
@@ -219,3 +224,120 @@ class UsbViewScrollState(unittest.TestCase):
         self.assertFalse(self.pages._restoring)
         self.assertFalse(self.pages._view_save_timer.isActive())
         self.assertEqual(self.events, [])
+
+    def queue_restore(self, value=200):
+        bar = self.pages.playlist_tree.verticalScrollBar()
+        self.assertGreater(bar.maximum(), value)
+        self.pages._states['fixture']['scroll'] = value
+        self.pages._restoring = True
+        self.pages._restore_view()
+        self.pages._restoring = False
+        return bar
+
+    def test_newer_real_keyboard_scroll_wins_over_queued_restore(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        bar = self.queue_restore()
+        QTest.keyClick(bar, Qt.Key_End)
+        chosen = bar.value()
+        self.assertGreater(chosen, 200)
+        self.app.processEvents()
+        self.assertEqual(bar.value(), chosen)
+        self.assertEqual(self.pages._states['fixture']['scroll'], chosen)
+
+    def test_keyboard_at_existing_boundary_still_retires_queued_restore(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        bar = self.pages.playlist_tree.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        self.pages._remember_view()
+        self.queue_restore()
+        chosen = bar.value()
+        QTest.keyClick(bar, Qt.Key_End)
+        self.assertEqual(bar.value(), chosen)
+        self.app.processEvents()
+        self.assertEqual(bar.value(), chosen)
+
+    def test_newer_keyboard_selection_and_its_scroll_survive_queued_restore(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        tree = self.pages.playlist_tree
+        tree.setCurrentItem(tree.topLevelItem(0).child(0))
+        bar = self.queue_restore()
+        QTest.keyClick(tree, Qt.Key_End)
+        chosen = tree.currentItem()
+        chosen_scroll = bar.value()
+        self.assertIs(chosen, tree.topLevelItem(0).child(599))
+        self.assertGreater(chosen_scroll, 200)
+        self.app.processEvents()
+        self.assertIs(tree.currentItem(), chosen)
+        self.assertEqual(bar.value(), chosen_scroll)
+
+    def test_selection_capture_then_newer_keyboard_scroll_keep_new_state_owner(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        tree = self.pages.playlist_tree
+        bar = self.queue_restore()
+        old_state = self.pages._states['fixture']
+        selected = tree.topLevelItem(0).child(100)
+        tree.setCurrentItem(selected)
+        self.assertIsNot(self.pages._states['fixture'], old_state)
+        QTest.keyClick(bar, Qt.Key_End)
+        chosen = bar.value()
+        self.assertGreater(chosen, 200)
+        self.app.processEvents()
+        self.assertIs(tree.currentItem(), selected)
+        self.assertEqual(bar.value(), chosen)
+
+    def test_newer_tab_choice_survives_and_cancels_old_scroll_callback(self):
+        bar = self.queue_restore()
+        self.pages.set_page(0)
+        chosen_scroll = bar.value()
+        self.app.processEvents()
+        self.assertEqual(self.pages.stack.currentIndex(), 0)
+        self.assertEqual(bar.value(), chosen_scroll)
+
+    def test_newer_restore_for_same_view_wins_without_tree_walk_at_delivery(self):
+        bar = self.queue_restore(200)
+        self.queue_restore(400)
+        with mock.patch('desktop.usb_device_view.QTreeWidgetItemIterator',
+                        side_effect=AssertionError('Deferred restore traversed rows')):
+            self.app.processEvents()
+        self.assertEqual(bar.value(), 400)
+
+    def test_compatible_layout_value_change_does_not_cancel_saved_restore(self):
+        bar = self.queue_restore(200)
+        self.pages._restoring = True
+        bar.setValue(50)
+        self.pages._restoring = False
+        self.app.processEvents()
+        self.assertEqual(bar.value(), 200)
+
+    def test_real_wheel_gesture_wins_over_pending_restore(self):
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        bar = self.queue_restore(200)
+        viewport = self.pages.playlist_tree.viewport()
+        position = QPointF(viewport.rect().center())
+        wheel = QWheelEvent(position, position, QPoint(), QPoint(0, -120),
+                            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+        self.app.sendEvent(viewport, wheel)
+        chosen = bar.value()
+        self.assertNotEqual(chosen, 200)
+        self.app.processEvents()
+        self.assertEqual(bar.value(), chosen)
+
+    def test_replaced_state_root_cancels_old_restore_even_with_equal_view_key(self):
+        from copy import deepcopy
+        bar = self.queue_restore(200)
+        self.pages._states = deepcopy(self.pages._states)
+        chosen = bar.value()
+        self.app.processEvents()
+        self.assertEqual(bar.value(), chosen)
+
+    def test_layout_scroll_signal_keeps_frozen_saved_offset(self):
+        bar = self.queue_restore(200)
+        bar.setValue(50)
+        self.assertEqual(self.pages._states['fixture']['scroll'], 50)
+        self.app.processEvents()
+        self.assertEqual(bar.value(), 200)

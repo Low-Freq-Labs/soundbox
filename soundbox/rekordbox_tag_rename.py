@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import json
 import sqlite3
 from uuid import UUID, uuid4
 
@@ -72,7 +73,8 @@ class TagRenameAuthority:
 
 def load_authority(path:Path,source:Path,library_id:str):
     try:
-        data=definitions._read_json(path,64*1024)
+        from .native_permission_repository import read_authority_payload
+        data=json.loads(read_authority_payload(path,source,library_id,'tag-rename'))
         if data.get('format')!=AUTHORITY_FORMAT:return None
         data['pilot_operation_ids']=tuple(data.get('pilot_operation_ids',()))
         authority=TagRenameAuthority(**data)

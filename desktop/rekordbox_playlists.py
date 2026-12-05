@@ -20,6 +20,8 @@ from soundbox.rekordbox_playlist_plan import smart_tag_rule, ordinary_request_re
 from soundbox.rekordbox_playlist_store import (PlaylistStore, load_authority, request_for, validate_request,
     command_requests, validate_collection_pins,CREATE_SMART_OPERATIONS,CREATE_ORDINARY_OPERATIONS)
 from soundbox.rekordbox_write import WriteProofError, assert_rekordbox_closed
+from soundbox.state_repository import StateChangedError, VerificationChanged
+from .native_permissions import capture_attention, attention_reason
 from .choices import Menu, exec_transient_menu
 from .task_owner import DeferredCall
 from .tag_controller import device_blocks_library_work
@@ -253,6 +255,8 @@ class PlaylistEditController(QObject):
     def __init__(self, window, *, store_factory=None):
         super().__init__(window);self.window=window;self.tags=window.tag_controller
         self.factory=store_factory;self.closing=False;self.not_before=0.0
+        self._production_permission_admission = store_factory is None
+        self._permission_attention = None
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(2000)
         self.timer.timeout.connect(self.pump)
         self._pump_wakeup=DeferredCall(self._scheduled_pump,self)
@@ -313,6 +317,9 @@ class PlaylistEditController(QObject):
         return ''
 
     def reason(self):
+        attention = attention_reason(self.window, self._permission_attention)
+        if attention:
+            return attention
         if self.queue_error():return self.queue_error()
         if self.ack.pending:return 'Finishing the playlist save acknowledgement; try again shortly'
         if self.admission.error:return 'The pending playlist intention needs retry or discard'
@@ -322,6 +329,8 @@ class PlaylistEditController(QObject):
             return 'Refresh the native rekordbox library to manage playlists'
         if not self.factory and load_authority(self.tags.data_root/'rekordbox-playlist-authority.json',
                                               lib.source,lib.source_library_id) is None:
+            if self._production_permission_admission:
+                return self.tags.native_permission_reason('playlists', 'ordinary-crud-membership')
             return 'Native playlist editing is not enabled for this library'
         return ''
 
@@ -338,6 +347,8 @@ class PlaylistEditController(QObject):
         if reason or self.factory:return reason
         lib=self.window.lib
         authority=load_authority(self.tags.data_root/'rekordbox-playlist-authority.json',lib.source,lib.source_library_id)
+        if self._production_permission_admission and authority is None:
+            return self.tags.native_permission_reason('playlists', 'native-sibling-reorder')
         return '' if authority and authority.reorder_accepted else 'Native playlist reordering awaits acceptance for this library'
 
     def smart_reason(self):
@@ -348,6 +359,9 @@ class PlaylistEditController(QObject):
         lib = self.window.lib
         authority = load_authority(self.tags.data_root / 'rekordbox-playlist-authority.json',
                                    lib.source, lib.source_library_id)
+        if self._production_permission_admission and authority is None:
+            from soundbox.rekordbox_playlist_store import SMART_CREATE_PROFILE
+            return self.tags.native_permission_reason('playlists', SMART_CREATE_PROFILE)
         return smart_creation_reason(authority)
 
     def smart_append_reason(self):
@@ -356,6 +370,9 @@ class PlaylistEditController(QObject):
         from soundbox.rekordbox_playlist_store import smart_append_creation_reason
         lib=self.window.lib
         authority=load_authority(self.tags.data_root/'rekordbox-playlist-authority.json',lib.source,lib.source_library_id)
+        if self._production_permission_admission and authority is None:
+            from soundbox.rekordbox_playlist_store import SMART_APPEND_CREATE_PROFILE
+            return self.tags.native_permission_reason('playlists', SMART_APPEND_CREATE_PROFILE)
         return smart_append_creation_reason(authority)
 
     def smart_creation_reason(self):
@@ -368,6 +385,9 @@ class PlaylistEditController(QObject):
         from soundbox.rekordbox_playlist_store import smart_normalized_creation_reason
         lib=self.window.lib
         authority=load_authority(self.tags.data_root/'rekordbox-playlist-authority.json',lib.source,lib.source_library_id)
+        if self._production_permission_admission and authority is None and not self.factory:
+            from soundbox.rekordbox_playlist_store import SMART_NORMALIZED_CREATE_PROFILE
+            return self.tags.native_permission_reason('playlists', SMART_NORMALIZED_CREATE_PROFILE)
         return smart_normalized_creation_reason(authority)
 
     def creation_catalog(self,catalog,parent='root'):
@@ -435,7 +455,9 @@ class PlaylistEditController(QObject):
                    else SMART_DELETE_PROFILE)
         authority = (load_authority(self.tags.data_root / 'rekordbox-playlist-authority.json',
                                    lib.source, lib.source_library_id) if not self.factory else None)
-        reason = smart_deletion_reason(authority, profile=profile)
+        reason = (self.tags.native_permission_reason('playlists', SMART_LOCAL_DELETE_PROFILE)
+                  if self._production_permission_admission and authority is None and not self.factory
+                  else smart_deletion_reason(authority, profile=profile))
         if reason or identity is None:
             return reason
         from soundbox.rekordbox_playlist_plan import smart_delete_reason
@@ -447,6 +469,11 @@ class PlaylistEditController(QObject):
         from soundbox.rekordbox_playlist_store import smart_editing_reason
         lib=self.window.lib
         authority=load_authority(self.tags.data_root/'rekordbox-playlist-authority.json',lib.source,lib.source_library_id)
+        if self._production_permission_admission and authority is None and not self.factory:
+            from soundbox.rekordbox_playlist_store import SMART_RENAME_PROFILE, SMART_REORDER_PROFILE, SMART_MOVE_PROFILE
+            profile = {'rename_smart': SMART_RENAME_PROFILE, 'reorder_smart': SMART_REORDER_PROFILE,
+                       'move_smart': SMART_MOVE_PROFILE}[operation]
+            return self.tags.native_permission_reason('playlists', profile)
         return smart_editing_reason(authority,operation)
 
     def smart_move_reason(self):
@@ -458,6 +485,9 @@ class PlaylistEditController(QObject):
         from soundbox.rekordbox_playlist_store import node_move_reason
         lib=self.window.lib
         authority=load_authority(self.tags.data_root/'rekordbox-playlist-authority.json',lib.source,lib.source_library_id)
+        if self._production_permission_admission and authority is None and not self.factory:
+            from soundbox.rekordbox_playlist_store import NODE_MOVE_PROFILE
+            return self.tags.native_permission_reason('playlists', NODE_MOVE_PROFILE)
         return node_move_reason(authority)
 
     def normalized_creation_reason(self):
@@ -466,6 +496,9 @@ class PlaylistEditController(QObject):
         from soundbox.rekordbox_playlist_store import normalized_creation_reason
         lib=self.window.lib
         authority=load_authority(self.tags.data_root/'rekordbox-playlist-authority.json',lib.source,lib.source_library_id)
+        if self._production_permission_admission and authority is None and not self.factory:
+            from soundbox.rekordbox_playlist_store import NORMALIZED_CREATE_PROFILE
+            return self.tags.native_permission_reason('playlists', NORMALIZED_CREATE_PROFILE)
         return normalized_creation_reason(authority)
 
     def normalized_folder_reason(self):
@@ -474,6 +507,9 @@ class PlaylistEditController(QObject):
         from soundbox.rekordbox_playlist_store import normalized_folder_creation_reason
         lib=self.window.lib
         authority=load_authority(self.tags.data_root/'rekordbox-playlist-authority.json',lib.source,lib.source_library_id)
+        if self._production_permission_admission and authority is None and not self.factory:
+            from soundbox.rekordbox_playlist_store import NORMALIZED_FOLDER_CREATE_PROFILE
+            return self.tags.native_permission_reason('playlists', NORMALIZED_FOLDER_CREATE_PROFILE)
         return normalized_folder_creation_reason(authority)
 
     def has_pending_tag_creation_dependency(self,operation_id):
@@ -776,6 +812,11 @@ class PlaylistEditController(QObject):
         if self.reason():return
         if time.monotonic()<self.not_before:
             self.timer.start();return
+        permission = None
+        if (self._production_permission_admission and self.factory is None
+                and self.tags.native_permission_intent_required(lib, 'playlists')):
+            permission = self.tags.capture_native_permission_intent(
+                lib, ('playlists',), {('settings', QUEUE, 0): job})
         def work():
             # This subprocess check belongs in the worker, never a transport or
             # GUI callback. A running/unknown native owner postpones publication.
@@ -783,6 +824,13 @@ class PlaylistEditController(QObject):
             except WriteProofError as exc:
                 if str(exc)=='Close rekordbox and its background agent before editing':return dict(waiting=True)
                 raise
+            if permission is not None:
+                try:
+                    permission()
+                except VerificationChanged:
+                    return dict(permission_recheck=True)
+                except StateChangedError as exc:
+                    return dict(permission_attention=str(exc))
             self.tags._recover_pending(lib)
             store=(self.factory(lib) if self.factory else
                    PlaylistStore(load_authority(self.tags.data_root/'rekordbox-playlist-authority.json',
@@ -820,6 +868,14 @@ class PlaylistEditController(QObject):
                 result['library'] = self.tags.readback_library(lib)
             return result
         def completed(worker):
+            if not worker.error and worker.result.get('permission_recheck'):
+                self.schedule()
+                return
+            if not worker.error and worker.result.get('permission_attention'):
+                self._permission_attention = capture_attention(w, worker.result['permission_attention'])
+                self.timer.stop()
+                self.status(worker.result['permission_attention'])
+                return
             if worker.error:self.fail(worker.error, job);return
             if worker.result.get('waiting'):
                 self.not_before=time.monotonic()+2
@@ -1017,6 +1073,10 @@ class PlaylistEditController(QObject):
         else:w._flash_status('Original playlist operation: '+message,12)
 
     def retry(self):
+        attention = attention_reason(self.window, self._permission_attention)
+        if attention:
+            self.status(attention)
+            return False
         if self.ack.pending:
             accepted=self.ack.retry()
             if accepted:self.status('Saving playlist confirmation…')

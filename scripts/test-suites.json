@@ -67,7 +67,8 @@
         "test_rekordbox_catalog_digest",
         "test_rekordbox_reader_efficiency",
         "test_source_verification",
-        "test_native_reader_routing"
+        "test_native_reader_routing",
+        "test_metadata_enrollment"
       ],
       "integration": [
         "test_mac_process",
@@ -132,7 +133,14 @@
       "recovery": [
         "test_encrypted_backup",
         "test_rekordbox_metadata_field_store",
+        "test_metadata_protocol_adapter",
+        "test_rekordbox_hot_cue_profile",
+        "test_analysed_metadata_save_integration",
         "test_native_evidence_hashes",
+        "test_native_source_ownership",
+        "test_native_alias_recovery",
+        "test_metadata_permission_lifecycle",
+        "test_metadata_permission_controller",
         "test_native_cipher",
         "test_native_snapshot",
         "test_locator_store",
@@ -162,7 +170,19 @@
         "test_smart_playlist_metadata",
         "test_smart_playlist_move",
         "test_source_intent_admission",
-        "test_state_commit"
+        "test_state_commit",
+        "test_onboarding_recovery",
+        "test_rekordbox_6_compatibility",
+        "test_native_domain_permissions",
+        "test_native_first_use",
+        "test_metadata_save_admission",
+        "test_metadata_permission_repository",
+        "test_scoped_metadata_revocation",
+        "test_ordinary_related_metadata",
+        "test_modern_metadata_chain",
+        "test_metadata_editing_parity",
+        "test_prep_version_admission",
+        "test_native_domain_consumers"
       ]
     },
     "metadata": {
@@ -170,6 +190,7 @@
       "quick": [
         "test_metadata",
         "test_metadata_fields",
+        "test_metadata_enrollment",
         "test_metadata_catalog",
         "test_metadata_save",
         "test_metadata_credits",
@@ -200,7 +221,9 @@
         "test_metadata_cleanup_policy",
         "test_metadata_cleanup_views",
         "test_manual_metadata_context",
-        "test_rekordbox_installations"
+        "test_rekordbox_installations",
+        "test_inline_metadata_editing",
+        "test_track_info_layout"
       ],
       "recovery": [
         "test_rekordbox_metadata_store",
@@ -210,10 +233,22 @@
         "test_rekordbox_label_pilot",
         "test_rekordbox_scalar_pilot",
         "test_rekordbox_metadata_field_store",
+        "test_metadata_protocol_adapter",
+        "test_rekordbox_hot_cue_profile",
+        "test_analysed_metadata_save_integration",
+        "test_metadata_permission_lifecycle",
+        "test_metadata_permission_controller",
         "test_tag_deletion_recovery.MetadataFieldStartupRecovery",
+        "test_quit_saves_host",
         "test_save_shutdown",
         "test_state_commit",
-        "test_metadata_batch"
+        "test_metadata_batch",
+        "test_metadata_save_admission",
+        "test_metadata_permission_repository",
+        "test_scoped_metadata_revocation",
+        "test_ordinary_related_metadata",
+        "test_modern_metadata_chain",
+        "test_metadata_editing_parity"
       ]
     },
     "tags": {
@@ -323,7 +358,16 @@
         "test_prep_cues",
         "test_prep_grid",
         "test_prep_request_state",
-        "test_local_grid"
+        "test_grid_edit_intents",
+        "test_prep_grid_admission",
+        "test_prep_snapshot_reuse",
+        "test_prep_indexed_capture",
+        "test_prep_owned_ingress_validation",
+        "test_private_json_freeze",
+        "test_local_grid",
+        "test_state_record_list_patch",
+        "test_prep_expected_body",
+        "test_prep_record_update"
       ],
       "integration": [
         "test_cue_gesture_hotpath",
@@ -332,17 +376,20 @@
         "test_pcm_endpoint",
         "test_prep_async_pipeline",
         "test_prep_domain_authorities",
+        "test_prep_grid_fast_path",
         "test_prep_tags",
         "test_rekordbox_cue_metadata",
         "test_rekordbox_cues",
-        "test_rekordbox_grid"
+        "test_rekordbox_grid",
+        "test_prepared_live_grid"
       ],
       "recovery": [
         "test_rekordbox_cue_store",
         "test_rekordbox_grid_proof",
         "test_rekordbox_grid_store",
         "test_save_shutdown",
-        "test_state_commit"
+        "test_state_commit",
+        "test_prepared_prep_commit"
       ]
     },
     "player": {
@@ -354,7 +401,8 @@
         "test_keyboard",
         "test_native_deck.TerminalSnapshotOrdering",
         "test_native_deck.NativeDeckContract.test_library_exists_and_has_stable_abi",
-        "test_native_deck.NativeDeckContract.test_load_play_seek_ramp_and_teardown_leave_source_untouched"
+        "test_native_deck.NativeDeckContract.test_load_play_seek_ramp_and_teardown_leave_source_untouched",
+        "test_prepared_live_grid"
       ],
       "integration": [
         "test_autoplay_candidates",
@@ -516,6 +564,7 @@
         "test_artreview",
         "test_artwork_completion",
         "test_artwork_identity",
+        "test_artwork_truth_synthetic",
         "test_artwork_observation_view",
         "test_artwork_requests",
         "test_catalog_thumbnails",
@@ -661,6 +710,7 @@
         "test_device_staging",
         "test_device_staging_filesystems",
         "test_dual_cancel_recovery",
+        "test_stock_artwork_fallback",
         "test_export_cancel_io",
         "test_save_shutdown",
         "test_state_commit",
@@ -695,6 +745,7 @@
         "test_cdj_desktop",
         "test_cdj_device_cues",
         "test_cdj_export_compare",
+        "test_cdj_inspect_projection",
         "test_cdj_integration",
         "test_cdj_io_efficiency",
         "test_cdj_noop",
@@ -775,15 +826,25 @@
         "test_state_patch",
         "test_state_records",
         "test_state_verification",
-        "test_state_path_overlap"
+        "test_state_path_overlap",
+        "test_state_record_list_patch",
+        "test_prep_record_update"
       ],
       "integration": [
         "test_background_scheduling",
         "test_backup",
         "test_cache_process",
         "test_cache_process_ui",
+        "test_grid_edit_intents",
+        "test_prep_grid_admission",
+        "test_prep_snapshot_reuse",
+        "test_prep_indexed_capture",
+        "test_prep_owned_ingress_validation",
+        "test_private_json_freeze",
         "test_graveyard_presentation",
         "test_graveyard_history",
+        "test_legacy_history_roundtrip",
+        "test_legacy_history_restore_ownership",
         "test_cancel",
         "test_file_locations",
         "test_mac_process",
@@ -795,17 +856,21 @@
         "test_shared_identity",
         "test_temporal_capture",
         "test_worker_process",
-        "test_worker_protocol"
+        "test_worker_protocol",
+        "test_prep_expected_body"
       ],
       "recovery": [
         "test_cancel_ownership_edges",
         "test_encrypted_backup",
+        "test_quit_saves_host",
         "test_save_shutdown",
         "test_state_commit",
         "test_state_maintenance_admission",
         "test_state_maintenance_cancellation",
         "test_state_patch_grouping",
-        "test_state_prep_patch"
+        "test_state_prep_patch",
+        "test_prepared_prep_commit",
+        "test_prep_grid_fast_path"
       ]
     },
     "ui": {
@@ -841,7 +906,11 @@
         "test_onboarding",
         "test_default_browser_columns",
         "test_browser_column_layouts",
-        "test_ui_source_playlists"
+        "test_ui_source_playlists",
+        "test_metadata_permission_controller",
+        "test_onboarding_recovery",
+        "test_inline_metadata_editing",
+        "test_track_info_layout"
       ],
       "recovery": [
         "test_dialog_retirement",

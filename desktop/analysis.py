@@ -397,11 +397,24 @@ class AnalysisMixin:
             terminal=not any(j['id']==worker.job_id for j in retirement)
             self.settings['analysis_results'] = {**before, **results}
             self.settings[analysis_jobs.KEY]=retirement
-            if not self._save_state():
+            publisher = getattr(self, 'native_analysis_controller', None)
+            native_key = 'native_analysis_jobs'
+            native_existed = native_key in self.settings
+            native_before = self.settings.get(native_key)
+            try:
+                if terminal and results and publisher is not None:
+                    publisher.stage_accepted((track.track_id,))
+                if not self._save_state():
+                    raise OSError('Analysis was not saved')
+            except Exception:
                 self.settings['analysis_results'] = before
                 self.settings[analysis_jobs.KEY]=pending
                 self.settings['pending_prep_edits']=prep_before
-                raise OSError('Analysis was not saved')
+                if native_existed:
+                    self.settings[native_key] = native_before
+                else:
+                    self.settings.pop(native_key, None)
+                raise
             self._invalidate_rows([track.track_id])
             self._refresh_analysis_row(track.track_id)
             if not terminal:
@@ -410,8 +423,8 @@ class AnalysisMixin:
                     and track.track_id not in getattr(self,'hidden',set())):
                 self._waveform_force_pending.add(track.track_id)
                 self._maybe_fill_waveforms()
-            publisher=getattr(self,'native_analysis_controller',None)
-            if terminal and publisher:publisher.discover()
+            if terminal and results and publisher is not None:
+                publisher.discover(accepted_ids=(track.track_id,))
             if self.player_bar.current_track() == track.track_id:
                 record = self._analysis_result(current)
                 self.player_bar.detected_analysis = record

@@ -1,5 +1,7 @@
 """Normal Quit retains exactly verified failed intentions and waits for saves."""
+from collections.abc import Callable, Collection
 from copy import deepcopy
+from typing import Protocol
 
 from PySide6.QtCore import QObject, QTimer
 
@@ -10,6 +12,13 @@ QUEUES = ('shared_import_jobs', 'analysis_jobs', 'native_analysis_jobs', 'media_
           'pending_prep_edits', 'rekordbox_playlist_edits', 'pending_tag_definitions',
           'pending_tag_assignments', 'pending_metadata_edits', 'usb_settings_edits')
 METADATA = ('pending_metadata_edits', 'source_truth_migration', 'source_truth_alias_next')
+
+
+class PendingSaveReason(Protocol):
+    """Host admission decision for the exact proposed retained queue keys."""
+
+    def __call__(self, *, retained: Collection[str]) -> str:
+        ...
 
 
 def failed_intentions(settings):
@@ -26,9 +35,12 @@ def failed_intentions(settings):
 
 
 class QuitSaves(QObject):
-    def __init__(self, window):
+    def __init__(self, window, *, pending_save_reason: PendingSaveReason,
+                 defer_quit_for_saves: Callable[[], bool]):
         super().__init__(window)
         self.window = window
+        self._pending_save_reason = pending_save_reason
+        self._defer_quit_for_saves = defer_quit_for_saves
         self.requested = False
         self.checkpoint = None
         self.verified = None
@@ -55,7 +67,6 @@ class QuitSaves(QObject):
         return ()
 
     def defer(self, *, requested):
-        from .app import MainWindow
         from .state_commit import StateCommitter
         w = self.window
         if requested:
@@ -79,7 +90,7 @@ class QuitSaves(QObject):
                 captured=ack.retention_capture() if ack is not None else None
                 if captured is not None:
                     acknowledgements.append((ack,captured));values[ack.key]=deepcopy(captured['queue'])
-            remaining = MainWindow._pending_save_reason(w, retained=values)
+            remaining = self._pending_save_reason(retained=values)
             if values and not remaining:
                 repository = getattr(w, '_state_repository', None)
                 if repository is not None:
@@ -139,10 +150,9 @@ class QuitSaves(QObject):
         if self.requested and self.error is None:self.timer.start(50)
 
     def poll(self):
-        from .app import MainWindow
         w = self.window
         if not self.requested or w._shutting_down:return
-        if MainWindow._defer_quit_for_saves(w):
+        if self._defer_quit_for_saves():
             return  # defer() owns the next wakeup; failures remain visible.
         self.requested = False
         w.close()

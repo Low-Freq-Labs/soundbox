@@ -396,7 +396,8 @@ def node_move_reason(authority):
 
 def load_authority(path: Path, source: Path, library_id: str):
     try:
-        _regular(path);data=json.loads(path.read_bytes())
+        from .native_permission_repository import read_authority_payload
+        data=json.loads(read_authority_payload(path,source,library_id,'playlists'))
         data['pilot_playlist_ids']=tuple(data.get('pilot_playlist_ids',()))
         result=PlaylistAuthority(**data)
         return result if result.database==str(source) and result.library_id==library_id else None

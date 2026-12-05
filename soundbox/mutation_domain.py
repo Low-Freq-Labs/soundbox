@@ -144,11 +144,65 @@ def _plain(value,memo):
     return result
 
 
+def _cached_freeze_memo(value, cached, memo):
+    """Prove a cached subtree fits this snapshot's existing alias choices.
+
+    A child may acquire a new outer alias without changing its own revision.
+    Pairing the source and cached containers preserves the one-object choices
+    already made by this call, including aliases nested in different children.
+    Additions stay temporary until the complete candidate succeeds; no row
+    provenance or descendant cache is retained after this snapshot operation.
+    """
+    additions: dict[int, Any] = {}
+    pending = [(value, cached)]
+    while pending:
+        source, frozen = pending.pop()
+        if isinstance(source, (FrozenDict, FrozenList)):
+            if frozen is not source:
+                return None
+            continue
+        if not isinstance(source, (dict, list)):
+            continue
+        identity = id(source)
+        previous = memo.get(identity)
+        if previous is not None:
+            if previous is not frozen:
+                return None
+            continue
+        previous = additions.get(identity)
+        if previous is not None:
+            if previous is not frozen:
+                return None
+            continue
+        expected_type = FrozenDict if isinstance(source, dict) else FrozenList
+        if type(frozen) is not expected_type or len(source) != len(frozen):
+            return None
+        additions[identity] = frozen
+        if isinstance(source, dict):
+            for (key, child), (frozen_key, frozen_child) in zip(dict.items(source), dict.items(frozen)):
+                if key != frozen_key:
+                    return None
+                pending.append((child, frozen_child))
+        else:
+            pending.extend(zip(list.__iter__(source), list.__iter__(frozen)))
+    return additions
+
+
 def _freeze(value,memo):
     if isinstance(value,(FrozenDict,FrozenList)):return value
     if not isinstance(value,(dict,list)):return value
     identity=id(value)
     if identity in memo:return memo[identity]
+    if isinstance(value, (ObservedDict, ObservedList)):
+        revision = value.revision
+        cached = getattr(value, '_frozen_cache', None)
+        if cached is not None and not revision % 2 and cached[0] == revision:
+            additions = _cached_freeze_memo(value, cached[1], memo)
+            if value.revision != revision or value.revision % 2:
+                raise MutationChanged('Observed JSON changed during cached snapshot reuse')
+            if additions is not None:
+                memo.update(additions)
+                return cached[1]
     result:Any=dict.__new__(FrozenDict) if isinstance(value,dict) else list.__new__(FrozenList)
     memo[identity]=result
     if isinstance(value,dict):
@@ -156,6 +210,61 @@ def _freeze(value,memo):
     else:
         for child in list.__iter__(value):list.append(result,_freeze(child,memo))
     return result
+
+
+def _validate_private_json(value, active, visited):
+    if value is None or type(value) in (str, bool, int):
+        return True
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError('Private JSON numbers must be finite')
+        return True
+    if type(value) not in (dict, list):
+        raise ValueError('Private JSON requires plain dictionaries, lists and scalar values')
+    identity = id(value)
+    if identity in active:
+        raise ValueError('Cyclic private JSON is not supported')
+    if identity in visited:
+        return False
+    alias_free = True
+    active.add(identity)
+    try:
+        if type(value) is dict:
+            for key, child in dict.items(value):
+                if type(key) is not str:
+                    raise ValueError('Private JSON dictionary keys must be text')
+                if not _validate_private_json(child, active, visited):
+                    alias_free = False
+        else:
+            for child in list.__iter__(value):
+                if not _validate_private_json(child, active, visited):
+                    alias_free = False
+    finally:
+        active.remove(identity)
+    visited.add(identity)
+    return alias_free
+
+
+def freeze_private_json(value):
+    """Freeze exclusively worker-owned plain JSON without observable wrappers.
+
+    The caller must own the input and all mutable aliases throughout this call.
+    This projection supplies no revision, freshness or source authority. Exposed
+    mutable data must keep its existing observed snapshot or full-copy route.
+    """
+    _validate_private_json(value, set(), set())
+    return _freeze(value, {})
+
+
+def freeze_private_json_with_alias_check(value):
+    """Freeze private JSON and report whether every mutable container is unique.
+
+    The same exclusive worker ownership precondition as ``freeze_private_json``
+    applies. This structural fact grants no revision or source authority; shared
+    immutable scalar values do not make the mutable container tree aliased.
+    """
+    alias_free = _validate_private_json(value, set(), set())
+    return _freeze(value, {}), alias_free
 
 
 class _Observed:

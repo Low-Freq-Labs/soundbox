@@ -2,7 +2,7 @@
 
 Production Rust helper modules, compiled into the standalone `soundbox-cdj` binary/library.
 
-- [main.rs](main.rs): command dispatch and inspection; [lib.rs](lib.rs): shared requests and metadata completion.
+- [main.rs](main.rs): command dispatch/inspection; [inspect_projection.rs](inspect_projection.rs): named OneLibrary row-to-JSON mapping; [lib.rs](lib.rs): shared requests and metadata completion.
 - [merge.rs](merge.rs) / [upgrade.rs](upgrade.rs): catalog reconciliation; [preferences.rs](preferences.rs): player settings.
 - [analysis.rs](analysis.rs) / [saved_analysis.rs](saved_analysis.rs): captured-input analysis/packet helpers.
 - [component_tempo.rs](component_tempo.rs) / [whole_tempo.rs](whole_tempo.rs): tempo policies shared with analysis.

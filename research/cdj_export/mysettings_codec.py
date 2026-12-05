@@ -1,9 +1,8 @@
-"""Candidate bytes-only My Settings editor; no device/source write APIs.
+"""Offline bytes-only My Settings editor; no device/source write APIs.
 
 Maps exported player/mixer preferences, never rekordbox desktop preferences.
-One native tempo-output reference matches; device-write acceptance is pending.
-Preserve unknown bytes rather than
-rebuilding files from a dependency's defaults. See MY_SETTINGS_PLAN.md.
+Preserve unknown bytes rather than rebuilding files from dependency defaults.
+The field definitions are in mysettings_fields.json.
 """
 
 import binascii

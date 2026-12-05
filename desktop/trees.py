@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import json
+import weakref
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -43,7 +44,35 @@ class CellEditDelegate(QStyledItemDelegate):
     (no select-all) — so you can tweak a word instead of retyping."""
 
     def createEditor(self, parent, option, index):
-        editor = super().createEditor(parent, option, index)
+        from .model import TrackModel, _METADATA_EDITABLE, COLUMNS
+        model = index.model()
+        context = None
+        if (isinstance(model, TrackModel) and index.column() < len(COLUMNS)
+                and COLUMNS[index.column()][0] in _METADATA_EDITABLE):
+            context = model.metadata_edit_context(index)
+            if context is None:
+                return None
+            if context.choices:
+                from .choices import ComboBox
+                editor = ComboBox(parent)
+                for token, caption in context.choices:
+                    editor.addItem(caption, token)
+                current = editor.findData(context.value)
+                if current < 0:
+                    editor.addItem(context.display_value or '—', context.value)
+                    current = editor.count() - 1
+                editor.setCurrentIndex(current)
+                editor._inline_choice_initial = context.value
+                editor._inline_choice_modified = False
+            else:
+                editor = QLineEdit(parent)
+                # New metadata values are validated by their native contract;
+                # never silently apply Title/Artist or Qt's default text budget.
+                editor.setMaxLength(2**31 - 1)
+            editor._inline_metadata_context = context
+            editor._inline_metadata_model = weakref.ref(model)
+        else:
+            editor = super().createEditor(parent, option, index)
         view = self.parent()
         if editor is not None and view is not None and hasattr(view, 'window'):
             from .inline_drafts import owner_for
@@ -51,35 +80,64 @@ class CellEditDelegate(QStyledItemDelegate):
         return editor
 
     def setEditorData(self, editor, index):
+        context = getattr(editor, '_inline_metadata_context', None)
+        if context is not None:
+            model = index.model()
+            if not model.context_is_current(context):
+                return
+            owner = getattr(editor, '_inline_draft_owner', None)
+            if owner is not None and not owner.seed(editor, index):
+                return
+            editor._inline_seed_index = QPersistentModelIndex(index)
+            if context.choices:
+                previous = editor.blockSignals(True)
+                editor.setCurrentIndex(editor.findData(context.value))
+                editor.blockSignals(previous)
+                editor._inline_choice_initial = context.value
+                editor._inline_choice_modified = False
+            else:
+                editor.setText(context.value)
+                editor.deselect()
+                editor.end(False)
+                editor.setModified(False)
+            return
         text = index.data(Qt.EditRole)
-        if hasattr(editor, "setText"):
-            # Track-table title/artist editors stop AT the device budget, so a
-            # user can't type a name longer than what the export can use.
+        if hasattr(editor, 'setText'):
+            # Retain the established device-name budgets and cursor behavior.
             from .model import COLUMNS, TrackModel, _EDIT_MAX
             if (isinstance(index.model(), TrackModel)
-                    and hasattr(editor, "setMaxLength")
+                    and hasattr(editor, 'setMaxLength')
                     and index.column() < len(COLUMNS)):
                 limit = _EDIT_MAX.get(COLUMNS[index.column()][0], 32767)
-                if editor.maxLength() != limit:editor.setMaxLength(limit)
+                if editor.maxLength() != limit:
+                    editor.setMaxLength(limit)
             owner = getattr(editor, '_inline_draft_owner', None)
             if owner is not None:
-                if not owner.seed(editor, index):return
+                if not owner.seed(editor, index):
+                    return
             elif (editor.isModified()
                     and getattr(editor, '_inline_seed_index', None) == index):
                 return
             editor._inline_seed_index = QPersistentModelIndex(index)
-            editor.setText("" if text is None else str(text))
+            editor.setText('' if text is None else str(text))
             editor.deselect()
             editor.end(False)
         else:
             super().setEditorData(editor, index)
 
     def setModelData(self, editor, model, index):
+        def commit():
+            context = getattr(editor, '_inline_metadata_context', None)
+            if context is None:
+                return super(CellEditDelegate, self).setModelData(editor, model, index)
+            value = editor.currentData() if context.choices else editor.text()
+            return model.set_metadata_data(index, value, context)
         owner = getattr(editor, '_inline_draft_owner', None)
         if owner is None:
-            return super().setModelData(editor, model, index)
+            return commit()
         with owner.commit(editor, index) as valid:
-            if valid:super().setModelData(editor, model, index)
+            if valid:
+                return commit()
 
     def eventFilter(self, editor, event):
         event_type = event.type()

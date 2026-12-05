@@ -1,24 +1,21 @@
 # SoundBox
 
-Native macOS music-library app: rekordbox → USB, stock iPod and Rockbox, with a CoreAudio/Metal player.
+Native macOS music-library app: rekordbox to USB, stock iPod and Rockbox, with a CoreAudio/Metal player.
 
-- [Start and build](docs/getting-started.md) · [Current handoff](docs/HANDOFF.md) · [Beta checklist](docs/rc-beta-checklist.md)
-- [Developer instructions](AGENTS.md) · [Architecture](docs/ARCHITECTURE.md) · [Layout/retention](docs/PROJECT_LAYOUT.md)
-- [Desktop](desktop/README.md): pages, browser, player and task ownership.
-- [Engine](soundbox/README.md): library, source transactions, analysis and exporters.
-- [Native](native/README.md): audio/Metal deck, process guard and CDJ renderer.
-- [Profiles](profiles/README.md) · [Personal providers](soundbox_personal/README.md): package membership and optional services.
-- [Assets](assets/README.md) · [Research](research/README.md): bundled visuals and separate offline proof tools.
-- [Tests](tests/README.md) · [Tooling](scripts/README.md) · [Documentation](docs/README.md)
+**Build 191 is ground zero.** New work comes from Sonny's testing and explicit decisions.
+There is no standing roadmap or backlog.
 
-Each maintained folder's README maps its purpose, entry points and boundaries; update it with structural changes.
+- [Installed baseline](docs/HANDOFF.md) · [Next session](docs/NEXT_SESSION.md) · [Instructions](AGENTS.md)
+- [Start and build](docs/getting-started.md) · [Current documentation](docs/README.md)
+- [Desktop](desktop/README.md) · [Engine](soundbox/README.md) · [Native](native/README.md)
+- [Profiles](profiles/README.md) · [Optional personal providers](soundbox_personal/README.md)
+- [Assets](assets/README.md) · [Offline technical tools](research/README.md)
+- [Tests](tests/README.md) · [Tooling](scripts/README.md)
 
-Ordinary desktop controls prepare before interaction; attached-device features initialize when needed.
-Playback/export preserves source audio. Native edits, conversion and deletion retain separate guarded authorities.
-Live curation, unfinished recovery and required test fixtures are protected. Completed update diagnostics/rollbacks follow [retention](docs/PROJECT_LAYOUT.md).
+Use Python 3.14, Apple Silicon/macOS 14+, pinned requirements and .venv.
+Choose local checks with ./check.sh --list-suites or --focus.
+Before commit/push or wrap-up, run complete bare ./check.sh --render.
 
-Use Python 3.14, Apple Silicon/macOS 14+, the pinned requirements and the local `.venv`.
-Choose areas/depth with `./check.sh --list-suites` and `--suite AREA... --level LEVEL`.
-Exact small fixes: `./check.sh --focus tests/test_name.py` plus relevant static/integration checks.
-Before commit/push or wrap-up: `./check.sh --render`; build with `./build_app.sh`.
-Building does not authorize installation, real-app input or source/device writes.
+Preserve complete UI readiness, source audio, curation, durable saves and recovery.
+Native source and device mutations retain separate exact permissions and guards.
+Building does not authorize real-app input or source/device writes.

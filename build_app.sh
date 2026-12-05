@@ -11,16 +11,27 @@ cd "$(dirname "$0")"
 # type Code Signing).
 SIGN_IDENTITY="Soundbox Self-Signed"
 
+# No argument preserves the full personal build. Public is always explicit.
+PROFILE="${1:-personal}"
+LOCAL_BUILD_NUMBER="${2:-}"
+case "$PROFILE" in
+  personal|public) ;;
+  *) echo "Usage: $0 [personal|public] [local-build-number]" >&2; exit 2 ;;
+esac
+if (( $# > 2 )) || { [[ -n "$LOCAL_BUILD_NUMBER" ]] &&
+    { [[ "$PROFILE" != personal ]] || [[ ! "$LOCAL_BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]; }; }; then
+  echo "An explicit local build number is available only for personal packages." >&2
+  exit 2
+fi
+STAMP_ARGS=()
+if [[ -n "$LOCAL_BUILD_NUMBER" ]]; then
+  STAMP_ARGS=(--build-number "$LOCAL_BUILD_NUMBER")
+fi
+
 # Compile the arm64 CoreAudio + Metal deck before PyInstaller collects it.
 ./build_native.sh
 ./build_cdj.sh
 
-# No argument preserves the full personal build. Public is always explicit.
-PROFILE="${1:-personal}"
-case "$PROFILE" in
-  personal|public) ;;
-  *) echo "Usage: $0 [personal|public]" >&2; exit 2 ;;
-esac
 APP="dist/$PROFILE/Soundbox.app"
 QT_QPA_PLATFORM=offscreen ./.venv/bin/python scripts/build_assets.py --output "build/$PROFILE/assets/Soundbox.icns"
 SOUNDBOX_BUILD_PROFILE="$PROFILE" ./.venv/bin/pyinstaller \
@@ -40,7 +51,7 @@ SOUNDBOX_BUILD_PROFILE="$PROFILE" ./.venv/bin/pyinstaller \
 # edits. These keys are covered by the final code signature. They describe the
 # checkout at stamping time; they are not independent source-to-binary proof.
 ./.venv/bin/python scripts/app_provenance.py \
-  --stamp "$APP"
+  --stamp "$APP" "${STAMP_ARGS[@]}"
 
 # Re-sign the finished bundle with the stable self-signed identity so macOS remembers
 # TCC grants (USB + Desktop file access) across rebuilds instead of re-prompting.

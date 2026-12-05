@@ -4,6 +4,7 @@ from collections import deque
 from PySide6.QtCore import QObject, QEventLoop, QTimer
 
 from soundbox import analysis, local_cues, prep_edits as edits
+from soundbox import prep_grid_admission as grid_admission
 from soundbox.state_io import StateChangedError
 
 
@@ -43,6 +44,8 @@ class PrepStateLane(QObject):
         return self.controller.job(tid)
 
     def _bound(self, row):
+        if row['kind'] == 'fast':
+            return self.controller._source_job_current(row['request'].job_owner)
         repository=row['repository']
         return (self.window._state_repository is repository
             and (repository.generation,repository.area.generation)==row['epoch']
@@ -50,7 +53,155 @@ class PrepStateLane(QObject):
 
     def cues(self, tid):
         row=self.overlays.get(tid)
-        return [dict(cue) for cue in row['job']['cues']] if row and self._bound(row) else None
+        if row and self._bound(row):
+            values = row['cue_values'] if row['kind'] == 'fast' else row['job']['cues']
+            return [dict(cue) for cue in values]
+        return None
+
+    def supports_fast(self):
+        return all(row['kind'] == 'fast' for row in self.queue)
+
+    def fast_pending(self, tid):
+        return any(row['kind'] == 'fast' and row['tid'] == tid
+            and type(row['request']) in (grid_admission.ShiftRequest, grid_admission.CueRequest)
+            for row in self.queue)
+
+    def pending_shifts(self, tid):
+        return tuple(row['request'].value for row in self.queue
+            if row['kind'] == 'fast' and row['tid'] == tid
+            and type(row['request']) is grid_admission.ShiftRequest)
+
+    def logical_prefix(self, selection):
+        current = self.controller.job(selection.owner.track_id)
+        prefix = tuple(operation['id'] for operation in current['operations']) if current else ()
+        return (*prefix, *(row['request'].operation_id for row in self.queue
+            if row['kind'] == 'fast' and row['tid'] == selection.owner.track_id
+            and type(row['request']) in (grid_admission.ShiftRequest, grid_admission.CueRequest)))
+
+    def _fast_row(self, request):
+        owner = request.job_owner
+        return dict(kind='fast', tid=owner.track_id, request=request,
+            repository=owner.repository, epoch=(owner.repository_generation, owner.area_generation))
+
+    def admit_shift(self, selection, operation_id, value):
+        request = grid_admission.ShiftRequest(selection, operation_id, value, self.logical_prefix(selection))
+        self.queue.append(self._fast_row(request))
+        self.schedule()
+        return True
+
+    def admit_overlap_cue(self, tid, operation_id, page, slot, operation, position):
+        selection = self.controller.prepared_grid_selection(tid)
+        if selection is None:
+            self.window._flash_status('Confirming the original grid intention; cue position retained on retry', 10)
+            return False
+        current = self.controller.job(tid)
+        before = self.cues(tid)
+        if before is None:
+            before = edits.cues(current['cues'])
+        try:
+            after = edits.cue_edit(before, page, slot, operation, position)
+            if after == before:
+                return True
+            if operation == 'add' and (position is None or position > current['duration'] * 1000):
+                raise ValueError('Cue is outside the loaded audio')
+            request = grid_admission.CueRequest(selection, operation_id, page, slot, operation, position,
+                self.logical_prefix(selection), grid_admission._frozen(before), grid_admission._frozen(after))
+        except ValueError as error:
+            self.window._flash_status(str(error), 10)
+            return False
+        row = self._fast_row(request)
+        row['cue_values'] = after
+        self.queue.append(row)
+        self.overlays[tid] = row
+        self.controller.publish_cues(tid)
+        self.schedule()
+        return True
+
+    def save_native(self, request, committed, failed):
+        row = self._fast_row(request)
+        row.update(committed=committed, failed=failed)
+        # A joined native result must become durable before later gestures.
+        # Never displace an already active row from the queue's head.
+        if self.active:
+            self.queue.insert(1, row)
+        else:
+            self.queue.appendleft(row)
+        self.pump()
+
+    @staticmethod
+    def _native_failure(row, error):
+        if (type(row['request']) is grid_admission.SourceAckRequest
+                and not row.get('native_notified', False)):
+            row['native_notified'] = True
+            row['failed'](error)
+
+    def _pump_fast(self, row):
+        controller = self.controller
+        w = self.window
+        previous = w.settings.get(edits.KEY)
+        request = row['request']
+
+        def current():
+            capture = controller._owned_queue_capture()
+            return (self._bound(row) and w.settings.get(edits.KEY) is previous
+                and capture is not None and capture.owned is request.capture.owned
+                and capture.revision == request.capture.revision)
+
+        def failed(error):
+            self.failed.append((row, error))
+            self._retire(row)
+            owner = request.job_owner
+            for dependent in tuple(self.queue):
+                if dependent['kind'] == 'fast' and dependent['request'].job_owner.job_id == owner.job_id:
+                    self.queue.remove(dependent)
+                    self.failed.append((dependent, error))
+                    self._native_failure(dependent, error)
+            if type(request) is grid_admission.SourceAckRequest:
+                self._native_failure(row, error)
+            else:
+                controller.errors[row['tid']] = str(error)
+                w._flash_status('Prep intention could not be confirmed: ' + str(error), 15)
+                controller.publish_cues(row['tid'])
+
+        def committed(ack):
+            if self.overlays.get(row['tid']) is row:
+                self.overlays.pop(row['tid'], None)
+            self._retire(row)
+            for pending in tuple(self.queue):
+                if pending['kind'] != 'fast':
+                    continue
+                try:
+                    pending['request'] = grid_admission.rebase_request(pending['request'], ack)
+                except StateChangedError as error:
+                    self.queue.remove(pending)
+                    self.failed.append((pending, error))
+                    controller.errors[pending['tid']] = str(error)
+                    self._native_failure(pending, error)
+            # A later unrelated success may advance custody of a still-retryable
+            # precommit failure. Durable/unknown-state failures never rebase.
+            retained = []
+            for pending, error in self.failed:
+                if (pending['kind'] == 'fast' and not isinstance(error, StateChangedError)
+                        and not getattr(error, 'durable', False)):
+                    try:
+                        pending['request'] = grid_admission.rebase_request(pending['request'], ack)
+                    except StateChangedError as changed:
+                        changed.__cause__ = error
+                        error = changed
+                retained.append((pending, error))
+            self.failed = retained
+            controller._publish_grid_ack(ack)
+            if type(request) is grid_admission.SourceAckRequest:
+                row['native_notified'] = True
+                row['committed'](ack)
+            else:
+                controller.refresh(row['tid'], cue_only=type(request) is grid_admission.CueRequest)
+
+        self.active = True
+        accepted = w._commit_prep_grid(request, committed, failed, current=current)
+        if not accepted:
+            self.active = False
+            self.timer.start(25)
 
     def admit(self, track, before, after, *, cue_only):
         repository=self.window._state_repository
@@ -131,7 +282,9 @@ class PrepStateLane(QObject):
             else:retry.append(row)
         self.failed=retained
         for row in retry:
-            self.queue.append(row);self.staged[row['tid']]=row['job']
+            row.pop('native_notified', None)
+            self.queue.append(row)
+            if row['kind'] == 'admit':self.staged[row['tid']]=row['job']
             self.controller.errors.pop(row['tid'],None)
         if retry:self.schedule()
         return bool(retry)
@@ -140,7 +293,7 @@ class PrepStateLane(QObject):
         if self.queue and self.queue[0] is row:self.queue.popleft()
         self.staged={entry['tid']:entry['job'] for entry in self.queue if entry['kind']=='admit'}
         live={entry['job']['id'] for entry in self.queue if entry['kind']=='admit'}
-        live.update(entry['job']['id'] for entry,_error in self.failed)
+        live.update(entry['job']['id'] for entry,_error in self.failed if entry['kind'] == 'admit')
         self.retired={key:value for key,value in self.retired.items() if key in live}
         self.active=False
         self.schedule();self.controller.schedule()
@@ -151,6 +304,9 @@ class PrepStateLane(QObject):
         if (controller.tags.busy or controller.tags.checking
                 or controller.tags.state_commit_owned or getattr(w,'_state_publication',False)):
             self.timer.start(25);return
+        if row['kind'] == 'fast':
+            self._pump_fast(row)
+            return
         previous=w.settings.get(edits.KEY)
         def failed(error):
             if row['kind']=='admit':self.failed.append((row,error))

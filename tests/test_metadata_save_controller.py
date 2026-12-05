@@ -2,6 +2,7 @@
 from copy import deepcopy
 from dataclasses import asdict
 import json
+from pathlib import Path
 import subprocess
 import sys
 import threading
@@ -15,6 +16,7 @@ from desktop import metadata_save_controller as jobs
 from desktop.metadata_controller import ACKS, KEY, MetadataController, _validate_queue
 from desktop.metadata_batch import prefix
 from soundbox import metadata_fields, metadata_save, rekordbox_db, rekordbox_cue_store as cues
+from soundbox import rekordbox_hot_cue_profile as analysed
 from soundbox import rekordbox_metadata_field_store as native
 from soundbox.state_repository import read_state
 from soundbox.library import Library, Track
@@ -125,6 +127,178 @@ class CompleteSaveController(unittest.TestCase):
         self.w._save_state()
 
     def wait(self, predicate):self.case.wait(predicate)
+
+    def configure_analysed_route(self, *, explicit=True):
+        from soundbox.rekordbox_write import _connect
+        connection = _connect(self.w.lib.source)
+        try:
+            connection.execute("UPDATE djmdContent SET Analysed=105,HotCueAutoLoad='on',"
+                "FileType=11,ServiceID=0,ContentLink=14,AlbumID='',DeliveryControl='on' WHERE ID='1'")
+        finally:
+            connection.close()
+        self.w.lib = rekordbox_db.load_live(self.w.lib.source, resolve_media_paths=False)
+        self.tags.lib = self.w.lib
+        permission = [True]
+
+        def factory(lib, field, *, profile):
+            if not permission[0]:
+                raise native.WriteProofError('Generated profile permission revoked')
+            authority = native.FieldAuthority(str(lib.source), lib.source_library_id,
+                self.case.schema, field, profile, True, format=native.AUTHORITY_FORMAT_V2)
+            return native.SourceMetadataFieldStore(authority, self.tags.data_root)
+
+        route = self.controller.whole_saves
+        route.profile_factory = factory
+        route.profile_capabilities = lambda lib: {('hot_cue_auto_load', analysed.PROFILE): None}
+        route.profile_selector = ((lambda lib, track, names, capabilities:
+                                  {'hot_cue_auto_load': analysed.PROFILE}) if explicit else None)
+        return permission
+
+    def finished_or_attention(self):
+        return self.done() or any(job['error'] for job in self.controller.pending) or bool(self.controller._retirement_error())
+
+    def configure_mixed_analysed_route(self, *, revoke_after_capture=False):
+        self.configure_analysed_route()
+        from soundbox.rekordbox_write import _connect
+        connection = _connect(self.w.lib.source)
+        try:
+            connection.execute("UPDATE djmdContent SET Lyricist='Unchanged lyricist' WHERE ID='1'")
+        finally:
+            connection.close()
+        self.w.lib = rekordbox_db.load_live(self.w.lib.source, resolve_media_paths=False)
+        self.tags.lib = self.w.lib
+        route = self.controller.whole_saves
+        hot_factory = route.profile_factory
+        profiles = {'hot_cue_auto_load': analysed.PROFILE, 'lyricist': native.profile_for('lyricist')}
+        route.profile_capabilities = lambda lib: {(name, profile): None for name, profile in profiles.items()}
+        route.profile_selector = lambda lib, track, names, capabilities: {name: profiles[name] for name in names}
+        permission = [True]
+
+        def factory(lib, field, *, profile):
+            if (revoke_after_capture and self.controller.pending
+                    and self.controller.pending[0]['request']['fields'][0]['request'] is not None):
+                permission[0] = False
+            if field == 'lyricist':
+                if not permission[0]:
+                    raise native.WriteProofError('Generated later field permission revoked')
+                return self.factory(lib, field)
+            return hot_factory(lib, field, profile=profile)
+
+        route.profile_factory = factory
+        return permission
+
+    def test_postcapture_later_noop_permission_revocation_blocks_first_switch_sql(self):
+        self.configure_mixed_analysed_route(revoke_after_capture=True)
+        counter = self.counter()
+        self.assertTrue(self.controller.enqueue('1',
+            {'hotCueAutoLoad': 'Off', 'lyricist': 'Unchanged lyricist'}))
+        self.wait(self.finished_or_attention)
+        self.assertTrue(self.controller.pending)
+        self.assertIn('revoked', self.controller.pending[0]['error'])
+        self.assertEqual(self.raw()['HotCueAutoLoad'], 'on')
+        self.assertEqual(self.counter(), counter)
+
+    def test_completed_analysed_prefix_envelope_drift_blocks_later_noop_ack(self):
+        self.configure_mixed_analysed_route()
+        original = self.controller._readback
+        calls = []
+
+        def drift(lib):
+            calls.append(True)
+            if len(calls) == 2:
+                from soundbox.rekordbox_write import _connect
+                connection = _connect(lib.source)
+                try:
+                    connection.execute("UPDATE djmdContent SET DeliveryControl='' WHERE ID='1'")
+                finally:
+                    connection.close()
+            return original(lib)
+
+        with mock.patch.object(self.controller, '_readback', drift):
+            self.assertTrue(self.controller.enqueue('1',
+                {'hotCueAutoLoad': 'Off', 'lyricist': 'Unchanged lyricist'}))
+            self.wait(self.finished_or_attention)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(self.controller.pending)
+        self.assertTrue(self.controller.pending[0]['error'])
+        self.assertEqual(self.controller.pending[0]['request']['cursor'], 1)
+        self.assertEqual(self.raw()['HotCueAutoLoad'], '')
+
+    def test_analysed_production_route_refuses_missing_prepared_envelope_without_source_io(self):
+        self.configure_analysed_route(explicit=False)
+        self.w.lib.tracks_by_id['1'].source_metadata_raw.pop('ServiceID', None)
+        before = read_state(self.w._state_repository.path)
+        with mock.patch.object(self.controller.whole_saves, '_store', side_effect=AssertionError('Gesture read source')):
+            self.assertFalse(self.controller.enqueue('1', {'hotCueAutoLoad': 'Off'}))
+        self.assertEqual(read_state(self.w._state_repository.path), before)
+        self.assertFalse(self.controller.pending)
+
+    def test_analysed_generated_noop_and_causal_off_on_complete_with_exact_raw_case(self):
+        self.configure_analysed_route()
+        counter = self.counter()
+        self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'On'}))
+        self.wait(self.done)
+        self.assertEqual(self.raw()['HotCueAutoLoad'], 'on')
+        self.assertEqual(self.counter(), counter)
+        with mock.patch.object(self.controller, 'schedule'):
+            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'Off'}))
+            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'On'}))
+            second = self.controller.pending[1]['request']['fields'][0]
+            self.assertEqual((second['raw_expected'], second['expected'], second['value']), ('on', 'on', 'ON'))
+            self.assertIsNotNone(second['predecessor'])
+            held = deepcopy(self.controller.pending)
+            self.assertFalse(self.controller.enqueue('1', {'hotCueAutoLoad': 'Off'}))
+            self.assertEqual(self.controller.pending, held)
+        self.controller.schedule()
+        self.wait(self.done)
+        self.assertEqual(self.raw()['HotCueAutoLoad'], 'ON')
+        self.assertEqual(self.counter(), counter + 4)
+
+    def test_analysed_noop_reloads_permission_after_admission_before_ack(self):
+        permission = self.configure_analysed_route()
+        with mock.patch.object(self.controller, 'schedule'):
+            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'On'}))
+            permission[0] = False
+        self.controller.schedule()
+        self.wait(self.finished_or_attention)
+        self.assertTrue(self.controller.pending, 'Revoked no-op was acknowledged without its capability')
+        self.assertIn('revoked', self.controller.pending[0]['error'])
+        self.assertEqual(self.raw()['HotCueAutoLoad'], 'on')
+
+    def test_analysed_noop_rejects_service_drift_before_fresh_ack(self):
+        self.configure_analysed_route()
+        with mock.patch.object(self.controller, 'schedule'):
+            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'On'}))
+            from soundbox.rekordbox_write import _connect
+            connection = _connect(self.w.lib.source)
+            try:
+                connection.execute("UPDATE djmdContent SET ServiceID=1 WHERE ID='1'")
+            finally:
+                connection.close()
+        self.controller.schedule()
+        self.wait(self.finished_or_attention)
+        self.assertTrue(self.controller.pending, 'Ineligible no-op was acknowledged')
+        self.assertTrue(self.controller.pending[0]['error'])
+
+    def test_analysed_written_receipt_cannot_ack_after_final_readback_envelope_drift(self):
+        self.configure_analysed_route()
+        original = self.controller._readback
+
+        def drift(lib):
+            from soundbox.rekordbox_write import _connect
+            connection = _connect(lib.source)
+            try:
+                connection.execute("UPDATE djmdContent SET ServiceID=1 WHERE ID='1'")
+            finally:
+                connection.close()
+            return original(lib)
+
+        with mock.patch.object(self.controller, '_readback', drift):
+            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'Off'}))
+            self.wait(self.finished_or_attention)
+        self.assertTrue(self.controller.pending, 'Ineligible final readback retired the queued Save')
+        self.assertTrue(self.controller.pending[0]['error'])
+        self.assertEqual(self.raw()['HotCueAutoLoad'], '')
 
     def done(self):
         return (not self.controller.pending and not self.w.settings.get(ACKS) and not self.tags.owned
@@ -291,6 +465,8 @@ class CompleteSaveController(unittest.TestCase):
             authority=self.factory(self.w.lib,field).authority
             (self.tags.data_root/native.authority_filename(field)).write_text(json.dumps(asdict(authority)))
         self.tags.configure(self.w.lib,True)
+        self.tags.set_native_version_observation(
+            (str(self.w.lib.source), self.w.lib.source_library_id), '6.8.8.0308')
         loader=self.controller.loader;self.controller.stop()
         self.controller=MetadataController(self.w,loader=loader)
         self.case.controller=self.controller;self.w.metadata_controller=self.controller
@@ -340,9 +516,59 @@ class CompleteSaveController(unittest.TestCase):
             self.assertFalse(self.tags.metadata_fields_available(lib,('year',)))
             with self.assertRaises(native.WriteProofError):self.tags.make_metadata_field_store(lib,'year')
         self.tags.configure(lib,True)
+        self.tags.set_native_version_observation(
+            (str(lib.source), lib.source_library_id), '6.8.8.0308')
         self.assertTrue(self.tags.metadata_fields_available(lib,('year',)))
 
+    def test_fourteen_field_consumer_source_roundtrip_restart_preserves_disabled_and_foreign_slots(self):
+        from dataclasses import replace
+        from desktop.tag_controller import TagEditController
+        self.enterContext(mock.patch.object(self.tags,'_prepare_native_version'))
+        names = tuple(native.AUTHORITY_FIELDS)
+        self.assertEqual(len(names), 14)
+        self.use_prepared_permissions(*names)
+        first = self.w.lib
+        pairs = {name: native.profile_for(name) for name in names}
+        files = {name: self.tags.data_root / native.authority_filename(name) for name in names}
+        originals = {name: path.read_bytes() for name, path in files.items()}
+        other_source = self.case.root / 'other-source' / 'master.db'
+        other_source.parent.mkdir()
+        other_source.write_bytes(Path(first.source).read_bytes())
+        other_source.with_name('masterPlaylists6.xml').write_bytes(
+            Path(first.source).with_name('masterPlaylists6.xml').read_bytes())
+        second = replace(first, source=other_source, tracks_by_id=deepcopy(first.tracks_by_id))
+        for current, available in ((first, True), (second, False), (first, True)):
+            self.tags.configure(current, True)
+            self.assertTrue(self.tags.set_native_version_observation(
+                (str(current.source),current.source_library_id),native.APPLICATION_VERSION))
+            self.assertEqual(self.tags.metadata_fields_available(current, pairs), available)
+            self.assertEqual(bool(self.tags.metadata_profile_capabilities(current)), available)
+            self.assertEqual({name: path.read_bytes() for name, path in files.items()}, originals)
+        disabled = {**json.loads(originals['year']), 'accepted': False}
+        foreign = {**json.loads(originals['title']), 'database': str(other_source)}
+        files['year'].write_text(json.dumps(disabled))
+        files['title'].write_text(json.dumps(foreign))
+        occupants = {name: path.read_bytes() for name, path in files.items()}
+        restarted = TagEditController(self.tags.data_root, self.w)
+        self.enterContext(mock.patch.object(restarted,'_prepare_native_version'))
+        self.addCleanup(restarted.owner.drain)
+        for current, expected in ((first, set(names) - {'title', 'year'}),
+                                  (second, {'title'}), (first, set(names) - {'title', 'year'})):
+            restarted.configure(current, True)
+            self.assertTrue(restarted.set_native_version_observation(
+                (str(current.source),current.source_library_id),native.APPLICATION_VERSION))
+            self.assertEqual(set(restarted.metadata_profile_capabilities(current)),
+                             {(name, pairs[name]) for name in expected})
+            self.assertFalse(restarted.metadata_fields_available(current, ('year',)))
+            self.assertEqual({name: path.read_bytes() for name, path in files.items()}, occupants)
+            for name in set(names) - expected:
+                with self.assertRaises(native.WriteProofError):
+                    restarted.make_metadata_profile_store(current, name, profile=pairs[name])
+        self.tags.configure(first, True)
+        self.controller.timer.stop()
+
     def test_unverified_same_library_cannot_dispatch_a_frozen_wrapper(self):
+        self.enterContext(mock.patch.object(self.tags,'_prepare_native_version'))
         with mock.patch.object(self.controller,'schedule'):
             self.assertTrue(self.controller.enqueue('1',{'year':'2026'}));self.controller.timer.stop();self.controller.pump()
             self.wait(lambda:bool(self.controller.pending[0]['request']['fields'][0]['request'])
@@ -352,9 +578,13 @@ class CompleteSaveController(unittest.TestCase):
         with mock.patch.object(self.tags,'_run_source_job') as dispatch:
             self.controller.pump();dispatch.assert_not_called()
         self.assertEqual(self.controller.pending,before);self.assertEqual(self.counter(),40)
-        self.tags.configure(self.w.lib,True);self.controller.schedule();self.wait(self.done)
+        self.tags.configure(self.w.lib,True)
+        self.assertTrue(self.tags.set_native_version_observation(
+            (str(self.w.lib.source),self.w.lib.source_library_id),native.APPLICATION_VERSION))
+        self.controller.schedule();self.wait(self.done)
 
     def test_verification_loss_after_store_construction_cancels_inflight_sql_and_late_ack(self):
+        self.enterContext(mock.patch.object(self.tags,'_prepare_native_version'))
         entered=threading.Event();release=threading.Event();self.addCleanup(release.set)
         with mock.patch.object(self.controller,'schedule'):
             self.assertTrue(self.controller.enqueue('1',{'year':'2026'}));self.controller.timer.stop();self.controller.pump()
@@ -371,6 +601,8 @@ class CompleteSaveController(unittest.TestCase):
             self.assertEqual(self.counter(),40);self.assertFalse(self.case.published)
             self.assertFalse(self.tags.source_ack_pending)
             self.controller.whole_saves.factory=self.factory;self.tags.configure(self.w.lib,True)
+            self.assertTrue(self.tags.set_native_version_observation(
+                (str(self.w.lib.source),self.w.lib.source_library_id),native.APPLICATION_VERSION))
         self.controller.schedule();self.wait(self.done);self.assertEqual(self.counter(),42)
 
     def test_default_guard_refuses_mixed_gesture_without_partial_admission(self):
@@ -733,7 +965,11 @@ class CompleteSaveController(unittest.TestCase):
         self.assertEqual(self.raw()['ReleaseYear'], 2025); self.assertEqual(self.counter(), 40)
         retained = failed_intentions(self.w.settings)
         self.assertEqual(retained[KEY], self.controller.pending)
-        quit_saves = QuitSaves(self.w); self.addCleanup(quit_saves.timer.stop)
+        from desktop.app import MainWindow
+        quit_saves = QuitSaves(self.w,
+            pending_save_reason=lambda *, retained: MainWindow._pending_save_reason(self.w, retained=retained),
+            defer_quit_for_saves=lambda: MainWindow._defer_quit_for_saves(self.w))
+        self.addCleanup(quit_saves.timer.stop)
         quit_saves.defer(requested=False)
         self.wait(lambda: KEY in quit_saves.retained())
         self.assertEqual(read_state(self.w._state_repository.path)['settings'][KEY], self.controller.pending)

@@ -28,6 +28,7 @@ from .source_acquisition import SourceContract, acquire_source
 from .state_io import atomic_bytes, sync_dir
 from .immutable_plan_proof import verify_once
 from .native_transaction import hash_evidence
+from .rekordbox_compatibility import is_rekordbox_6, native_versions_compatible
 
 PROFILE = 'initial-mpeg1-cbr-no-info-stereo-44100-v1'
 AUTHORITY_FORMAT = 'soundbox-cbr-analysis-authority-v1'
@@ -80,7 +81,8 @@ class CBRAnalysisAuthority:
 
 def load_authority(path, source, library_id):
     try:
-        body = _read_json(path)
+        from .native_permission_repository import read_authority_payload
+        body = json.loads(read_authority_payload(path, source, library_id, 'cbr-analysis'))
         if body.pop('format', None) != AUTHORITY_FORMAT:
             return None
         authority = CBRAnalysisAuthority(**body)
@@ -91,7 +93,7 @@ def load_authority(path, source, library_id):
 
 def _closed():
     assert_rekordbox_closed()
-    if _installed_version() != NATIVE_VERSION:
+    if not native_versions_compatible(NATIVE_VERSION, _installed_version()):
         raise WriteProofError('CBR analysis application version changed')
 
 
@@ -228,7 +230,7 @@ def load_plan(folder):
     if folder != folder.resolve() or folder.stat().st_mode & 0o077:
         raise WriteProofError('Private original CBR analysis plan required')
     raw_plan, record = _read_json_payload(folder / 'plan.json')
-    if (record.get('format') != PLAN_FORMAT or record.get('application_version') != NATIVE_VERSION
+    if (record.get('format') != PLAN_FORMAT or not is_rekordbox_6(record.get('application_version'))
             or record.get('source_write_authority') is not False):
         raise WriteProofError('Unknown CBR analysis plan/version')
     _uuid(record['operation_id']); _native_id(record['track_id']); _uuid(record['track_uuid'])

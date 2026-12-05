@@ -279,7 +279,8 @@ class TrackMapping(unittest.TestCase):
         observed=_read_tracks(FakeDB(tracks=[track]))[str(track.ID)]
         expected=dict(Title=None,ArtistID=None,AlbumID='',GenreID='0',LabelID='12',
             KeyID='17',ReleaseYear=0,ReleaseDate=None,Commnt='',DJPlayCount=0,
-            Rating=None,ColorID='0',HotCueAutoLoad='',Lyricist=None)
+            Rating=None,ColorID='0',HotCueAutoLoad='',Lyricist=None,
+            FileType=11,rb_local_deleted=0)
         self.assertEqual(observed.source_metadata_raw,expected)
         self.assertIs(type(observed.source_metadata_raw['DJPlayCount']),int)
         self.assertEqual(observed.info['hotCueAutoLoad'],'Off')

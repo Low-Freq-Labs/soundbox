@@ -66,7 +66,8 @@ class RemovalAuthority:
 
 def load_authority(path,source,library_id):
     try:
-        _regular(Path(path));body=json.loads(Path(path).read_bytes())
+        from .native_permission_repository import read_authority_payload
+        body=json.loads(read_authority_payload(path,source,library_id,'removal'))
         if body.pop('format',None)!=AUTHORITY_FORMAT:return None
         authority=RemovalAuthority(**body)
         return authority if (authority.database,authority.library_id)==(str(source),library_id) else None

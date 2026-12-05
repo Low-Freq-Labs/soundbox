@@ -13,7 +13,9 @@ from PySide6.QtCore import QObject,QTimer
 from soundbox import analysis,cdj_compatibility as compatibility,media_conversion_jobs as jobs,imports
 from soundbox.media_conversion_store import ConversionStore,load_authority
 from soundbox.rekordbox_write import assert_rekordbox_closed,WriteProofError
+from soundbox.state_repository import StateChangedError, VerificationChanged
 from soundbox.state_io import atomic_bytes
+from .native_permissions import capture_attention, attention_reason
 from .task_owner import TaskOwner,DeferredCall
 from .workers import OneShotTask
 
@@ -227,6 +229,8 @@ class MediaConversionController(QObject):
     def __init__(self,window,*,factory=None):
         super().__init__(window);self.window=window;self.tags=window.tag_controller
         self.factory=factory;self.closing=False;self.active=set();self.tasks=TaskOwner(self)
+        self._production_permission_admission = factory is None
+        self._permission_attention = None
         self.cache={};self._cache_identity=None;self.scan_again=False
         self._facts_context=None;self._scan_context=None
         self.path_changes=PathChangeOwnership(self)
@@ -299,6 +303,9 @@ class MediaConversionController(QObject):
         w=self.window
         if (self.closing or not w.lib or w.lib.source_kind!='rekordbox-db' or not self.tags.verified
                 or not self.factory and (getattr(w,'_isolated',True) or self.authority(w.lib) is None)):return
+        if (self._production_permission_admission and self.factory is None
+                and self.tags.native_permission_intent_required(w.lib, 'conversion')):
+            return  # A scoped import grant is not whole-Collection conversion consent.
         self.scan_again=True;self.scan_timer.start()
 
     def schedule(self):
@@ -343,6 +350,9 @@ class MediaConversionController(QObject):
             if isinstance(task.result,Exception):w._flash_status('Audio format check needs attention — '+str(task.result),10);return
             self.cache=task.result;self._cache_identity=identity
             self._publish_facts()
+            if self._production_permission_admission and self.factory is None and (self.authority(w.lib) is None
+                    or self.tags.native_permission_intent_required(w.lib, 'conversion')):
+                return
             queue=deepcopy(self.pending);jobs.validate(queue);known={j['path'] for j in queue}
             from .source_jobs import foreign_conversion_paths,conversion_paths
             try:foreign=foreign_conversion_paths(w.settings,identity)
@@ -371,6 +381,11 @@ class MediaConversionController(QObject):
     def pump(self):
         w=self.window
         if self.closing or w._shutting_down or not self.pending:return
+        attention = attention_reason(w, self._permission_attention)
+        if attention:
+            self.timer.stop()
+            w._flash_status(attention, 12)
+            return
         try:jobs.validate(self.pending)
         except ValueError as exc:w._flash_status(str(exc),10);return
         if not self.selected_pending:return
@@ -389,6 +404,7 @@ class MediaConversionController(QObject):
                 self.fail(blocked,'Audio conversion overlaps another library’s saved work; intentions retained for review')
         job=next((j for j in self.selected_pending if not j['error']),None)
         if job is None:return
+        job = deepcopy(job)
         hidden=set(w.hidden)|{tid for bag in w.removals.values() for tid in bag}
         resume_only=not any(tid in lib.tracks_by_id and tid not in hidden for tid in job['ids'])
         # Do not race completed detection/prep publication. New clicks still
@@ -406,11 +422,32 @@ class MediaConversionController(QObject):
                 if metadata:metadata.schedule()
                 self.schedule();return
         transition=[False]
+        domains = []
+        if self._production_permission_admission and self.factory is None:
+            if self.tags.native_permission_intent_required(lib, 'conversion'):
+                domains.append('conversion')
+            if (job['native'] and Path(job['path']).suffix.lower() != '.wav'
+                    and self.tags.native_permission_intent_required(lib, 'locator')):
+                domains.append('locator')
+        permission = None
+        if domains:
+            index = next(index for index, row in enumerate(self.pending) if row['id'] == job['id'])
+            scope = dict(source=job['source'], library_id=job['library_id'], operation_id=job['id'],
+                         path=job['path'], target=str(Path(job['path']).with_suffix('.wav')), native=job['native'])
+            permission = self.tags.capture_native_permission_intent(
+                lib, tuple(domains), {('settings', jobs.KEY, index): job}, locator_scope=scope)
         def work():
             try:assert_rekordbox_closed()
             except WriteProofError as exc:
                 if str(exc)=='Close rekordbox and its background agent before editing':return dict(waiting=True)
                 raise
+            if permission is not None:
+                try:
+                    permission()
+                except VerificationChanged:
+                    return dict(permission_recheck=True)
+                except StateChangedError as exc:
+                    return dict(permission_attention=str(exc))
             try:
                 self.tags._recover_pending(lib)
                 store=self.factory(lib) if self.factory else ConversionStore(self.authority(lib),self.tags.data_root)
@@ -426,6 +463,16 @@ class MediaConversionController(QObject):
                 raise
         def finished(task):
             self.active.clear()
+            if not task.error and task.result.get('permission_recheck'):
+                self.path_changes.settle(job)
+                self.schedule()
+                return
+            if not task.error and task.result.get('permission_attention'):
+                self.path_changes.settle(job)
+                self._permission_attention = capture_attention(w, task.result['permission_attention'])
+                self.timer.stop()
+                w._flash_status(task.result['permission_attention'], 12)
+                return
             if task.error:
                 self.path_changes.settle(job,unresolved=transition[0])
                 self.fail(job,task.error);return

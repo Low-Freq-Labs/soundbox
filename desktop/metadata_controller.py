@@ -12,7 +12,7 @@ from PySide6.QtCore import QObject,QTimer
 from soundbox import alias_intents,engine,metadata,metadata_cleanup_policy,metadata_provenance as provenance,mutation_domain,shared_imports,source_truth
 from soundbox import rekordbox_metadata_store as native
 from soundbox.rekordbox_write import WriteProofError,assert_rekordbox_closed
-from soundbox.state_repository import VerificationChanged
+from soundbox.state_repository import StateChangedError, VerificationChanged
 from .task_owner import TaskOwner
 from .workers import OneShotTask
 from .metadata_batch import MetadataReadbackGroup, prefix as batch_prefix, staged_patch
@@ -79,14 +79,33 @@ def _validate_queue(queue):
 
 
 class MetadataController(QObject):
-    def __init__(self,window,*,store_factory=None,loader=None,batch_size=None,field_store_factory=None):
-        super().__init__(window);self.window=window;self.tags=window.tag_controller
-        self.factory=store_factory;self.loader=loader
-        available=None
+    def __init__(self, window, *, store_factory=None, loader=None, batch_size=None,
+                 field_store_factory=None, profile_factory=None,
+                 profile_capabilities=None, profile_selector=None):
+        super().__init__(window)
+        self.window = window
+        self.tags = window.tag_controller
+        self.factory = store_factory
+        self.loader = loader
+        self._production_source_admission = store_factory is None and field_store_factory is None and profile_factory is None
+        self._field_text_enabled = store_factory is None or field_store_factory is not None or profile_factory is not None
+        permission_preparer = (getattr(self.tags, 'prepare_metadata_save_permissions', None)
+                               if store_factory is None and field_store_factory is None and profile_factory is None else None)
+        available = None
         if field_store_factory is None:
-            field_store_factory=getattr(self.tags,'make_metadata_field_store',None)
-            available=getattr(self.tags,'metadata_fields_available',None)
-        self.whole_saves=save_jobs.MetadataSaveController(self,field_store_factory,available=available)
+            field_store_factory = getattr(self.tags, 'make_metadata_field_store', None)
+            available = getattr(self.tags, 'metadata_fields_available', None)
+            if profile_factory is None:
+                profile_factory = getattr(self.tags, 'make_metadata_profile_store', None)
+            if profile_capabilities is None:
+                profile_capabilities = getattr(self.tags, 'metadata_save_capabilities',
+                    getattr(self.tags, 'metadata_profile_capabilities', None))
+            if profile_selector is None:
+                profile_selector = getattr(self.tags, 'select_metadata_save_profiles', None)
+        self.whole_saves = save_jobs.MetadataSaveController(
+            self, field_store_factory, available=available,
+            profile_factory=profile_factory, profile_capabilities=profile_capabilities,
+            profile_selector=profile_selector, permission_preparer=permission_preparer)
         self.batch_size=(8 if store_factory is None else 1) if batch_size is None else batch_size
         if type(self.batch_size) is not int or not 1<=self.batch_size<=32:raise ValueError('Invalid metadata group size')
         self._readback_group=None
@@ -1409,13 +1428,41 @@ class MetadataController(QObject):
         if self.factory:return False
         return self.reason()==EDITING_DISABLED_REASON
 
-    def reason(self,*,check_permission=True):
+    @property
+    def permission_change_pending(self):
+        controller = getattr(self.window, 'metadata_permission_controller', None)
+        return bool(controller is not None and controller.pending)
+
+    def _permission_holds_unstarted_work(self):
+        if not self.permission_change_pending:
+            return False
+        if self.queue_error():
+            return False  # The ordinary error path owns malformed saved intentions.
+        if self._readback_group is not None:
+            return False
+        if not self.pending:
+            return True
+        job = self.pending[0]
+        if save_jobs.is_save(job):
+            return not any(row['request'] is not None for row in job['request']['fields'])
+        return job['request'] is None
+
+    def reason(self,*,check_permission=True,accepted_group=None):
         w=self.window;lib=w.lib
+        group_owned = (accepted_group is not None and accepted_group is self._readback_group
+                       and accepted_group.current(self.pending, self._truth_epoch(), self._truth_source_context()))
+        if self.permission_change_pending and not group_owned:
+            return 'Finishing a metadata permission change'
         if self.queue_error():return self.queue_error()
         if self._state_commit_pending:return 'Saving song updates…'
         if self.closing or w._shutting_down or w._state_maintenance or getattr(w,'_state_publication',False):
             return 'Library operation in progress'
         if not lib or lib.source_kind!='rekordbox-db' or not self.tags.verified:return 'Refresh the native library before editing metadata'
+        if self._production_source_admission:
+            version_reason = getattr(self.tags, 'native_version_reason', None)
+            if callable(version_reason):
+                reason = version_reason()
+                if reason:return reason
         scope=source_truth.scope(lib)
         if any((job['source'],job['library_id'])!=(scope['source'],scope['library_id']) for job in self.pending):
             return 'Switch to the original library to finish its metadata saves'
@@ -1425,7 +1472,11 @@ class MetadataController(QObject):
                     or plan.get('active') or plan.get('unresolved') or plan.get('cursor',0)<len(plan.get('order',[]))):
                 return 'Switch to the original library to finish its metadata saves'
         if check_permission and not self.factory and native.load_authority(self.tags.data_root/'rekordbox-metadata-authority.json',
-                lib.source,lib.source_library_id) is None:return EDITING_DISABLED_REASON
+                lib.source,lib.source_library_id) is None:
+            permission_reason = getattr(self.tags, 'native_permission_reason', None)
+            if (not self._production_source_admission or not callable(permission_reason)
+                    or permission_reason('metadata')):
+                return EDITING_DISABLED_REASON
         return ''
 
     def _store(self,lib):
@@ -1443,8 +1494,11 @@ class MetadataController(QObject):
 
     def enqueue(self,track_id,changes,*,catalogs=None,observations=None):
         """Persist intended effective values and local curation atomically."""
+        if self.permission_change_pending:
+            self.window._flash_status('Finishing a metadata permission change', 8)
+            return False
         if isinstance(changes,dict) and changes and (set(changes)-{'title','artist'} or
-                self.whole_saves.admits_text(changes)):
+                self._field_text_enabled and self.whole_saves.admits_text(changes)):
             return self.whole_saves.enqueue(track_id,changes,catalogs=catalogs,observations=observations)
         return self._enqueue_legacy(track_id,changes)
 
@@ -1762,6 +1816,8 @@ class MetadataController(QObject):
             if error:
                 self.status('Metadata receipt retirement needs attention — '+error,attention=True);return
             self._resume_receipt_retirement();return
+        if self._permission_holds_unstarted_work():
+            return
         descriptor=w.settings.get(source_truth.MIGRATION)
         if self._migration_error():self.status(self._migration_error(),attention=True);return
         if self.queue_error():self.status(self.queue_error(),attention=True);return
@@ -1801,7 +1857,7 @@ class MetadataController(QObject):
                 self.timer.start(2000);return
             if time.monotonic()<self.not_before:self.schedule();return
             self.whole_saves.pump(deepcopy(self.pending[0]));return
-        reason=self.reason()
+        reason=self.reason(accepted_group=group)
         if reason:self.status(reason,attention=True);return
         if time.monotonic()<self.not_before:self.schedule();return
         if group is None and self.batch_size>1:
@@ -1864,6 +1920,12 @@ class MetadataController(QObject):
             current,truth_targets=observed_truth
             truth_context=(current,{**current,'active':deepcopy(current.get('active'))},truth_targets,
                            self._truth_stamp(current,truth_targets),self._truth_epoch(),self._truth_source_context())
+        permission = None
+        requires_permission = getattr(self.tags, 'native_permission_intent_required', None)
+        if (self._production_source_admission and not self.factory and callable(requires_permission)
+                and requires_permission(lib, 'metadata')):
+            permission = self.tags.capture_native_permission_intent(lib, ('metadata',),
+                {('settings', KEY, index): job})
         def work():
             if truth_context is not None:
                 owner,current,truth_targets,stamp,epoch,source_context=truth_context
@@ -1897,6 +1959,13 @@ class MetadataController(QObject):
             except WriteProofError as exc:
                 if str(exc)=='Close rekordbox and its background agent before editing':return dict(waiting=True)
                 raise
+            if permission is not None:
+                try:
+                    permission()
+                except VerificationChanged:
+                    return dict(validation_retry=True)
+                except StateChangedError:
+                    return dict(permission_attention=True)
             self.tags._recover_pending(lib);store=self._store(lib)
             if job['request'] is None:
                 return dict(request=store.capture_request(job['native_id'],job['track_uuid'],job['path'],
@@ -1937,6 +2006,12 @@ class MetadataController(QObject):
                         projected_bindings_owner=bindings_owner,
                         projected_scope=(str(lib.source),lib.source_library_id))
         def completed(worker,job=job,grouped_ack=False):
+            if not worker.error and worker.result.get('permission_attention'):
+                self._state_commit_error = 'Saved library changed; reload before retrying metadata edits'
+                self.timer.stop()
+                self._release_readback_group()
+                self.status(self._state_commit_error, attention=True)
+                return
             if worker.error:
                 self._release_readback_group();self.fail(job,worker.error);return
             if worker.result.get('validation_retry'):

@@ -47,9 +47,14 @@ class MetadataPilot(unittest.TestCase):
         path=self.root/'pilot.json';path.write_text(json.dumps(asdict(authority)))
         self.assertIsNone(metadata.load_authority(path,self.database,'123'))
         with self.assertRaises(WriteProofError):
-            replace(self.case.authority,application_version=pilot.PILOT_VERSION)
+            replace(self.case.authority,application_version='7.0.0')
         with self.assertRaises(WriteProofError):
-            cues.CueWriteAuthority(str(self.database),'123',self.case.schema,'1',pilot.PILOT_VERSION)
+            cues.CueWriteAuthority(str(self.database),'123',self.case.schema,'1','7.0.0')
+        normal = replace(self.case.authority, application_version=pilot.PILOT_VERSION)
+        cue = cues.CueWriteAuthority(str(self.database), '123', self.case.schema, '1', pilot.PILOT_VERSION)
+        self.assertEqual(normal.application_version, pilot.PILOT_VERSION)
+        self.assertEqual(normal.format, self.case.authority.format)
+        self.assertEqual(cue.application_version, pilot.PILOT_VERSION)
         writer=self.writer(request)
         with mock.patch.object(writer.lease,'_connect') as connection:
             for invoke in (lambda:writer.lease.apply(None),writer.lease.snapshot,writer.lease.grid_snapshot,

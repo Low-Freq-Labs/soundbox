@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 from threading import Event, Thread
+from types import SimpleNamespace
 import time
 import unittest
 from unittest import mock
@@ -224,7 +225,11 @@ class NativeEvidenceLease(unittest.TestCase):
         def hashing(path):calls.append(path);return _sha(path)
         class Lease(native.NativeTransactionLease):
             def _guard(self):pass
-        lease = object.__new__(Lease);lease.root = self.root;lease.database = paths[0]
+        source = self.root / 'source' / 'master.db'
+        source.parent.mkdir()
+        source.write_bytes(b'owned generated source identity')
+        lease = object.__new__(Lease);lease.root = self.root;lease.database = source
+        lease.authority = SimpleNamespace(library_id='synthetic-evidence-lease')
         with lease._lock():
             native.hash_evidence(paths, hashing);native.hash_evidence(paths, hashing)
             self.assertEqual(len(calls), 2)

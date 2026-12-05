@@ -113,7 +113,7 @@ assert not hasattr(NativeTransactionLease, '_recover')
             checks = 0
 
             def _native_version(self):
-                return 'accepted-version'
+                return '6.8.8.0308'
 
             def _assert_native_closed(self):
                 self.checks += 1
@@ -127,7 +127,7 @@ assert not hasattr(NativeTransactionLease, '_recover')
             database.write_bytes(b'synthetic unopened source')
             authority = SimpleNamespace(database=str(database), library_id='library',
                                         schema_sha256='0' * 64,
-                                        application_version='accepted-version')
+                                        application_version='6.8.8.0308')
             lease = Lease(authority, root / 'recovery')
             with self.assertRaisesRegex(WriteProofError, 'opened while acquiring lock'):
                 with lease._lock():

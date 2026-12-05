@@ -11,10 +11,12 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from desktop import tag_order
+from desktop.tag_controller import TagEditController
 from desktop.tag_assignment_intents import KEY as ASSIGNMENTS
 from soundbox.library import LibraryTag, TagCategory, Playlist
 from soundbox.state_repository import StateRepository, read_state
 from soundbox.rekordbox_tags import TagWriteRequest, SelectedTagTrack
+from soundbox.rekordbox_tags import NATIVE_VERSION
 from tests import test_device_navigation_publication as fixture
 
 
@@ -25,6 +27,7 @@ class TagWindowPreferences(unittest.TestCase):
         fixture.DeviceNavigationPublication.setUpClass()
 
     def setUp(self):
+        self.enterContext(mock.patch.object(TagEditController,'_prepare_native_version'))
         self.case=fixture.DeviceNavigationPublication();self.case.setUp()
         self.addCleanup(self.case.doCleanups)
         self.w=self.case.window
@@ -34,6 +37,8 @@ class TagWindowPreferences(unittest.TestCase):
         self.w.lib.tracks_by_id={tid:replace(track,source_tag_ids=[])
                                 for tid,track in self.w.lib.tracks_by_id.items()}
         self.w.tag_controller.configure(self.w.lib,True)
+        self.assertTrue(self.w.tag_controller.set_native_version_observation(
+            (str(self.w.lib.source),self.w.lib.source_library_id),NATIVE_VERSION))
         self.w.table.selectAll();self.w._sync_tags()
         self.assertTrue(self.w._save_state())
 
@@ -105,7 +110,7 @@ class TagWindowPreferences(unittest.TestCase):
         w._sync_tags()
         self.assertEqual(tuple(w.my_tags.checkboxes),('a','b'))
         self.assertFalse(w.my_tags._order_available())
-        self.assertIn('acceptance',w.my_tags._drag_labels['a'].toolTip())
+        self.assertEqual(w.my_tags._drag_labels['a'].toolTip(),'Checking library editing support…')
         before=deepcopy(w.settings)
         w.my_tags.order_requested.emit(('b','a'),w.my_tags.order_binding())
         self.assertEqual(w.settings,before)
