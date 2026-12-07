@@ -11,6 +11,7 @@ There is no standing roadmap or backlog.
 - [Profiles](profiles/README.md) · [Optional personal providers](soundbox_personal/README.md)
 - [Assets](assets/README.md) · [Offline technical tools](research/README.md)
 - [Tests](tests/README.md) · [Tooling](scripts/README.md)
+- [Contributing](CONTRIBUTING.md) · [Naming and structure](docs/code-style.md)
 
 Use Python 3.14, Apple Silicon/macOS 14+, pinned requirements and .venv.
 Choose local checks with ./check.sh --list-suites or --focus.

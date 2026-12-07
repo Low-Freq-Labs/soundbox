@@ -397,17 +397,26 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
     Controllers coordinate source/device work; task owners retain their workers.
     Ordinary pages prepare eagerly, while device pages initialize on demand.
     """
-    def __init__(self, providers=None, *, isolated_dir=None, repository=None, initial_state=None):
+    def __init__(self, providers=None, *, isolated_dir=None, repository=None, initial_state=None,
+                 startup=None, runtime_errors=None):
         super().__init__()
         self._isolated = isolated_dir is not None
-        from soundbox.desktop_runtime import prepare_desktop_runtime
-        self._desktop_runtime_errors = prepare_desktop_runtime()
+        if runtime_errors is None:
+            from soundbox.desktop_runtime import prepare_desktop_runtime
+            runtime_errors = prepare_desktop_runtime()
+        self._desktop_runtime_errors = runtime_errors
         from soundbox.providers import runtime_providers
         self.providers = providers if providers is not None else runtime_providers()
         self.setWindowTitle("Soundbox")
         self.resize(1240, 800)
         data_dir = (Path(isolated_dir) if isolated_dir is not None else
                     Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)))
+        if startup is not None:
+            if repository is not None or initial_state is not None:
+                raise ValueError('Prepared startup already owns the initial repository and state')
+            startup.check(data_dir)
+            repository = startup.repository
+            self._startup_snapshot = startup.snapshot
         self._data_file = data_dir / "library.json"  # canonical library state
         bind_provider = getattr(self.providers.connections, 'bind_root', None)
         if callable(bind_provider):
@@ -420,12 +429,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._state_publication = False
         self._state_committer = None
         self._libcache_path = data_dir / "libcache.json"  # last lib snapshot (instant paint)
-        self.art_cache = ArtCache(data_dir / "art")  # cover-art cache
-        # One-time Rockbox-safety sweep: any cached art that isn't baseline JPEG
-        # (progressive/PNG shows BLANK on the iPod) is re-encoded. Flag-filed —
-        # a no-op on every launch after the first, so it's fine on the main thread
-        # (local SSD, not a removable device).
-        checked, fixed = self.art_cache.normalize_all()
+        self.art_cache = startup.artwork if startup is not None else ArtCache(data_dir / "art")
+        # Production startup already joined this one-time normalization on its
+        # worker. Direct isolated constructors retain the synchronous ingress.
+        checked, fixed = (0, 0) if startup is not None else self.art_cache.normalize_all()
         if checked:
             LOG.info("art cache sweep: %d checked, %d re-encoded to baseline JPEG", checked, fixed)
         self._art_worker: ArtFillWorker | None = None
@@ -466,8 +473,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._rekordbox_connection_error = ""
         self._libcache_worker = None
         self._libcache_pending = None
-        self._cache_process = None
-        self.native_reader = None
+        self._cache_process = startup.cache_process if startup is not None else None
+        self.native_reader = startup.native_reader if startup is not None else None
         self._cache_tasks = TaskOwner(self)
         from .artwork_requests import ArtworkRequests
         self._art_requests = ArtworkRequests(self)
@@ -572,7 +579,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                                                   save_local=self._save_local_grid)
         # Apply saved chrome before building thousands of child widgets. Loading
         # state again later would also lose the repository's recovery receipt.
-        if initial_state is None:
+        if startup is not None:
+            self._initial_state = startup.state
+            self._prep_owned_queue = startup.prep_queue
+        elif initial_state is None:
             from .state_commit import load_owned_prep_state
             self._initial_state, self._prep_owned_queue = load_owned_prep_state(self._state_repository)
         else:
@@ -580,7 +590,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             # private repository producer may establish prepared prep custody.
             self._initial_state = initial_state
         self.settings.update(self._initial_state.get('settings') or {})
-        self._prepare_library_processes()
+        if startup is None:
+            self._prepare_library_processes()
         self._apply_theme_color(self.settings.get('theme_accent'), save=False)
         self.playlist_controller = PlaylistEditController(self)
         self.tag_definition_controller = TagDefinitionController(self)
@@ -701,6 +712,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         # own geometry filter remains active throughout initialization.
         self._application_event_filter_app = QApplication.instance()
         self._application_event_filter_app.installEventFilter(self)
+        if startup is not None:
+            startup.claim(data_dir)
 
     # Export caches read their indexes only when a detected target needs them.
     @cached_property
@@ -954,7 +967,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         # Instant paint: render last session's library snapshot NOW so the app
         # isn't blank while the live read runs. The refresh below replaces it
         # with current data (adds/edits/deletes apply) and re-snapshots.
-        cached = libcache.load(self._libcache_path)
+        if hasattr(self, '_startup_snapshot'):
+            cached = self._startup_snapshot
+            del self._startup_snapshot
+        else:
+            cached = libcache.load(self._libcache_path)
         known_primary = bool(cached is not None and cached.source_kind == 'rekordbox-db'
             and Path(cached.source).resolve() == self._rekordbox_database_path().resolve())
         if cached is not None and self._accept_source_curation(cached, bootstrap=known_primary):
@@ -11388,89 +11405,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._finalize_device_operations(devices, complete)
 
 
-def make_app() -> QApplication:
-    logpath = setup_logging()
-    LOG.info("Soundbox starting (log: %s)", logpath)
-    app = QApplication.instance() or QApplication(sys.argv)
-    app.setOrganizationName("LowFreqLabs")
-    app.setApplicationName("Soundbox")
-    app.setFont(QFontDatabase.systemFont(QFontDatabase.GeneralFont))  # real system font
-    from .theme_controller import install
-    install(app)
-    return app
+# Keep the established source/test entry points available from desktop.app.
+from . import application as _application
 
-
-def main():
-    if len(sys.argv) == 3 and sys.argv[1] == '--isolated-trash-check':
-        from soundbox.mac_trash import check_synthetic
-        check_synthetic(Path(sys.argv[2]).resolve())
-        return
-    if len(sys.argv) == 4 and sys.argv[1] == '--benchmark-startup':
-        from .startup_check import run
-        run(Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve())
-        return
-    # Explicit packaged smoke check: fresh disposable state, no library/device
-    # discovery, no production log. The report is the only retained output.
-    if len(sys.argv) == 3 and sys.argv[1] == "--isolated-check":
-        import tempfile
-        import json
-        report_dir = Path(sys.argv[2]).resolve()
-        report_dir.mkdir(parents=True, exist_ok=True)
-        QStandardPaths.setTestModeEnabled(True)
-        app = make_app()
-        with tempfile.TemporaryDirectory(prefix="soundbox-isolated-") as area:
-            win = MainWindow(isolated_dir=area)
-            app.aboutToQuit.connect(win.shutdown)
-            win.show()
-            def finish_check():
-                from soundbox import mac_process
-                from .startup_check import runtime_crypto_check, runtime_sql_check
-                win.grab().save(str(report_dir / "window.png"))
-                report = {"profile": win.providers.profile,
-                          "modules": list(win.providers.modules),
-                          "actions": list(win.providers.actions),
-                          "native": bool(win.player_bar.player.is_native),
-                          "native_process_guard": mac_process._native_function() is not None,
-                          "native_process_query": type(mac_process.rekordbox_running()) is bool,
-                          "private_sql_orm": runtime_sql_check(),
-                          "private_aes": runtime_crypto_check(),
-                          "devices": win.device_tree.topLevelItemCount(),
-                          "library_loaded": win.lib is not None,
-                          "art_worker": win._art_worker is not None}
-                (report_dir / "runtime.json").write_text(json.dumps(report, indent=2))
-                app.quit()
-            QTimer.singleShot(1500, finish_check)
-            app.exec()
-        return
-    app = make_app()
-    from PySide6.QtCore import QLockFile
-    data_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
-    data_dir.mkdir(parents=True, exist_ok=True)
-    state_lock = QLockFile(str(data_dir / "application.lock"))
-    state_lock.setStaleLockTime(0)
-    if not state_lock.tryLock(0):
-        QMessageBox.warning(None, "SoundBox already running",
-                            "Another SoundBox instance owns this library. Close it before opening another.")
-        return
-    state_path = data_dir / 'library.json'
-    # A legacy/damaged installation is handled by ordinary repository recovery,
-    # never reclassified as a fresh setup or silently replaced by empty choices.
-    from soundbox.onboarding import has_existing_state
-    existing = has_existing_state(data_dir)
-    if existing:
-        win = MainWindow()
-    else:
-        repository = StateRepository(state_path)
-        initial_state = repository.load()
-        if repository.writable:
-            from .onboarding import run_first_launch
-            initial_state = run_first_launch(repository, initial_state)
-            if initial_state is None:
-                return
-        win = MainWindow(repository=repository, initial_state=initial_state)
-    app.aboutToQuit.connect(win.shutdown)  # also covers Cmd+Q / menu quit
-    win.show()
-    sys.exit(app.exec())
+main = _application.main
+make_app = _application.make_app
 
 
 if __name__ == "__main__":

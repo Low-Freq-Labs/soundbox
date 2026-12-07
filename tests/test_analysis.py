@@ -74,6 +74,28 @@ class CapturedAnalysis(unittest.TestCase):
             size=self.audio.stat().st_size,epoch=analysis.identity(self.audio.stat()),duration=16,
             beats=[[1,125,120],[2,625,120]],bpm=120,key='8B',key_name='C',first_cue=125)
 
+    def test_near_zero_opening_is_completed_in_both_component_paths(self):
+        rate = 8000
+        samples = np.zeros(rate * 16, dtype=np.float32)
+        pulse = np.sin(np.arange(160, dtype=np.float32) * 1.1) * np.linspace(.8, 0, 160)
+        for second in np.arange(.030, 15.9, .5):
+            start = round(second * rate)
+            samples[start:start + len(pulse)] = pulse
+        with wave.open(str(self.audio), 'wb') as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(rate)
+            out.writeframes((samples * 30000).astype('<i2').tobytes())
+        before = self.audio.read_bytes()
+        for key in (False, True):
+            result = self.detect(key=key, first_cue=True)
+            self.assertEqual(result['engine'], analysis.ENGINE)
+            self.assertEqual(result['beats'][0][:2], [4, 0])
+            self.assertEqual(result['beats'][1][0], 1)
+            self.assertEqual(result['first_cue'], 0)
+            self.assertAlmostEqual(result['beats'][1][1], 530, delta=5)
+        self.assertEqual(self.audio.read_bytes(), before)
+
     def test_direct_import_and_later_rekordbox_identity_share_saved_analysis(self):
         record = self.record()
         values = {analysis.result_key(self.audio):record}
@@ -140,7 +162,9 @@ class CapturedAnalysis(unittest.TestCase):
 
     def test_legacy_results_remain_playable_and_partial_reanalysis_keeps_component_provenance(self):
         old={**self.record(),'engine':analysis.LEGACY_ENGINE}
-        analysis.validate_result(old)
+        for engine in (analysis.LEGACY_ENGINE, analysis.ADAPTIVE_ENGINE, analysis.PREVIOUS_ENGINE,
+                       analysis.OPENING_ENGINE, analysis.ENGINE):
+            analysis.validate_result({**old, 'engine': engine})
         repo=StateRepository(self.root/'library.json');repo.load()
         repo.save({'settings':{'analysis_results':{analysis.result_key(self.audio):old}}})
         restored=StateRepository(repo.path).load()['settings']['analysis_results'][analysis.result_key(self.audio)]

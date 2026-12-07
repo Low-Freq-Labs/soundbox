@@ -1,7 +1,7 @@
 """Soundbox desktop theme — near-black with a saved accent, white by default.
 
-Freq brand palette:
-  primary  #7B2FBE   accent/light #A855F7   dark #5B21B6
+The legacy purple values below are stylesheet template tokens. Runtime roles
+and the static fallback stylesheet resolve to the white default at import.
 """
 
 PURPLE = "#7B2FBE"
@@ -370,7 +370,6 @@ QProgressBar::chunk {{ background: {PURPLE_LIGHT}; border-radius: 3px; }}
 
 
 _BASE_QSS = QSS
-STATIC_QSS = _BASE_QSS.replace('@ON_ACCENT@', DEFAULT_ACCENT_TEXT)
 
 
 def normalize_accent(value):
@@ -409,3 +408,4 @@ def set_accent(value, text_color=DEFAULT_ACCENT_TEXT):
 
 
 set_accent(DEFAULT_ACCENT)
+STATIC_QSS = QSS

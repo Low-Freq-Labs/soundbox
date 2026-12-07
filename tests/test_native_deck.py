@@ -8,6 +8,7 @@ import csv
 import json
 import math
 import struct
+import os
 import shutil
 import subprocess
 import tempfile
@@ -437,6 +438,40 @@ class TerminalSnapshotOrdering(unittest.TestCase):
                 backend.play()
                 if action in ('same-source', 'poll'): backend._lib.sb_deck_play.assert_called_once_with(1)
                 else: backend._lib.sb_deck_play.assert_not_called()
+
+
+class TrackLoadBenchmark(unittest.TestCase):
+    def test_track_load_benchmark_measures_complete_cues_and_both_surfaces(self):
+        from scripts.check_tests import qt_test_python_command
+
+        with tempfile.TemporaryDirectory(prefix='soundbox-load-report-') as area:
+            report = Path(area) / 'result.json'
+            code = ('from scripts.benchmark_track_load import main; main()')
+            command = qt_test_python_command(code, '--out', report, '--runs', '2', platform='cocoa')
+            result = subprocess.run(command, cwd=Path(__file__).resolve().parents[1],
+                                    capture_output=True, text=True, timeout=60,
+                                    env=dict(os.environ, QT_QPA_PLATFORM='cocoa'))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            data = json.loads(report.read_text())
+            self.assertEqual(data['scope'], 'source-native-player-cached-offline-mp3')
+            self.assertTrue(data['cached_record_unchanged'])
+            self.assertTrue(data['protected_fixture_unchanged'])
+            self.assertFalse(data['audible_playback'])
+            self.assertEqual([row['mode'] for row in data['modes']], ['BLUE', 'RGB', '3BAND'])
+            for mode in data['modes']:
+                self.assertEqual(len(mode['warm_loads']), 2)
+                for sample in [mode['first_load'], *mode['warm_loads']]:
+                    self.assertTrue(sample['waveform_ready'])
+                    self.assertTrue(sample['workers_joined'])
+                    self.assertTrue(sample['cue_positions_match'])
+                    self.assertEqual(sample['native_cue_count'], 2)
+                    self.assertGreater(sample['overview_count'], 0)
+                    self.assertGreater(sample['detail_count'], 0)
+                    self.assertGreater(sample['audio_duration_ms'], 0)
+                # A diagnostic probe has no hardware-dependent timing threshold.
+                for summary in mode['warm_summary'].values():
+                    self.assertEqual(summary['count'], 2)
+                    self.assertEqual(summary['p95_ms'], summary['maximum_ms'])
 
 
 class NativeDeckContract(unittest.TestCase):

@@ -17,6 +17,7 @@ import time
 
 from scripts.check_fixtures import waveform_reference
 from soundbox import track_analysis as ta
+from soundbox.waveform_sections import decode_sections
 
 
 def flat_red_pwv5(packed: bytes) -> bytes:
@@ -34,7 +35,7 @@ def offline_cache(destination: Path) -> tuple[str, Path]:
     raw = (root / reference['cache_file']).read_bytes()
     _, size = struct.unpack('<4sI', raw[:8])
     manifest = json.loads(raw[8:8 + size])
-    sections = ta._decode_sections(raw[8 + size:], manifest)
+    sections = decode_sections(raw[8 + size:], manifest)
     if sections is None:
         raise ValueError('Frozen sections failed validation')
     prepared = {**manifest, **sections,

@@ -1,4 +1,5 @@
 pub mod component_tempo;
+pub mod opening_grid;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;

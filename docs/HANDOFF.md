@@ -1,48 +1,71 @@
-# Ground zero — SoundBox 191
+# Installed SoundBox 193
 
-Build 191 is Sonny's accepted starting point. It is installed and running at
-/Applications/Soundbox.app. Future work comes from his testing and decisions;
-there is no inherited roadmap, task list or release backlog.
+Build 193 is installed and running at `/Applications/Soundbox.app` after Sonny
+authorized the guarded replacement and normal launch. Build 191 remains the
+accepted ground-zero reference; current work comes from Sonny's explicit requests.
 
 ## Installed identity
 
-- Build: 191, personal profile, explicit local build number.
-- Recorded source revision: 9a809123d40e5d954e22862efc806b2a5c5aa942.
-- Recorded Git build: 190; recorded source contains uncommitted changes.
-- Application-code fingerprint: 06c29908fad41a92b5bb9056ea992f9905b08d97bf3aeb9c831508b026af13a6.
-- Executable SHA256: 1a3f485ea10ceebe47150880d99852f410c5a0fcd347b51bb61f0380fb0724b1.
-- Signed Contents SHA256: 882dfc3c1793dc298801a1e87ffb4fe2a11a6b35b09afc555b3150ac3c7b453b.
+- Build: 193, personal profile, explicit fresh local build number.
+- Recorded source revision: 5768d4300e3b5aed20a97bd394e2e1946e1d6fee.
+- Recorded Git build: 191; installed artifact was built with uncommitted source.
+- Application-code fingerprint: 77af4e864287ff94bbe9fbee16662bf64bdd9fd1fdac1d2692c4ea302fddfb62.
+- Executable SHA256: c2ec44c1e11cd4236c58cbb821ce1663b690cd6b239bc1f261539dec6e1182df.
+- Signed Contents manifest SHA256: e4f32a15a9e8957a0c35e4b4c09107a6e17a5c40aacb20d04466ea210507c28b.
 
-These identify the actual installed binary. A source-control wrap-up does not
-restamp or rebuild it; the package's recorded provenance remains accurate.
+The Contents witness hashes the sorted JSON manifest of relative paths, types,
+modes, sizes, file digests and link targets. Packaged and pre-icon staged bundles
+passed strict signing verification. The installed app passes deep verification
+with its original Finder icon metadata, and its signed Contents match the package.
 
-## Baseline behavior
+## Current behavior
 
-The everyday Title, Artist, Album, Genre, Year, Comments, Rating, Label, Color
-and Key editors persist through the shared rekordbox writer and durable ACK path.
-Existing normal writers admit compatible rekordbox 6.x versions with exact source,
-schema, protocol and recovery guards. Version 7 and unknown formats remain guarded.
-Permissions bind to each user's actual library; private personal grants are not shipped.
-Track Info fits its complete form. Hot Cue Auto Load and Publish Track Information
-remain in Track Info and have no browser columns.
+Future SoundBox analysis completes supported near-zero opening beats at 0:00
+without moving later fitted beats. Deliberate offsets, pickups and quiet openings
+retain their evidence guards. Existing saved native/manual analysis is unchanged;
+the new detector has its own provenance while earlier detector records stay readable.
 
-Native playback is active. Actual cue SQL/readback and the pending cue's recovery
-are verified. Titles, artists, playlists, original permissions, preferences and
-icon are preserved. Current source-proof hashes and same-account provider metadata
-may refresh normally; these do not replace curation.
+Normal launch displays the authored SVG on a centered transparent 412 × 85 splash.
+Its BOX fallback and the static application stylesheet default to white; saved
+custom accents, native cue colors and waveform palettes retain their meanings.
+Owned workers prepare runtime imports, canonical state, artwork metadata and helper
+processes. The complete desktop appears after readiness. Early Quit joins preparation;
+successful handoff releases the initial state/snapshot payload.
 
-## Validation and retention
+Supported edits retain the shared rekordbox writer, exact permission, readback and
+durable ACK paths. Interoperability and the Qt-free, source-neutral engine remain
+design requirements. A standalone library backend has not been implemented.
 
-The baseline passed complete ./check.sh --render: 7,551 tests exactly once,
-7,466 offscreen and 85 Cocoa, zero skips or expected failures. Native cadence,
-render, lint, engine types, native/Rust builds and required fixtures passed.
-Independent package checks verified signing, all 295 packaged first-party modules,
-privacy, frozen workers and isolated native/process/ORM/AES runtime.
+## Verification and retention
 
-The guarded install preserved closed canonical state and referenced records.
-Temporary previous app, copied state, captures and duplicate packaging output
-are retired. Live curation, original music/conversions, required fixtures and
-unfinished recovery remain protected. Keep only compact build191 verification.
+The complete bare `./check.sh --render` passed 7,561 tests exactly once across
+7,475 offscreen and 86 Cocoa cases, with zero skips or expected failures. Native
+and Rust builds, protected fixtures, lint, engine types and rendering passed.
+Both package profiles passed signing, actual runtime-code, startup-hook and privacy
+checks; personal/public verified 298/294 first-party modules respectively.
+Frozen native/process/SQLCipher/AES checks and complete synthetic startup passed.
 
-Read [runtime contracts](runtime-contracts.md) and [the documentation map](README.md)
-for current technical behavior. No older plan or archived approval supplies work.
+The actual AppData instance lock guarded closed state, referenced records,
+permissions, preferences and icon capture. Installation preserved those exact bytes;
+normal runtime verified curation, saved analysis, preferences and original permissions.
+The visible curated library and native deck were verified after launch.
+
+Temporary previous app, copied state, captures and duplicate packaging are retired
+after verified handoff. Compact current receipts remain under `build/source-review`.
+Live curation, original media/conversions, protected fixtures and unfinished recovery
+remain intact. Sonny authorized source commit/push by requesting session wrap-up.
+The installed bundle retains its as-built revision, local build number and dirty
+flag; committing matching source does not rebuild or restamp that artifact.
+
+The structural review covers the authored source inventory. Detailed manual review
+focused on startup, grid detection and selected ownership boundaries; every source
+line has not received a complete semantic review. Confirmed large modules and dense
+orchestration remain recorded findings, not a claim that the codebase is perfect.
+
+The current [next-session scope](NEXT_SESSION.md) is Sonny's explicitly requested
+structural cleanup, beginning with player preparation and presentation ownership.
+The [beta assessment](beta-readiness.md), [contributor guide](../CONTRIBUTING.md)
+and [loading probe](player-performance.md) document the remaining limits. The
+probe verifies cached selected-track readiness; the full profiler now uses the
+public waveform-section decoder. These tooling/docs changes leave runtime code
+identical to installed 193. No new package or installation is part of wrap-up.

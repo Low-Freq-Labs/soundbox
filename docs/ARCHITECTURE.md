@@ -9,6 +9,7 @@ transactions, playback and device exporters. This guide describes the 191 baseli
 | Layer | Responsibility |
 | --- | --- |
 | `desktop/app.py` | Window composition, navigation, controller wiring and lifecycle coordination |
+| `desktop/application.py`, `desktop/startup.py`, `desktop/startup_preparation.py` | Entry dispatch, responsive splash, joined preparation and one-time state/service handoff |
 | `desktop/` | PySide6 presentation, captured user intentions and joined background work |
 | `soundbox/` | Qt-free models, state repositories, native protocols, analysis and exporters |
 | `native/` | Native playback/rendering, process guards and the CDJ tool |
@@ -17,6 +18,10 @@ transactions, playback and device exporters. This guide describes the 191 baseli
 
 Ordinary pages and services prepare before interaction. Device pages/backends
 initialize on demand. Selected artwork is complete before Track Info first appears.
+Production launch shows the centered logo before importing the desktop runtime.
+Startup workers load state and snapshot metadata, normalize artwork and start
+helpers. The main thread constructs Qt widgets and reveals the complete window.
+The startup owner retains the instance lock and joins preparation on early Quit.
 Playback and waveform readiness publish together; partial frames and lost drafts
 are regressions, even if an earlier callback would reduce a timing measurement.
 

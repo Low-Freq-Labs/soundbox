@@ -946,7 +946,10 @@
         "test_app_provenance"
       ],
       "integration": [
-        "test_startup_benchmark"
+        "test_startup_benchmark",
+        "test_startup",
+        "test_track_load_benchmark",
+        "test_native_deck.TrackLoadBenchmark"
       ],
       "recovery": [
         "test_package_runtime_code",

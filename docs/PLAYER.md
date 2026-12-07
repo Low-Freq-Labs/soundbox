@@ -6,6 +6,13 @@ for source/state/device ownership and [gotchas](GOTCHAS.md) for lifecycle traps.
 
 ## Components and readiness
 
+New SoundBox detection extends a first downbeat within 50 ms (and 15% of a
+beat) to true zero when opening audio supports it. Only the first timestamp
+changes; later fitted beats and BPM remain exact. An omitted opening row after
+a short lead-in is recovered only with a matching attack, preserving bar phase.
+The missing beat-1 recovery also remains available. Saved native/manual grids retain their existing authority;
+no automatic migration or source rewrite applies this policy to earlier results.
+
 `desktop.player.PlayerBar` owns user transport intentions and selected-track
 preparation. `desktop.native_deck` adapts the native C ABI. One CoreAudio/Metal
 deck owns playback and the scrolling waveform; there is no alternate playback

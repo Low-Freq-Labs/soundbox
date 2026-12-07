@@ -1,5 +1,12 @@
 # First launch
 
+Ordinary launch displays the raw SoundBox SVG at 412 × 85 on a transparent,
+centered splash while owned workers
+prepare runtime imports, canonical state, artwork metadata and helper processes.
+Qt keeps dispatching during preparation. The complete desktop appears after
+readiness and at least 1.2 seconds of splash visibility. First-launch choices
+replace the splash while they need input; cancellation joins prepared helpers.
+
 A fresh installation prepares Library, Cleanup and Artwork before opening the
 browser. Existing installations keep their saved appearance, policy and curation.
 

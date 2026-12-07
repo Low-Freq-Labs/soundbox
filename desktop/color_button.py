@@ -37,7 +37,7 @@ class ColorButton(QPushButton):
         value = self.editor.text().strip()
         self.editor.hide(); self.update()
         if not re.fullmatch(r'#?[0-9a-fA-F]{6}', value):
-            QToolTip.showText(self.mapToGlobal(self.rect().bottomLeft()), 'Use six hex digits, such as #7B2FBE', self)
+            QToolTip.showText(self.mapToGlobal(self.rect().bottomLeft()), 'Use six hex digits, such as #FFFFFF', self)
             return
         value = '#'+value.lstrip('#').lower()
         if value != self.text().lower():self.hex_committed.emit(value)

@@ -20,10 +20,16 @@ class AccentTheme(unittest.TestCase):
         theme.set_accent(theme.DEFAULT_ACCENT)
 
     def test_accent_roles_reset_and_invalid_saved_values_fail_to_default(self):
+        fallback = theme.STATIC_QSS
+        for legacy in ('#7b2fbe', '#a855f7', '#5b21b6', '#28173a'):
+            self.assertNotIn(legacy, fallback.lower())
+        self.assertIn('selection-background-color: #ffffff', fallback)
+        self.assertIn('selection-color: #000000', fallback)
         theme.set_accent('#168fc0')
         self.assertEqual(theme.PURPLE, '#168fc0')
         self.assertNotIn('#7B2FBE', theme.QSS)
         self.assertNotIn('@ON_ACCENT@', theme.QSS)
+        self.assertEqual(theme.STATIC_QSS, fallback)
         theme.set_accent('#ffee00', '#ffffff')
         self.assertIn('selection-color: #ffffff', theme.QSS)
         for value in (None, '', 'red', '#invalid', '#fff; color: red'):

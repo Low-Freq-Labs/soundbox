@@ -50,6 +50,22 @@ class StartupMetadata(unittest.TestCase):
         with self.assertRaises(ValueError):
             flat_red_pwv5(b'x')
 
+    def test_offline_player_cache_is_complete_and_keeps_protected_inputs(self):
+        from scripts.check_fixtures import waveform_reference
+        from scripts.profile_player import offline_cache
+        from soundbox import track_analysis
+
+        with tempfile.TemporaryDirectory() as area:
+            cache = Path(area)
+            track_id, source = offline_cache(cache)
+            self.assertTrue(track_analysis.verify_complete(cache, track_id, source))
+            self.assertIsNotNone(track_analysis.load_overview(cache, track_id, source))
+            self.assertIsNotNone(track_analysis.load_detail(cache, track_id, source))
+            # Recheck hashes for source, cache and images, including after store.
+            root, reference = waveform_reference()
+            self.assertEqual(source, root / reference['source_file'])
+            self.assertTrue(track_analysis.cache_path(cache, track_id).is_relative_to(cache))
+
     def test_synthetic_default_and_copied_metadata_are_disposable(self):
         with tempfile.TemporaryDirectory() as area:
             base = Path(area)

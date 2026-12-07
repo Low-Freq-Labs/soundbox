@@ -14,7 +14,7 @@ from soundbox.macos_defaults import disable_packaged_press_and_hold
 
 disable_packaged_press_and_hold()
 
-from desktop.app import main
+from desktop.application import main
 
 if __name__ == "__main__":
     main()

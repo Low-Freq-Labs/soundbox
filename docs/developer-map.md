@@ -7,6 +7,7 @@ Use [runtime contracts](runtime-contracts.md) for invariants and
 
 | Area | Start here |
 | --- | --- |
+| Launch and readiness | `soundbox_app.py`, `desktop/application.py`, `desktop/startup.py`, `desktop/startup_preparation.py` |
 | Window composition | `desktop/app.py`, [desktop guide](../desktop/README.md) |
 | Source-neutral models | `soundbox/library.py`, `soundbox/engine.py` |
 | Canonical state | `state_repository.py`, `state_records.py`, `state_io.py` |
@@ -95,3 +96,26 @@ Production stays independent of tests/research. Inspect fixture setup before
 adding IO: an isolated AppData directory alone does not disable devices, native
 configuration discovery or account access. Use [test-release-gate](test-release-gate.md)
 to select checks; writer/SQL/journal/ACK changes require affected recovery coverage.
+
+## Trace a selected-track load
+
+1. `MainWindow._open_track` captures the selected source/song and navigation
+   context. Its accepted `PlayerBar` load token fences deferred acquisition and
+   fade continuations; browsing elsewhere does not replace that accepted owner.
+2. `PlayerBar.play_track` advances the analysis generation, clears old surface
+   ownership and starts native decoder opening alongside `WaveformWorker`.
+3. The worker validates the source-bound SBA5 manifest and sections. The manifest
+   can publish cues/grid before complete overview/detail; it is not ready playback.
+4. `NativeDeckBackend.set_complete_analysis` groups both waveform scales under
+   the generation guard. The main thread receives prepared data, retaining live
+   cue/grid overrides and the latest transport intention.
+5. `PlayerBar._try_pending_autoplay` positions the deck, waits for its full
+   waveform gate and then honors Play/Pause or held CUE intent. A nonzero seek
+   also waits for decoder duration. Native code owns actual audio readiness.
+6. `TaskOwner` retains each waveform worker through finished delivery and join.
+   New selection fences stale results; shutdown drains before native teardown.
+
+`player.py` currently also contains Qt decoding, waveform interaction and cue
+controls. `app.py` remains a large composition/orchestration owner. The file map
+does not imply those responsibilities have already been fully separated.
+See [load measurements](player-performance.md) and [naming](code-style.md).

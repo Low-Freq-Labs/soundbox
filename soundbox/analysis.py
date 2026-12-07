@@ -21,8 +21,9 @@ DEFAULTS = dict(bpm=True, key=True, bpm_range=0, first_cue=False, process='Norma
 LEGACY_ENGINE = 'rbxport-b739d369-constant-v1'
 ADAPTIVE_ENGINE = 'rbxport-b739d369-adaptive-v2'
 PREVIOUS_ENGINE = 'rbxport-b739d369-whole-v3'
-ENGINE = 'rbxport-b739d369-whole-v4'
-_ENGINES = frozenset((LEGACY_ENGINE, ADAPTIVE_ENGINE, PREVIOUS_ENGINE, ENGINE))
+OPENING_ENGINE = 'rbxport-b739d369-whole-v4'
+ENGINE = 'rbxport-b739d369-whole-v5'
+_ENGINES = frozenset((LEGACY_ENGINE, ADAPTIVE_ENGINE, PREVIOUS_ENGINE, OPENING_ENGINE, ENGINE))
 AUTOMATIC_MUSIC_MAX_SECONDS = 15 * 60
 
 

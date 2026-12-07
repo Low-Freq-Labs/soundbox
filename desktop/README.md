@@ -2,7 +2,7 @@
 
 PySide6 presentation and application orchestration; the engine stays Qt-free.
 
-- Start at `app.py` for composition; `onboarding.py` checks preexisting recovery before default preview and saves first-launch choices before library/services start.
+- `application.py` dispatches launch/diagnostics; `startup.py` owns the centered splash and joined runtime preparation; `startup_preparation.py` transfers state/cache/helper ownership to `app.py`. `onboarding.py` checks recovery before preview and saves first-launch choices before library interaction.
 - `model.py` / `trees.py`: browser rows/drag/drop; `rekordbox_playlists.py` owns native membership; `playlist_folders.py` binds local menus/dialogs and import-destination lineage through source/adoption/restore changes.
 - `artists_browser.py`: prepared artist groups; `browser_columns.py`: keyed shared defaults and source/playlist-bound header layouts.
 - `player.py` / `native_deck.py`: playback, prepared read-only grids and shared Collection/USB load tokens; `playback_navigation.py` pins source/song occurrences and accepted cursors.

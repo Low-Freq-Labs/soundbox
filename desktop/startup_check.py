@@ -9,6 +9,7 @@ from pathlib import Path
 import time
 
 from PySide6.QtCore import QStandardPaths, QTimer
+from PySide6.QtWidgets import QApplication
 
 
 def runtime_crypto_check() -> bool:
@@ -48,18 +49,24 @@ def runtime_sql_check() -> bool:
 
 
 def run(state: Path, report: Path) -> None:
-    from .app import MainWindow, make_app
+    from .startup import Startup
 
     QStandardPaths.setTestModeEnabled(True)
     started = int(os.environ['SOUNDBOX_BENCHMARK_LAUNCH_NS'])
-    app = make_app()
-    win = MainWindow(isolated_dir=state)
-    app.aboutToQuit.connect(win.shutdown)
-    win.show()
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setOrganizationName('LowFreqLabs')
+    app.setApplicationName('Soundbox')
+    startup = Startup(app, isolated_dir=state)
+    ticks = [time.monotonic_ns()]
 
     def exercise():
         from soundbox.desktop_runtime import DESKTOP_MODULES
 
+        ticks.append(time.monotonic_ns())
+        win = startup.window
+        if win is None or not win.isVisible():
+            return
+        timer.stop()
         count = win.model.rowCount()
         if not count:
             raise RuntimeError('Startup benchmark requires populated rows')
@@ -73,6 +80,9 @@ def run(state: Path, report: Path) -> None:
         report.write_text(json.dumps({
             'scope': 'disposable-snapshot-browser',
             'elapsed_ms': (time.monotonic_ns() - started) / 1_000_000,
+            'max_event_gap_ms': max(b - a for a, b in zip(ticks, ticks[1:])) / 1_000_000,
+            'startup_event_ticks': len(ticks),
+            'splash_closed': not startup.splash.isVisible(),
             'rows': count, 'search_matched': matched, 'painted': painted,
             'selected': win.table.currentIndex().isValid(),
             'source_verified': win._rekordbox_source_verified,
@@ -102,5 +112,9 @@ def run(state: Path, report: Path) -> None:
         win._cache_library()
         app.quit()
 
-    QTimer.singleShot(0, lambda: QTimer.singleShot(0, exercise))
+    timer = QTimer()
+    timer.setInterval(20)
+    timer.timeout.connect(exercise)
+    timer.start()
+    startup.start()
     app.exec()

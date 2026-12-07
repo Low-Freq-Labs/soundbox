@@ -2,6 +2,7 @@
 //! Kept outside the hash-pinned upstream tree. Never runs on existing user grids.
 use rbl_analysis::{onset::OnsetEnvelope, tempo::{beats_of, Segment, TempoResult}};
 use serde_json::{json, Value};
+pub use crate::opening_grid::restore_opening_beat;
 
 fn scores(env: &OnsetEnvelope, period: f64, phase: f64, duration: f64) -> [f64; 3] {
     let mut sums = [0.0; 3];
@@ -112,23 +113,6 @@ pub fn align_attacks(grid: &mut TempoResult, attacks: &rbl_analysis::attack::Att
     grid.beats=beats_of(&grid.segments,usize::from(number-1));
     grid.first_beat_secs=first;
     Some(offsets.map(|s|s*1000.0))
-}
-
-/// Recover a serialized boundary beat without shifting any fitted later beat.
-/// Beat 2 one period into a strong audio opening implies the omitted beat 1.
-/// Silent intros and grids with a deliberate later first beat remain unchanged.
-pub fn restore_opening_beat(grid: &mut TempoResult, samples: &[f32], rate: u32) -> bool {
-    let Some(first)=grid.beats.first() else { return false; };
-    if rate==0 || first.beat_number!=2 || grid.bpm<=0.0
-        || (f64::from(first.time_ms)-60_000.0/grid.bpm).abs()>15.0 { return false; }
-    let peak=|n:usize| samples.iter().take(n).fold(0.0_f32,|p,s|p.max(s.abs()));
-    let local=peak((rate as usize*30/1000).max(1));
-    if local<1e-5 || peak((rate as usize/1000).max(1))<local*0.01
-        || peak((rate as usize*4/1000).max(1))<local*0.1 { return false; }
-    let tempo=first.tempo_x100;
-    grid.beats.insert(0,rbl_analysis::Beat{beat_number:1,tempo_x100:tempo,time_ms:0});
-    grid.first_beat_secs=0.0;
-    true
 }
 
 #[cfg(test)]

@@ -5,6 +5,8 @@ there is no roadmap, archive or inherited work queue.
 
 - [Installed baseline](HANDOFF.md) · [Next session](NEXT_SESSION.md)
 - [Start/build](getting-started.md) · [Architecture](ARCHITECTURE.md) · [Developer map](developer-map.md)
+- [Contributing](../CONTRIBUTING.md) · [Naming and structure](code-style.md) · [Player performance](player-performance.md)
+- [Current beta/developer assessment](beta-readiness.md)
 - [Runtime contracts](runtime-contracts.md) · [Gotchas](GOTCHAS.md)
 - [Player](PLAYER.md) · [Keyboard](KEYBOARD.md)
 - [Devices](DEVICES.md) · [CDJ USB export](cdj-usb-export.md) · [Media compatibility](cdj-media-compatibility.md)
