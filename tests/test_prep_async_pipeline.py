@@ -19,12 +19,28 @@ class AsyncPrepPipeline(unittest.TestCase):
         self.window=self.case.window;self.controller=self.case.controller
         self.window._state_repository=SimpleNamespace(generation=0,area=SimpleNamespace(generation=0))
         self.commits=[]
+        self._tearing_down = False
+        self.addCleanup(self._release_fixture_commits)
         def submit(replacements,removals,committed,failed,*,current):
+            if self._tearing_down:
+                failed(OSError('Synthetic held continuation released during teardown'))
+                return True
             self.assertEqual(set(replacements),{('settings',prep_edits.KEY)})
             self.assertEqual(removals,())
             self.commits.append((deepcopy(replacements[('settings',prep_edits.KEY)]),committed,failed,current))
             return True
         self.window._commit_tag_state=submit
+
+    def _release_fixture_commits(self):
+        # A failed assertion must still release this explicitly held fake
+        # coordinator; otherwise cleanup would wait for a callback no test
+        # can deliver. Production writers are not involved in this fixture.
+        self._tearing_down = True
+        self.controller.closing = True
+        self.controller.timer.stop()
+        while self.commits:
+            _queue, _committed, failed, _current = self.commits.pop(0)
+            failed(OSError('Synthetic held continuation released during teardown'))
 
     def wait_commit(self):
         self.case.wait(lambda:bool(self.commits))
@@ -68,7 +84,15 @@ class AsyncPrepPipeline(unittest.TestCase):
         track=self.case.bare_track()
         self.case.native.shared.busy=True
         track.path.chmod(track.path.stat().st_mode ^ 0o100)
-        self.assertTrue(self.controller.request_grid(self.case.tid,'shift',1))
+        # Seed the durable v1 intention through this legacy fixture host.
+        # The phase under test is its asynchronous source-identity upgrade;
+        # real local-grid admission/draft durability has separate pressure tests.
+        submit = self.window._commit_tag_state
+        del self.window._commit_tag_state
+        try:
+            self.assertTrue(self.controller.request_grid(self.case.tid,'shift',1))
+        finally:
+            self.window._commit_tag_state = submit
         captured=deepcopy(self.controller.pending)
         self.assertTrue(captured[0]['identity_pending'])
         self.case.native.shared.busy=False

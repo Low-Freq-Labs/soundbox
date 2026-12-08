@@ -7,7 +7,7 @@ import unicodedata
 
 from soundbox.cdj_catalog import current_baseline
 from soundbox.cdj_export import _stable_id
-from soundbox.cdj_incremental import _catalog,_placements,unreferenced_files
+from soundbox.cdj_incremental import _catalog,_placements,referenced_files,unreferenced_files
 from soundbox.library import Library, Playlist, Track
 
 
@@ -211,6 +211,29 @@ class CdjCatalogTests(unittest.TestCase):
 
 
 class CdjPlacementOwnership(unittest.TestCase):
+    def test_analysis_variants_preserve_physical_parent_dot_unicode_and_backslash_spelling(self):
+        for analysis, prefix in (
+                ('/PIONEER//USBANLZ/../ABC/./ANLZ0000.EXT', 'PIONEER/USBANLZ/../ABC/ANLZ0000.'),
+                ('/folder/.hidden', 'folder/.hidden.'),
+                ('/folder/file..', 'folder/file..'),
+                ('/folder/a.b.c', 'folder/a.b.'),
+                ('/Café/Case\\Name.dat', 'Café/Case\\Name.')):
+            with self.subTest(analysis=analysis):
+                row = song(1, 1)
+                row.update(audio='/Contents//./a.wav', analysis=analysis)
+                before = deepcopy(row)
+                self.assertEqual(referenced_files({'track_rows': [row]}),
+                    {'Contents/a.wav', prefix + 'DAT', prefix + 'EXT', prefix + '2EX'})
+                self.assertEqual(row, before)
+
+    def test_analysis_variants_keep_empty_basename_refusal(self):
+        for analysis in ('/', '.', './'):
+            with self.subTest(analysis=analysis):
+                row = song(1, 1)
+                row['analysis'] = analysis
+                with self.assertRaises(ValueError):
+                    referenced_files({'track_rows': [row]})
+
     def test_retirement_protects_case_and_unicode_aliases_without_folding_physical_paths(self):
         row=song(1,1);row.update(audio='/Contents/Café/Track.WAV',
             analysis='/PIONEER/USBANLZ/ABC/ANLZ0000.DAT')

@@ -42,6 +42,7 @@ from .operation_control import (
     checkpoint, cancellation_disabled, CommittedOperationError, OperationCancelled, record_metric,
 )
 from .stock_plan_observations import PlanTimings
+from .device_plan_selection import compose_playlist_snapshots
 from .rockbox_media import (
     InterruptedFileVerifier,
     NORMALIZED_MEDIA_PROFILE,
@@ -1122,70 +1123,11 @@ def _combined_playlists(
     reconcile: bool = False,
     respect_selected_order: bool = False,
 ) -> list[Playlist]:
-    """Accumulate new drops while preserving earlier playlist snapshots.
-
-    A normal drag changes only the playlists explicitly selected this time.
-    Previously managed playlists are reconstructed from the committed manifest,
-    so adding a crate cannot silently apply unrelated library drift.
-    """
-    incoming: dict[str, Playlist] = {}
-    for playlist in selected:
-        checkpoint()
-        key = legacy_manifest.playlist_key(playlist)
-        if key in incoming:
-            raise DualIpodError(f"Playlist was selected twice: {playlist.display_path}")
-        incoming[key] = playlist
-    if reconcile:
-        if existing is None:
-            raise DualIpodError(
-                "Composite Sync requires an existing ownership manifest")
-        prior_keys = set((existing.get("playlists") or {}).keys())
-        unknown = set(incoming) - prior_keys
-        if unknown:
-            raise DualIpodError(
-                "Composite Sync may reconcile only previously managed playlists")
-        if respect_selected_order:
-            return list(selected)
-        order = existing.get("playlist_order")
-        if not isinstance(order, list):
-            order = list((existing.get("playlists") or {}).keys())
-        return [incoming[str(key)] for key in order if str(key) in incoming]
-    if existing is None:
-        return list(selected)
-
-    prior = existing.get("playlists") or {}
-    order = existing.get("playlist_order")
-    if not isinstance(order, list) or set(map(str, order)) != set(prior):
-        order = list(prior)
-    output: list[Playlist] = []
-    seen: set[str] = set()
-    for raw_key in order:
-        key = str(raw_key)
-        row = prior.get(key)
-        if not isinstance(row, dict):
-            raise DualIpodError(f"Manifest playlist row is invalid: {key}")
-        current_playlist: Playlist | None = incoming.get(key)
-        if current_playlist is not None:
-            from .export_selection import retain_projection
-            current_playlist = retain_projection(current_playlist,row)
-        if current_playlist is None:
-            tracks = row.get("tracks")
-            folder = row.get("folder_path")
-            if not isinstance(tracks, list) or not isinstance(folder, list):
-                raise DualIpodError(f"Manifest playlist snapshot is invalid: {key}")
-            current_playlist = Playlist(
-                str(row.get("name") or ""),
-                [str(part) for part in folder],
-                [str(track_id) for track_id in tracks],
-                pid=str(row.get("pid") or ""),
-                export_key=key if key.startswith('cust:') and row.get('pid') else '',
-                export_folder_path=row.get('export_folder_path'),
-            )
-        output.append(current_playlist)
-        seen.add(key)
-    output.extend(
-        playlist for key, playlist in incoming.items() if key not in seen)
-    return output
+    """Compose captured playlist snapshots without target observations or writes."""
+    return compose_playlist_snapshots(
+        selected, existing, reconcile=reconcile,
+        respect_selected_order=respect_selected_order,
+        checkpoint=checkpoint, error_type=DualIpodError)
 
 
 def _device_playlist_names(playlists: list[Playlist]) -> list[str]:

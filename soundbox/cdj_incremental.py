@@ -90,7 +90,11 @@ def referenced_files(view):
         result.add(_reference_path(row['audio']))
         if row['analysis']:
             base = PurePosixPath(row['analysis'].lstrip('/'))
-            result.update(str(base.with_suffix('.'+ext)) for ext in ('DAT','EXT','2EX'))
+            first = str(base.with_suffix('.DAT'))
+            # Normalize and validate the basename once. All three accepted
+            # suffixes have the same length; retain exact physical spelling.
+            prefix = first[:-3]
+            result.update((first, prefix + 'EXT', prefix + '2EX'))
         if row['artwork']:
             result.update(artwork_paths(artwork_id(row['artwork'])))
     return result

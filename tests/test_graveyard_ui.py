@@ -143,15 +143,18 @@ class GraveyardUI(unittest.TestCase):
         w.hidden={'chosen','numeric'};w.hidden_dates={'chosen':'2026-11-01','numeric':'2026-11-01'}
         w.tag_controller.configure(w.lib,True);w._state_maintenance=False
         w.graveyard_controller.timer.stop();w.graveyard_controller.schedule=lambda *_:None
-        self.entries={'chosen':dict(id='chosen',native_id='1',native=dict(uuid=self.uuid),path=str(self.path),canonical=str(self.path),
-            display=dict(title='Recovered name',artist='Artist'),exists=True,size=self.path.stat().st_size,allocated=4096,epoch=[1,2,3,4,5]),
+        self.entries={'chosen':dict(id='chosen',native_id='1',native=dict(uuid=self.uuid,active=True),path=str(self.path),canonical=str(self.path),
+            display=dict(title='Recovered name',artist='Artist'),exists=True,size=self.path.stat().st_size,
+            allocated=4096,epoch=analysis.identity(self.path.stat())),
             'numeric':dict(id='numeric',path='',error='No verified file path is available')}
         w.graveyard_controller.entries=deepcopy(self.entries);w._refresh_graveyard()
         self.confirm=mock.Mock(return_value=False);w.removal_controller.review=self.confirm
-        self.plan=dict(selections=[dict(id='chosen',native_id='1',uuid=self.uuid,path=str(self.path),native_path=str(self.path),
-                                      title='Recovered name',native_active=True)],
+        self.plan=dict(authority=dict(database=str(w.lib.source),library_id=w.lib.source_library_id),
+            selections=[dict(id='chosen',native_id='1',uuid=self.uuid,path=str(self.path),native_path=str(self.path),
+                                      title='Recovered name',native_active=True,missing=False)],
             targets=[dict(id='1',uuid=self.uuid,path=str(self.path))],
-            audio=[dict(path=str(self.path),size=self.path.stat().st_size,sha256='a'*64)],playlists=['2'])
+            audio=[dict(path=str(self.path),size=self.path.stat().st_size,
+                epoch=analysis.identity(self.path.stat()),sha256=hashlib.sha256(self.path.read_bytes()).hexdigest())],playlists=['2'])
         self.folder=self.root/'prepared';self.folder.mkdir();(self.folder/'plan.json').write_text(json.dumps(self.plan))
         self.sha=hashlib.sha256((self.folder/'plan.json').read_bytes()).hexdigest()
         self.prepared=dict(folder=str(self.folder),sha256=self.sha,plan=self.plan)
@@ -176,6 +179,99 @@ class GraveyardUI(unittest.TestCase):
         settings=self.w.settings if settings is None else settings
         return [row for row in settings.get(DONE,{}).values() if isinstance(row,dict)
                 and row.get('format')==graveyard.DISPOSAL_FORMAT and row.get('local_id')==tid]
+
+    def test_storage_history_write_stays_off_gui_and_cannot_clear_active_delete_feedback(self):
+        import threading
+        from PySide6.QtCore import QTimer
+        from desktop.graveyard import atomic_bytes
+        w=self.w;controller=w.graveyard_controller
+        entered=threading.Event();release=threading.Event();self.addCleanup(release.set)
+        written=[];beats=[];gui=threading.get_ident()
+        def hold(path,payload):
+            written.append(threading.get_ident());entered.set()
+            if not release.wait(4):raise RuntimeError('Generated archive writer was not released')
+            atomic_bytes(path,payload)
+        timer=QTimer();timer.setInterval(2);timer.timeout.connect(lambda:beats.append(time.perf_counter()))
+        archive=graveyard.archive_path(w.tag_controller.data_root,w.lib.source,w.lib.source_library_id)
+        with mock.patch('soundbox.graveyard.catalog',return_value=deepcopy(self.entries)), \
+                mock.patch('desktop.graveyard.atomic_bytes',side_effect=hold):
+            w.removal_controller._set_phase('Deleting tracks…')
+            controller.scan();self.wait(entered.is_set);timer.start()
+            try:
+                self.wait(lambda:len(beats)>=5)
+                self.assertGreater(beats[-1]-beats[0],.01)
+                self.assertFalse(archive.exists())
+                controller.status('Checking storage…');controller.selection_changed()
+                self.assertEqual(w._grave_storage.text(),'Deleting tracks…')
+                self.assertFalse(w._grave_delete.isEnabled())
+            finally:timer.stop();release.set()
+            self.wait(lambda:not controller.tasks.pending)
+        self.assertTrue(written);self.assertTrue(all(owner!=gui for owner in written))
+        self.assertEqual(json.loads(archive.read_bytes())['tracks']['chosen']['uuid'],self.uuid)
+
+    def test_stale_storage_scan_never_publishes_history_into_new_generation(self):
+        import threading
+        w=self.w;controller=w.graveyard_controller
+        entered=threading.Event();release=threading.Event();self.addCleanup(release.set)
+        def catalog(*_args,**_kwargs):
+            entered.set()
+            if not release.wait(4):raise RuntimeError('Generated scan was not released')
+            return deepcopy(self.entries)
+        archive=graveyard.archive_path(w.tag_controller.data_root,w.lib.source,w.lib.source_library_id)
+        with mock.patch('soundbox.graveyard.catalog',side_effect=catalog):
+            controller.scan();self.wait(entered.is_set)
+            controller.prepare_library();release.set()
+            self.wait(lambda:not controller.tasks.pending)
+        self.assertFalse(archive.exists())
+
+    def test_storage_scan_cannot_overwrite_a_concurrently_retained_history_row(self):
+        import threading
+        from desktop.graveyard import _retain_archive
+        w=self.w;controller=w.graveyard_controller;area=w._state_repository.area
+        archive=graveyard.archive_path(w.tag_controller.data_root,w.lib.source,w.lib.source_library_id)
+        relative=archive.relative_to(w.tag_controller.data_root)
+        row=dict(id='1',uuid=self.uuid,path=str(self.path),source=str(w.lib.source),library_id='123',
+            display={'title':'Original'},proof={})
+        before=dict(format=graveyard.RECOVERED_FORMAT,source=str(w.lib.source),library_id='123',tracks={'chosen':row})
+        _retain_archive(area,relative,before)
+        entered=threading.Event();release=threading.Event();self.addCleanup(release.set)
+        def catalog(*_args,**_kwargs):
+            entered.set()
+            if not release.wait(4):raise RuntimeError('Generated scan hold expired')
+            return deepcopy(self.entries)
+        later={**before,'tracks':{**before['tracks'],'concurrent':{**row,'id':'9','uuid':'new-uuid',
+            'path':str(self.root/'new-history.wav'),'display':{'title':'Concurrent native removal'}}}}
+        errors=[]
+        def publish():
+            try:_retain_archive(area,relative,later)
+            except Exception as error:errors.append(error)
+        with mock.patch('soundbox.graveyard.catalog',side_effect=catalog):
+            controller.scan();self.wait(entered.is_set)
+            writer=threading.Thread(target=publish);writer.start();writer.join(2)
+            self.assertFalse(writer.is_alive());self.assertEqual(errors,[])
+            expected=archive.read_bytes();release.set()
+            self.wait(lambda:not controller.tasks.pending)
+        self.assertEqual(archive.read_bytes(),expected)
+        self.assertEqual(json.loads(expected),later)
+        self.assertIn('newer identities were kept',controller._notice)
+
+    def test_selected_legacy_cue_and_grid_queues_are_scoped_without_waiting_for_other_tracks(self):
+        from desktop.cue_session import CueIntent
+        from desktop.grid_controller import _Group
+        w=self.w;c=w.removal_controller;tags=w.tag_controller;grid=w.grid_controller
+        original=(tags._cue_queue,grid._queue,grid._identity)
+        self.addCleanup(lambda:setattr(tags,'_cue_queue',original[0]))
+        self.addCleanup(lambda:setattr(grid,'_queue',original[1]))
+        self.addCleanup(lambda:setattr(grid,'_identity',original[2]))
+        tags._cue_queue=[CueIntent('chosen',self.uuid,str(self.path),'hot',0,'add',20,'earlier')]
+        self.assertEqual(c._selected_prior_work({'chosen'}),(True,''))
+        self.assertEqual(c._selected_prior_work({'untouched'}),(False,''))
+        tags._cue_queue=[];grid._identity=(str(w.lib.source),w.lib.source_library_id)
+        grid._queue=[_Group('chosen',self.uuid,str(self.path),'shift',value=1)]
+        self.assertEqual(c._selected_prior_work({'chosen'}),(True,''))
+        self.assertEqual(c._selected_prior_work({'untouched'}),(False,''))
+        grid._identity=(str(self.root/'foreign/master.db'),'foreign')
+        self.assertEqual(c._selected_prior_work({'chosen'}),(False,''))
 
     def known_disposal_sources(self):
         from soundbox import source_truth
@@ -294,6 +390,97 @@ class GraveyardUI(unittest.TestCase):
         w.removal_controller.request();self.wait(lambda:self.confirm.called)
         self.assertEqual(self.confirm.call_args.args[1],['numeric']);self.store.apply.assert_not_called();self.assertNotIn(KEY,w.settings)
         self.assertTrue(self.path.exists());self.assertEqual(w.hidden,{'chosen','numeric'})
+
+    def test_existing_confirmation_opens_before_any_storage_or_source_preparation(self):
+        w=self.w;before=w._data_file.read_bytes() if w._data_file.exists() else None
+        def confirmation(result,skipped):
+            self.assertIn('selection_approval',result)
+            self.assertEqual(skipped,['numeric'])
+            self.store.prepare.assert_not_called();self.store.apply.assert_not_called()
+            self.assertFalse(w.removal_controller.admission_pending)
+            return False
+        self.confirm.side_effect=confirmation
+        with mock.patch.object(Path,'stat',side_effect=AssertionError('No gesture-time stat')), \
+                mock.patch.object(Path,'resolve',side_effect=AssertionError('No gesture-time resolution')), \
+                mock.patch.object(w,'_save_state',side_effect=AssertionError('No save before confirmation')):
+            w.removal_controller.request()
+        self.confirm.assert_called_once()
+        self.assertFalse(w.removal_controller.admission_pending)
+        self.assertEqual(w._data_file.read_bytes() if w._data_file.exists() else None,before)
+
+    def test_held_admission_and_final_ack_deliver_real_queued_input_without_sync_save(self):
+        import threading
+        from PySide6.QtCore import QCoreApplication,QEvent
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtWidgets import QLineEdit
+        w=self.w;c=w.removal_controller;self.confirm.return_value=True
+        admission_entered=threading.Event();admission_release=threading.Event()
+        ack_entered=threading.Event();ack_release=threading.Event()
+        self.addCleanup(admission_release.set);self.addCleanup(ack_release.set)
+        real_commit=w._state_repository.commit_patch
+        def commit(patch,*args,**kwargs):
+            replacements,removals=patch.edits()
+            if ('settings',KEY) in removals:
+                ack_entered.set()
+                if not ack_release.wait(4):raise RuntimeError('Generated ACK hold expired')
+            elif ('settings',REVIEW) in replacements and not admission_entered.is_set():
+                admission_entered.set()
+                if not admission_release.wait(4):raise RuntimeError('Generated admission hold expired')
+            return real_commit(patch,*args,**kwargs)
+        editor=QLineEdit(w);editor.show()
+        def input_letter(key,text):
+            # Posted keyboard input is excluded by a nested
+            # ExcludeUserInputEvents loop; a timer calling sendEvent is not.
+            QCoreApplication.postEvent(editor,QKeyEvent(QEvent.KeyPress,key,Qt.NoModifier,text))
+            QCoreApplication.postEvent(editor,QKeyEvent(QEvent.KeyRelease,key,Qt.NoModifier,text))
+        with mock.patch.object(w._state_repository,'commit_patch',side_effect=commit), \
+                mock.patch.object(w,'_save_state',side_effect=AssertionError('Approved deletion cannot join a synchronous full save')):
+            c.request()
+            self.assertTrue(c.admission_pending)
+            self.assertEqual(c.pending_delete_ids,{'chosen','numeric'})
+            self.wait(admission_entered.is_set)
+            self.assertFalse(self.store.prepare.called)
+            input_letter(Qt.Key_X,'x');self.wait(lambda:editor.text()=='x')
+            self.assertEqual(c.footer_status_text,'Deleting tracks…')
+            admission_release.set();self.wait(ack_entered.is_set)
+            self.assertEqual(self.store.apply.call_count,1)
+            self.assertIn(KEY,read_state(w._data_file)['settings'])
+            self.assertIn('chosen',c.pending_delete_ids)
+            input_letter(Qt.Key_Y,'y');self.wait(lambda:editor.text()=='xy')
+            ack_release.set();self.wait(lambda:bool(self.disposal_receipts('chosen')))
+        self.assertEqual(editor.text(),'xy')
+        self.assertEqual(self.store.apply.call_count,1)
+        self.assertNotIn(KEY,read_state(w._data_file)['settings'])
+        self.assertEqual(c.pending_delete_ids,set())
+        self.assertIn('numeric',c.pending_delete_errors)
+
+    def test_discard_failed_or_uncertain_ram_approval_preserves_unrelated_durable_review(self):
+        w=self.w;c=w.removal_controller;self.confirm.return_value=True
+        other=dict(id=str(uuid4()),source=str(self.root/'another/master.db'),
+            library_id='foreign',ids=['foreign-song'],error='Unrelated prior failure')
+        w.settings[REVIEW]=[other];self.assertTrue(w._save_state())
+        commit=w._state_repository.commit_patch
+        for uncertain in (False,True):
+            with self.subTest(durable_before_error=uncertain):
+                w._grave.selectAll();attempts=[]
+                def refuse(patch,*args,**kwargs):
+                    attempts.append(patch)
+                    if uncertain:commit(patch,*args,**kwargs)
+                    raise OSError('Generated approval publication refusal')
+                with mock.patch.object(w._state_repository,'commit_patch',side_effect=refuse):
+                    c.request();self.wait(lambda:bool(c.admission.error))
+                self.assertTrue(c.admission.pending);self.assertEqual(len(attempts),1)
+                self.assertEqual(c.pending_delete_ids,set())
+                self.assertEqual(set(c.pending_delete_errors),{'chosen','numeric'})
+                self.store.prepare.assert_not_called();self.store.apply.assert_not_called()
+                canonical=read_state(w._data_file)['settings'][REVIEW]
+                self.assertEqual(canonical[0],other)
+                self.assertEqual(len(canonical),2 if uncertain else 1)
+                self.assertTrue(c.discard_admission())
+                self.wait(lambda:not c.admission_pending)
+                self.assertEqual(w.settings[REVIEW],[other])
+                self.assertEqual(read_state(w._data_file)['settings'][REVIEW],[other])
+                self.assertTrue(self.path.exists());self.assertNotIn(KEY,w.settings)
 
     def grave_menu(self,during,*,identity='chosen',action='Load Track'):
         from desktop.settings_page import _GRAVE_ROLE
@@ -430,9 +617,11 @@ class GraveyardUI(unittest.TestCase):
         self.assertEqual(state['settings']['generated_unrelated_preference'],'saved during menu')
 
     def test_retained_delete_menu_uses_latest_same_source_selection_after_rebuild_and_save(self):
-        w=self.w;self.select_grave('chosen')
+        w=self.w;self.select_grave('chosen');self.confirm.return_value=True
         with mock.patch.object(w.removal_controller,'pump'),mock.patch.object(w.removal_controller,'schedule'):
             self.grave_menu(self.rebuild_grave_and_select_numeric,action='Delete from Collection and disk…')
+            self.assertEqual(w.removal_controller.admission.staged[0]['ids'],['numeric'])
+            self.wait(lambda:bool(w.settings.get(REVIEW)))
         self.assertEqual(w.hidden,{'chosen','numeric'})
         job=w.settings[REVIEW][0];self.assertEqual(job['ids'],['numeric'])
         self.assertEqual((job['source'],job['library_id']),(str(w.lib.source),w.lib.source_library_id))
@@ -496,32 +685,41 @@ class GraveyardUI(unittest.TestCase):
         self.assertEqual(w._after_track_edit.call_args.kwargs,dict(persist=False,refresh_devices=False))
         self.assertEqual(self.disposal_receipts('chosen',read_state(w._data_file)['settings']),self.disposal_receipts('chosen'))
 
-    def test_failed_local_confirmation_save_never_reaches_apply_and_unrelated_queue_does_not_block(self):
-        w=self.w;self.confirm.return_value=True;w.settings['analysis_jobs']=[dict(track_id='untouched')]
+    def test_failed_review_admission_never_prepares_and_prior_selected_prep_drains_after_confirmation(self):
+        w=self.w;c=w.removal_controller;self.confirm.return_value=True
+        w.settings['analysis_jobs']=[dict(track_id='untouched')]
         self.assertEqual(w.removal_controller.reason(['chosen']),'')
-        with mock.patch.object(w,'_save_state',return_value=False):
-            w.removal_controller.request();self.app.processEvents()
-        self.confirm.assert_not_called();self.store.prepare.assert_not_called()
+        with mock.patch.object(w._state_repository,'commit_patch',side_effect=OSError('Generated review refusal')):
+            c.request();self.wait(lambda:bool(c.admission.error))
+        self.confirm.assert_called_once();self.store.prepare.assert_not_called()
         self.store.apply.assert_not_called();self.assertNotIn(KEY,w.settings)
-        w.settings['pending_prep_edits']=[dict(track_id='chosen')]
+        self.assertTrue(c.discard_admission());self.wait(lambda:not c.admission_pending)
+        w.settings['pending_prep_edits']=[dict(track_id='chosen',source=str(w.lib.source),library_id='123',error='')]
         self.assertEqual(w.removal_controller.reason(['chosen']),'')
-        w.removal_controller.request();self.assertTrue(w.settings[REVIEW]);self.store.prepare.assert_not_called()
-        w.settings['pending_prep_edits']=[];w.removal_controller.pump();self.wait(lambda:self.confirm.called)
+        w._grave.selectAll()
+        c.request();self.wait(lambda:bool(w.settings.get(REVIEW)))
+        self.store.prepare.assert_not_called()
+        self.assertEqual(self.confirm.call_count,2)
+        w.settings['pending_prep_edits']=[]
+        w.prep_controller.pump()  # Notify the actual owner of this controlled queue retirement.
+        c.pump();self.wait(lambda:self.store.prepare.called)
+        self.wait(lambda:bool(self.disposal_receipts('chosen')) and not c.admission_pending)
 
-    def test_delete_queues_durably_while_conversion_runs_then_reviews_without_another_click(self):
+    def test_delete_confirms_immediately_during_conversion_then_saves_and_deletes_without_another_click(self):
         import threading
-        w=self.w;entered=threading.Event();release=threading.Event();self.addCleanup(release.set)
+        w=self.w;self.confirm.return_value=True
+        entered=threading.Event();release=threading.Event();self.addCleanup(release.set)
         def converting():entered.set();release.wait(4)
         self.assertTrue(w.tag_controller.run_media_job(converting,lambda _job:None));self.wait(entered.is_set)
         w.removal_controller.request();self.assertEqual(w.removal_controller.reason(['chosen']),'')
         self.assertTrue(w.tag_controller.foreground_waiting);self.store.prepare.assert_not_called()
-        saved=json.loads(w._data_file.read_bytes())['settings'][REVIEW]
-        self.assertEqual(set(saved[0]['ids']),{'chosen','numeric'})
-        w._grave.clearSelection();release.set();self.wait(lambda:self.confirm.called)
-        self.assertFalse(w.settings.get(REVIEW));self.store.apply.assert_not_called()
+        self.confirm.assert_called_once()
+        self.assertEqual(set(w.removal_controller.admission.staged[0]['ids']),{'chosen','numeric'})
+        w._grave.clearSelection();release.set();self.wait(lambda:bool(self.disposal_receipts('chosen')))
+        self.assertFalse(w.settings.get(REVIEW));self.store.apply.assert_called_once()
         self.assertFalse(w.tag_controller.foreground_waiting)
 
-    def test_unrelated_active_analysis_does_not_hold_delete_and_new_selection_replaces_failed_retry(self):
+    def test_unrelated_active_analysis_does_not_block_confirmation_and_cancel_preserves_failed_retry(self):
         from types import SimpleNamespace
         from uuid import uuid4
         w=self.w;worker=SimpleNamespace(tracks=[w.lib.tracks_by_id['untouched']],cancel=mock.Mock())
@@ -529,15 +727,47 @@ class GraveyardUI(unittest.TestCase):
         # A failed old confirmation must not hijack a different current selection.
         w.settings[KEY]=dict(ids=['old-selection'],error='previous Trash failure')
         w.settings[REVIEW]=[dict(id=str(uuid4()),source=str(w.lib.source),library_id='123',ids=['old-selection'],error='old prepare failure')]
-        w.removal_controller.request();self.wait(lambda:self.confirm.called)
-        self.assertEqual({e['id'] for e in self.store.prepare.call_args.args[0]},{'chosen'})
+        previous=deepcopy(w.settings[KEY])
+        w.removal_controller.request();self.confirm.assert_called_once()
+        self.store.prepare.assert_not_called();self.assertEqual(w.settings[KEY],previous)
         self.store.completed.assert_not_called();worker.cancel.assert_not_called()
         w._analysis_worker=None
 
-    def test_queued_review_resolves_metadata_even_when_graveyard_has_not_been_opened(self):
+    def test_context_delete_for_new_selection_never_retries_an_older_valid_failed_key(self):
+        from soundbox.rekordbox_removal_store import confirmation
+        w=self.w;c=w.removal_controller
+        original=dict(folder=str(self.folder),sha256=self.sha,selection_sha256=confirmation(self.plan),
+            source=str(w.lib.source),library_id=w.lib.source_library_id,ids=['chosen'],error='Prior native failure')
+        w.settings[KEY]=deepcopy(original);self.assertTrue(w._save_state())
+        before=w._data_file.read_bytes();self.select_grave('numeric')
+        with mock.patch.object(c,'pump') as pump:
+            self.grave_menu(lambda _item:None,identity='numeric',action='Delete from Collection and disk…')
+            pump.assert_not_called();self.confirm.assert_not_called()
+            self.assertEqual(w.settings[KEY],original)
+            self.assertEqual(w._data_file.read_bytes(),before)
+            self.assertIn('Retry Delete',w._flash_status.call_args.args[0])
+            c.button_clicked();pump.assert_called_once_with(retry=True)
+        self.store.prepare.assert_not_called();self.store.apply.assert_not_called()
+
+    def test_context_delete_cannot_retarget_failed_ram_approval_but_existing_retry_button_is_explicit(self):
+        w=self.w;c=w.removal_controller;self.confirm.return_value=True;self.select_grave('chosen')
+        with mock.patch.object(w._state_repository,'commit_patch',side_effect=OSError('Generated unsaved approval')):
+            c.request();self.wait(lambda:bool(c.admission.error))
+        original=deepcopy(c.admission.staged);self.select_grave('numeric')
+        with mock.patch.object(c,'retry_admission') as retry:
+            self.grave_menu(lambda _item:None,identity='numeric',action='Delete from Collection and disk…')
+            retry.assert_not_called();self.assertEqual(c.admission.staged,original)
+            self.assertEqual(self.confirm.call_count,1)
+            c.button_clicked();retry.assert_called_once_with()
+        self.assertTrue(c.discard_admission());self.wait(lambda:not c.admission_pending)
+        self.store.prepare.assert_not_called();self.store.apply.assert_not_called()
+
+    def test_unmarked_legacy_queued_review_still_resolves_metadata_before_its_confirmation(self):
         w=self.w;w.graveyard_controller.entries={}
+        job=dict(id=str(uuid4()),source=str(w.lib.source),library_id='123',ids=['chosen','numeric'],error='')
+        w.settings[REVIEW]=[job];self.assertTrue(w._save_state())
         with mock.patch('soundbox.graveyard.catalog',return_value=deepcopy(self.entries)) as catalog:
-            w.removal_controller.request();self.wait(lambda:self.confirm.called)
+            w.removal_controller.pump();self.wait(lambda:self.confirm.called)
         catalog.assert_called_once();self.store.apply.assert_not_called()
 
     def test_confirmed_delete_cancels_only_selected_analysis_and_keeps_other_jobs_and_saved_data(self):
@@ -577,7 +807,9 @@ class GraveyardUI(unittest.TestCase):
             item=w._grave.topLevelItem(i)
             if item.data(0,_GRAVE_ROLE)[1]=='numeric':item.setSelected(True)
         original=self.path.read_bytes();w.removal_controller.request()
-        self.wait(lambda:self.disposal_receipts('numeric'))
+        # Fresh absence is rechecked after the early cached-selection prompt.
+        with mock.patch('soundbox.graveyard.catalog',return_value=deepcopy(w.graveyard_controller.entries)):
+            self.wait(lambda:self.disposal_receipts('numeric'))
         self.store.prepare.assert_not_called();self.store.apply.assert_not_called()
         self.assertEqual(self.path.read_bytes(),original)
         self.assertEqual(w.graveyard_controller.ids(),{'chosen'})
@@ -696,7 +928,7 @@ class GraveyardUI(unittest.TestCase):
         job=dict(folder=str(self.folder),sha256=self.sha,selection_sha256='a'*64,
                  source=str(w.lib.source),library_id='123',ids=['chosen'],error='')
         w.settings[KEY]=deepcopy(job);callbacks=[]
-        def capture(_work,finished):callbacks.append(finished);return True
+        def capture(_work,finished,**_options):callbacks.append(finished);return True
         with mock.patch.object(w.tag_controller,'run_removal_job',side_effect=capture):
             w.removal_controller.pump()
         self.assertEqual(len(callbacks),1)

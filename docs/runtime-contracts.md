@@ -118,6 +118,10 @@ strings remain distinct through reader IPC, cache and canonical requests.
 
 - Editors use actual catalog IDs for Key/Color and exact source facts. Display
   labels, aliases and placeholders cannot reconstruct native IDs.
+- Bounded RAM metadata gestures retain source/song/repository/Restore and native
+  permission epochs, input order, exact values and catalog IDs. They show pending
+  cells immediately and yield to active writers. RAM acceptance is not durability;
+  failures retain the captured plan, and departure/Restore/Quit include this owner.
 - Preflight the whole Save against its declared profiles before canonical
   admission. Every changed request freezes before the first source write.
 - Default and explicit profile selection share required analysed-profile cached
@@ -149,7 +153,8 @@ Clean/Keep, artist aliases, manual origins and local organization are curation.
 Freeze their intended values before native refresh/write. Preserve unresolved
 identities and exact export/adoption bindings; names alone never justify adoption.
 Permission revocation drains admitted source/ACK/retirement owners, captures exact
-slot bytes/epoch, and disables only the selected grant. It grants no native SQL.
+slot bytes/epoch, and disables only the selected grant. Unfinished RAM metadata
+admission blocks revocation before admission closes. It grants no native SQL.
 
 ## Prep, analysis and media
 
@@ -173,6 +178,25 @@ survives an older save. Normal shutdown drains admitted durable work.
   content rows to repair a path. A crash between the phases resumes the job.
 - Confirmed removal binds the exact selection, native/resource state and shared
   references. Database commit and exact resource disposition remain recoverable.
+- Graveyard opens its existing confirmation from prepared selection facts before
+  canonical or native preparation. Approval freezes source/track/native identities,
+  exact raw and canonical paths, cached existence, physical epoch and size. A fresh
+  worker plan may retain shared files; it cannot newly authorize changed or appeared
+  audio. Legacy unmarked reviews keep their existing prepare/confirmation route.
+- Confirmed rows disappear through a pending presentation overlay. Canonical review
+  admission precedes native planning; a logical source turn spans the confirmation
+  checkpoint, native apply/readback and durable ACK. Other tracks' cue/grid/BPM and
+  metadata gestures remain responsive while physical source writes serialize.
+  Earlier accepted work on selected tracks settles before removal preparation.
+- Removal confirmation, final ACK and proven stale-entry dismissal use joined worker
+  checkpoints and sparse durable publication. Their ephemeral readback proof permits
+  the matching view publication without another synchronous save or forcing newer
+  RAM drafts into durability. Native/Trash success with failed ACK retains its exact
+  operation and pending state; retry reconciles rather than repeating effects.
+- Prephysical refusal restores rows with inline attention. Durable failed native
+  intent custody retains the existing verified normal-Quit path; genuinely unsaved
+  admission or publication errors still block teardown. Historical archive workers
+  compare their original bytes and source/generation before replacement.
 
 ## Worker and presentation lifecycle
 

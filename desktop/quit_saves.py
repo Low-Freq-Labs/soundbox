@@ -84,7 +84,7 @@ class QuitSaves(QObject):
             dependencies=capture_dependencies()
             if dependencies is not None:values.update(deepcopy(dependencies['values']))
             acknowledgements=[]
-            for name in ('playlist_controller','tag_definition_controller','usb_settings_controller'):
+            for name in ('playlist_controller','tag_definition_controller','usb_settings_controller','removal_controller'):
                 controller=(vars(w).get(name) if name=='usb_settings_controller' else getattr(w,name,None))
                 ack=getattr(controller,'ack',None)
                 captured=ack.retention_capture() if ack is not None else None

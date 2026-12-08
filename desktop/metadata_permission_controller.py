@@ -35,6 +35,7 @@ class MetadataPermissionHost(Protocol):
     def permission_owner_current(self, owner: object) -> bool: ...
     def permission_capabilities(self, owner: object) -> dict[tuple[str, str], FieldAuthority]: ...
     def permission_capture(self, owner: object, field: str, profile: str) -> PermissionRevocation | None: ...
+    def permission_admission_blocker(self, owner: object) -> str: ...
     def permission_drain_status(self, owner: object) -> PermissionDrainStatus: ...
     def permission_lease(self, owner: object, authority: FieldAuthority) -> ContextManager[None]: ...
     def run_permission_job(self, work: Callable[[], RevokedPermission],
@@ -78,6 +79,10 @@ class MetadataPermissionController(QObject):
         if owner is None or not self.host.permission_owner_current(owner):
             self._refuse('Refresh the native library before revoking a metadata permission')
             return False
+        blocker = self.host.permission_admission_blocker(owner)
+        if blocker:
+            self._refuse(blocker)
+            return False
         authority = self.host.permission_capabilities(owner).get((field, profile))
         if (type(authority) is not FieldAuthority or authority.accepted is not True
                 or (authority.field, authority.profile) != (field, profile)):
@@ -87,6 +92,10 @@ class MetadataPermissionController(QObject):
         if (type(capture) is not PermissionRevocation or capture.authority != authority
                 or capture.data_root != self.host.data_root):
             self._refuse('This metadata permission needs a fresh exact slot observation')
+            return False
+        blocker = self.host.permission_admission_blocker(owner)
+        if blocker:
+            self._refuse(blocker)
             return False
         self._request = _RevocationRequest(owner, authority, capture)
         self.error = ''

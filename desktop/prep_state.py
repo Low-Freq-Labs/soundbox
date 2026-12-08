@@ -3,7 +3,7 @@ from collections import deque
 
 from PySide6.QtCore import QObject, QEventLoop, QTimer
 
-from soundbox import analysis, local_cues, prep_edits as edits
+from soundbox import analysis, local_grid, local_cues, prep_edits as edits
 from soundbox import prep_grid_admission as grid_admission
 from soundbox.state_io import StateChangedError
 
@@ -35,12 +35,15 @@ class PrepStateLane(QObject):
     def pending(self):return bool(self.queue) or self.active
 
     def job(self, tid):
+        projected = self.projected_job(tid)
+        if projected is not None:
+            return projected
         rows=[row for row in self.queue if row['kind']=='admit' and row['tid']==tid]
         row=self.overlays.get(tid) or (rows[-1] if rows else None)
         if row:
             if not self._bound(row):
                 raise ValueError('Prep edits belong to the original track and state; intentions preserved')
-            return rows[-1]['job'] if rows else row['job']
+            return rows[-1]['job'] if rows else row.get('job', self.controller.job(tid))
         return self.controller.job(tid)
 
     def _bound(self, row):
@@ -63,7 +66,7 @@ class PrepStateLane(QObject):
 
     def fast_pending(self, tid):
         return any(row['kind'] == 'fast' and row['tid'] == tid
-            and type(row['request']) in (grid_admission.ShiftRequest, grid_admission.CueRequest)
+            and type(row['request']) in (grid_admission.ShiftRequest, grid_admission.GridRequest, grid_admission.CueRequest)
             for row in self.queue)
 
     def pending_shifts(self, tid):
@@ -76,33 +79,120 @@ class PrepStateLane(QObject):
         prefix = tuple(operation['id'] for operation in current['operations']) if current else ()
         return (*prefix, *(row['request'].operation_id for row in self.queue
             if row['kind'] == 'fast' and row['tid'] == selection.owner.track_id
-            and type(row['request']) in (grid_admission.ShiftRequest, grid_admission.CueRequest)))
+            and type(row['request']) in (grid_admission.ShiftRequest, grid_admission.GridRequest, grid_admission.CueRequest)))
 
     def _fast_row(self, request):
         owner = request.job_owner
         return dict(kind='fast', tid=owner.track_id, request=request,
             repository=owner.repository, epoch=(owner.repository_generation, owner.area_generation))
 
-    def admit_shift(self, selection, operation_id, value):
-        request = grid_admission.ShiftRequest(selection, operation_id, value, self.logical_prefix(selection))
-        self.queue.append(self._fast_row(request))
+    def pending_selection(self, tid):
+        for row in reversed(self.queue):
+            request = row.get('request')
+            selection = getattr(request, 'selection', None)
+            if (row['kind'] == 'fast' and row['tid'] == tid and selection is not None
+                    and self._bound(row)
+                    and grid_admission.selection_owners_current(selection, self.controller.current_grid_owner(tid))):
+                return selection
+        return None
+
+    def grid(self, tid):
+        for row in reversed(self.queue):
+            if row['tid'] != tid or not self._bound(row):
+                continue
+            values = row.get('grid_values')
+            if values is None and row['kind'] == 'admit' and not row['cue_only']:
+                values = row['job']['grid']
+            if values:
+                return values, values[0][2]
+        return None
+
+    def grid_changes_bpm(self, tid):
+        for row in self.queue:
+            if row['tid'] != tid or not self._bound(row):
+                continue
+            if row['kind'] == 'admit':
+                if any(operation['kind'] == 'grid' and operation['operation'] in ('bpm', 'double', 'halve')
+                        for operation in row['job']['operations']):
+                    return True
+            elif row['kind'] == 'fast' and type(row['request']) is grid_admission.GridRequest:
+                if row['request'].operation in ('bpm', 'double', 'halve'):
+                    return True
+        return False
+
+    def projected_job(self, tid):
+        """Full-freeze fallback follows the exact pending command prefix.
+
+        This is preparation for a later legacy/local admission, never a native
+        success or a substitute for the worker's captured canonical proof.
+        """
+        rows = [row for row in self.queue if row['tid'] == tid]
+        admitted = [row for row in rows if row['kind'] == 'admit']
+        if admitted:
+            row = admitted[-1]
+            return row['job'] if self._bound(row) else None
+        commands = [row for row in rows if row['kind'] == 'fast'
+                    and type(row['request']) in (grid_admission.ShiftRequest,
+                        grid_admission.GridRequest, grid_admission.CueRequest)]
+        if not commands:
+            return None
+        if any(not self._bound(row) for row in commands):
+            raise ValueError('Prep edits belong to the original track and state; intentions preserved')
+        job = self.controller.job(tid)
+        if job is None:
+            job, _present = grid_admission._base_job(commands[0]['request'])
+        job = grid_admission._plain(job)
+        for row in commands:
+            request = row['request']
+            if type(request) is grid_admission.CueRequest:
+                job = edits.operation(job, 'cue', request.operation, page=request.page,
+                    slot=request.slot, position=request.position)
+            else:
+                operation = request.operation if type(request) is grid_admission.GridRequest else 'shift'
+                job = edits.operation(job, 'grid', operation, request.value)
+            job['operations'][-1]['id'] = request.operation_id
+        return job
+
+    def admit_grid(self, selection, operation_id, operation, value):
+        tid = selection.owner.track_id
+        view = self.grid(tid)
+        before = view[0] if view is not None else selection.rows
+        after = edits.grid_edit(before, operation, value, selection.frozen_job['duration'], native=True)
+        if after == before:
+            return True
+        prefix = self.logical_prefix(selection)
+        if len(prefix) >= 2048:
+            raise ValueError('Too many pending grid operations')
+        if (operation == 'shift' and grid_admission.shift_gate(selection, value, self.pending_shifts(tid)) == 'shift'
+                and all(type(row.get('request')) is not grid_admission.GridRequest
+                        for row in self.queue if row['tid'] == tid)):
+            request = grid_admission.ShiftRequest(selection, operation_id, value, prefix)
+        else:
+            request = grid_admission.GridRequest(selection, operation_id, value, prefix, operation=operation)
+        row = self._fast_row(request)
+        row['grid_values'] = after
+        self.queue.append(row)
+        self.controller.refresh(tid)
         self.schedule()
         return True
 
+    def admit_shift(self, selection, operation_id, value):
+        return self.admit_grid(selection, operation_id, 'shift', value)
+
     def admit_overlap_cue(self, tid, operation_id, page, slot, operation, position):
-        selection = self.controller.prepared_grid_selection(tid)
+        selection = self.controller.prepared_grid_selection(tid) or self.pending_selection(tid)
         if selection is None:
             self.window._flash_status('Confirming the original grid intention; cue position retained on retry', 10)
             return False
         current = self.controller.job(tid)
         before = self.cues(tid)
         if before is None:
-            before = edits.cues(current['cues'])
+            before = edits.cues(current['cues'] if current else selection.frozen_job['cues'])
         try:
             after = edits.cue_edit(before, page, slot, operation, position)
             if after == before:
                 return True
-            if operation == 'add' and (position is None or position > current['duration'] * 1000):
+            if operation == 'add' and (position is None or position > selection.frozen_job['duration'] * 1000):
                 raise ValueError('Cue is outside the loaded audio')
             request = grid_admission.CueRequest(selection, operation_id, page, slot, operation, position,
                 self.logical_prefix(selection), grid_admission._frozen(before), grid_admission._frozen(after))
@@ -198,7 +288,11 @@ class PrepStateLane(QObject):
                 controller.refresh(row['tid'], cue_only=type(request) is grid_admission.CueRequest)
 
         self.active = True
-        accepted = w._commit_prep_grid(request, committed, failed, current=current)
+        try:
+            accepted = w._commit_prep_grid(request, committed, failed, current=current)
+        except Exception as error:
+            failed(error)
+            return
         if not accepted:
             self.active = False
             self.timer.start(25)
@@ -208,17 +302,25 @@ class PrepStateLane(QObject):
         row=dict(kind='admit',tid=track.track_id,binding=_binding(self.window,track.track_id),
             repository=repository,epoch=(repository.generation,repository.area.generation),
             before=tuple(op['id'] for op in before['operations']) if before else (),
-            job=after,cue_only=cue_only)
+            job=after,cue_only=cue_only,grid_steps=0 if cue_only else 1,
+            cue_steps=1 if cue_only or any(op['kind']=='cue' for op in after['operations']) else 0)
         tail=self.queue[-1] if self.queue else None
         if (tail and tail['kind']=='admit' and tail['tid']==track.track_id
                 and tail['job']['id']==after['id'] and tail['binding']==row['binding']
                 and tail['epoch']==row['epoch'] and tail['repository'] is repository
                 and not (self.active and self.queue[0] is tail)):
-            tail['job']=after;tail['cue_only']=tail['cue_only'] and cue_only;row=tail
+            tail['job']=after
+            tail['cue_only']=tail['cue_only'] and cue_only
+            tail['grid_steps']+=row['grid_steps']
+            tail['cue_steps']+=row['cue_steps']
+            row=tail
         else:self.queue.append(row)
         if cue_only:self.overlays[track.track_id]=row
         self.staged[track.track_id]=after
-        if cue_only:self.controller.publish_cues(track.track_id)
+        if cue_only:
+            self.controller.publish_cues(track.track_id)
+        else:
+            self.controller.refresh(track.track_id)
         self.schedule();return True
 
     def acknowledge(self, job_id, operation_id):
@@ -274,16 +376,27 @@ class PrepStateLane(QObject):
         edits.validate([{**job,'grid':[]} for job in queue])
         return queue
 
+    @property
+    def blocked_on_failed_capture(self):
+        """A full replacement cannot retire an unresolved issued queue owner."""
+        return bool(self.queue and self.queue[0]['kind'] != 'fast'
+                    and any(row['kind'] == 'fast' for row, _error in self.failed))
+
     def retry(self):
-        if self.pending or not self.failed:return False
+        if self.active or not self.failed or self.pending and not self.blocked_on_failed_capture:
+            return False
         retry=[];retained=[]
         for row,error in self.failed:
             if isinstance(error,StateChangedError) or getattr(error,'durable',False):retained.append((row,error))
             else:retry.append(row)
         self.failed=retained
-        for row in retry:
+        # Issued commands retain the exact observed queue. Publish their known
+        # edges before a full replacement can change that queue's ownership.
+        # Full admissions then merge against those acknowledged predecessors.
+        retry.sort(key=lambda row: row['kind'] != 'fast')
+        for row in reversed(retry):
             row.pop('native_notified', None)
-            self.queue.append(row)
+            self.queue.appendleft(row)
             if row['kind'] == 'admit':self.staged[row['tid']]=row['job']
             self.controller.errors.pop(row['tid'],None)
         if retry:self.schedule()
@@ -299,7 +412,7 @@ class PrepStateLane(QObject):
         self.schedule();self.controller.schedule()
 
     def pump(self):
-        if self.active or not self.queue:return
+        if self.active or not self.queue or self.blocked_on_failed_capture:return
         row=self.queue[0];controller=self.controller;w=self.window
         if (controller.tags.busy or controller.tags.checking
                 or controller.tags.state_commit_owned or getattr(w,'_state_publication',False)):
@@ -331,17 +444,29 @@ class PrepStateLane(QObject):
             replacements={('settings',edits.KEY):queue}
             record=None
             selected=next((job for job in queue if job['track_id']==row['tid']),None)
-            if row['kind']=='admit' and row['cue_only'] and not selected['native_ready']:
+            if row['kind']=='admit' and not selected['native_ready']:
                 track=w.lib.tracks_by_id[row['tid']]
                 record=w._analysis_result(track)
                 if record:
                     if row['job']['sha256'] and record['sha256']!=row['job']['sha256']:
                         raise ValueError('Prep edits belong to different audio bytes')
-                    prior=record.get('cue_draft') or {}
-                    draft=dict(origin='manual',base_sha256=record['sha256'],
-                        revision=prior.get('revision',0)+1,cues=edits.cues(row['job']['cues']))
-                    local_cues.validate({**record,'cue_draft':draft})
-                    replacements[('settings','analysis_results',analysis.result_key(track.path),'cue_draft')]=draft
+                    path=('settings','analysis_results',analysis.result_key(track.path))
+                    grid_ids=[operation['id'] for operation in selected['operations'] if operation['kind']=='grid']
+                    if not row['cue_only'] and grid_ids:
+                        prior=record.get('grid_draft') or {}
+                        steps=row['grid_steps']
+                        draft=dict(origin='manual',base_sha256=record['sha256'],
+                            revision=prior.get('revision',0)+steps,beats=selected['grid'],
+                            bpm=selected['grid'][0][2])
+                        local_grid.validate_draft({**record,'grid_draft':draft})
+                        replacements[(*path,'grid_draft')]=draft
+                        replacements[(*path,'prep_grid_ids')]=grid_ids
+                    if any(operation['kind']=='cue' for operation in selected['operations']):
+                        prior=record.get('cue_draft') or {}
+                        draft=dict(origin='manual',base_sha256=record['sha256'],
+                            revision=prior.get('revision',0)+row['cue_steps'],cues=edits.cues(selected['cues']))
+                        local_cues.validate({**record,'cue_draft':draft})
+                        replacements[(*path,'cue_draft')]=draft
         except (ValueError,OSError) as exc:
             failed(exc);return
         def committed():
@@ -359,8 +484,10 @@ class PrepStateLane(QObject):
 
     def drain(self):
         """Flush already accepted intentions before source admission shuts down."""
-        if not self.pending:return
+        if not self.pending:return True
+        if self.blocked_on_failed_capture:return False
         loop=QEventLoop();timer=QTimer();timer.setInterval(10)
-        timer.timeout.connect(lambda:loop.quit() if not self.pending else self.schedule())
+        timer.timeout.connect(lambda:loop.quit() if not self.pending or self.blocked_on_failed_capture else self.schedule())
         timer.start();self.schedule()
         loop.exec(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents);timer.stop()
+        return not self.pending

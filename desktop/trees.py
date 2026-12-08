@@ -578,9 +578,13 @@ class PlaylistFolderTree(NoTypeAhead, QTreeWidget):
 
     def mouseMoveEvent(self, event):
         playlist_press = getattr(self, '_playlist_press', None)
-        if (playlist_press is not None and playlist_press.isValid()
-                and event.buttons() & Qt.LeftButton
-                and (event.position().toPoint()-self._folder_position).manhattanLength() >= QApplication.startDragDistance()):
+        if playlist_press is not None and event.buttons() & Qt.LeftButton:
+            # Qt has not seen this deferred press. Its previous press position
+            # must not decide when the current gesture becomes a drag.
+            if (not playlist_press.isValid()
+                    or (event.position().toPoint()-self._folder_position).manhattanLength() < QApplication.startDragDistance()):
+                event.accept()
+                return
             self._playlist_dragged = True
             try:
                 self.startDrag(Qt.CopyAction | Qt.MoveAction)

@@ -109,6 +109,7 @@ from .stock_ipod_signing import verified_stock_signing_context, sign_stock_datab
 from .stock_ipod_native_preserve import preserve_native_catalog
 from .sync import DeviceSession, VerifiedCopyReceipt, assert_target_safe
 from .device_staging import PublicationOwnershipLost, new_file_output
+from .device_plan_selection import StockContentIndex
 
 
 SUPPORTED_SUFFIXES = STOCK_AUDIO_SUFFIXES
@@ -2526,8 +2527,8 @@ def plan_stock_ipod_sync(
     # Equal bytes can belong to several distinct source identities. Retain all
     # eligible native records so claiming one cannot manufacture another copy
     # while an identical, unclaimed record is already indexed.
-    existing_by_content: dict[tuple[int, str, str], list[int]] = {}
-    existing_content_ids: dict[tuple[int, str, str], set[int]] = {}
+    content_index = StockContentIndex()
+    existing_by_content = content_index.by_content
     managed_sources: dict[Path, tuple[int, Path, int, str]] = {}
     managed_source_dbids: set[int] = set()
     parsed_by_dbid = {
@@ -2597,11 +2598,7 @@ def plan_stock_ipod_sync(
     shadow_dbids_by_source: dict[Path, int] = {}
     reserved_dbids: dict[int, Path] = {}
 
-    def remember_content(key: tuple[int,str,str], dbid: int) -> None:
-        identities=existing_content_ids.setdefault(key,set())
-        if dbid not in identities:
-            identities.add(dbid)
-            existing_by_content.setdefault(key,[]).append(dbid)
+    remember_content = content_index.add
 
     if shadow is not None:
         live_dbids = {int(raw.get("dbid") or 0) for raw in parsed_tracks}
@@ -2684,7 +2681,6 @@ def plan_stock_ipod_sync(
             remember_content((shape[0],shape[1],_sha256(location_path)),int(raw['dbid']))
 
     source_to_dbid: dict[Path, int] = {}
-    content_to_dbid = existing_by_content
     claimed_dbids: set[int] = set()
     copies: list[StockMediaCopy] = []
     adoptions: list[StockMediaAdoption] = []
@@ -2694,21 +2690,15 @@ def plan_stock_ipod_sync(
     for track, source, _payload in resolved:
         first_track_for_source.setdefault(source, track)
 
-    def content_match(source: Path,key: tuple[int,str,str]) -> int | None:
-        exact=shadow_dbids_by_source.get(source)
-        if (exact is not None and exact in existing_content_ids.get(key,()) and exact not in claimed_dbids
-                and reserved_dbids.get(exact,source)==source):return exact
-        candidates=[dbid for dbid in content_to_dbid.get(key,())
-                    if dbid not in claimed_dbids and reserved_dbids.get(dbid,source)==source]
-        if not candidates:return None
-        # On a cold cache, exact content is the admission proof. Matching the
-        # effective label only chooses among already-proved identical records,
-        # preserving their identities when playlist order changes.
-        title,artist=_effective_track_metadata(first_track_for_source[source],source,
-            derive_artists=derive_artists,artist_overrides=artist_overrides,
-            title_overrides=title_overrides,library=library,display_rows=display_rows)
-        return next((dbid for dbid in candidates
-                     if (parsed_by_dbid[dbid].get('title'),parsed_by_dbid[dbid].get('artist'))==(title,artist)),candidates[0])
+    def content_match(source: Path, key: tuple[int, str, str]) -> int | None:
+        return content_index.choose(
+            source, key, preferred_dbids=shadow_dbids_by_source,
+            claimed_dbids=claimed_dbids, reserved_dbids=reserved_dbids,
+            labels_by_dbid=parsed_by_dbid,
+            desired_labels=lambda: _effective_track_metadata(
+                first_track_for_source[source], source,
+                derive_artists=derive_artists, artist_overrides=artist_overrides,
+                title_overrides=title_overrides, library=library, display_rows=display_rows))
 
     for source in sources:
         checkpoint()

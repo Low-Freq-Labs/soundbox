@@ -62,13 +62,15 @@ def grid_edit(rows, operation, value, duration, *, native=False):
 
 
 def operation(job, kind, action, value=0, *, page='', slot=0, position=None):
-    result = deepcopy(job)
-    before = result['grid'] if kind == 'grid' else result['cues']
-    after = (grid_edit(before, action, value, result['duration'],native=result['version']==2) if kind == 'grid'
+    before = job['grid'] if kind == 'grid' else job['cues']
+    after = (grid_edit(before, action, value, job['duration'],native=job['version']==2) if kind == 'grid'
              else cue_edit(before, page, slot, action, position))
-    if after == before:return result
-    if kind == 'cue' and position is not None and position > result['duration']*1000:
+    if after == before:return deepcopy(job)
+    if kind == 'cue' and position is not None and position > job['duration']*1000:
         raise ValueError('Cue is outside the loaded audio')
+    # A grid transform already owns fresh rows. Do not copy the entire old grid
+    # merely to replace that copy; all retained fields still detach normally.
+    result = deepcopy({key:item for key,item in job.items() if key != 'grid'}) if kind == 'grid' else deepcopy(job)
     result['operations'].append(dict(id=str(uuid4()), kind=kind, operation=action, value=value,
         page=page, slot=slot, position=position, before=digest(before), after=digest(after)))
     result['grid' if kind == 'grid' else 'cues'] = after

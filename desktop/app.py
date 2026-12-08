@@ -172,10 +172,12 @@ from .tag_controller import TagEditController
 from .shared_imports import SharedImportController
 from .media_conversion import MediaConversionController
 from .graveyard import GraveyardController
+from .removal_checkpoint import RemovalConfirmationCheckpoint
 from .removal import RemovalController
 from .native_analysis import NativeAnalysisController
 from .prep_controller import PrepEditController
 from .metadata_controller import MetadataController
+from .metadata_presentation import prepare_registry as prepare_metadata_registry
 from soundbox import shared_imports, analysis_jobs
 from .prep_tags import MyTagsButton
 from .tag_creation import TagCreationMixin
@@ -190,6 +192,12 @@ from .model import (
     COLUMNS, TrackModel, row_matches as _row_matches,
 )
 from .player import PlayerBar
+from .playback_loading import PlaybackLoadController, PreparedTrackLoad
+from .browser_playback import (
+    AutoplayRequest, BrowserPlaybackRows, autoplay_playable,
+    navigation_index as resolve_navigation_index, next_autoplay,
+    selection_stamp, table_selection_stamp, visible_artist_track_ids,
+)
 
 from .device_browser import DeviceBrowserMixin, DeviceFileModel
 from .devices import device_facts, device_fs, human
@@ -590,6 +598,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             # private repository producer may establish prepared prep custody.
             self._initial_state = initial_state
         self.settings.update(self._initial_state.get('settings') or {})
+        # Native player hosts can create the top-level QWindow during UI
+        # construction. Give it the saved size before its first native event.
+        self._restore_window_geometry()
         if startup is None:
             self._prepare_library_processes()
         self._apply_theme_color(self.settings.get('theme_accent'), save=False)
@@ -599,6 +610,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.native_analysis_controller = NativeAnalysisController(self)
         self.prep_controller = PrepEditController(self)
         self.metadata_controller = MetadataController(self)
+        self._metadata_artwork_owners = {}
+        self._metadata_registry_tasks = TaskOwner(self)
+        self._metadata_registry_tasks.drained.connect(self._start_metadata_registry)
         from .metadata_permission_controller import MetadataPermissionController
         from .metadata_permission_host import MetadataPermissionWindowHost
         self.metadata_permission_host = MetadataPermissionWindowHost(self)
@@ -609,6 +623,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         from .graveyard_presentation import GraveyardPresentation
         self.graveyard_presentation=GraveyardPresentation(self)
         self.removal_controller = RemovalController(self)
+        self._removal_checkpoint = RemovalConfirmationCheckpoint(self)
         self.media_controller = MediaConversionController(self)
         from .playlist_unification import PlaylistUnificationController
         self.unification_controller = PlaylistUnificationController(self)
@@ -1100,6 +1115,35 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         except (OSError,ValueError,TypeError) as exc:
             failed(exc);return True
 
+    def _commit_removal_confirmation(self, library, review, intent, committed, failed, *, current):
+        try:
+            return self._removal_checkpoint.submit(library,review,intent,committed,failed,current=current)
+        except (OSError,ValueError,TypeError) as error:
+            failed(error)
+            return True
+
+    def _commit_removal_ack(self, job, result, committed, failed, *, current):
+        try:
+            return self._removal_checkpoint.submit_ack(job,result,committed,failed,current=current)
+        except (OSError,ValueError,TypeError) as error:
+            failed(error)
+            return True
+
+    def _publish_removal_library(self, library):
+        checkpoint=getattr(self,'_removal_checkpoint',None)
+        proof=checkpoint.publication_for(library) if checkpoint is not None else None
+        if proof is None:
+            self._background_notice('Delete is saved; its library view needs reconciliation',20)
+            return False
+        return self._publish_created_library(library,removal_checkpoint=proof)
+
+    def _commit_removal_dismissal(self, review, result, committed, failed, *, current):
+        try:
+            return self._removal_checkpoint.submit_dismissal(review,result,committed,failed,current=current)
+        except (OSError,ValueError,TypeError) as error:
+            failed(error)
+            return True
+
     def _commit_prep_grid(self, request, committed, failed, *, current):
         """Forward one closed prep command to its worker-owned canonical lane."""
         from .state_commit import StateCommitter
@@ -1138,6 +1182,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if inputs==getattr(self,'_artist_registry_inputs',None) and previous is not None:
             self.lib.artist_registry=previous
             if invalidate_rows:self._invalidate_rows()
+            self._metadata_registry_prepared_roots = MainWindow._metadata_registry_roots(self)
             return
         registry = metadata.build_registry(bases, trusted, self.aliases,
             cleanup_enabled=self.lib.metadata_cleanup_enabled)
@@ -1149,6 +1194,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             if metadata.registry_context_equal(previous_unaliased,unaliased) else unaliased)
         self._artist_registry_inputs=inputs
         if invalidate_rows:self._invalidate_rows()  # canonical spellings may have changed
+        self._metadata_registry_prepared_roots = MainWindow._metadata_registry_roots(self)
 
     def _default_to_collection(self, *, force=False):
         """On open (or any load with nothing selected), land on the Collection
@@ -1314,6 +1360,157 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._schedule_artists_refresh(track_ids)
         if self.lib is not None:
             self._warm_timer.start()  # debounced → one rebuild per burst
+
+    def _metadata_artwork_owner(self, track_id):
+        from .track_info import _edit_identity, _edit_owner
+        track = self.lib.tracks_by_id.get(track_id) if self.lib is not None else None
+        return (_edit_identity(self.lib, track), _edit_owner(self)) if track is not None else None
+
+    def _mark_metadata_artwork(self, track_id):
+        # Enrollment is RAM-only: artwork shares the canonical area lock.
+        # Recheck the actual cover after the metadata commit has joined.
+        if self.settings.get('auto_artwork', True):
+            self._metadata_artwork_owners[track_id] = self._metadata_artwork_owner(track_id)
+
+    def _metadata_admitted(self, track_id, changes):
+        # Only inline name edits enroll automatic artwork. Coalesce their
+        # searches until this song's latest captured metadata is durable.
+        expected = self._metadata_artwork_owners.get(track_id)
+        if expected is None:
+            return
+        admission = self.metadata_controller.admission
+        if any(gesture.binding[0] == track_id for gesture in admission.staged):
+            return
+        if self._metadata_registry_pending():
+            return
+        self._metadata_artwork_owners.pop(track_id, None)
+        if (expected == self._metadata_artwork_owner(track_id)
+                and not self._shutting_down and not self._state_maintenance
+                and self.settings.get('auto_artwork', True)
+                and self.art_cache.status_kind(track_id) != 'cover'):
+            self._art_fetch_one(track_id)
+
+    def _metadata_registry_roots(self):
+        repository = getattr(self, '_state_repository', None)
+        from soundbox.metadata_cleanup_policy import choice_for
+        return (id(self.lib), id(self.overrides), id(self.aliases),
+                id(self.settings.get('source_truth_artist_origins')), repository,
+                getattr(repository, 'generation', None),
+                getattr(getattr(repository, 'area', None), 'generation', None),
+                choice_for(self.settings, self.lib) if self.lib is not None else '')
+
+    def _metadata_registry_pending(self):
+        if self.lib is None or self._shutting_down or self._state_maintenance:
+            return False
+        roots = self._metadata_registry_roots()
+        if roots != getattr(self, '_metadata_registry_failed_roots', None):
+            self._metadata_registry_error = ''
+        pending = roots != getattr(self, '_metadata_registry_prepared_roots', None)
+        if pending:
+            self._start_metadata_registry()
+        return pending
+
+    def _retry_metadata_registry(self):
+        self._metadata_registry_failed_roots = None
+        self._metadata_registry_error = ''
+        self._start_metadata_registry()
+
+    def _start_metadata_registry(self):
+        owner = self._metadata_registry_tasks
+        if (owner.pending or owner.stopping or self.lib is None
+                or self._shutting_down or self._state_maintenance):
+            return
+        roots = self._metadata_registry_roots()
+        if (roots == getattr(self, '_metadata_registry_prepared_roots', None)
+                or roots == getattr(self, '_metadata_registry_failed_roots', None)):
+            return
+        from .workers import OneShotTask
+        library = self.lib
+        generation = self._cache_gen
+        origins = self.settings.get('source_truth_artist_origins') or {}
+        overrides, aliases = dict(self.overrides), dict(self.aliases)
+        titles, previous_rows = dict(self.titles), dict(self._row_cache)
+        junk = self._title_junk()
+        from .metadata_presentation import RegistryPresentation
+        prepared = getattr(self, '_artist_registry_prepared', None)
+        previous = (RegistryPresentation(library.artist_registry,
+                    getattr(self, '_metadata_unaliased_registry', library.artist_registry),
+                    library.metadata_context, prepared, getattr(self, '_artist_registry_inputs', None))
+                    if prepared is not None and library.artist_registry is not None else None)
+        worker = OneShotTask(lambda: prepare_metadata_registry(library, origins, overrides, aliases,
+                                  cleanup_enabled=roots[-1] == 'clean', previous=previous,
+                                  titles=titles, junk=junk, previous_rows=previous_rows))
+
+        def completed(task):
+            if (self._shutting_down or self._state_maintenance
+                    or self._metadata_registry_roots() != roots or self._cache_gen != generation):
+                return
+            result = task.result
+            if isinstance(result, Exception):
+                self._metadata_registry_failed_roots = roots
+                self._metadata_registry_error = str(result)
+                LOG.error('Metadata presentation preparation failed: %s', result)
+                self._flash_status('Metadata display needs attention: ' + str(result), 15)
+                return
+            same_registry = metadata.registry_context_equal(library.artist_registry, result.registry)
+            if not same_registry:
+                library.artist_registry = result.registry
+            library.metadata_context = result.context
+            library.metadata_cleanup_enabled = roots[-1] == 'clean'
+            self._metadata_unaliased_registry = result.unaliased
+            self._artist_registry_prepared = result.prepared
+            self._artist_registry_changed_ids = result.prepared['changed_ids']
+            self._artist_registry_inputs = result.inputs
+            self._metadata_registry_prepared_roots = roots
+            if result.rows is not None:
+                self._invalidate_rows(result.rows)
+                self._row_cache.update(result.rows)
+                self._metadata_admission_changed(result.rows)
+            elif same_registry:
+                self._invalidate_rows(result.prepared['changed_ids'])
+                self._metadata_admission_changed(result.prepared['changed_ids'])
+            else:
+                self._invalidate_rows()
+                self._reload_current_view()
+            self.metadata_controller.admission.schedule()
+            self.metadata_controller.schedule()
+            for track_id in tuple(self._metadata_artwork_owners):
+                self._metadata_admitted(track_id, {})
+
+        owner.adopt(worker, completed)
+        worker.start()
+
+    @preserve_inline_drafts
+    def _metadata_admission_changed(self, track_ids):
+        """Publish pending cells without a source write or full browser rebuild.
+
+        Occurrence tokens, editor drafts and the user's browser seat belong to
+        their existing owners. The controller's staged values are presentation;
+        its canonical admission and native acknowledgement remain independent.
+        """
+        if self.lib is None or self._shutting_down or self._state_maintenance:
+            return
+        self._metadata_registry_pending()
+        present = {row.get('id') for row in self.model._all_rows}
+        tracks = [self.lib.tracks_by_id[identity] for identity in track_ids
+                  if identity in present and identity in self.lib.tracks_by_id]
+        if not tracks:
+            return
+        # Metadata leaves do not change artwork or occurrence identity. Reading
+        # ArtCache here could wait behind the very writer this gesture queued.
+        previous_rows = {row['id']: row for row in self.model._all_rows}
+        updates = {track.track_id: self._row_for(track) for track in tracks}
+        unique_updates = {identity: {**previous_rows[identity], **cells}
+                          for identity, cells in updates.items()}
+        seat = self._browser_seat()
+        previous = self.model._rows
+        if not self.model.patch_rows(unique_updates):
+            # Regular playlists can contain duplicate authored occurrences.
+            # Merge scalar cells into each original occurrence independently.
+            self._set_refreshed_rows([{**row, **updates.get(row['id'], {})}
+                                      for row in self.model._all_rows])
+        if self.model._rows is not previous:
+            self._restore_browser_seat(seat)
 
     def _do_warm(self) -> None:
         """Compute missing rows off-thread, single-flight and generation guarded."""
@@ -1838,41 +2035,38 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self.status_label.setToolTip(msg)
 
     def _player_order(self) -> list[str]:
-        """Track ids in the order the user can currently see.
-
-        Navigation follows the active filter/sort, which makes the transport
-        arrows predictable: "next" means the next row on screen. The Artists
-        browser is flattened artist-by-artist in its visible order.
-        """
+        """Return visible supplying IDs; Qt group capture stays on this thread."""
         if self.lib is None:
             return []
         if self.stack.currentWidget() is self.artists_view:
-            terms = self._search_terms()
-            out: list[str] = []
-            children = getattr(self, "_artist_children", {})
-            for i in range(self.artists_view.topLevelItemCount()):
-                item = self.artists_view.topLevelItem(i)
-                if item.isHidden():
-                    continue
-                for row in children.get(item.data(0, ARTIST_ROLE), []):
-                    if not terms or _row_matches(row, terms):
-                        tid = row.get("id")
-                        if tid:
-                            out.append(tid)
-            return out
-        return [r["id"] for r in self.model._rows if r.get("id")]
+            children = getattr(self, '_artist_children', {})
+            groups = []
+            for index in range(self.artists_view.topLevelItemCount()):
+                item = self.artists_view.topLevelItem(index)
+                groups.append((item.isHidden(), children.get(item.data(0, ARTIST_ROLE), ())))
+            return visible_artist_track_ids(groups, self._search_terms(), _row_matches)
+        return [row['id'] for row in self.model._rows if row.get('id')]
 
     def _update_player_navigation(self):
-        """Enable track arrows only when a visible adjacent track exists."""
-        pb = getattr(self, "player_bar", None)
-        if pb is None:
+        """Refresh arrows from fresh occurrence scalars, without a full load order."""
+        player = getattr(self, 'player_bar', None)
+        if player is None:
             return
-        order = self._browser_playback_order()
-        idx = self._navigation_index(order) if order is not None else None
-        if idx is None:
-            pb.set_track_navigation(False, False)
+        if self.lib is None:
+            player.set_track_navigation(False, False)
             return
-        pb.set_track_navigation(idx > 0, idx + 1 < len(order.entries))
+        navigation = self._navigation()
+        current_track_id = player.current_track()
+        if navigation.requested is None and not current_track_id:
+            player.set_track_navigation(False, False)
+            return
+        rows = self._browser_playback_rows()
+        position = rows.navigation_position(
+            self.lib, navigation, current_track_id,
+            row=self.table.currentIndex().row() if rows.table else None)
+        player.set_track_navigation(
+            position.index is not None and position.index > 0,
+            position.index is not None and position.index + 1 < position.total)
 
     def _navigation(self):
         from .playback_navigation import Navigation
@@ -1908,81 +2102,80 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             native_reference=native_reference)
         self._update_player_navigation()
 
-    def _browser_playback_order(self):
-        from .playback_navigation import capture
+    def _browser_playback_rows(self):
+        """Read the active browser once; helpers receive no widgets or window."""
+        if self.stack.currentWidget() is self.artists_view:
+            rows = [{'id': track_id} for track_id in self._player_order()]
+            return BrowserPlaybackRows(
+                ('artists',), rows, lambda row: ('artist-track', row['id']))
+        if self.stack.currentIndex() != 0:
+            return BrowserPlaybackRows(('device',), (), self._native_row_identity)
+        return BrowserPlaybackRows(
+            ('table', getattr(self, '_view_key', None)),
+            self.model._rows, self._native_row_identity, table=True)
+
+    def _browser_playback_capture(self):
         if self.lib is None:
             return None
-        if self.stack.currentWidget() is self.artists_view:
-            rows = [{'id': identity} for identity in self._player_order()]
-            return capture(self.lib, ('artists',), rows, lambda row: ('artist-track', row['id']))
-        if self.stack.currentIndex() != 0:
-            return capture(self.lib, ('device',), (), self._native_row_identity)
-        return capture(self.lib, ('table', getattr(self, '_view_key', None)),
-                       self.model._rows, self._native_row_identity)
+        return self._browser_playback_rows().capture(self.lib)
+
+    def _browser_playback_order(self):
+        captured = self._browser_playback_capture()
+        return captured.order if captured is not None else None
 
     def _browser_cursor(self, track_id, *, row=None):
-        order = self._browser_playback_order()
-        if order is None:
+        captured = self._browser_playback_capture()
+        if captured is None:
             return None
         if self.stack.currentIndex() == 0:
             index = self.table.currentIndex()
             row = index.row() if row is None and index.isValid() else row
-            if row is not None and 0 <= row < len(self.model._rows):
-                at = sum(value.get('id') in self.lib.tracks_by_id for value in self.model._rows[:row])
-                if at < len(order.entries) and order.entries[at].song[0] == track_id:
-                    return order.cursor(at)
-        for at, entry in enumerate(order.entries):
-            if entry.song[0] == track_id:
-                return order.cursor(at)
-        return None
+        return captured.cursor_for(track_id, row=row)
 
-    def _navigation_index(self, order):
+    def _navigation_index(self, order, *, captured=None):
         navigation = self._navigation()
-        cursor = navigation.requested or navigation.committed
-        if cursor is not None:
-            if not cursor.order.valid(self.lib, cursor.index):
-                return None
-            if navigation.requested is None and cursor.entry.song[0] != self.player_bar.current_track():
-                return None
-            return cursor.locate(order)
-        # Hosts that supply an already-loaded track have no occurrence yet.
-        # Ordinary app loads always install their exact source-bound cursor.
-        cursor = self._browser_cursor(self.player_bar.current_track())
-        return cursor.index if cursor is not None else None
+        current_track_id = self.player_bar.current_track()
+        if captured is not None:
+            return captured.navigation_index(
+                self.lib, navigation, current_track_id,
+                row=self.table.currentIndex().row() if captured.table_rows is not None else None)
+        return resolve_navigation_index(
+            self.lib, navigation, order, current_track_id,
+            fallback=lambda: self._browser_cursor(current_track_id))
 
     def _playback_selection_stamp(self):
-        """Distinguish a newer user seat from an ACK restoring the same seat."""
-        from .playback_navigation import occurrence_tokens, source_scope
+        """Capture the Qt seat; token comparison belongs to browser playback."""
         if self.lib is None:
             return None
         if self.stack.currentWidget() is self.artists_view:
-            view = ('artists',)
             def token(item):
                 if item is None:
                     return None
-                identity = item.data(0, ARTIST_TRACK_ROLE)
-                return ('track', identity) if identity else ('artist', item.data(0, ARTIST_ROLE))
-            current = token(self.artists_view.currentItem())
-            selected = frozenset(token(item) for item in self.artists_view.selectedItems())
-        elif self.stack.currentIndex() == 0:
-            view = ('table', getattr(self, '_view_key', None))
-            tokens = dict(enumerate(occurrence_tokens(self.model._rows, self._native_row_identity)))
-            current = tokens.get(self.table.currentIndex().row())
-            selected = frozenset(tokens.get(index.row()) for index in self.table.selectionModel().selectedRows())
-        else:
-            return source_scope(self.lib), ('device',), None, None, frozenset()
-        return source_scope(self.lib), view, self.search.text(), current, selected
+                track_id = item.data(0, ARTIST_TRACK_ROLE)
+                return ('track', track_id) if track_id else ('artist', item.data(0, ARTIST_ROLE))
+            return selection_stamp(
+                self.lib, ('artists',), self.search.text(),
+                token(self.artists_view.currentItem()),
+                frozenset(token(item) for item in self.artists_view.selectedItems()))
+        if self.stack.currentIndex() == 0:
+            return table_selection_stamp(
+                self.lib, ('table', getattr(self, '_view_key', None)),
+                self.model._rows, self._native_row_identity, self.search.text(),
+                self.table.currentIndex().row(),
+                [index.row() for index in self.table.selectionModel().selectedRows()])
+        return selection_stamp(self.lib, ('device',), None, None, frozenset())
 
     def _play_relative(self, direction: int):
-        """Load the adjacent visible track, preserving ordinary playback intent."""
+        """Load the adjacent visible occurrence, preserving transport intent."""
         if self.lib is None:
             return
-        order = self._browser_playback_order()
-        idx = self._navigation_index(order) if order is not None else None
-        if idx is None:
+        captured = self._browser_playback_capture()
+        order = captured.order if captured is not None else None
+        index = self._navigation_index(order, captured=captured) if order is not None else None
+        if index is None:
             self._update_player_navigation()
             return
-        target = idx + (-1 if direction < 0 else 1)
+        target = index + (-1 if direction < 0 else 1)
         if not 0 <= target < len(order.entries):
             self._update_player_navigation()
             return
@@ -2020,20 +2213,31 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if (not occurrence.order.valid(self.lib, occurrence.index)
                 or song_pin(t) != occurrence.entry.song):
             return False
-        load_request=self.player_bar.reserve_load_request()
-        navigation = self._navigation()
-        previous = navigation.committed
-        sequence = navigation.stage(occurrence)
-        seat = self._playback_selection_stamp()
-        def started():
-            if not navigation.start(sequence):
-                return
+        def prepare():
+            selection_stamp = self._playback_selection_stamp()
+            title, artist = engine.effective_pair(
+                t, self.overrides, self.titles, library=self.lib,
+                junk=self._title_junk())
+            label = f"{artist} — {title}" if artist and artist != "Unknown Artist" else title
+            return PreparedTrackLoad(
+                track_id=t.track_id, path=t.path, title=label, bpm=t.bpm,
+                analysis_path=getattr(t, "source_analysis_path", ""),
+                autoplay=autoplay,
+                detected_analysis=self._analysis_result(t),
+                cues=(self.prep_controller.cue_rows(t.track_id)
+                      if self.prep_controller.handles(t.track_id) else
+                      self.tag_controller.session_cues(t.track_id)
+                      if self.tag_controller.lib is self.lib else
+                      getattr(t, "source_cues", None)),
+                selection_stamp=selection_stamp)
+
+        def started(result):
             prep = getattr(self, 'prep_controller', None)
             prepare_grid = getattr(prep, 'prepare_grid_selection', None)
             if callable(prepare_grid):
-                prepare_grid(t.track_id, load_request)
+                prepare_grid(t.track_id, result.load_request)
             if capture_autoplay:
-                self._install_autoplay_context(navigation.committed)
+                self._install_autoplay_context(result.cursor)
             elif audition:
                 self._autoplay_context = None
                 self._autoplay_order = []
@@ -2045,29 +2249,13 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 self._autoplay_random_seen.add(t.track_id)
             self._cue_audition_track = t.track_id if audition else None
             self._sync_cue_editing()
-            if seat == self._playback_selection_stamp():
+            if result.prepared.selection_stamp == self._playback_selection_stamp():
                 self._highlight_now_playing(t.track_id)
             self._update_player_navigation()
-        def cancelled():
-            if navigation.cancel(sequence):
-                self._update_player_navigation()
-        title,artist=engine.effective_pair(t,self.overrides,self.titles,library=self.lib,junk=self._title_junk())
-        label = f"{artist} — {title}" if artist and artist != "Unknown Artist" else title
-        self.player_bar.play_track(
-            t.track_id, t.path, title=label, bpm=t.bpm,
-            analysis_path=getattr(t, "source_analysis_path", ""),
-            autoplay=autoplay,
-            detected_analysis=self._analysis_result(t),
-            cues=(self.prep_controller.cue_rows(t.track_id)
-                  if self.prep_controller.handles(t.track_id) else
-                  self.tag_controller.session_cues(t.track_id)
-                  if self.tag_controller.lib is self.lib else getattr(t, "source_cues", None)),
-            on_started=started, on_cancelled=cancelled,
-            load_request=load_request,
-            force_reload=bool(previous and previous.order.view == occurrence.order.view
-                              and previous.entry.song == occurrence.entry.song
-                              and previous.entry.token != occurrence.entry.token))
-        self._update_player_navigation()
+
+        PlaybackLoadController(self.player_bar, self._navigation()).load(
+            occurrence, prepare=prepare, on_started=started,
+            on_navigation_changed=self._update_player_navigation)
         return True
 
     def _capture_autoplay_context(self, track_id: str):
@@ -2093,68 +2281,24 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._autoplay_random_queue = []
 
     def _autoplay_playable(self, index: int) -> bool:
-        if self.lib is None or not 0 <= index < len(self._autoplay_order):
-            return False
-        context = getattr(self, '_autoplay_context', None)
-        if (context is None or not context.valid(self.lib, index)
-                or context.entries[index].song[0] != self._autoplay_order[index]):
-            return False
-        track = self.lib.tracks_by_id.get(self._autoplay_order[index])
-        if track is None:
-            return False
-        try:
-            return track.path.is_file()
-        except OSError:
-            return False
+        return autoplay_playable(
+            self.lib, getattr(self, '_autoplay_context', None),
+            self._autoplay_order, index)
 
     def _next_autoplay_index(self) -> int | None:
-        """Return one valid next index, with shuffle-bag random semantics."""
-        if self._autoplay_index is None or not self._autoplay_order:
-            return None
-        if self._autoplay_mode in {"up", "down"}:
-            step = -1 if self._autoplay_mode == "up" else 1
-            index = self._autoplay_index + step
-            while 0 <= index < len(self._autoplay_order):
-                if self._autoplay_playable(index):
-                    return index
-                index += step
-            return None
-        if self._autoplay_mode != "random":
-            return None
+        """Delegate candidate planning while retaining immediate state publication."""
+        def read_state():
+            return AutoplayRequest(
+                self._autoplay_mode, self._autoplay_order, self._autoplay_index,
+                self._autoplay_random_seen, self._autoplay_random_queue)
 
-        checked=set()
-        renewed=False
-        while True:
-            while self._autoplay_random_queue:
-                index = self._autoplay_random_queue.pop()
-                track_id = self._autoplay_order[index]
-                if (track_id not in self._autoplay_random_seen
-                        and track_id not in checked):
-                    checked.add(track_id)
-                    if self._autoplay_playable(index):return index
+        def publish_shuffle(step):
+            self._autoplay_random_seen = step.random_seen
+            self._autoplay_random_queue = step.random_queue
 
-            # Build the bag from scalar identities, then check only candidates
-            # actually drawn. Refilling must not stat the entire music library.
-            unique: dict[str, int] = {}
-            for index, track_id in enumerate(self._autoplay_order):
-                unique.setdefault(track_id,index)
-            candidates = [
-                index for track_id, index in unique.items()
-                if track_id not in self._autoplay_random_seen and track_id not in checked
-            ]
-            if not candidates:
-                if renewed:return None
-                renewed=True
-                current = self._autoplay_order[self._autoplay_index]
-                self._autoplay_random_seen = {current}
-                candidates = [
-                    index for track_id, index in unique.items()
-                    if track_id != current and track_id not in checked
-                ]
-            if not candidates:
-                return None
-            self._autoplay_rng.shuffle(candidates)
-            self._autoplay_random_queue = candidates
+        return next_autoplay(
+            read_state, publish_shuffle, self._autoplay_playable,
+            lambda candidates: self._autoplay_rng.shuffle(candidates)).index
 
     def _advance_autoplay(self, ended_track_id: str):
         """Advance only after an ordinary playing transport reaches its end."""
@@ -2186,21 +2330,15 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         """Loading a track ALWAYS highlights it in the visible browser — a
         playing track with no visible cursor is disorienting. No-op when the
         track isn't in the current view (e.g. a different playlist)."""
-        order = self._browser_playback_order()
-        if order is None:
+        captured = self._browser_playback_capture()
+        if captured is None:
             return False
-        committed = self._navigation().committed
-        if committed is not None and committed.entry.song[0] == tid:
-            if not committed.order.valid(self.lib, committed.index):
-                return False
-            occurrence = committed.locate(order)
-            if occurrence is None:
-                return False
-        else:
-            cursor = self._browser_cursor(tid)
-            if cursor is None:
-                return False
-            occurrence = cursor.index
+        cursor = captured.loaded_cursor(
+            self.lib, self._navigation().committed, tid,
+            row=self.table.currentIndex().row() if captured.table_rows is not None else None)
+        if cursor is None:
+            return False
+        occurrence = cursor.index
         if self.stack.currentWidget() is self.artists_view:
             selected = self._selected_track()
             if selected is not None and selected.track_id == tid:
@@ -2221,8 +2359,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return False
         if self.stack.currentIndex() != 0:
             return False  # device browser etc. — nothing to highlight
-        rows = [i for i, row in enumerate(self.model._rows) if row.get('id') in self.lib.tracks_by_id]
-        i = rows[occurrence]
+        i = captured.table_rows[occurrence]
         cur = self.table.currentIndex()
         if not (cur.isValid() and cur.row() == i):
             col = cur.column() if cur.isValid() else 0
@@ -2275,9 +2412,17 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             if not accepted:
                 self._invalidate_rows((track_id,))
                 QTimer.singleShot(0,self,self._reload_current_view)
+            elif getattr(getattr(controller, 'admission', None), 'enabled', False):
+                self._mark_metadata_artwork(track_id)
             elif (self.settings.get('auto_artwork', True)
                   and self.art_cache.status_kind(track_id)!='cover'):
                 self._art_fetch_one(track_id)
+            return accepted
+        admission = getattr(controller, 'admission', None)
+        if admission is not None and admission.enabled:
+            accepted = admission.enqueue_local(track_id, {field: value or ''}, allow_revert=True)
+            if accepted:
+                self._mark_metadata_artwork(track_id)
             return accepted
         store = self.overrides if field == "artist" else self.titles
         missing=object();previous=store.get(track_id,missing)
@@ -3419,7 +3564,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if getattr(prep, 'admission_error', ''):
             return 'Cue/grid save needs attention before changing library sources'
         if any(getattr(getattr(self,name,None),'admission_pending',False)
-               for name in ('playlist_controller','tag_definition_controller')):
+               for name in ('playlist_controller','tag_definition_controller','metadata_controller','removal_controller')):
             return 'Finish or discard unsaved source intentions before changing library sources'
         if (self._refresh_worker is not None or self._state_maintenance or self._shutting_down
                 or getattr(self,'_state_publication',False) or getattr(tags,'state_commit_owned',False)
@@ -4107,10 +4252,18 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
 
     @preserve_inline_drafts
     def _on_refresh_done(self, lib, *, metadata_changed_ids=(), selection_path=None,prepared_native_ids=None,
-                         projected_bindings_owner=None,projected_scope=None):
+                         projected_bindings_owner=None,projected_scope=None,removal_checkpoint=None):
+        removal_input=lib
+        checkpoint=getattr(self,'_removal_checkpoint',None)
+        if removal_checkpoint is not None:
+            if (selection_path is not None or metadata_changed_ids or checkpoint is None
+                    or not checkpoint.publication_current(removal_checkpoint,removal_input)):
+                return False
         presentation=getattr(self,'graveyard_presentation',None)
         if presentation is not None and (presentation.active or
                 getattr(getattr(self,'_state_committer',None),'direct_active',False)):
+            if removal_checkpoint is not None:
+                return False  # Its closed publication proof cannot outlive this callback.
             # Keep the admitted model stable through disk publication, not just
             # its GUI callback. Deliver this complete readback after the pair joins.
             presentation.defer_refresh(lib,dict(metadata_changed_ids=metadata_changed_ids,
@@ -4152,8 +4305,13 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 self.settings.pop('rekordbox_db_path',None)
             else:
                 self.settings['rekordbox_db_path'] = selection_path
-        if not self._accept_source_curation(lib,native_changed_ids=changed_ids,verified=True,
-                                            force_save=selection_path is not None):
+        if removal_checkpoint is not None:
+            # Its worker already committed source curation and the matching cache.
+            # Newer RAM drafts remain drafts rather than entering a second save.
+            if not checkpoint.publication_current(removal_checkpoint,removal_input):
+                return False
+        elif not self._accept_source_curation(lib,native_changed_ids=changed_ids,verified=True,
+                                              force_save=selection_path is not None):
             self.settings = previous_settings
             self._rekordbox_source_verified=False
             self.tag_controller.configure(self.lib,False)
@@ -4203,7 +4361,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._flash_status(self._rekordbox_connection_error,20)
         elif not self._device_operation_owned() and prepared_native_ids is None and not metadata_changed_ids:
             self._flash_status("Updated ✓", 6)
-        self._cache_library()  # refresh the snapshot for the next instant paint
+        if removal_checkpoint is None:
+            self._cache_library()  # removal already published its verified snapshot pair
         if prepared_native_ids is None:
             self._arm_waveform_rechecks()
             self.unification_controller.schedule()
@@ -5250,8 +5409,14 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         previous = getattr(self, '_artists_rows', {}) if incremental else {}
         changed = [track for track in tracks if track.track_id not in previous
                    or dirty is None or track.track_id in dirty]
-        prepared = {row['id']: row for row in self._artist_rows(changed)} if self.lib is not None else {}
+        if incremental and all(track.track_id in previous for track in changed):
+            # Artwork has its own refresh owner. A scalar edit retains current
+            # painted art without taking the canonical writer's shared lock.
+            prepared = {row['id']: {**previous[row['id']], **row} for row in self._rows_for(changed)}
+        else:
+            prepared = {row['id']: row for row in self._artist_rows(changed)} if self.lib is not None else {}
         filter_changed=True
+        scalar_refresh=False
         if (incremental and previous.keys() == {track.track_id for track in tracks}
                 and all((row['artist'], row['title']) == (previous[track_id]['artist'], previous[track_id]['title'])
                         for track_id, row in prepared.items())):
@@ -5259,6 +5424,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             displayed=[row for identity,row in prepared.items() if clean_row(row)!=clean_row(previous[identity])]
             if displayed:self._artists_browser.update_rows(displayed)
             filter_changed=bool(displayed)
+            scalar_refresh=True
             self._artists_rows = {**previous, **prepared}
         else:
             # Preserve chronological ties inside identical artist/title groups.
@@ -5277,7 +5443,13 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             item = self.sb_tree.topLevelItem(index)
             if item.data(0, ARTISTS_ROLE):
                 item.setText(0, f'♪  Artists  ({len(self._artist_children)})')
-        if filter_changed:self._filter_artists()
+        if filter_changed:
+            if scalar_refresh and not self._search_terms():
+                # Same groups/order and no search: all rows remain visible.
+                # Still refresh source/song-bound navigation independently.
+                self._update_player_navigation()
+            else:
+                self._filter_artists()
 
     def _show_artists(self, *, preserve=False):
         """Reveal the ready Artists tree; every song already has its row."""
@@ -10880,17 +11052,31 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
     def shutdown(self):
         """Stop background work BEFORE Qt tears down — prevents the crash where
         the app quits while a worker thread is still running."""
-        if getattr(self, "_shutdown_waiting", False):
+        if (getattr(self, "_shutdown_waiting", False)
+                or getattr(self, '_shutdown_complete', False)):
             return
         usb_pages=vars(self).get('usb_device_pages')
         if usb_pages is not None:usb_pages.flush_auto_settings()
         usb_settings=vars(self).get('usb_settings_controller')
         if usb_settings is not None and not usb_settings.flush_admission():return False
-        for name in ('playlist_controller','tag_definition_controller'):
+        for name in ('playlist_controller','tag_definition_controller','metadata_controller','removal_controller'):
             flush=getattr(getattr(self,name,None),'flush_admission',None)
             if flush is not None and not flush():
                 self._flash_status('Source intentions could not be saved; SoundBox remains open',20)
                 return False
+        # Drain accepted canonical continuations without admitting another
+        # native transaction while Qt dispatches their completion callbacks.
+        tags = getattr(self, 'tag_controller', None)
+        admission_was_paused = bool(getattr(tags, 'admission_paused', False))
+        if tags is not None:
+            tags.admission_paused = True
+        prep = getattr(self, 'prep_controller', None)
+        if prep is not None and prep.admission_pending and not prep.drain_admissions():
+            if tags is not None:
+                tags.admission_paused = admission_was_paused
+                tags.changed.emit()
+            self._flash_status('Cue/grid intentions need attention; SoundBox remains open', 20)
+            return False
         self._shutdown_waiting = True
         if hasattr(self, 'my_tags'):
             self.my_tags.popup.close()
@@ -10932,6 +11118,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self.graveyard_controller.shutdown()
         if getattr(self,'removal_controller',None) is not None:
             self.removal_controller.stop()
+        checkpoint=getattr(self,'_removal_checkpoint',None)
+        if checkpoint is not None:checkpoint.stop()
         if getattr(self,'unification_controller',None) is not None:
             self.unification_controller.stop()
         if getattr(self,'media_controller',None) is not None:
@@ -11034,6 +11222,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             loop = QEventLoop()
             p.finished.connect(loop.quit)
             loop.exec()
+        self._shutdown_complete = True
         self._shutdown_waiting = False
 
     def _pending_save_reason(self, *, retained=()):
@@ -11063,7 +11252,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                         'Finishing USB settings — SoundBox remains open')
         if getattr(getattr(self, '_art_requests', None), 'manual_pending', lambda:False)():
             return 'Finishing artwork saves — SoundBox remains open'
-        for name in ('playlist_controller', 'tag_definition_controller'):
+        for name in ('playlist_controller', 'tag_definition_controller', 'metadata_controller', 'removal_controller'):
             controller = getattr(self, name, None)
             ack=getattr(controller,'ack',None)
             if (ack is not None and ack.key in retained and ack.retention_capture() is not None
@@ -11078,10 +11267,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return 'My Tag save needs attention — ' + tag_lane.error
         if tag_lane is not None and tag_lane.pending:
             return 'Finishing My Tag saves — SoundBox remains open'
-        if getattr(getattr(self,'prep_controller',None),'admission_pending',False):
-            return 'Finishing cue/grid saves — SoundBox remains open'
         prep_error=getattr(getattr(self,'prep_controller',None),'admission_error','')
         if prep_error:return 'Cue/grid save needs attention — '+prep_error
+        if getattr(getattr(self,'prep_controller',None),'admission_pending',False):
+            return 'Finishing cue/grid saves — SoundBox remains open'
         preference_error=getattr(getattr(self,'_state_committer',None),'preferences_error',None)
         if preference_error:
             return 'Preferences save needs attention — '+str(preference_error)
@@ -11274,6 +11463,22 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.progress.setFormat("%p%")
         self.progress.setVisible(True)
 
+    def _removal_footer_text(self, text):
+        removal=getattr(self,'removal_controller',None)
+        notice=getattr(removal,'footer_status_text','')
+        if not notice or notice in text:
+            return text
+        if text in ('','Ready','Done','Updated ✓'):
+            return notice
+        return notice+' · '+text
+
+    def _removal_pending_changed(self):
+        self._filter_graveyard()
+        if hasattr(self,'status_label'):
+            self._set_status_text(getattr(self,'_status_message','Ready'))
+        if hasattr(self,'player_bar'):
+            self._sync_cue_editing()
+
     def _set_status_text(self, text: str, *, force: bool = False) -> bool:
         """Set lower-left status without stealing an initial iPod transaction.
 
@@ -11306,9 +11511,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return True
         self._stop_pulse(force=force)
         self._status_generation = getattr(self, "_status_generation", 0) + 1
-        self.status_label.setText(text)
-        self.status_label.reserve(text)
-        self.status_label.setToolTip(text)
+        self._status_message=text
+        display=MainWindow._removal_footer_text(self,text)
+        self.status_label.setText(display)
+        self.status_label.reserve(display)
+        self.status_label.setToolTip(display)
         self._update_device_action_state()
         return True
 
@@ -11326,8 +11533,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._pulse_dots = 0
         self.status_label.reserve(self._status_rate_caption
             if getattr(self, '_status_rate_active', False) else word + "...")
-        self.status_label.setText(word)
-        self.status_label.setToolTip(word)
+        self._status_message=word
+        display=MainWindow._removal_footer_text(self,word)
+        self.status_label.setText(display)
+        self.status_label.setToolTip(display)
         self._pulse_timer.start()
         self._update_device_action_state()
 
@@ -11345,7 +11554,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if self._pulse_word is None:
             return
         self._pulse_dots = (self._pulse_dots + 1) % 4
-        self.status_label.setText((self._pulse_word or "") + "." * self._pulse_dots)
+        self._status_message=(self._pulse_word or "") + "." * self._pulse_dots
+        self.status_label.setText(MainWindow._removal_footer_text(self,self._status_message))
 
     def _flash_status(self, msg: str, seconds: int = 15):
         """Show a transient status that auto-clears to Ready (if not replaced)."""
@@ -11357,7 +11567,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             seconds * 1000, self,
             lambda: self._set_status_text("Ready")
             if (self._status_generation == generation
-                and self.status_label.text() == msg) else None,
+                and getattr(self,'_status_message',self.status_label.text()) == msg) else None,
         )
 
     def _on_export_done(self, reports: list):

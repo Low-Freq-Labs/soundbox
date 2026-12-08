@@ -8,16 +8,17 @@ import stat
 from PySide6.QtCore import QObject,QTimer,Signal
 
 from soundbox import graveyard,graveyard_history,shared_imports
-from soundbox.state_io import atomic_bytes
+from soundbox.state_io import atomic_bytes,StateChangedError
 from .task_owner import TaskOwner
 from .workers import OneShotTask
 from .devices import human
 
 
 _MAX_ARCHIVE_BYTES = graveyard_history.MAX_BYTES
+_UNOBSERVED_ARCHIVE=object()
 
 
-def _retain_archive(area, relative, document):
+def _retain_archive(area, relative, document, *, current=None,expected_bytes=_UNOBSERVED_ARCHIVE):
     """Skip an identical history publication after a fresh locked byte read."""
     if Path(relative).parts!=(graveyard_history.DIRECTORY,Path(relative).name):
         raise ValueError('Historical identity archive must use its exact scope location')
@@ -25,6 +26,7 @@ def _retain_archive(area, relative, document):
     if len(payload) > _MAX_ARCHIVE_BYTES:
         raise ValueError('Graveyard identity archive exceeds its bound')
     with area.lock:
+        if current is not None and not current():return
         path = area.path(str(relative))
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -38,6 +40,9 @@ def _retain_archive(area, relative, document):
                 before = stream.read(_MAX_ARCHIVE_BYTES + 1)
             if len(before) > _MAX_ARCHIVE_BYTES:
                 raise ValueError('Graveyard identity archive exceeds its bound')
+        if expected_bytes is not _UNOBSERVED_ARCHIVE and before!=expected_bytes:
+            raise StateChangedError('Graveyard history advanced during this storage check; newer identities were kept')
+        if current is not None and not current():return
         if before != payload:
             atomic_bytes(path, payload)
 
@@ -105,16 +110,39 @@ class GraveyardController(QObject):
         ids=self.ids();source=w.lib.source if w.lib.source_kind=='rekordbox-db' else None
         library_id=w.lib.source_library_id;imported=deepcopy(w.imported)
         bindings=deepcopy(w.settings.get(shared_imports.BINDINGS,[]))
+        repository=w._state_repository;library=w.lib
+        retain=bool(source is not None and repository.writable)
+        area=repository.area if retain else None
+        owner_epoch=(repository.generation,area.generation) if retain else None
+        generation=self._generation
+        data_root=w.tag_controller.data_root
         self._notice='Checking storage…';self.status(self._notice)
         def work():
-            remembered={};path=graveyard.archive_path(w.tag_controller.data_root,source,library_id)
+            remembered={};path=graveyard.archive_path(data_root,source,library_id)
+            archive_before=None
             if path.exists() or path.is_symlink():
-                _,data=graveyard_history.read(path)
+                archive_before,data=graveyard_history.read(path)
                 if (data.get('format')!=graveyard.RECOVERED_FORMAT or data.get('source')!=str(source)
                         or data.get('library_id')!=library_id):raise ValueError('Graveyard identity archive belongs to another library')
                 remembered=data['tracks']
-            return dict(entries=graveyard.catalog(source,library_id,ids,imported=imported,bindings=bindings,
-                remembered=remembered,should_cancel=worker.cancellation.is_set),remembered=remembered)
+            entries=graveyard.catalog(source,library_id,ids,imported=imported,bindings=bindings,
+                remembered=remembered,should_cancel=worker.cancellation.is_set)
+            archive_error=''
+            if retain:
+                for tid,entry in entries.items():
+                    native=entry.get('native',{})
+                    if native.get('uuid') and entry.get('display') and entry.get('path'):
+                        remembered[tid]=dict(id=entry['native_id'],uuid=native['uuid'],path=entry['path'],
+                            source=str(source),library_id=library_id,display=entry['display'],proof=entry.get('proof',{}))
+                payload=dict(format=graveyard.RECOVERED_FORMAT,source=str(source),library_id=library_id,tracks=remembered)
+                def current():
+                    return (not self.closing and not worker.cancellation.is_set() and not w._shutting_down
+                        and not w._state_maintenance and w.lib is library and w._state_repository is repository
+                        and self._generation==generation and (repository.generation,area.generation)==owner_epoch)
+                try:_retain_archive(area,path.relative_to(data_root),payload,current=current,expected_bytes=archive_before)
+                except (OSError,ValueError) as exc:
+                    archive_error='Storage checked; could not retain historical file identities — '+str(exc)
+            return dict(entries=entries,archive_error=archive_error)
         worker=OneShotTask(work,log_label='Graveyard storage')
         def retired(job):
             if self.closing or w._shutting_down:return
@@ -124,21 +152,7 @@ class GraveyardController(QObject):
                 self._notice='Storage unavailable — '+str(job.result);self.status(self._notice);return
             self._notice=''
             self.entries=job.result['entries']
-            archive_error=''
-            if source is not None and w._state_repository.writable and not w._state_maintenance:
-                remembered=job.result['remembered']
-                for tid,entry in self.entries.items():
-                    native=entry.get('native',{})
-                    if native.get('uuid') and entry.get('display') and entry.get('path'):
-                        remembered[tid]=dict(id=entry['native_id'],uuid=native['uuid'],path=entry['path'],
-                            source=str(source),library_id=library_id,display=entry['display'],proof=entry.get('proof',{}))
-                payload=dict(format=graveyard.RECOVERED_FORMAT,source=str(source),library_id=library_id,tracks=remembered)
-                try:
-                    _retain_archive(w._state_repository.area,
-                        graveyard.archive_path(w.tag_controller.data_root,source,library_id)
-                        .relative_to(w.tag_controller.data_root),payload)
-                except (OSError,ValueError) as exc:
-                    archive_error='Storage checked; could not retain historical file identities — '+str(exc)
+            archive_error=job.result['archive_error']
             grave=getattr(w,'_grave',None)
             items=[grave.topLevelItem(index) for index in range(grave.topLevelItemCount())] if grave else []
             for item in items:
@@ -178,6 +192,8 @@ class GraveyardController(QObject):
     def status(self,text):
         label=getattr(self.window,'_grave_storage',None)
         if label:label.setText(text)
+        removal=getattr(self.window,'removal_controller',None)
+        if removal is not None:removal.refresh_feedback()
 
     def selection_changed(self):
         from .settings_page import _GRAVE_ROLE

@@ -1288,7 +1288,7 @@ class WaveformFillWorker(QThread):
             update_imported_cues,
             with_imported_cues,
         )
-        from .player import qt_detail_peaks
+        from .audio_decode import qt_detail_peaks
         from soundbox import track_analysis as analysis
         from soundbox.waveform_detail import analyze_imported, complete_import, DETAIL_MODEL
         from soundbox.preparation_inventory import PreparationInventory, signature

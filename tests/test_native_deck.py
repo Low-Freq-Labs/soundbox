@@ -1496,7 +1496,7 @@ class NativeDeckContract(unittest.TestCase):
                 pb.player.set_audio_detail(detail, generation)
                 # Production delivery runs on the UI thread. This asserts the
                 # absence of O(track duration) Qt work, without a timing flake.
-                with mock.patch("desktop.player.array", side_effect=AssertionError("unused Qt envelope")):
+                with mock.patch("desktop.waveform_view.array", side_effect=AssertionError("unused Qt envelope")):
                     pb._on_analysis_detail(str(self.audio), "", generation,
                                            {"_audio_detail": detail, "_native_uploaded": True})
                 self.assertEqual(pb.player.diagnostic_detail_shape(), (240000, 1000.0))

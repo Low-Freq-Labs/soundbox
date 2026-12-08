@@ -3,7 +3,7 @@
 The explicit fixture schema pin qualifies test mechanics only. It is not a new
 rekordbox-native acceptance witness. No user config, process or source is read.
 """
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -150,9 +150,26 @@ class DefaultMetadataEditing(unittest.TestCase):
 
     def idle(self, w=None):
         w = w or self.w
-        return (not w.metadata_controller.pending and not w.settings.get(ACKS) and
+        return (not w.metadata_controller.admission_pending and not w.metadata_controller.pending and not w.settings.get(ACKS) and
                 not w.tag_controller.owned and not getattr(w._state_committer, 'pending', False) and
-                not w.metadata_controller.tasks.pending)
+                not w.metadata_controller.tasks.pending and not w._metadata_registry_tasks.pending)
+
+    def enqueue_durable(self, identity, changes, *, w=None):
+        """Join actual local admission before inspecting/faulting source phases."""
+        w = w or self.w
+        controller = w.metadata_controller
+        blocked = controller.timer.blockSignals(True)
+        try:
+            accepted = controller.enqueue(identity, changes)
+            controller.timer.stop()
+            if accepted and controller.admission_pending:
+                self.wait(lambda: not controller.admission_pending or bool(controller.admission_error), w)
+            self.assertFalse(controller.admission_error)
+            return bool(accepted)
+        finally:
+            controller.timer.stop()
+            controller.timer.blockSignals(blocked)
+            controller.schedule()
 
     @staticmethod
     def rows(source):
@@ -172,7 +189,7 @@ class DefaultMetadataEditing(unittest.TestCase):
         self.assertFalse(list((self.root / 'ユーザー α').rglob('*authority*')))
         self.assertIsNone(w.metadata_controller.factory)
         self.assertIsNone(w.metadata_controller.loader)
-        self.assertTrue(w.metadata_controller.enqueue('1', {'year': '2027'}))
+        self.assertTrue(self.enqueue_durable('1', {'year': '2027'}))
         operation = w.metadata_controller.pending[0]['request']['fields'][0]['operation_id']
         self.wait(self.idle)
         self.assertEqual(self.rows(self.source)['djmdContent'][0]['ReleaseYear'], 2027)
@@ -208,7 +225,7 @@ class DefaultMetadataEditing(unittest.TestCase):
                        genre='Dub Techno', year='2027', comments='Unicode 日本語\nsecond line',
                        rating='5', label='Low Freq', color='8', key='701')
         with mock.patch.object(w, '_flash_status', wraps=w._flash_status) as status:
-            accepted = w.metadata_controller.enqueue('1', changes)
+            accepted = self.enqueue_durable('1', changes)
         self.assertTrue(accepted,repr(status.call_args_list))
         staged = w.metadata_controller.pending[0]['request']['fields']
         self.assertEqual({row['field']: row['profile'] for row in staged}, {
@@ -237,7 +254,7 @@ class DefaultMetadataEditing(unittest.TestCase):
         track = w.lib.tracks_by_id['1']
         self.assertEqual((track.name,track.artist,track.info['album'],track.genre,track.info['label']),
                          ('夜の Track','新しい Artist','深い Album','Dub Techno','Low Freq'))
-        self.assertTrue(w.metadata_controller.enqueue('1', dict(color='0',key='0',comments='',year='0',rating='0')))
+        self.assertTrue(self.enqueue_durable('1', dict(color='0',key='0',comments='',year='0',rating='0')))
         self.wait(self.idle)
         target = self.rows(self.source)['djmdContent'][0]
         self.assertEqual((target['ColorID'],target['KeyID'],target['Commnt'],target['ReleaseYear'],target['Rating']),
@@ -257,7 +274,7 @@ class DefaultMetadataEditing(unittest.TestCase):
 
     def test_new_artist_and_year_uses_default_established_text_and_preserves_shared_artist(self):
         original = self.rows(self.source)
-        self.assertTrue(self.w.metadata_controller.enqueue('1',dict(artist='Étoile 新',year='1999')))
+        self.assertTrue(self.enqueue_durable('1',dict(artist='Étoile 新',year='1999')))
         self.wait(self.idle)
         rows = self.rows(self.source)
         self.assertIn(original['djmdArtist'][0], rows['djmdArtist'])
@@ -289,31 +306,31 @@ class DefaultMetadataEditing(unittest.TestCase):
         second.write_bytes(first.read_bytes())
         second.with_name('masterPlaylists6.xml').write_bytes(b'<opaque preserved="yes"/>')
         initial = first.read_bytes()
-        self.assertTrue(self.w.metadata_controller.enqueue('1',dict(year='2001')))
+        self.assertTrue(self.enqueue_durable('1',dict(year='2001')))
         self.wait(self.idle)
         first_after = first.read_bytes()
         self.assertEqual(second.read_bytes(),initial)
         self.select_source(self.w,second)
         self.assertFalse(fields.load_profile_authorities(self.w.tag_controller.data_root, second, '123'))
-        self.assertTrue(self.w.metadata_controller.enqueue('1',dict(year='2002')))
+        self.assertTrue(self.enqueue_durable('1',dict(year='2002')))
         self.wait(self.idle)
         second_after = second.read_bytes()
         self.assertEqual(first.read_bytes(),first_after)
         self.select_source(self.w,first)
         self.assertEqual(self.w.lib.tracks_by_id['1'].source_metadata_raw['ReleaseYear'],2001)
-        self.assertTrue(self.w.metadata_controller.enqueue('1',dict(year='2003')))
+        self.assertTrue(self.enqueue_durable('1',dict(year='2003')))
         self.wait(self.idle)
         self.assertEqual(second.read_bytes(),second_after)
         other = self.open_window(self.root / 'utilisateur β')
         self.select_source(other, second)
         self.assertFalse(fields.load_profile_authorities(other.tag_controller.data_root,second,'123'))
-        self.assertTrue(other.metadata_controller.enqueue('1',dict(year='2004')))
+        self.assertTrue(self.enqueue_durable('1',dict(year='2004'),w=other))
         self.wait(lambda:self.idle(other), other)
         self.assertEqual(self.rows(first)['djmdContent'][0]['ReleaseYear'],2003)
         self.assertEqual(self.rows(second)['djmdContent'][0]['ReleaseYear'],2004)
 
     def test_schema_departure_after_enqueue_preserves_pending_intent_without_permission_or_sql(self):
-        self.assertTrue(self.w.metadata_controller.enqueue('1',dict(year='2031')))
+        self.assertTrue(self.enqueue_durable('1',dict(year='2031')))
         self.w.metadata_controller.timer.stop()
         conn = _connect(self.source)
         try: conn.execute('CREATE TABLE unexpected_schema(value TEXT)')
@@ -329,7 +346,7 @@ class DefaultMetadataEditing(unittest.TestCase):
         self.assertFalse(list(self.w.tag_controller.data_root.rglob('*authority*')))
 
     def test_actual_database_identity_departure_preserves_durable_pending_intent(self):
-        self.assertTrue(self.w.metadata_controller.enqueue('1',dict(year='2031')))
+        self.assertTrue(self.enqueue_durable('1',dict(year='2031')))
         self.w.metadata_controller.timer.stop()
         conn = _connect(self.source)
         try: conn.execute("UPDATE djmdProperty SET DBID='other-library'")
@@ -355,7 +372,7 @@ class DefaultMetadataEditing(unittest.TestCase):
             return original(*args, **kwargs)
         before = self.source.read_bytes()
         with mock.patch.object(permissions, 'publish_permission_slots', side_effect=departed):
-            self.assertTrue(self.w.metadata_controller.enqueue('1',dict(year='2031')))
+            self.assertTrue(self.enqueue_durable('1',dict(year='2031')))
             self.wait(lambda: (bool(self.w.metadata_controller._state_commit_error) or
                       bool(self.w.metadata_controller.pending[0]['error'])) and not self.w.tag_controller.owned)
         self.assertTrue(entered)
@@ -365,7 +382,7 @@ class DefaultMetadataEditing(unittest.TestCase):
 
     def test_combined_modern_artist_album_transition_preserves_shared_predecessors(self):
         original = self.rows(self.source)
-        self.assertTrue(self.w.metadata_controller.enqueue('1',dict(artist='Artist change',album='Album change')))
+        self.assertTrue(self.enqueue_durable('1',dict(artist='Artist change',album='Album change')))
         self.assertEqual([row['field'] for row in self.w.metadata_controller.pending[0]['request']['fields']],
                          ['artist','album'])
         self.wait(self.idle)
@@ -390,17 +407,112 @@ class DefaultMetadataEditing(unittest.TestCase):
         original = (json.dumps(asdict(authority))+'\n').encode()
         path.write_bytes(original)
         self.w.tag_controller.configure(self.w.lib,True)
-        self.assertTrue(self.w.metadata_controller.enqueue('1',dict(title='Legacy personal title')))
-        self.assertNotEqual(self.w.metadata_controller.pending[0]['field'],'save')
-        self.wait(self.idle)
+        self.assertIsNone(self.w.tag_controller._native_permission_candidate)
+        controller = self.w.metadata_controller
+        blocked = controller.timer.blockSignals(True)
+        try:
+            with mock.patch.object(legacy,'load_authority',
+                    side_effect=AssertionError('No permission IO during the prepared gesture')):
+                self.assertTrue(controller.enqueue('1',dict(title='Legacy personal title')))
+            self.wait(lambda:not controller.admission_pending or bool(controller.admission_error))
+            self.assertFalse(controller.admission_error)
+            self.assertNotEqual(controller.pending[0]['field'],'save')
+        finally:
+            controller.timer.stop();controller.timer.blockSignals(blocked)
+        load = legacy.load_authority
+        readers = []
+        main_thread = threading.get_ident()
+        def fresh(*args,**kwargs):
+            readers.append(threading.get_ident())
+            return load(*args,**kwargs)
+        with mock.patch.object(legacy,'load_authority',side_effect=fresh):
+            controller.schedule()
+            self.wait(self.idle)
+        self.assertTrue(any(reader != main_thread for reader in readers), 'Source worker must reload actual legacy authority')
         self.assertEqual(self.w.lib.tracks_by_id['1'].name,'Legacy personal title')
         self.assertEqual(path.read_bytes(),original)
         self.assertEqual(fields.load_profile_authorities(self.w.tag_controller.data_root,self.source,'123'),{})
 
+    def test_cached_legacy_authority_cannot_be_borrowed_by_foreign_scope_without_source_refresh(self):
+        from soundbox import rekordbox_metadata_store as legacy
+        authority = legacy.MetadataAuthority(str(self.source),'123',self.schema,True,legacy.ALBUM_PROFILE)
+        path = self.w.tag_controller.data_root/'rekordbox-metadata-authority.json'
+        path.write_text(json.dumps(asdict(authority)))
+        tags = self.w.tag_controller
+        tags.configure(self.w.lib,True)
+        self.assertIsNotNone(tags._legacy_metadata_authority)
+        library = self.w.lib
+        cached = tags._legacy_metadata_authority
+        before = read_state(self.w._state_repository.path)
+        source_bytes = self.source.read_bytes()
+        variants = (
+            (library,replace(cached,database=str(self.root/'foreign.db'))),
+            (library,replace(cached,library_id='foreign-library')),
+            (replace(library,source=str(self.root/'foreign.db')),cached),
+            (replace(library,source_library_id='foreign-library'),cached),
+            (library,replace(cached,accepted=False)),
+        )
+        try:
+            for current, grant in variants:
+                with self.subTest(source=str(current.source),library_id=current.source_library_id,grant=grant):
+                    self.w.lib=current;tags._legacy_metadata_authority=grant
+                    with mock.patch.object(legacy,'load_authority',side_effect=AssertionError('No gesture permission IO')), \
+                            mock.patch.object(self.w.metadata_controller,'_store',side_effect=AssertionError('No source IO')):
+                        self.assertFalse(self.w.metadata_controller.enqueue('1',dict(title='Foreign cached edit')))
+                    self.assertFalse(self.w.metadata_controller.admission_pending)
+                    self.assertFalse(self.w.metadata_controller.pending)
+                    self.assertEqual(read_state(self.w._state_repository.path),before)
+                    self.assertEqual(self.source.read_bytes(),source_bytes)
+        finally:
+            self.w.lib=library;tags._legacy_metadata_authority=cached
+
+    def test_legacy_grant_revoked_after_ram_admission_is_reloaded_before_sql_and_retries_same_operation(self):
+        from soundbox import rekordbox_metadata_store as legacy
+        authority = legacy.MetadataAuthority(str(self.source),'123',self.schema,True,legacy.ALBUM_PROFILE)
+        path = self.w.tag_controller.data_root/'rekordbox-metadata-authority.json'
+        original = (json.dumps(asdict(authority))+'\n').encode()
+        path.write_bytes(original)
+        self.w.tag_controller.configure(self.w.lib,True)
+        controller = self.w.metadata_controller
+        source_before = self.source.read_bytes()
+        with mock.patch.object(controller,'schedule'):
+            self.assertTrue(self.enqueue_durable('1',dict(title='Legacy delayed title')))
+            queued = deepcopy(controller.pending[0])
+        load = legacy.load_authority
+        main_thread = threading.get_ident()
+        revoked = []
+        def revoke_before_worker_load(*args,**kwargs):
+            if threading.get_ident()!=main_thread and not revoked:
+                path.write_text(json.dumps(asdict(replace(authority,accepted=False))))
+                revoked.append(True)
+            return load(*args,**kwargs)
+        with mock.patch.object(legacy,'load_authority',side_effect=revoke_before_worker_load):
+            controller.schedule()
+            self.wait(lambda:bool(controller.pending[0]['error']) and not self.w.tag_controller.owned
+                and not getattr(self.w._state_committer,'pending',False))
+        self.assertTrue(revoked,'The source worker must freshly reload authority')
+        self.assertEqual(self.source.read_bytes(),source_before)
+        self.assertEqual({**controller.pending[0],'error':''},queued)
+        self.assertEqual(read_state(self.w._state_repository.path)['settings'][KEY],controller.pending)
+        path.write_bytes(original)
+        self.w.tag_controller.configure(self.w.lib,True)
+        apply = legacy.SourceMetadataStore.apply
+        applied = []
+        def checked(store,request):
+            applied.append(deepcopy(request))
+            return apply(store,request)
+        with mock.patch.object(legacy.SourceMetadataStore,'apply',checked):
+            self.assertTrue(controller.retry())
+            self.wait(self.idle)
+        self.assertEqual(len(applied),1)
+        self.assertEqual(applied[0]['operation_id'],queued['id'])
+        self.assertEqual(self.w.lib.tracks_by_id['1'].name,'Legacy delayed title')
+        self.assertEqual(path.read_bytes(),original)
+
     def test_revoked_and_incomplete_source_slots_never_reenable_on_default_save(self):
         from soundbox import metadata_permission_repository as permissions
         from soundbox import rekordbox_ordinary_scalar as scalar
-        self.assertTrue(self.w.metadata_controller.enqueue('1',dict(year='2027')))
+        self.assertTrue(self.enqueue_durable('1',dict(year='2027')))
         self.wait(self.idle)
         root = self.w.tag_controller.data_root
         slot = permissions.capture_permission_slot(root,self.source,'123','year',scalar.PROFILE)
@@ -445,7 +557,7 @@ class DefaultMetadataEditing(unittest.TestCase):
             return original(*args, **kwargs)
         before = self.source.read_bytes()
         with mock.patch.object(permissions,'publish_permission_slots',side_effect=held):
-            self.assertTrue(self.w.metadata_controller.enqueue('1',dict(year='2031')))
+            self.assertTrue(self.enqueue_durable('1',dict(year='2031')))
             self.wait(entered.is_set)
             self.w.tag_controller.verified = False
             release.set()
@@ -458,7 +570,7 @@ class DefaultMetadataEditing(unittest.TestCase):
     def test_default_save_cursor_commits_prefix_and_refuses_later_sql_after_native_drift(self):
         controller = self.w.metadata_controller
         with mock.patch.object(controller,'schedule'):
-            self.assertTrue(controller.enqueue('1',dict(title='Durable prefix',year='2028')))
+            self.assertTrue(self.enqueue_durable('1',dict(title='Durable prefix',year='2028')))
             controller.timer.stop(); controller.pump()
             self.wait(lambda: bool(controller.pending[0]['request']['fields'][0]['request']) and
                       not self.w.tag_controller.owned and not getattr(self.w._state_committer,'pending',False))
@@ -490,7 +602,7 @@ class DefaultMetadataEditing(unittest.TestCase):
         self.w.settings['track_info'] = {'1':dict(year='2020',comments='Keep')}
         self.assertTrue(self.w._save_state())
         with mock.patch.object(fields.SourceMetadataFieldStore,'apply',held):
-            self.assertTrue(self.w.metadata_controller.enqueue('1',dict(year='2028')))
+            self.assertTrue(self.enqueue_durable('1',dict(year='2028')))
             self.wait(entered.is_set)
             tokens = deepcopy(self.w.settings[TOKENS]); tokens['1']['year']='f'*32
             self.w.settings = {**self.w.settings,TOKENS:tokens,
@@ -516,7 +628,7 @@ class DefaultMetadataEditing(unittest.TestCase):
             return original(*args, **kwargs)
         inode = self.source.stat().st_ino
         with mock.patch.object(permissions,'publish_permission_slots',side_effect=swapped):
-            self.assertTrue(self.w.metadata_controller.enqueue('1',dict(year='2031')))
+            self.assertTrue(self.enqueue_durable('1',dict(year='2031')))
             self.wait(lambda: bool(self.w.metadata_controller.pending[0]['error']) and not self.w.tag_controller.owned)
         self.assertTrue(replaced)
         self.assertNotEqual(inode,self.source.stat().st_ino)
@@ -531,7 +643,7 @@ class DefaultMetadataEditing(unittest.TestCase):
         self.select_source(self.w,self.source)
         self.assertIsNone(self.w.lib.tracks_by_id['1'].source_metadata_raw['AlbumID'])
         before = self.rows(self.source)
-        self.assertTrue(self.w.metadata_controller.enqueue('1',dict(artist='NULL album Artist',
+        self.assertTrue(self.enqueue_durable('1',dict(artist='NULL album Artist',
                                                                   album='First Album',year='2029')))
         staged = self.w.metadata_controller.pending[0]['request']['fields']
         album = next(row for row in staged if row['field']=='album')
@@ -573,7 +685,7 @@ class DefaultMetadataEditing(unittest.TestCase):
         try: conn.execute("UPDATE djmdContent SET AlbumID=NULL WHERE ID='1'")
         finally: conn.close()
         self.select_source(self.w,self.source)
-        self.assertTrue(self.w.metadata_controller.enqueue('1',dict(artist='Artist with no Album',album='',year='2029')))
+        self.assertTrue(self.enqueue_durable('1',dict(artist='Artist with no Album',album='',year='2029')))
         staged = self.w.metadata_controller.pending[0]['request']['fields']
         album = next(row for row in staged if row['field']=='album')
         self.assertTrue(album['noop'])

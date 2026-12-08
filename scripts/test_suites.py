@@ -8,6 +8,7 @@ import re
 
 ROOT=Path(__file__).resolve().parents[1]
 LEVELS=('quick','integration','recovery')
+NATIVE_MODULES=frozenset(('test_native_deck','test_window_geometry','test_playlist_click_drag','test_graveyard_delete_cocoa'))
 
 
 def normalize_selector(selector,root=ROOT):
@@ -104,6 +105,6 @@ def suite_plan(names,level='quick',selectors=(),cocoa=False,root=ROOT):
     if not chosen:raise ValueError('Select at least one suite or test selector')
     ordered=sorted(chosen);phases={'offscreen':[],'native':[]}
     for selector in ordered:
-        phase='native' if cocoa or selector.split('.')[0]=='test_native_deck' else 'offscreen'
+        phase='native' if cocoa or selector.split('.')[0] in NATIVE_MODULES else 'offscreen'
         phases[phase].append(selector)
     return dict(suites=requested,level=level,selectors=ordered,phases=phases)

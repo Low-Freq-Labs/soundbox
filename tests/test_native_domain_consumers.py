@@ -741,7 +741,7 @@ class NativeRemovalReviewConsumers(unittest.TestCase):
         self.enterContext(mock.patch.object(TagEditController, '_prepare_native_version'))
         self.case = removal_fixture.NativeOnlyController()
         self.addCleanup(self.case.doCleanups)
-        self.case.setUp()
+        self.case.setUp(prepare_native_support=False)
         self.window = self.case.w
         self.case.c.stop()
         # Existing test-only native Collection review flag; production's false
@@ -766,6 +766,7 @@ class NativeRemovalReviewConsumers(unittest.TestCase):
         captured = self.controller.capture_collection(['chosen'])
         self.assertTrue(self.controller.request_collection(captured))
         self.controller.timer.stop()
+        self.case.wait(lambda:not self.controller.admission.pending)
         self.assertEqual(read_state(self.window._data_file)['settings'][REMOVAL_REVIEW][0]['entries'], captured['entries'])
         self.assertFalse(list(self.window.tag_controller.data_root.rglob('authority.json')))
         with mock.patch.object(removal_store.RemovalStore, 'apply', side_effect=AssertionError('Cancel must never apply')), \
@@ -781,6 +782,7 @@ class NativeRemovalReviewConsumers(unittest.TestCase):
         captured = self.controller.capture_collection(['chosen'])
         self.assertTrue(self.controller.request_collection(captured))
         self.controller.timer.stop()
+        self.case.wait(lambda:not self.controller.admission.pending)
         expected = deepcopy(self.window.settings[REMOVAL_REVIEW])
         external = StateRepository(self.window._data_file)
         data = external.load()

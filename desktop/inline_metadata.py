@@ -97,6 +97,8 @@ def save(window, context, field, track_id, value):
         accepted = window._save_track_info(track_id, {field: value},
                                           native_catalogs=context.catalogs,
                                           native_observations=context.observations)
+        # Acceptance detaches a bound intent before its eventual durable save.
+        # The original editor owner still fences a reentrant source/Restore.
         return bool(accepted) and current(window, context)
     except (ValueError, WriteProofError) as error:
         window._flash_status(str(error), 12)

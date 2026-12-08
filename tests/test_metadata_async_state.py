@@ -52,6 +52,7 @@ class AsyncMetadataState(unittest.TestCase):
         self.w.tag_controller.changed.connect(self.controller.schedule)
         self.w._state_repository=StateRepository(Path(self.phases.area)/'state/library.json')
         self.w._state_publication=False;self.coordinator=StateCommitter(self.w)
+        self.w._state_committer=self.coordinator
         self.addCleanup(self.cleanup)
         self.recipes=[]
 
@@ -89,6 +90,21 @@ class AsyncMetadataState(unittest.TestCase):
         while not predicate() and time.monotonic()<deadline:QTest.qWait(5)
         self.assertTrue(predicate())
 
+    def enqueue_durable(self, *args, **kwargs):
+        """Retain each source/ACK oracle after real worker admission completes."""
+        controller = self.controller
+        blocked = controller.timer.blockSignals(True)
+        try:
+            accepted = controller.enqueue(*args, **kwargs)
+            controller.timer.stop()
+            if accepted and controller.admission_pending:
+                self.wait(lambda: not controller.admission_pending or bool(controller.admission_error))
+            return bool(accepted and not controller.admission_error)
+        finally:
+            controller.timer.stop()
+            controller.timer.blockSignals(blocked)
+            controller.schedule()
+
     def settle(self):
         self.wait(lambda:not self.coordinator.pending and not self.controller._state_commit_pending)
         self.controller.timer.stop()
@@ -104,7 +120,7 @@ class AsyncMetadataState(unittest.TestCase):
         self.phases.pump();self.phases.deliver();self.settle()
 
     def test_native_ack_forwards_its_owned_readback_to_verified_canonical_save(self):
-        self.assertTrue(self.controller.enqueue('local-song',{'title':'Desired Title'}))
+        self.assertTrue(self.enqueue_durable('local-song',{'title':'Desired Title'}))
         self.bind_curation();self.install();seen=[]
         def verified(library,*args):
             self.assertIsNot(library,self.w.lib)
@@ -115,7 +131,7 @@ class AsyncMetadataState(unittest.TestCase):
         self.assertEqual(len(seen),1);self.assertIs(seen[0],self.w.published[-1])
 
     def test_retired_title_mask_pin_is_committed_with_ack_before_real_publication_guard(self):
-        self.assertTrue(self.controller.enqueue('local-song',{'title':'Desired Title'}))
+        self.assertTrue(self.enqueue_durable('local-song',{'title':'Desired Title'}))
         self.bind_curation();self.install();saves=len(self.w.saved)
         self.assertIn('local-song',self.w.settings[source_truth.CURATION]['active']['pins'])
         self.finish_title()
@@ -127,7 +143,7 @@ class AsyncMetadataState(unittest.TestCase):
         self.assertEqual(len(self.w.saved),saves)
 
     def test_retired_mask_keeps_pin_for_existing_playlist_membership_without_gui_save(self):
-        self.assertTrue(self.controller.enqueue('local-song',{'title':'Desired Title'}))
+        self.assertTrue(self.enqueue_durable('local-song',{'title':'Desired Title'}))
         self.bind_curation();self.w.custom={'Favorites':['local-song']}
         self.install();saves=len(self.w.saved);pin=deepcopy(self.w.settings[source_truth.CURATION]['active']['pins'])
         self.finish_title()
@@ -136,7 +152,7 @@ class AsyncMetadataState(unittest.TestCase):
         self.assertEqual(len(self.w.saved),saves)
 
     def test_artist_ack_restores_manual_override_and_its_new_pin_in_same_durable_commit(self):
-        self.assertTrue(self.controller.enqueue('local-song',{'artist':'Desired Artist'}))
+        self.assertTrue(self.enqueue_durable('local-song',{'artist':'Desired Artist'}))
         # The durable intention retains its manual provenance even when a later
         # presentation reconciliation has removed the physical local mask.
         self.w.overrides={}
@@ -153,7 +169,7 @@ class AsyncMetadataState(unittest.TestCase):
         self.assertIn(('artist_overrides','local-song'),self.recipes[-1][0])
 
     def test_failed_ack_preserves_old_pin_and_exact_request_until_sparse_retry_commits(self):
-        self.assertTrue(self.controller.enqueue('local-song',{'title':'Desired Title'}))
+        self.assertTrue(self.enqueue_durable('local-song',{'title':'Desired Title'}))
         self.bind_curation();self.install()
         self.phases.pump();self.phases.deliver();self.settle()
         settings=self.w.settings;header=settings[source_truth.CURATION];titles=self.w.titles
@@ -168,7 +184,7 @@ class AsyncMetadataState(unittest.TestCase):
         self.assertNotIn('local-song',self.w.settings[source_truth.CURATION]['active']['pins'])
 
     def test_invalid_saved_pin_retains_native_receipt_request_and_refuses_publication(self):
-        self.assertTrue(self.controller.enqueue('local-song',{'title':'Desired Title'}))
+        self.assertTrue(self.enqueue_durable('local-song',{'title':'Desired Title'}))
         self.bind_curation();self.install()
         self.phases.pump();self.phases.deliver();self.settle()
         header=deepcopy(self.w.settings[source_truth.CURATION])
@@ -182,7 +198,7 @@ class AsyncMetadataState(unittest.TestCase):
 
     def test_real_worker_capture_commit_holds_exact_old_owners_source_lane_and_preserves_navigation(self):
         p=self.phases
-        self.assertTrue(self.controller.enqueue('local-song',{'title':'Desired Title'}));self.install()
+        self.assertTrue(self.enqueue_durable('local-song',{'title':'Desired Title'}));self.install()
         previous=self.w.settings;previous_titles=self.w.titles
         entered,release=threading.Event(),threading.Event();self.addCleanup(release.set)
         original=self.w._state_repository.commit_patch;threads=[]
@@ -212,7 +228,7 @@ class AsyncMetadataState(unittest.TestCase):
 
     def test_real_failed_ack_keeps_exact_request_then_retry_replays_once_and_commits_sparse_provenance(self):
         p=self.phases
-        self.assertTrue(self.controller.enqueue('local-song',{'title':'Desired Title'}));self.install()
+        self.assertTrue(self.enqueue_durable('local-song',{'title':'Desired Title'}));self.install()
         p.pump();p.deliver();self.settle()
         request=deepcopy(self.controller.pending[0]['request']);before=self.w.settings;titles=self.w.titles
         with mock.patch.object(self.w._state_repository,'commit_patch',side_effect=OSError('TEMP disk failure')):
@@ -269,7 +285,7 @@ class AsyncMetadataState(unittest.TestCase):
         p=self.phases;p.retirement_entries()
         self.w.settings[shared_imports.BINDINGS]=[asdict(Binding('local-song',str(self.w.lib.source),
             self.w.lib.source_library_id,'1',fixtures.UUID,'/synthetic/song.wav'))]
-        self.assertTrue(self.controller.enqueue('local-song',{'title':'Desired Title'}));self.install()
+        self.assertTrue(self.enqueue_durable('local-song',{'title':'Desired Title'}));self.install()
         p.pump();p.deliver();self.settle();request=deepcopy(self.controller.pending[0]['request'])
         self.w._refresh_pending=False;refreshed=[]
         self.w._start_rekordbox_refresh=mock.Mock()
@@ -299,7 +315,7 @@ class AsyncMetadataState(unittest.TestCase):
 
     def test_retirement_result_waits_for_other_domain_ack_without_repeating_compaction(self):
         p=self.phases;p.retirement_entries()
-        self.assertTrue(self.controller.enqueue('local-song',{'title':'Desired Title'}));self.install()
+        self.assertTrue(self.enqueue_durable('local-song',{'title':'Desired Title'}));self.install()
         entered,release=threading.Event(),threading.Event();self.addCleanup(release.set)
         def compact(*_args):
             entered.set()

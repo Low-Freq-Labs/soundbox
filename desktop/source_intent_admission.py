@@ -11,12 +11,13 @@ class SourceIntentAdmission(QObject):
     pump while ``pending``. Only StateCommitter's durable continuation releases
     that barrier. The original source and restore generation never rebase.
     """
-    def __init__(self, controller, key, changed, *, current_owner):
+    def __init__(self, controller, key, changed, *, current_owner,preserve_base_on_discard=False):
         super().__init__(controller)
         self.controller=controller;self.window=controller.window
         self._copy=getattr(controller,'copy_intents',deepcopy)
         self.key=key;self.changed=changed;self.staged=[]
         self.current_owner=current_owner
+        self.preserve_base_on_discard=preserve_base_on_discard is True
         self.active=False;self.error='';self.stopping=False
         self._scope=None;self._base:list[dict]=[];self._discarding=False
         self._uncertain=[]
@@ -75,7 +76,7 @@ class SourceIntentAdmission(QObject):
             return False
         batch=self._copy(self.staged);discarding=self._discarding
         paired=self._copy(self._paired)
-        desired=[] if discarding else [*self._base,*batch]
+        desired=(self._copy(self._base) if self.preserve_base_on_discard else []) if discarding else [*self._base,*batch]
         def current():
             return (self._current() and self.staged[:len(batch)]==batch
                     and self._discarding==discarding)

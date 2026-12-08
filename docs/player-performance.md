@@ -63,3 +63,183 @@ and can capture bounded rendering traces. It uses the same verified fixture and
 the public `waveform_sections.decode_sections` codec. Timing and memory probes
 are diagnostics; they do not replace the [full release gate](test-release-gate.md)
 or authorize tests against a live source.
+
+## Current source-cleanup comparison
+
+The preparation/view/accepted-load extraction used the same native library,
+probe, protected fixture and 20 warm forced loads per mode before and after.
+Every sample remains in `build/source-review/cleanup-load-before.json`,
+`cleanup-load-after.json` and `cleanup-load-confirmation.json`. First loads are
+reported separately in those receipts; these are local observations, not budgets.
+
+| Mode | Before complete waveform median / p95 (ms) | After median / p95 (ms) | Confirmation median / p95 (ms) |
+| --- | --- | --- | --- |
+| BLUE | 9.30 / 10.80 | 9.27 / 10.15 | 9.04 / 11.19 |
+| RGB | 9.01 / 9.46 | 9.09 / 10.07 | 8.78 / 9.47 |
+| 3BAND | 9.04 / 10.52 | 9.11 / 10.91 | 8.98 / 9.76 |
+
+The after run retained one slow 3BAND load: 55.75 ms complete waveform,
+61.17 ms settled and a 30.56 ms maximum heartbeat gap. It prompted the full
+confirmation run, whose warm heartbeat maxima were 5.28 / 4.09 / 3.95 ms for
+BLUE / RGB / 3BAND. The slow observation did not recur in that run; its cause
+is unresolved, and it is not discarded from the comparison.
+
+Warm settled p95 stayed between 16.25 and 16.54 ms across all runs/modes.
+The BLUE first load settled in 73.04 ms before and 51.74 ms after; first use
+includes lazy preparation and is not a cold-disk measurement. All recorded
+loads retained complete surfaces, expected cues, paused transport and joined
+workers, with unchanged disposable cache and protected fixture bytes.
+No repeatable loading regression was observed in this bounded measurement;
+cloud, uncached, long-set, full-window and physical-output limits still apply.
+
+## Finishing-pass workload and results
+
+`scripts/benchmark_finishing.py` runs each component in a fresh owned child with
+private Qt state, public-provider/discovery guards and generated or pinned inputs.
+The same frozen probe, native library and arguments produced `finishing/before.json`
+and `finishing/after.json` under `build/source-review`; each retains all samples,
+first use, medians/p95, CPU profiles, source fingerprints and input-preservation
+assertions. A separate browser confirmation retained another full sample set.
+
+```sh
+QT_QPA_PLATFORM=cocoa PYTHONPATH=. .venv/bin/python scripts/benchmark_finishing.py \
+  --out build/source-review/finishing/after.json --runs 5 --tracks 10000 \
+  --planning-tracks 250 --long-minutes 120 --uncached-seconds 12 --switches 40
+```
+
+| Endpoint | Before | After | Scope |
+| --- | --- | --- | --- |
+| Complete source startup, warm median / p95 | 3,819 / 3,903 ms | 3,638 / 3,648 ms | Five warm launches; synthetic 10k snapshot |
+| Initial complete browser projection | 1,419 ms | 1,207 ms | One first projection per run, including paint proxy |
+| Clear search, median / p95 | 82.37 / 87.61 ms | 35.05 / 36.94 ms | Five complete table/Artists results |
+| Collection/Artists view switching, median / p95 | 142.97 / 212.05 ms | 86.94 / 152.62 ms | Ten view changes |
+| CDJ catalog reconciliation median | 108.76 ms | 93.57 ms | Separate identical 3,300-track/660-playlist fixture |
+
+The browser confirmation measured clear-search median/p95 36.27/38.63 ms and
+view-switch median/p95 88.32/149.89 ms. A separate pure loaded-song navigation
+comparison at 10k rows measured 10.06 ms for full-order reconstruction versus
+3.58 ms for the new bound-song/scalar resolution, with equal index/count output;
+this is policy computation, not a loaded-window paint or audio measurement.
+The initial browser paint/projection still has substantial Qt item-construction
+cost. Startup improved modestly; these observations establish no cold-disk or
+maximum-speed guarantee. Startup heartbeat gaps during complete preparation
+remain roughly 1.7 seconds at this generated scale, not ordinary interaction stalls.
+
+Pinned cached waveform medians remain 8.7–9.3 ms. The generated two-hour cached
+surface measured roughly 169–175 ms median before and 167–170 ms after, with GUI
+heartbeat maxima under 9 ms in the baseline. The long source is sparse silence
+with a generated varying signed waveform: 7.2 million 1-ms cells, about 27 MB
+compressed cache. It tests full native upload/timeline/decoder readiness, not
+fresh analysis of two hours of music. Initial 12-second generated analysis includes
+lazy analyzer imports; later modes share imports and are reported independently.
+
+Forty alternating short/long loads retain joined workers and show bounded RSS
+plateaus around 951/1,187 MiB before and 950/1,187 MiB after. Long-to-long growth
+was under 0.4 MiB in either run. Fixture generation precedes the first RSS sample;
+the separately reported analyzer profile precedes shutdown, so allocator retention
+is included. These samples do not establish a leak or normal app idle footprint.
+
+Actual generated stock/dual dry-run plans cover 250 distinct WAV sources and
+preserve source/target bytes and selection. Stock warm median was 275.63→270.92 ms;
+dual was 187.08→188.15 ms. These are substantially unchanged. No physical device,
+commit, cloud hydration, fresh native source query or recipient hardware is tested.
+
+## Track-edit pressure comparison
+
+[benchmark_edit_pipeline.py](../scripts/benchmark_edit_pipeline.py) compares frozen
+source `859af2e…` with measured source `a439c7c…` using the same probe `848c10f…`, all
+60 pinned dependencies and private Python 3.14.10 runtime. The summary receipt is
+`build/source-review/edit-pipeline/release-source-comparison.json`. Independently
+verified `release-measurement-samples.json` in that directory retains every raw
+sample, refusal, source/runtime/artifact hash, median, nearest-rank p95/p99 and
+maximum from its six normal before/after reports. Full generated state/grid
+payloads are represented by hashes. No profiler, OS sampler, live-frame access
+or GC configuration change was used in these comparison runs.
+
+Installed build 197 extends that measured source with window-geometry, playlist
+input and pending-deletion changes at `81c435d3…`. These timings remain
+observations of `a439c7c…`; they have not been relabelled as measurements of 197.
+
+Each GUI burst mixes 194 cue/grid/metadata commands over three generated orders,
+with repeated track switches and a 200 ms held local writer. It covers all eight
+Hot and Memory slots, grid shifts, downbeat, double/half, manual BPM and ten ordinary
+metadata fields. The representative case has 1,000 grid rows (about eight minutes
+at 128 BPM) and 10,000 browser rows; the extreme case has 15,360 rows/two hours.
+
+| Workload | Before accepted / missing previews | After accepted / missing previews |
+| --- | --- | --- |
+| Small: 64 grid / 2 browser rows | 132/194 / 33 | 192/194 / 0 |
+| Representative: 1,000 grid / 10k browser rows | 131/194 / 31 | 191/194 / 0 |
+| Extreme: 15,360 grid / 10k browser rows | 131/194 / 31 | 191/194 / 0 |
+
+| Accepted handler, p95 / maximum (ms) | Before | After |
+| --- | --- | --- |
+| Small cue | 2.00 / 2.51 | 1.35 / 1.98 |
+| Small grid | 3.69 / 225.03 | 1.25 / 1.33 |
+| Small metadata | No accepted samples | 0.51 / 2.08 |
+| Representative cue | 2.03 / 2.46 | 1.38 / 5.26 |
+| Representative grid | 12.47 / 241.97 | 7.37 / 8.53 |
+| Representative metadata | No accepted samples | 4.50 / 57.12 |
+| Extreme cue | 2.26 / 4.23 | 1.60 / 160.43 |
+| Extreme grid | 370.93 / 581.93 | 247.23 / 278.97 |
+| Extreme metadata | No accepted samples | 4.82 / 96.07 |
+
+The before metadata requests were refused during canonical publication; their
+short refusal times are not successful-edit performance. Each after run accepted
+all 60 metadata commands with immediate pending feedback; every accepted preview
+and canonical final state was exact. Two small-case and three larger-case grid
+requests retained existing unqualified lead-in/end-bound refusals. Handler return
+is timed before snapshot inspection/Qt paint; independent
+expected-state replay follows the timed burst and joined local writes.
+
+The representative natural GUI heartbeat p95 improved 108.31→80.81 ms, while its
+maximum worsened 139.91→171.99 ms. Extreme heartbeat p95 improved 311.24→119.10 ms,
+with a maximum of 563.46→493.22 ms. Cue handler maxima also worsened at the larger
+scales. Callback/allocation outliers remain; these finite observations do not
+establish universally instant interaction.
+
+The MainWindow lane uses an inert decoder and source sentinel: it proves local
+intent durability and actual controller/widget previews, with Qt paint as a proxy,
+not physical input-to-pixel, audio loading or native SQL performance. Separate
+disposable SQLCipher/controller fixtures accepted all 90 metadata inputs, proved
+each request canonical before SQL, matched exact readback/ACK operations and
+drained canonical/retirement queues. Their enqueue p95 was 25.33→0.21 ms, with
+maximum 34.01→0.62 ms; native apply medians were 20.40→19.65 ms. Separate real
+cue/grid stores verified all
+22 operations; [shared-database regressions](../tests/test_mixed_track_native_writes.py)
+cover mixed native domains. No live library or device was touched. These normal
+controls neither identify the earlier instrumented crash's root cause nor prove
+that a runtime patch fixed it.
+
+## Why the finishing pass keeps the hybrid runtime
+
+Profiles found repeated browser order/song-pin construction and empty-overlay
+validation. Arrow refresh now observes its bound song and occurrence scalars;
+valid empty overlay state returns no cells without validating unrelated queues
+for every row. Edit admission, scheduling, workers and ACKs keep their own guards.
+The CDJ improvement avoids repeated PurePosixPath suffix construction, retaining
+case/Unicode/parent/backslash spelling, deep-copy ownership and publication guards.
+
+Analyzer CPU was largely in NumPy/SciPy/FFT; stock/dual planning spent substantial
+time in filesystem observations and existing parsers. The native CoreAudio/Metal
+and Rust CDJ components already own their compute paths. This evidence supports
+removing repeated Python work, not a new Rust bridge or a whole-application port.
+No native ABI, saved record, source permission or journal protocol changes result.
+
+The fresh build 197 package separately passed first plus five complete packaged
+10k startup samples under Python 3.14.10 and all 60 pinned dependencies. Complete
+readiness took 4,220 ms first use. Warm samples were 3,977, 3,974, 3,962, 4,034
+and 3,992 ms (median/p95 3,977/4,034 ms). The exact receipt is
+`edit-pipeline/package197-final-startup/receipt.json` under `build/source-review`;
+there is no matched package speed comparison. Four frozen native Startup/normal
+quit launches retained saved manual client sizes 1417×917 and 1320×880. Separate
+Cocoa regressions cover actual resizing, close events and fresh-process reopening.
+
+The complete 7,720-case gate passes the original native cadence criterion on this
+120 Hz display, including its 114 FPS minimum. Earlier retained observations
+included about 113 FPS. A separate visible native diagnostic joined all 120
+drawables to their command buffers and system presentation requests: every CPU
+request and GPU completion preceded its deadline, including one unpresented
+drawable. This bounds that observation's application-side timing; it does not
+establish a cause for every missed presentation or a rendering fix. Neither the
+cadence threshold nor the full-gate case was weakened or waived.

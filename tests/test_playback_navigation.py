@@ -11,6 +11,7 @@ from PySide6.QtCore import QItemSelectionModel, QModelIndex, Qt
 from desktop.cdj import CdjDeviceMixin
 from desktop.model import COLUMNS
 from desktop.playback_navigation import capture,rebind_path,song_pin,source_scope
+from desktop.browser_playback import BrowserPlaybackRows, table_selection_stamp
 from soundbox.library import Library, Track
 from tests import test_browser_readiness as fixtures
 
@@ -175,6 +176,42 @@ class BrowserPlaybackNavigation(unittest.TestCase):
         deferred[0]();self.assertEqual(len(workers),1);self.finish_usb(workers[0])
         prepare.assert_called_once_with(snapshot.target,snapshot.mount_token,song)
         self.assertEqual([load[0] for load in self.loads],['usb:generated-usb:7'])
+
+    def test_unloaded_navigation_refresh_does_not_project_browser_rows(self):
+        self.w.player_bar._track_id = None
+        navigation = self.w._navigation()
+        navigation.committed = None
+        navigation.requested = None
+        with mock.patch.object(
+                self.w, '_browser_playback_rows',
+                side_effect=AssertionError('An unloaded deck needs no browser projection')):
+            self.w._update_player_navigation()
+        self.assertFalse(self.w.player_bar.previous_btn.isEnabled())
+        self.assertFalse(self.w.player_bar.next_btn.isEnabled())
+
+    def test_arrow_refresh_validates_only_loaded_or_requested_song_without_full_capture(self):
+        self.load_row(1)
+        for pending in (False, True):
+            if pending:
+                self.deferred = True
+                self.w._play_relative(1)
+            current = self.w._navigation().requested or self.w._navigation().committed
+            expected_track_id = current.entry.song[0]
+            pinned = []
+
+            def pin(track):
+                pinned.append(track.track_id)
+                self.assertEqual(track.track_id, expected_track_id)
+                return song_pin(track)
+
+            with self.subTest(pending=pending), mock.patch(
+                    'desktop.browser_playback.capture_rows',
+                    side_effect=AssertionError('Arrow refresh must not freeze a supplying order')), mock.patch(
+                    'desktop.playback_navigation.song_pin', side_effect=pin):
+                self.w._update_player_navigation()
+            self.assertEqual(pinned, [expected_track_id])
+            self.assertTrue(self.w.player_bar.previous_btn.isEnabled())
+            self.assertTrue(self.w.player_bar.next_btn.isEnabled())
 
     def test_next_and_previous_walk_duplicate_occurrences_and_restart_the_second_copy(self):
         self.load_row(0)
@@ -642,3 +679,94 @@ class RawAliasPathRebinding(unittest.TestCase):
                                                           source_native_path=self.target)})
         self.assertIs(rebind_path(order,current,self.previous,self.old,self.target,
                                   native_reference=self.reference),order)
+
+
+class BrowserPlaybackCaptures(unittest.TestCase):
+    def setUp(self):
+        self.library = Library({
+            identity: Track(identity, identity, 'Generated artist',
+                            f'file:///generated/{identity}.wav', source_uuid='uuid-' + identity)
+            for identity in ('a', 'b')
+        }, [], '/generated/library.xml')
+        self.rows = [{'id': identity} for identity in ('a', 'missing', 'a', 'b')]
+        self.identity = lambda row: ('track', row['id'])
+        self.view = ('table', 'generated-playlist')
+
+    def test_row_correspondence_preserves_duplicate_ordinals_and_missing_row_positions(self):
+        captured = BrowserPlaybackRows(
+            self.view, self.rows, self.identity, table=True).capture(self.library)
+        self.assertEqual(captured.table_rows, (0, 2, 3))
+        self.assertEqual([entry.token for entry in captured.order.entries],
+                         [('track', 'a', 0), ('track', 'a', 1), ('track', 'b', 0)])
+        self.assertEqual(captured.cursor_for('a', row=2).index, 1)
+        # The legacy cursor counts admitted rows before the preferred seat;
+        # a stale unknown row can therefore refer to the following occurrence.
+        self.assertEqual(captured.cursor_for('a', row=1).index, 1)
+        self.assertEqual(captured.cursor_for('a', row=-1).index, 0)
+        self.assertEqual(captured.cursor_for('b', row=0).index, 2)
+        self.assertIsNone(captured.cursor_for('missing', row=1))
+
+    def test_selection_stamp_is_token_only_and_distinguishes_duplicate_seats(self):
+        def stamp(rows, current=2, selected=(0, 2), search=''):
+            return table_selection_stamp(
+                self.library, self.view, rows, self.identity, search, current, selected)
+
+        with mock.patch('desktop.playback_navigation.song_pin',
+                        side_effect=AssertionError('Selection stamping must not pin every song')):
+            before = stamp(self.rows)
+            self.assertEqual(before, stamp([dict(row) for row in self.rows]))
+            self.assertNotEqual(before, stamp(self.rows, current=0))
+            self.assertNotEqual(before, stamp(self.rows, selected=(2,)))
+            self.assertNotEqual(before, stamp(self.rows, search='new filter'))
+            self.library.source = '/generated/replacement.xml'
+            self.assertNotEqual(before, stamp(self.rows))
+
+    def test_selection_stamp_reads_only_required_prefix_and_preserves_invalid_seats(self):
+        rows = [*self.rows, *({'id': 'unused'} for _ in range(10000))]
+        calls = []
+        def identity(row):
+            calls.append(row['id'])
+            if row['id'] == 'unused':
+                raise AssertionError('Unselected suffix was inspected')
+            return self.identity(row)
+        actual = table_selection_stamp(self.library, self.view, rows, identity, '', 2, (0, 2, -1, 20000))
+        expected = table_selection_stamp(self.library, self.view, self.rows, self.identity, '', 2, (0, 2, -1, 20000))
+        self.assertEqual(actual, expected)
+        self.assertEqual(calls, ['a', 'missing', 'a'])
+        calls.clear()
+        table_selection_stamp(self.library, self.view, rows, identity, '', -1, ())
+        self.assertFalse(calls)
+
+    def test_native_path_spelling_and_inplace_media_changes_keep_fresh_order_guards(self):
+        track = self.library.tracks_by_id['a']
+        track.source_native_path = '/generated//native/./a.wav'
+        rows = BrowserPlaybackRows(self.view, self.rows, self.identity, table=True)
+        original = rows.capture(self.library).order
+        self.assertTrue(original.valid(self.library, 0))
+        normalized = str(track.native_path)
+        track.source_native_path = '/generated/native/a.wav'
+        self.assertEqual(str(track.native_path), normalized)
+        self.assertFalse(original.valid(self.library, 0), 'Raw source spelling lost its separate guard')
+        latest = rows.capture(self.library).order
+        self.assertTrue(latest.valid(self.library, 0))
+        track.source_native_path = ''
+        track.location_uri = 'file:///generated/replacement.wav'
+        self.assertEqual(track.native_path, track.path)
+        self.assertFalse(latest.valid(self.library, 0))
+        changed = rows.capture(self.library).order
+        self.assertTrue(changed.valid(self.library, 0))
+        track.source_native_path = '/generated/another-native.wav'
+        self.assertEqual(str(track.native_path), '/generated/another-native.wav')
+        self.assertFalse(changed.valid(self.library, 0))
+
+    def test_custom_occurrence_tokens_do_not_require_hashing(self):
+        class Marker:
+            def __hash__(self):
+                raise AssertionError('Opaque non-track tokens must not be hashed')
+        token = ('custom', Marker())
+        rows = BrowserPlaybackRows(self.view, [{'id': 'a'}], lambda row: token)
+        before = rows.capture(self.library)
+        after = rows.capture(self.library)
+        self.assertEqual(before.order.entries[0].token, token)
+        self.assertEqual(after.order.entries[0].token, token)
+        self.assertIsNot(before.order.entries[0], after.order.entries[0])

@@ -82,6 +82,42 @@ class MetadataPhases(unittest.TestCase):
         self.begin();self.deliver()
         self.assertIsNotNone(self.controller.pending[0]['request']);self.assertFalse(self.writes)
 
+    def test_empty_overlay_observes_new_intention_and_in_place_refusal_then_repair(self):
+        track = self.w.lib.tracks_by_id['local-song']
+        self.assertEqual(self.controller.display_fields(track), {})
+        self.assertTrue(self.controller.enqueue('local-song', {'title': 'New visible title'}))
+        self.controller.timer.stop()
+        self.assertEqual(self.controller.display_fields(track), {'title': 'New visible title'})
+        job = self.controller.pending[0]
+        saved = deepcopy(job)
+        job['field'] = 'unsupported'
+        self.assertEqual(self.controller.display_fields(track), {})
+        self.pump()
+        self.assertFalse(self.w.tag_controller.admitted)
+        self.assertFalse(self.captured)
+        self.assertFalse(self.writes)
+        job.clear()
+        job.update(saved)
+        self.assertEqual(self.controller.queue_error(), '')
+        self.assertEqual(self.controller.display_fields(track), {'title': 'New visible title'})
+
+    def test_empty_overlay_never_grants_work_past_invalid_origins_or_storage_attention(self):
+        track = self.w.lib.tracks_by_id['local-song']
+        self.w.settings[KEY] = []
+        self.w.settings[alias_intents.ORIGINS] = {'invalid': {}}
+        self.assertEqual(self.controller.display_fields(track), {})
+        self.assertIn('artist alias', self.controller.queue_error())
+        self.pump()
+        self.assertFalse(self.w.tag_controller.admitted)
+        self.w.settings.pop(alias_intents.ORIGINS)
+        self.controller._state_commit_error = 'Saved metadata needs storage attention'
+        self.assertEqual(self.controller.display_fields(track), {})
+        self.assertEqual(self.controller.queue_error(), 'Saved metadata needs storage attention')
+        self.pump()
+        self.assertFalse(self.w.tag_controller.admitted)
+        self.assertFalse(self.captured)
+        self.assertFalse(self.writes)
+
     def test_lane_release_promotes_contention_poll_and_admits_metadata_next_event_turn(self):
         self.assertTrue(self.controller.enqueue('local-song',{'title':'Desired Title'}))
         self.w.tag_controller.busy=True

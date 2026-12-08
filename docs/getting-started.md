@@ -17,13 +17,13 @@ describes source binding and cancellation. Existing installations retain setting
 
 ## Run from source
 
-Use Apple Silicon macOS 14+, Python 3.14, CMake 3.24+, Apple's command-line tools and
+Use Apple Silicon macOS 14+, Python 3.14.10, CMake 3.24+, Apple's command-line tools and
 the pinned requirements. CDJ rendering uses the pinned isolated Rust kit.
 `SOUNDBOX_RUST_KIT` can select its equivalent installed toolchain. A packaged app
 needs neither Python nor that kit.
 
 ```sh
-python3.14 -m venv .venv
+python3.14 -m venv .venv  # verify python3.14 reports 3.14.10
 ./.venv/bin/python -m pip install -r requirements.txt
 ./build_native.sh
 ./build_cdj.sh

@@ -995,9 +995,22 @@ class TagEditController(TagAssignmentIntents, QObject):
                 or (self._cue_queue or self.grid_waiting) and not self._fair_source_turn('analysis')):return False
         return self._run_source_job('analysis',callback,finished)
 
-    def run_removal_job(self,callback,finished):
-        if self.prep_priority or (self._cue_queue or self.grid_waiting) and not self._fair_source_turn('removal'):return False
-        return self._run_source_job('removal',callback,finished)
+    def removal_turn_ready(self,token):
+        """A prepared removal keeps its source turn while new edits queue."""
+        return bool(token is not None and self._source_ack_tokens=={token}
+                    and not (self.busy or self.checking or self.admission_paused
+                             or self.state_commit_owned or self.assignment_reserved
+                             or self.tag_ack_pending or self.owner.stopping or self._closing))
+
+    def run_removal_job(self,callback,finished,*,source_ack_token=None):
+        if source_ack_token is not None:
+            if not self.removal_turn_ready(source_ack_token):
+                return False
+        elif self.prep_priority:
+            return False
+        elif (self._cue_queue or self.grid_waiting) and not self._fair_source_turn('removal'):
+            return False
+        return self._run_source_job('removal',callback,finished,source_ack_token=source_ack_token)
 
     def run_media_job(self,callback,finished):
         if (self.foreground_waiting or self.prep_priority
@@ -1012,11 +1025,20 @@ class TagEditController(TagAssignmentIntents, QObject):
 
     def _run_source_job(self, kind, callback, finished, *, source_ack_token=None) -> bool:
         """Grid work uses this same worker lane and finished/join ownership."""
-        if (self.assignment_reserved or self.source_ack_pending and
-                not (kind=='metadata' and source_ack_token is not None
-                     and self._source_ack_tokens=={source_ack_token})):return False
+        removal_turn=(kind=='removal' and source_ack_token is not None
+                      and self.removal_turn_ready(source_ack_token))
+        metadata_turn=(kind=='metadata' and source_ack_token is not None
+                       and self._source_ack_tokens=={source_ack_token})
+        if kind=='removal' and source_ack_token is not None and not removal_turn:
+            return False
+        if self.assignment_reserved:
+            return False
+        if self.source_ack_pending and not (metadata_turn or removal_turn):
+            return False
+        # Finish the frozen removal before newly queued analysis changes source.
         if (kind not in ('registration', 'registration-cancel', 'analysis')
-                and self._analysis_blocks_source()):return False
+                and not removal_turn and self._analysis_blocks_source()):
+            return False
         if self.busy or self.checking or self.admission_paused or self.state_commit_owned or self.owner.stopping or self._closing:
             return False
         self._source_admitted()

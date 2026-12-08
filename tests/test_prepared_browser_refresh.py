@@ -111,14 +111,17 @@ class PreparedBrowserRefresh(unittest.TestCase):
     def test_tag_membership_patches_only_changed_artist_row_while_smart_tree_updates(self):
         w=self.window
         owners=dict(w._artists_browser._tracks)
+        previous=dict(w._artists_rows)
         fresh=replace(w.lib,tracks_by_id={**w.lib.tracks_by_id,
             '2':replace(w.lib.tracks_by_id['2'],source_tag_ids=['42'])},
             source_tags=[LibraryTag('42','Fresh tag')],
             playlists=[replace(w.lib.playlists[0],keys=['1','2'])])
-        with (mock.patch.object(w,'_artist_rows',wraps=w._artist_rows) as rows,
+        with (mock.patch.object(w._artists_browser,'update_rows',wraps=w._artists_browser.update_rows) as rows,
+              mock.patch.object(w,'_artist_rows',side_effect=AssertionError('Fresh artwork on scalar update')),
               mock.patch.object(w._artists_browser,'replace',side_effect=AssertionError('Full Artists rebuild'))):
             self.publish(fresh,())
-        self.assertEqual([track.track_id for call in rows.call_args_list for track in call.args[0]],['2'])
+        self.assertEqual([row['id'] for call in rows.call_args_list for row in call.args[0]],['2'])
+        for identity in previous.keys()-{'2'}:self.assertIs(w._artists_rows[identity],previous[identity])
         self.assertEqual(w._artists_rows['2']['myTags'],'Fresh tag')
         self.assertEqual(w._artists_browser._tracks,owners)
         self.assertEqual(w.lib.playlists[0].keys,['1','2'])
@@ -136,10 +139,13 @@ class PreparedBrowserRefresh(unittest.TestCase):
                                {'1':'Beta2, Alpha2','2':'Alpha2'}),([],{'1':'','2':''})):
             with self.subTest(tags=tags):
                 fresh=replace(w.lib,source_tags=tags)
-                with (mock.patch.object(w,'_artist_rows',wraps=w._artist_rows) as rows,
+                previous=dict(w._artists_rows)
+                with (mock.patch.object(w._artists_browser,'update_rows',wraps=w._artists_browser.update_rows) as rows,
+                      mock.patch.object(w,'_artist_rows',side_effect=AssertionError('Fresh artwork on scalar update')),
                       mock.patch.object(w._artists_browser,'replace',side_effect=AssertionError('Full Artists rebuild'))):
                     self.publish(fresh,())
-                self.assertEqual({track.track_id for call in rows.call_args_list for track in call.args[0]}, {'1','2'})
+                self.assertEqual({row['id'] for call in rows.call_args_list for row in call.args[0]}, {'1','2'})
+                for identity in previous.keys()-{'1','2'}:self.assertIs(w._artists_rows[identity],previous[identity])
                 self.assertEqual({key:w._artists_rows[key]['myTags'] for key in expected},expected)
                 self.assert_complete_artists()
 
@@ -153,10 +159,13 @@ class PreparedBrowserRefresh(unittest.TestCase):
         w.lib.tracks_by_id['2'].source_tag_ids.append('42')
         fresh=replace(w.lib,tracks_by_id={**w.lib.tracks_by_id,
             '3':replace(w.lib.tracks_by_id['3'],source_tag_ids=['unknown'])})
-        with (mock.patch.object(w,'_artist_rows',wraps=w._artist_rows) as rows,
+        previous=dict(w._artists_rows)
+        with (mock.patch.object(w._artists_browser,'update_rows',wraps=w._artists_browser.update_rows) as rows,
+              mock.patch.object(w,'_artist_rows',side_effect=AssertionError('Fresh artwork on scalar update')),
               mock.patch.object(w._artists_browser,'replace',side_effect=AssertionError('Full Artists rebuild'))):
             self.publish(fresh,())
-        self.assertEqual({track.track_id for call in rows.call_args_list for track in call.args[0]},{'2','3'})
+        self.assertEqual({row['id'] for call in rows.call_args_list for row in call.args[0]},{'2','3'})
+        for identity in previous.keys()-{'2','3'}:self.assertIs(w._artists_rows[identity],previous[identity])
         self.assertEqual(w._artists_rows['2']['myTags'],'Fresh tag')
         self.assertEqual(w._artists_rows['3']['myTags'],'')
         self.assert_complete_artists()

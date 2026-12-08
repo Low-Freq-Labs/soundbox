@@ -250,6 +250,8 @@ class MetadataSaveController:
 
     def enqueue(self, track_id, changes, *, catalogs=None, observations=None):
         c = self.controller; w = c.window
+        if c.admission.enabled and not c.admission.capturing:
+            return c.admission.enqueue(track_id, changes, catalogs=catalogs, observations=observations)
         if self.factory is None and self.profile_factory is None:
             w._flash_status('Saving these fields is unavailable for this library', 12)
             return False
@@ -313,6 +315,9 @@ class MetadataSaveController:
         w.settings = staged
         if staged_text:w.titles=staged_text['titles'];w.overrides=staged_text['overrides']
         staged_roots=dict(settings=w.settings,titles=w.titles,overrides=w.overrides)
+        if c.admission.capturing:
+            c.admission.capture_plan(before)
+            return True
         if not w._save_state():
             current = w.settings
             if current is staged:w.settings = before['settings']
@@ -519,6 +524,7 @@ class MetadataSaveController:
                 c.fail(job, 'Native metadata needs acknowledgement reconciliation: ' + str(error)); return
             group = _Publication(job, epoch, scope); c._readback_group = group; c._reserve_readback_group(group)
             def committed():
+                c.admission.note_ack(updated, result['library'], result['written'])
                 self._committed()
                 if not c.closing and not w._shutting_down:
                     if bindings_owner is None:w._publish_metadata_library(result['library'], (job['local_id'],))

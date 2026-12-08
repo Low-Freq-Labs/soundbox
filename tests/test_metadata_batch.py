@@ -82,6 +82,7 @@ class MetadataBatch(unittest.TestCase):
         self.w._save_state=save
         self.w._state_publication=False
         self.coordinator=StateCommitter(self.w)
+        self.w._state_committer=self.coordinator
         self.w._commit_metadata_state=self.coordinator.submit
         self.w._publish_metadata_library=self.publish
         self.addCleanup(self.cleanup)
@@ -114,13 +115,28 @@ class MetadataBatch(unittest.TestCase):
         poll.stop();timeout.stop()
         self.assertTrue(predicate(),str(self.w.settings.get(KEY))+' / '+self.tags.metadata_update_status)
 
+    def enqueue_durable(self, *args, **kwargs):
+        """Source-phase tests explicitly await the real asynchronous admission."""
+        controller = self.controller
+        blocked = controller.timer.blockSignals(True)
+        try:
+            accepted = controller.enqueue(*args, **kwargs)
+            controller.timer.stop()
+            if accepted and controller.admission_pending:
+                self.wait(lambda: not controller.admission_pending or bool(controller.admission_error))
+            return bool(accepted and not controller.admission_error)
+        finally:
+            controller.timer.stop()
+            controller.timer.blockSignals(blocked)
+            controller.schedule()
+
     def done(self):
-        return (not self.controller.pending and not self.w.settings.get(ACKS) and not self.tags.owned
+        return (not self.controller.admission_pending and not self.controller.pending and not self.w.settings.get(ACKS) and not self.tags.owned
             and not self.coordinator.pending and not self.controller.tasks.pending
             and self.w.settings[source_truth.MIGRATION]['cursor']==self.track_count)
 
     def manual_idle(self):
-        return (not self.controller.pending and not self.w.settings.get(ACKS) and not self.tags.owned
+        return (not self.controller.admission_pending and not self.controller.pending and not self.w.settings.get(ACKS) and not self.tags.owned
             and not self.coordinator.pending and not self.controller.tasks.pending)
 
     def choose_manual_mode(self,mode):
@@ -132,9 +148,9 @@ class MetadataBatch(unittest.TestCase):
 
     def test_first_keep_title_edit_ack_and_clear_restore_exact_raw_title_with_cold_registry(self):
         self.choose_manual_mode('original');raw=self.w.lib.tracks_by_id['1'].name
-        self.assertTrue(self.controller.enqueue('1',{'title':'Manual title'}));self.wait(self.manual_idle)
+        self.assertTrue(self.enqueue_durable('1',{'title':'Manual title'}));self.wait(self.manual_idle)
         self.assertEqual(self.w.lib.tracks_by_id['1'].name,'Manual title')
-        self.assertTrue(self.controller.enqueue('1',{'title':'','artist':''}))
+        self.assertTrue(self.enqueue_durable('1',{'title':'','artist':''}))
         self.assertEqual({row['field']:row['value'] for row in self.controller.pending},{'title':raw,'artist':''})
         self.wait(self.manual_idle)
         self.assertEqual((self.w.lib.tracks_by_id['1'].name,self.w.lib.tracks_by_id['1'].artist),(raw,''))
@@ -143,8 +159,8 @@ class MetadataBatch(unittest.TestCase):
         self.choose_manual_mode('original');original=self.w.lib.tracks_by_id['2'].name
         blocker=SimpleNamespace(path_change_pending=lambda track_id=None:track_id in (None,'2'))
         self.w.media_controller=blocker
-        self.assertTrue(self.controller.enqueue('1',{'title':'First song saved'}))
-        self.assertTrue(self.controller.enqueue('2',{'title':'Second song after conversion'}))
+        self.assertTrue(self.enqueue_durable('1',{'title':'First song saved'}))
+        self.assertTrue(self.enqueue_durable('2',{'title':'Second song after conversion'}))
         self.wait(lambda:len(self.controller.pending)==1 and self.controller.pending[0]['local_id']=='2'
                   and not self.tags.owned and not self.coordinator.pending)
         pending=self.controller.pending[0]
@@ -158,9 +174,9 @@ class MetadataBatch(unittest.TestCase):
 
     def test_first_keep_artist_edit_ack_and_clear_do_not_clean_or_infer_either_raw_field(self):
         self.choose_manual_mode('original');raw=self.w.lib.tracks_by_id['1'].name
-        self.assertTrue(self.controller.enqueue('1',{'artist':'Manual artist'}));self.wait(self.manual_idle)
+        self.assertTrue(self.enqueue_durable('1',{'artist':'Manual artist'}));self.wait(self.manual_idle)
         self.assertEqual((self.w.lib.tracks_by_id['1'].name,self.w.lib.tracks_by_id['1'].artist),(raw,'Manual artist'))
-        self.assertTrue(self.controller.enqueue('1',{'artist':''}))
+        self.assertTrue(self.enqueue_durable('1',{'artist':''}))
         self.assertEqual([(row['field'],row['value']) for row in self.controller.pending],[('artist','')])
         self.wait(self.manual_idle)
         self.assertEqual((self.w.lib.tracks_by_id['1'].name,self.w.lib.tracks_by_id['1'].artist),(raw,''))
@@ -177,12 +193,12 @@ class MetadataBatch(unittest.TestCase):
             conn.execute("UPDATE djmdContent SET ArtistID='900' WHERE ID='1'")
         finally:conn.close()
         self.w.lib=self.reader.read_metadata(self.w.lib);self.tags.lib=self.w.lib
-        self.assertTrue(self.controller.enqueue('1',{'title':'Manual title'}))
+        self.assertTrue(self.enqueue_durable('1',{'title':'Manual title'}))
         self.assertEqual([row['field'] for row in self.controller.pending],['title'])
         self.wait(self.manual_idle)
         self.assertEqual(self.w.lib.tracks_by_id['1'].artist,UNKNOWN_ARTIST)
-        self.assertTrue(self.controller.enqueue('1',{'artist':'Manual artist'}));self.wait(self.manual_idle)
-        self.assertTrue(self.controller.enqueue('1',{'artist':''}))
+        self.assertTrue(self.enqueue_durable('1',{'artist':'Manual artist'}));self.wait(self.manual_idle)
+        self.assertTrue(self.enqueue_durable('1',{'artist':''}))
         self.assertEqual(self.controller.pending[0]['value'],UNKNOWN_ARTIST)
         self.wait(self.manual_idle)
         self.assertEqual(self.w.lib.tracks_by_id['1'].artist,UNKNOWN_ARTIST)
@@ -199,7 +215,7 @@ class MetadataBatch(unittest.TestCase):
         finally:conn.close()
         self.w.lib=self.reader.read_metadata(self.w.lib);self.tags.lib=self.w.lib
         self.w.overrides={'2':'nova','3':'nova'};self.w._save_state()
-        self.assertTrue(self.controller.enqueue('1',{'artist':'nova'}))
+        self.assertTrue(self.enqueue_durable('1',{'artist':'nova'}))
         self.assertEqual(next(row['value'] for row in self.controller.pending if row['field']=='artist'),'nova')
         self.wait(self.manual_idle)
         self.assertEqual(self.w.lib.tracks_by_id['1'].artist,'nova')
@@ -408,6 +424,8 @@ class MetadataBatch(unittest.TestCase):
         bridge=Bridge();released=Event();original=self.controller.loader
         def later():
             self.assertTrue(self.controller.enqueue('1',{'title':'Later explicit title'}))
+            self.assertTrue(self.controller.admission_pending)
+            self.assertEqual(self.controller.display_fields(self.w.lib.tracks_by_id['1'])['title'],'Later explicit title')
             released.set()
         bridge.ready.connect(later)
         once=False

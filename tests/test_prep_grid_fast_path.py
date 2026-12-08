@@ -510,13 +510,17 @@ class PrepGridFastPath(unittest.TestCase):
         expected = prep_edits.grid_edit(self.jobs[0]['grid'], 'shift', 0, 31, native=True)
         self.assertNotEqual(expected, self.jobs[0]['grid'])
         with mock.patch.object(self.window, '_commit_prep_grid',
-                               side_effect=AssertionError('Normalizing zero shift used fast noop')):
+                               wraps=self.window._commit_prep_grid) as submit:
             self.assertTrue(self.window._edit_grid('shift', 0, track_id='7'))
             self.wait(lambda: not self.window.prep_controller.admission_pending)
         saved = read_state(self.repository.path)['settings'][prep_edits.KEY]
         self.assertEqual(saved[0]['grid'], expected)
         self.assertTrue(all(row[2] == 128.12 for row in saved[0]['grid']))
         self.assertEqual([op['value'] for op in saved[0]['operations']], [1, 0])
+        self.assertEqual(len(submit.call_args_list), 1)
+        request = submit.call_args.args[0]
+        self.assertIs(type(request), admission.GridRequest)
+        self.assertEqual((request.operation, request.value), ('shift', 0))
         self.assertFalse(self.native.applied)
 
     def test_source_occurrence_aba_fences_old_accepted_publication_without_native_dispatch(self):
@@ -931,16 +935,22 @@ class PrepGridFastPath(unittest.TestCase):
         self.assertEqual([[beat.number, beat.time_ms, beat.tempo / 100]
                           for beat in rekordbox_grid.read_grid(self.native.dat)], self.jobs[0]['grid'])
 
-    def test_unsupported_grid_operation_retains_original_full_admission_route(self):
+    def test_ordered_grid_operation_uses_captured_worker_transport(self):
         self.open_track()
         expected = prep_edits.grid_edit(self.jobs[0]['grid'], 'double', 0, 31, native=True)
+        self.wait(lambda: self.window.prep_controller.prepared_grid_selection('7') is not None)
         with mock.patch.object(self.window, '_commit_prep_grid',
-                               side_effect=AssertionError('Unsupported operation used fast transport')):
+                               wraps=self.window._commit_prep_grid) as submit:
             self.assertTrue(self.window._edit_grid('double', track_id='7'))
             self.wait(lambda: not self.window.prep_controller.admission_pending)
         saved = read_state(self.repository.path)['settings'][prep_edits.KEY]
         self.assertEqual(saved[0]['grid'], expected)
         self.assertEqual(saved[1], self.jobs[1])
+        self.assertEqual(len(submit.call_args_list), 1)
+        request = submit.call_args.args[0]
+        self.assertIs(type(request), admission.GridRequest)
+        self.assertEqual(request.operation, 'double')
+        self.assertEqual(request.predecessor_ids, tuple(op['id'] for op in self.jobs[0]['operations']))
         self.assertFalse(self.native.applied)
 
 

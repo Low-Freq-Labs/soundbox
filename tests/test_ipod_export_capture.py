@@ -456,7 +456,8 @@ class IpodExportCaptureTests(unittest.TestCase):
             def __iter__(self):raise AssertionError('Export copied or serialized the complete beat grid')
         job['grid']=NoBeatTraversal(grid)
         prep=SimpleNamespace(window=self.w,job=lambda tid:job if tid=='one' else None,
-            _job_matches=PrepEditController._job_matches,prepared_grid_selection=lambda tid:None)
+            _job_matches=PrepEditController._job_matches,prepared_grid_selection=lambda tid:None,
+            state_lane=SimpleNamespace(grid=lambda _tid:None))
         original=self.w._row_for
         def row(track):
             result=original(track)

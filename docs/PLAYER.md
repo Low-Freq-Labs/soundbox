@@ -13,8 +13,13 @@ a short lead-in is recovered only with a matching attack, preserving bar phase.
 The missing beat-1 recovery also remains available. Saved native/manual grids retain their existing authority;
 no automatic migration or source rewrite applies this policy to earlier results.
 
-`desktop.player.PlayerBar` owns user transport intentions and selected-track
-preparation. `desktop.native_deck` adapts the native C ABI. One CoreAudio/Metal
+`desktop.player.PlayerBar` owns user transport intentions, view composition and
+selected-track worker lifetime. `desktop.waveform_preparation.WaveformWorker`
+owns cache reads, optional analysis and generation-checked complete surface upload;
+`desktop.audio_decode` supplies worker-only Qt analysis decoding. Waveform pointer
+interaction and marker geometry live in `desktop.waveform_view`; Hot/Memory slot
+controls live in `desktop.cue_panel`. Existing imports from `desktop.player` remain
+available. `desktop.native_deck` adapts the native C ABI. One CoreAudio/Metal
 deck owns playback and the scrolling waveform; there is no alternate playback
 engine with different timing or visuals.
 
@@ -34,6 +39,16 @@ engine with different timing or visuals.
 ## Load and navigation ownership
 
 `playback_navigation` supplies exact source/song pins and occurrence cursors.
+`browser_playback` owns per-call occurrence/selection/autoplay policy over captured
+rows and scalars. Navigation arrows validate their one bound song and scan visible
+occurrence tokens; they do not pin every visible audio path. Deliberate loads keep
+the complete supplying order. Captures are not retained as a source/model cache.
+`playback_loading.PlaybackLoadController` stages a desktop occurrence, reserves the
+PlayerBar load token, captures typed preparation inputs and commits/cancels only
+its navigation sequence. Its start result carries the committed cursor (including
+an accepted conversion rebind), captured selection stamp and load token. The
+window retains source validation and browser/autoplay/cue GUI publication through
+explicit callbacks; the controller has no window reference.
 Collection, Artists and USB loads share PlayerBar's accepted load-request owner.
 
 - Requested navigation can advance while a fade is pending; only the accepted
@@ -130,7 +145,9 @@ letter. Memory ordering and equal-time identity/color information stay exact.
   BPM entry uses the dedicated manual-BPM path and its separate capability.
 - Loaded RAM grid previews update both waveform scales, BPM, jump and Quantize
   targets immediately. Their checked native base still must match before SQL.
-  Failed admission restores the unconfirmed preview while preserving intentions.
+  A refused gesture leaves the prior state intact. Background admission failure
+  reports attention and retains the exact intention for retry; its preview is
+  never a durable or native acknowledgement.
 - Native grid terminal rows may extend beyond audio after a nudge. Preserve the
   writer's exact arithmetic; cue capture itself remains within actual audio.
 - Analysis Lock, native UUID/path, supported grid shape and endpoint/rounding
@@ -142,6 +159,9 @@ letter. Memory ordering and equal-time identity/color information stay exact.
 intentions through selection changes and background work. `grid_controller` binds
 the dedicated grid/BPM actions. These controllers never grant arbitrary source SQL.
 
+- Mixed cue/grid/tempo gestures use their captured song and value in input order;
+  they update pending presentation without synchronously draining a writer. Local
+  drafts and their queue persist together. Pending RAM is not a durability ACK.
 - A supported native gesture requires prepared version/source readiness. Its
   canonical intention and exact request precede native publication.
 - First-use permission binding occurs only for that existing durable intention;

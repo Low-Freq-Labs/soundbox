@@ -9,13 +9,14 @@ from uuid import UUID,uuid4
 from PySide6.QtCore import QObject,QTimer
 from PySide6.QtWidgets import QMessageBox
 
-from soundbox import shared_imports,rekordbox_removal_plan,rekordbox_db,native_identity,graveyard,graveyard_history,imports
-from soundbox.rekordbox_removal_store import RemovalStore,load_authority,confirmation
+from soundbox import shared_imports,rekordbox_removal_plan,rekordbox_db,native_identity,graveyard,graveyard_history,imports,analysis
+from soundbox.rekordbox_removal_store import RemovalStore,load_authority,confirmation,_audio_regular
 from soundbox.rekordbox_write import _regular,ConflictError,WriteProofError
 from soundbox.state_repository import StateChangedError, VerificationChanged
 from .native_permissions import capture_attention, attention_reason
 from .devices import human
 from .state_commit import save_verified_state
+from .source_intent_admission import SourceIntentAdmission,SourceQueueAcknowledgement
 
 KEY='graveyard_delete_intent'
 DONE=graveyard.DISPOSAL_KEY
@@ -33,6 +34,11 @@ class RemovalController(QObject):
     def __init__(self,window,*,factory=None,review=None,collection_enabled=False,collection_loader=None):
         super().__init__(window);self.window=window;self.tags=window.tag_controller
         self.factory=factory;self.review=review or self.confirm;self.preparing=False;self.closing=False
+        self._phase=''
+        self._prepared_turn=None
+        self._confirmation_error=''
+        self._refused_ids={}
+        self._refused_scope=None
         self._permission_attention = None
         # Native-only removal remains unavailable until its paired Restore path
         # has an independently established preservation contract.
@@ -42,6 +48,157 @@ class RemovalController(QObject):
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(400)
         self.timer.timeout.connect(self.pump);self.tags.idle.connect(self.schedule)
         self.tags.changed.connect(self.schedule)
+        self.admission=SourceIntentAdmission(self,REVIEW,self._admission_changed,
+            current_owner=lambda:getattr(window,'removal_controller',self) is self,
+            preserve_base_on_discard=True)
+        self.ack=SourceQueueAcknowledgement(self,REVIEW)
+
+    @property
+    def admission_pending(self):
+        return self.admission.pending or self.ack.pending or self._prepared_turn is not None
+
+    @property
+    def admission_error(self):return self.admission.error or self.ack.error or self._confirmation_error
+
+    def flush_admission(self):
+        if not self.ack.flush() or not self.admission.flush():return False
+        checkpoint=getattr(self.window,'_removal_checkpoint',None)
+        if checkpoint is not None and not checkpoint.flush():return False
+        return not self._confirmation_error and self._prepared_turn is None
+
+    def _matches_source(self,job):
+        lib=self.window.lib
+        return bool(lib and isinstance(job,dict)
+            and (job.get('source'),job.get('library_id'))==(str(lib.source),lib.source_library_id))
+
+    @property
+    def pending_delete_ids(self):
+        ids=set()
+        queue=self.window.settings.get(REVIEW,[])
+        if isinstance(queue,list):
+            for job in queue:
+                if self._matches_source(job) and job.get('approval') and not job.get('error'):
+                    ids.update(job.get('ids',()))
+        if not self.admission.error:
+            for job in self.admission.staged:
+                if self._matches_source(job) and job.get('approval'):ids.update(job.get('ids',()))
+        ids.difference_update(self._current_refusals())
+        job=self.window.settings.get(KEY)
+        if self._matches_source(job):ids.update(job.get('ids',()))
+        turn=self._prepared_turn
+        if turn is not None and self._matches_source(turn['job']):
+            ids.update(turn.get('selection_ids',turn['job']['ids']))
+        return ids
+
+    @property
+    def pending_delete_errors(self):
+        errors=dict(self._current_refusals())
+        queue=self.window.settings.get(REVIEW,[])
+        if isinstance(queue,list):
+            for job in queue:
+                if self._matches_source(job) and job.get('approval') and job.get('error'):
+                    errors.update({tid:job['error'] for tid in job.get('ids',())})
+        if self.admission.error:
+            for job in self.admission.staged:
+                if self._matches_source(job):errors.update({tid:self.admission.error for tid in job['ids']})
+        return errors
+
+    def _current_refusals(self):
+        lib=self.window.lib
+        scope=(str(lib.source),lib.source_library_id) if lib else None
+        return self._refused_ids if self._refused_scope==scope else {}
+
+    def _remember_refused(self,job,ids,message):
+        scope=(job['source'],job['library_id'])
+        if self._refused_scope!=scope:self._refused_ids={}
+        self._refused_scope=scope
+        self._refused_ids.update({tid:message for tid in ids})
+
+    @property
+    def footer_status_text(self):
+        job=self.window.settings.get(KEY)
+        if self._matches_source(job) and job.get('error'):return 'Delete needs attention — '+job['error']
+        if self._confirmation_error:return 'Delete needs attention — '+self._confirmation_error
+        if self.pending_delete_ids:return 'Deleting tracks…'
+        if self.admission_error:return 'Delete selection NOT saved — '+self.admission_error
+        return ''
+
+    def _pending_changed(self):
+        callback=getattr(self.window,'_removal_pending_changed',None)
+        if callback is not None and not self.closing and not self.window._shutting_down:callback()
+        self.refresh_feedback()
+
+    def retry_admission(self):
+        if self._confirmation_error and self._prepared_turn is not None:
+            self._confirmation_error=''
+            turn=self._prepared_turn
+            if turn.get('native_result') is not None:
+                return self._commit_approved_ack(turn['active_job'],turn['native_result'])
+            if turn.get('confirmed'):
+                self.pump(retry=True)
+                return True
+            return self._commit_approved_plan()
+        accepted=self.ack.retry() if self.ack.error else self.admission.retry()
+        if accepted:self._set_phase('Saving deletion selection…')
+        else:self.status('Return to the original library to save its Delete selection')
+        return accepted
+
+    def discard_admission(self):
+        if self._prepared_turn is not None:
+            self.status('Keep the confirmed Delete and its recovery receipt; retry to finish')
+            return False
+        if self.ack.pending:
+            self.status('Finish saving the existing Delete review before discarding another selection')
+            return False
+        accepted=self.admission.discard()
+        if accepted:self._set_phase('Discarding unsaved Delete selection…')
+        return accepted
+
+    def _admission_changed(self,outcome):
+        if outcome=='failed':
+            self.status('Delete selection NOT saved — '+self.admission_error)
+        elif outcome=='discarded':
+            self.status('Unsaved Delete selection discarded')
+        else:self._set_phase('Preparing deletion review…')
+        self._pending_changed();self.schedule()
+
+    def refresh_feedback(self):
+        """Keep operation feedback visible across storage/selection refreshes."""
+        w=self.window
+        text=self.footer_status_text or self._phase
+        if self.admission_error:text='Delete selection NOT saved — '+self.admission_error
+        label=getattr(w,'_grave_storage',None)
+        if text and label is not None:label.setText(text)
+        button=getattr(w,'_grave_delete',None)
+        if button is None:return
+        if self.admission_error:
+            turn=self._prepared_turn
+            button.setText('Retry Delete')
+            busy_turn=turn is not None and (turn.get('checkpoint_active') or turn.get('failure_active'))
+            button.setEnabled(not self.admission.active and not self.ack.active and not busy_turn)
+        elif self._phase or self.preparing or self.admission_pending:
+            button.setText('Deleting tracks…' if self.pending_delete_ids else self._phase or 'Preparing deletion review…')
+            button.setEnabled(False)
+        else:
+            confirmed=w.settings.get(KEY)
+            if self._matches_source(confirmed) and confirmed.get('error'):
+                button.setText('Retry Delete')
+                button.setEnabled(True)
+                return
+            button.setText('Delete from Collection and disk…')
+            grave=getattr(w,'_grave',None)
+            button.setEnabled(bool(grave is not None and grave.selectedItems()))
+
+    def _set_phase(self,text):
+        self._phase=text
+        self.refresh_feedback()
+        self.window._flash_status(self.footer_status_text or text,12)
+
+    def _clear_phase(self):
+        self._phase=''
+        grave=getattr(self.window,'_grave',None)
+        if grave is not None:self.window.graveyard_controller.selection_changed()
+        self.refresh_feedback()
 
     def schedule(self,*_args):
         pending=self.window.settings.get(REVIEW,[])
@@ -50,9 +207,17 @@ class RemovalController(QObject):
         lib=self.window.lib
         matches=lambda j:bool(lib and j.get('source')==str(lib.source) and j.get('library_id')==lib.source_library_id)
         self.tags.foreground_waiting=bool(not self.closing and valid and
-            (any(not j.get('error') and matches(j) for j in pending)
+            (self.admission_pending or any(not j.get('error') and matches(j) for j in pending)
              or isinstance(confirmed,dict) and not confirmed.get('error') and matches(confirmed)))
-        if not self.closing and (pending or confirmed):self.timer.start()
+        if not self.closing and (pending or confirmed or self.admission_pending):
+            turn=self._prepared_turn
+            own_turn=turn is not None and self.tags.removal_turn_ready(turn['token'])
+            blocked=(self.preparing or self.tags.source_job_owned and not own_turn
+                or self.admission.pending or self.ack.pending
+                or turn is not None and (turn.get('checkpoint_active') or turn.get('failure_active')))
+            delay=400 if blocked else 0
+            if not self.timer.isActive() or self.timer.remainingTime()>delay:self.timer.start(delay)
+        self.refresh_feedback()
 
     def store(self,lib):
         if self.factory:return self.factory(lib)
@@ -69,7 +234,34 @@ class RemovalController(QObject):
             raise RuntimeError('Removal readback belongs to another library; keep its acknowledgement for retry')
         return library
 
-    def status(self,text):self.window._flash_status(text,12)
+    def status(self,text):
+        self._clear_phase()
+        self.window._flash_status(text,12)
+
+    def _queue_review(self,job):
+        w=self.window;queue=w.settings.get(REVIEW,[])
+        if (not isinstance(queue,list) or len(queue)+len(self.admission.staged)>=256
+                or any(not isinstance(row,dict) for row in queue)):
+            self.status('The saved Delete queue needs attention');return False
+        matches=lambda row:(row.get('ids')==job['ids'] and row.get('source')==job['source']
+            and row.get('library_id')==job['library_id'] and row.get('native_only',False)==job.get('native_only',False)
+            and row.get('entries')==job.get('entries') and row.get('approval')==job.get('approval'))
+        if any(matches(row) for row in self.admission.staged):return True
+        existing=next((row for row in queue if matches(row)),None)
+        if existing is not None:
+            if existing.get('error'):
+                desired=[{**row,'error':''} if row is existing else row for row in queue]
+                accepted=self.ack.start(queue,desired,
+                    lambda:self._admission_changed('saved'),
+                    lambda _error:self._admission_changed('failed'))
+            else:accepted=True
+        else:accepted=self.admission.stage(job)
+        if accepted:
+            self._set_phase('Saving deletion selection…' if self.admission_pending else 'Preparing deletion review…')
+            self.schedule()
+            self._pending_changed()
+        else:self.status('Finish the pending Delete selection before adding another')
+        return accepted
 
     def capture_collection(self,ids):
         captured=rekordbox_removal_plan.collection_selection(self.window.lib,ids)
@@ -98,32 +290,20 @@ class RemovalController(QObject):
             self.status('Native Collection removal is waiting for its verified Restore path');return False
         if not self._collection_current(captured):
             self.status('The Collection selection changed; select the songs again');return False
-        w=self.window;ids=[entry['id'] for entry in captured['entries']]
+        ids=[entry['id'] for entry in captured['entries']]
         reason=self.reason(ids)
         if reason:self.status(reason);return False
-        previous=w.settings.get(REVIEW);queue=deepcopy(previous or [])
-        if not isinstance(queue,list) or len(queue)>=256 or any(not isinstance(job,dict) for job in queue):
-            self.status('The saved removal queue needs attention');return False
-        existing=next((job for job in queue if job.get('native_only') and job.get('entries')==captured['entries']
-            and (job.get('source'),job.get('library_id'))==(captured['source'],captured['library_id'])),None)
-        if existing:existing['error']=''
-        else:queue.append(dict(id=str(uuid4()),source=captured['source'],library_id=captured['library_id'],
+        return self._queue_review(dict(id=str(uuid4()),source=captured['source'],library_id=captured['library_id'],
             ids=ids,entries=deepcopy(captured['entries']),native_only=True,error=''))
-        w.settings[REVIEW]=queue
-        if not w._save_state():
-            if previous is None:w.settings.pop(REVIEW,None)
-            else:w.settings[REVIEW]=previous
-            self.status('Collection removal was not queued because its selection could not be saved');return False
-        self.status('Preparing Collection removal review…');self.schedule();return True
 
     @staticmethod
     def _retain_collection_history(plan,data_root,area):
         from soundbox import graveyard
         from .graveyard import _retain_archive
         path=graveyard.archive_path(data_root,plan['authority']['database'],plan['authority']['library_id'])
-        remembered={}
+        remembered={};archive_before=None
         if path.exists() or path.is_symlink():
-            _,saved=graveyard_history.read(path)
+            archive_before,saved=graveyard_history.read(path)
             if (saved.get('format'),saved.get('source'),saved.get('library_id'))!=(graveyard.RECOVERED_FORMAT,
                     plan['authority']['database'],plan['authority']['library_id']):raise ValueError('Graveyard history belongs to another source')
             remembered=saved['tracks']
@@ -134,7 +314,7 @@ class RemovalController(QObject):
             remembered[local]=row
         _retain_archive(area,path.relative_to(data_root),
             dict(format=graveyard.RECOVERED_FORMAT,source=plan['authority']['database'],
-                 library_id=plan['authority']['library_id'],tracks=remembered))
+                 library_id=plan['authority']['library_id'],tracks=remembered),expected_bytes=archive_before)
 
     @staticmethod
     def _collection_readback(store,plan,job,loader,data_root,area,baseline):
@@ -156,7 +336,7 @@ class RemovalController(QObject):
         RemovalController._retain_collection_history(plan,data_root,area)
         return {**receipt,'library':library,'absent_native_ids':selected}
 
-    def reason(self,ids):
+    def reason(self,ids,*,check_permission=True):
         w=self.window;ids=set(ids)
         attention = attention_reason(w, self._permission_attention)
         if attention:
@@ -164,39 +344,152 @@ class RemovalController(QObject):
         if not w.lib or w.lib.source_kind!='rekordbox-db' or not self.tags.verified:return 'Load the verified rekordbox library first'
         if w._state_maintenance or not w._state_repository.writable:return 'Library state is not writable'
         if self.closing or w._shutting_down:return 'Finishing library work…'
-        if self.factory is None and load_authority(self.tags.data_root/'rekordbox-removal-authority.json',
+        if check_permission and self.factory is None and load_authority(self.tags.data_root/'rekordbox-removal-authority.json',
                                                    w.lib.source, w.lib.source_library_id) is None:
             reason = self.tags.native_permission_reason('removal')
             if reason:
                 return reason
-        for key,field in (('pending_prep_edits','track_id'),):
-            if any(j.get(field) in ids and j.get('error') for j in w.settings.get(key,[])):
-                return 'A selected song has a save error; resolve it before deleting'
+        _waiting,error=self._selected_prior_work(ids)
+        if error:return 'A selected song has a save error; resolve it before deleting — '+error
         return ''
 
+    def _selected_prior_work(self,ids):
+        """Earlier selected edits drain; later edits on other songs never veto."""
+        w=self.window;lib=w.lib;ids=set(ids)
+        if lib is None:return False,''
+        scope=(str(lib.source),lib.source_library_id)
+        waiting=False
+        tags_lib=getattr(self.tags,'lib',None)
+        if tags_lib is not None and (str(tags_lib.source),tags_lib.source_library_id)==scope:
+            if any(row.track_id in ids for row in getattr(self.tags,'_cue_queue',())):waiting=True
+        grid=getattr(w,'grid_controller',None)
+        if getattr(grid,'_identity',None)==scope:
+            if any(row.track_id in ids for row in getattr(grid,'_queue',())):waiting=True
+            for tid,error in getattr(grid,'_errors',{}).items():
+                if tid in ids:return True,str(error)
+        for key,field in (('pending_prep_edits','track_id'),('pending_metadata_edits','local_id')):
+            for job in w.settings.get(key,[]):
+                if isinstance(job,dict) and (job.get('source'),job.get('library_id'))==scope and job.get(field) in ids:
+                    if job.get('error'):return True,str(job['error'])
+                    waiting=True
+        lane=getattr(getattr(w,'prep_controller',None),'state_lane',None)
+        def selected_command(row):
+            if row.get('tid') not in ids:return False
+            if row.get('kind')=='fast':
+                owner=row['request'].job_owner
+                return (owner.source,owner.library_id)==scope and owner.repository is w._state_repository
+            binding=row.get('binding')
+            return bool(binding and binding[:2]==scope and row.get('repository') is w._state_repository)
+        if lane is not None:
+            if any(selected_command(row) for row in lane.queue):waiting=True
+            for row,error in lane.failed:
+                if selected_command(row):return True,str(error)
+        metadata=getattr(w,'metadata_controller',None)
+        admission=getattr(metadata,'admission',None)
+        if admission is not None:
+            selected=[gesture for gesture in admission.staged
+                if gesture.binding[0] in ids and (gesture.source[0],gesture.source[2])==scope]
+            if selected:
+                if admission.error:return True,admission.error
+                waiting=True
+        dirty=getattr(metadata,'_derived_dirty',{})
+        if isinstance(dirty,dict) and ids.intersection(dirty):waiting=True
+        # A not-yet-built global alias/migration cannot prove that a selected
+        # title/artist is absent. Its established owner must finish first.
+        from soundbox import alias_intents,source_truth
+        for key in (alias_intents.NEXT,source_truth.MIGRATION):
+            descriptor=w.settings.get(key)
+            if not isinstance(descriptor,dict):continue
+            selected_scope=descriptor.get('scope',{})
+            if not isinstance(selected_scope,dict) or (selected_scope.get('source'),selected_scope.get('library_id'))!=scope:
+                continue
+            if descriptor.get('format')=='soundbox-source-truth-building-v1' or descriptor.get('state')=='building':
+                if descriptor.get('error'):return True,str(descriptor['error'])
+                waiting=True
+                continue
+            targets_key=alias_intents.TARGETS if key==alias_intents.NEXT else source_truth.TARGETS
+            if key==alias_intents.NEXT:descriptor=descriptor.get('plan',{})
+            targets=w.settings.get(targets_key,{})
+            if not isinstance(descriptor,dict) or not isinstance(targets,dict):
+                return True,'Saved metadata planning needs reconciliation'
+            order=descriptor.get('order',())
+            cursor=descriptor.get('cursor',0)
+            unresolved=descriptor.get('unresolved',())
+            if (not isinstance(order,(list,tuple)) or type(cursor) is not int or not 0<=cursor<=len(order)
+                    or not isinstance(unresolved,(list,tuple))):
+                return True,'Saved metadata planning needs reconciliation'
+            remaining=(*order[cursor:],*unresolved)
+            for identity in remaining:
+                target=targets.get(identity,{})
+                if isinstance(target,dict) and target.get('local_id') in ids:
+                    if descriptor.get('error'):return True,str(descriptor['error'])
+                    waiting=True
+                    break
+        return waiting,''
+
+    def _approval_current(self,context,approval):
+        w=self.window;repository=w._state_repository
+        if (self.closing or w._shutting_down or w._state_maintenance
+                or repository is not context[0] or (repository.generation,repository.area.generation)!=context[1:]
+                or not self._matches_source(approval)):
+            return False
+        try:
+            entries={row['id']:dict(native_id=row['native_id'],native=dict(uuid=row['uuid'],active=row['native_active']),
+                path=row['native_path'],canonical=row['path'],exists=row['exists'],epoch=row['epoch'],size=row['size'],
+                display=row['display']) for row in approval['selections']}
+            return rekordbox_removal_plan.selection_approval(w.lib,
+                [row['id'] for row in approval['selections']],entries)==approval
+        except (ValueError,TypeError,KeyError,WriteProofError):return False
+
     def request(self):
-        """Persist the clicked selection now; background ownership is not a veto."""
+        """Capture now; native preparation awaits the worker's durable admission."""
         w=self.window
+        if self.admission_error:
+            self.status('An earlier Delete selection needs attention; use its Retry or Discard action')
+            return
+        queued=w.settings.get(REVIEW,[])
+        approved_waiting=isinstance(queued,list) and any(self._matches_source(row)
+            and row.get('approval') and not row.get('error') for row in queued)
+        if self.admission_pending or self._prepared_turn is not None or approved_waiting:
+            self._set_phase('Deleting tracks…');return
         from .settings_page import _GRAVE_ROLE
         ids=list(dict.fromkeys(data[1] for item in w._grave.selectedItems() if (data:=item.data(0,_GRAVE_ROLE))))
         prior=w.settings.get(KEY)
+        if self._matches_source(prior):
+            if prior.get('error'):self.status('An earlier Delete needs attention; use Retry Delete to finish its original selection')
+            return
         if not ids and prior:ids=prior['ids']
         if not ids:return
-        reason=self.reason(ids)
+        reason=self.reason(ids,check_permission=False)
         if reason:self.status(reason);return
-        previous=deepcopy(w.settings.get(REVIEW,[]));queue=deepcopy(previous)
-        if not isinstance(queue,list) or len(queue)>=256 or any(not isinstance(j,dict) for j in queue):
-            self.status('The saved Delete queue needs attention');return
-        existing=next((j for j in queue if j.get('ids')==ids and j.get('source')==str(w.lib.source)
-                       and j.get('library_id')==w.lib.source_library_id),None)
-        if existing:existing['error']=''
-        else:queue.append(dict(id=str(uuid4()),source=str(w.lib.source),library_id=w.lib.source_library_id,ids=ids,error=''))
-        w.settings[REVIEW]=queue
-        if not w._save_state():
-            if previous:w.settings[REVIEW]=previous
-            else:w.settings.pop(REVIEW,None)
-            self.status('Delete was not queued because its selection could not be saved');return
-        self.status('Preparing deletion review…');self.schedule();self.pump()
+        try:
+            entries={tid:{**w.graveyard_controller.entries.get(tid,{}),
+                'display':w.graveyard_controller.info(tid)} for tid in ids}
+            approval=rekordbox_removal_plan.selection_approval(w.lib,ids,entries)
+        except (ValueError,TypeError,KeyError,WriteProofError) as exc:
+            self.status(str(exc));return
+        repository=w._state_repository;context=(repository,repository.generation,repository.area.generation)
+        self.tags.admission_paused=True
+        try:accepted=self.review(dict(selection_approval=approval),
+            [row['id'] for row in approval['selections'] if not row['resolved']])
+        finally:self.tags.admission_paused=False
+        if not accepted:return
+        if not self._approval_current(context,approval):
+            self.status('The approved Delete selection changed; nothing was queued');return
+        for tid in ids:self._refused_ids.pop(tid,None)
+        self._queue_review(dict(id=str(uuid4()),source=str(w.lib.source),
+            library_id=w.lib.source_library_id,ids=ids,error='',approval=approval))
+
+    def button_clicked(self):
+        """The existing button's explicit Retry label owns its saved selection."""
+        if self.admission_error:
+            self.retry_admission()
+            return
+        prior=self.window.settings.get(KEY)
+        if self._matches_source(prior) and prior.get('error'):
+            self.pump(retry=True)
+            return
+        self.request()
 
     def _review_done(self,identity):
         w=self.window;previous=deepcopy(w.settings.get(REVIEW,[]))
@@ -204,20 +497,157 @@ class RemovalController(QObject):
         if not w._save_state():w.settings[REVIEW]=previous;return False
         self.schedule();return True
 
+    def _approved_review_failed(self,job,message):
+        """Preparation has made no physical change; restore these rows honestly."""
+        w=self.window;before=w.settings.get(REVIEW,[])
+        self._remember_refused(job,job['ids'],message)
+        desired=[{**row,'error':message} if row.get('id')==job['id'] else row for row in before]
+        self._pending_changed()
+        def saved():
+            self.status('Delete needs attention — '+message)
+            self.window.graveyard_controller.prepare_library()
+            self._pending_changed();self.schedule()
+        def failed(error):
+            self.status('Delete selection error could not be saved — '+str(error))
+            self._pending_changed()
+        self.ack.start(before,desired,saved,failed)
+
+    def _turn_current(self,turn):
+        w=self.window;repository=w._state_repository
+        return bool(self._prepared_turn is turn and not self.closing and not w._shutting_down
+            and not w._state_maintenance and repository is turn['repository']
+            and (repository.generation,repository.area.generation)==turn['epoch']
+            and self._matches_source(turn['job']))
+
+    def _commit_approved_plan(self):
+        turn=self._prepared_turn
+        if turn is None or turn['checkpoint_active']:return False
+        if turn['result'].get('empty'):return self._commit_approved_dismissal()
+        if not self._turn_current(turn):
+            self._confirmation_error='The prepared Delete belongs to its original library; retain it for reconciliation'
+            self.status(self._confirmation_error);return False
+        w=self.window;job=turn['job'];result=turn['result'];plan=result['plan']
+        intent=dict(folder=result['folder'],sha256=result['sha256'],selection_sha256=confirmation(plan),
+            source=job['source'],library_id=job['library_id'],ids=[row['id'] for row in plan['selections']],error='')
+        turn['checkpoint_active']=True
+        self._set_phase('Saving deletion confirmation…')
+        def committed():
+            turn['checkpoint_active']=False;turn['confirmed']=True
+            self._confirmation_error=''
+            self._pause_selected_analysis(intent['ids'])
+            self._set_phase('Deleting tracks…');self._pending_changed();self.schedule()
+        def failed(error):
+            turn['checkpoint_active']=False
+            self._confirmation_error=str(error)
+            self.status('Delete confirmation needs attention — '+str(error));self._pending_changed()
+        try:
+            accepted=w._commit_removal_confirmation(result['before_library'],job,intent,committed,failed,
+                current=lambda:self._turn_current(turn))
+        except (OSError,ValueError,TypeError) as error:
+            failed(error);return True
+        if not accepted:
+            turn['checkpoint_active']=False;self.schedule()
+        return accepted
+
+    def _commit_approved_dismissal(self):
+        turn=self._prepared_turn
+        if turn is None or turn['checkpoint_active']:return False
+        if not self._turn_current(turn):
+            self._confirmation_error='Return to the original library to finish its stale-entry removal'
+            self.status(self._confirmation_error);return False
+        result=turn['result'];turn['checkpoint_active']=True
+        self._set_phase('Saving stale-entry removal…')
+        def committed():
+            turn['checkpoint_active']=False;w=self.window
+            removed={row['id'] for row in result['dismiss']}
+            for tid in set(turn['job']['ids'])-removed:
+                self._remember_refused(turn['job'],(tid,),'No approved file identity; this entry was kept')
+            if not self.closing and not w._shutting_down:
+                if not w._publish_removal_library(result['library']):
+                    self._confirmation_error='Stale-entry removal is saved; its view needs reconciliation'
+                    self.status(self._confirmation_error);return False
+                w._refresh_graveyard()
+            self._release_turn();self._pending_changed();self.schedule()
+            self.status(f'Removed {len(removed)} stale Graveyard entries; no audio files were deleted')
+            return True
+        def failed(error):
+            turn['checkpoint_active']=False;self._confirmation_error=str(error)
+            self.status('Stale-entry removal needs attention — '+str(error));self._pending_changed()
+        try:
+            accepted=self.window._commit_removal_dismissal(turn['job'],result,committed,failed,
+                current=lambda:self._turn_current(turn))
+        except (OSError,ValueError,TypeError) as error:
+            failed(error);return True
+        if not accepted:
+            turn['checkpoint_active']=False;self.schedule()
+        return accepted
+
+    def _release_turn(self):
+        turn=self._prepared_turn;self._prepared_turn=None;self._confirmation_error=''
+        if turn is not None:self.tags.release_source_ack(turn['token'])
+
+    def _commit_approved_ack(self,job,result):
+        turn=self._prepared_turn
+        if turn is None or turn['checkpoint_active']:return False
+        turn['active_job']=job;turn['native_result']=result;turn['checkpoint_active']=True
+        self._set_phase('Saving deletion receipt…')
+        def committed():
+            turn['checkpoint_active']=False;turn['ack_saved']=True
+            w=self.window;library=result['library']
+            if w.player_bar.current_track() in job['ids']:w.player_bar.stop()
+            w.graveyard_controller.entries={tid:entry for tid,entry in w.graveyard_controller.entries.items()
+                if tid not in job['ids']}
+            if not self.closing and not w._shutting_down:
+                if not w._publish_removal_library(library):
+                    self._confirmation_error='Deletion is saved; its view needs reconciliation'
+                    self.status(self._confirmation_error);return False
+                plan=result['prepared_plan'];message=f"Removed {len(job['ids'])} tracks"
+                if plan['audio']:message+=' — files are in Trash'
+                kept=len(plan.get('retained',[]))
+                if kept:message+=f"; kept {kept} shared file{'s' if kept!=1 else ''}"
+                w._after_track_edit(message,persist=False,refresh_devices=False)
+            self._release_turn();self._clear_phase();self._pending_changed();self.schedule()
+            return True
+        def failed(error):
+            turn['checkpoint_active']=False;self._confirmation_error=str(error)
+            self.status('Delete receipt needs attention — '+str(error));self._pending_changed()
+        try:
+            accepted=self.window._commit_removal_ack(job,result,committed,failed,
+                current=lambda:self._turn_current(turn) and (self._retains(job) or turn.get('ack_saved',False)))
+        except (OSError,ValueError,TypeError) as error:
+            failed(error);return True
+        if not accepted:
+            turn['checkpoint_active']=False;self.schedule()
+        return accepted
+
     def _prepare_review(self,job):
         w=self.window;ids=job['ids'];lib=w.lib;native_only=job.get('native_only',False)
+        approval=job.get('approval')
         if (str(lib.source),lib.source_library_id)!=(job['source'],job['library_id']):
             self.status('Delete belongs to the original library; switch back to review it');return
         if native_only and not self._collection_current(dict(source=job['source'],library_id=job['library_id'],entries=job['entries'])):
             self.status('The original Collection selection changed; its removal stays queued');return
         if not native_only and not set(ids)<=w.graveyard_controller.ids():
             self._review_done(job['id']);self.status('The Graveyard selection changed; nothing was deleted');return
-        if any(j.get('track_id') in ids for j in w.settings.get('pending_prep_edits',[])):
+        waiting,error=self._selected_prior_work(ids)
+        if error:
+            if approval is not None:self._approved_review_failed(job,error)
+            else:self.status('A selected song has a save error — '+error)
+            return
+        if waiting:
             self.schedule();return
         if any(any(t['id'] in ids for t in j['tracks']) for j in w.settings.get('shared_import_jobs',[])):
             self.schedule();return
         entries=({entry['id']:deepcopy(entry) for entry in job['entries']} if native_only else
                  {tid:deepcopy(w.graveyard_controller.entries[tid]) for tid in ids if tid in w.graveyard_controller.entries})
+        if approval is not None:
+            entries={row['id']:dict(id=row['id'],native_id=row['native_id'],
+                native=dict(uuid=row['uuid'],active=row['native_active']),path=row['native_path'],
+                canonical=row['path'],exists=row['exists'],epoch=row['epoch'],size=row['size'],display=row['display'])
+                for row in approval['selections'] if row['resolved']}
+            if entries:
+                entries.update({row['id']:dict(id=row['id'],native_id=row['native_id'],path='')
+                    for row in approval['selections'] if not row['resolved']})
         imported={} if native_only else deepcopy(w.imported)
         bindings=[] if native_only else deepcopy(w.settings.get(shared_imports.BINDINGS,[]))
         prior=deepcopy(w.settings.get(KEY))
@@ -252,12 +682,23 @@ class RemovalController(QObject):
                     bindings=bindings,remembered=remembered))
             selected=[entries.get(tid,dict(id=tid,path='')) for tid in ids]
             skipped=[e['id'] for e in selected if not e.get('path') or not e.get('display')]
+            if approval is not None:
+                allowed={row['id'] for row in approval['selections'] if row['resolved']}
+                skipped=list(dict.fromkeys([*skipped,*(tid for tid in ids if tid not in allowed)]))
             dismiss=[e for e in selected if e['id'] in skipped and e.get('native_absent')
                      and e.get('proof',{}).get('kind')=='native-absent-snapshot']
             selected=[e for e in selected if e['id'] not in skipped]
             if not selected:
                 return dict(empty=True,skipped=skipped,dismiss=dismiss,
-                            library=self._readback(lib) if dismiss else None)
+                            library=self._readback(lib) if dismiss else None,approved_delete=approval is not None)
+            if approval is not None:
+                for approved in approval['selections']:
+                    if not approved['resolved']:continue
+                    try:physical=analysis.identity(_audio_regular(Path(approved['path'])))
+                    except FileNotFoundError:physical=None
+                    expected=approved['epoch'] if approved['exists'] else None
+                    if physical!=expected:
+                        raise ConflictError('An approved file changed or appeared; refresh the Graveyard before Delete')
             store=self.store(lib);prepared_store=store
             if prior:
                 try:saved=store.completed(prior['folder'],prior['sha256'],prior['selection_sha256'])
@@ -268,6 +709,7 @@ class RemovalController(QObject):
                         return dict(completed=self._collection_readback(store,plan,prior,loader,data_root,area,lib))
                     return dict(completed={**saved,'library':self._readback(lib)})
             prepared=store.prepare(selected,native_only=True) if native_only else store.prepare(selected)
+            if approval is not None:rekordbox_removal_plan.verify_approved_plan(approval,prepared['plan'])
             return {**prepared,'skipped':skipped,'before_library':self._readback(lib) if not native_only else None}
         def finished(worker):
             self.preparing=False
@@ -280,11 +722,26 @@ class RemovalController(QObject):
                 self.status(worker.result['permission_attention'])
                 return
             if worker.error:
+                if approval is not None:
+                    self._approved_review_failed(job,worker.error)
+                    return
+                self._set_phase('Saving deletion review error…')
                 for current in w.settings.get(REVIEW,[]):
                     if current['id']==job['id']:current['error']=worker.error
                 w._save_state();self.schedule();self.status(worker.error);return
             result=worker.result
             if result.get('empty'):
+                if approval is not None:
+                    if result.get('dismiss'):
+                        self._prepared_turn=dict(job=deepcopy(job),result=result,library=lib,
+                            repository=w._state_repository,
+                            epoch=(w._state_repository.generation,w._state_repository.area.generation),
+                            token=object(),confirmed=False,checkpoint_active=False,
+                            selection_ids=[row['id'] for row in result['dismiss']])
+                        self.tags.reserve_source_ack(self._prepared_turn['token'])
+                        self._commit_approved_dismissal()
+                    else:self._approved_review_failed(job,'No approved file paths or verified stale entries; nothing was deleted')
+                    return
                 if result.get('dismiss'):
                     self._dismiss_unresolved(job,lib,result)
                 else:
@@ -299,16 +756,30 @@ class RemovalController(QObject):
                 self.status('The original Collection selection changed; its removal stays queued');return
             if not native_only and not set(ids)<=w.graveyard_controller.ids():
                 self._review_done(job['id']);self.status('The Graveyard selection changed; nothing was deleted');return
+            if approval is not None:
+                self._prepared_turn=dict(job=deepcopy(job),result=result,library=lib,
+                    repository=w._state_repository,
+                    epoch=(w._state_repository.generation,w._state_repository.area.generation),
+                    token=object(),confirmed=False,checkpoint_active=False,
+                    selection_ids=[row['id'] for row in result['plan']['selections']])
+                self.tags.reserve_source_ack(self._prepared_turn['token'])
+                self._remember_refused(job,result['skipped'],'No approved file identity; this entry was kept')
+                self._commit_approved_plan()
+                return
             self.tags.admission_paused=True
+            self._set_phase('Review deletion confirmation…')
             try:accepted=self.review(result,result['skipped'])
             finally:self.tags.admission_paused=False
             if not accepted:
+                self._set_phase('Cancelling deletion review…')
                 self._review_done(job['id'])
                 def clean():return prepared_store.discard_unstarted(result['folder'],result['sha256'])
                 def cleaned(task):
                     if task.error:self.status('Cancelled; review backup retained — '+task.error)
+                    else:self.status('Delete cancelled')
                 self.tags.run_removal_job(clean,cleaned)
                 return
+            self._set_phase('Saving deletion confirmation…')
             before=deepcopy(w.settings)
             w.settings[KEY]=dict(folder=result['folder'],sha256=result['sha256'],selection_sha256=confirmation(result['plan']),
                 source=str(lib.source),library_id=lib.source_library_id,ids=[e['id'] for e in result['plan']['selections']],error='')
@@ -324,8 +795,11 @@ class RemovalController(QObject):
                 self.status('The confirmed source identity needs reconciliation — '+str(exc));saved=False
             if not saved:
                 w.settings.clear();w.settings.update(before);self.status('Delete was not started because its confirmation could not be saved');return
-            self._pause_selected_analysis(w.settings[KEY]['ids']);self.schedule()
+            self._pause_selected_analysis(w.settings[KEY]['ids'])
+            self._set_phase('Deletion confirmed; waiting for library work…')
+            self.schedule()
         self.preparing=True
+        self._set_phase('Preparing deletion review…')
         if not self.tags.run_removal_job(work,finished):self.preparing=False;self.schedule()
 
     def _pause_selected_analysis(self,ids):
@@ -377,6 +851,25 @@ class RemovalController(QObject):
         self.status(f"Removed {len(result['dismiss'])} stale Graveyard entries; no audio files were identified or deleted")
 
     def confirm(self,result,skipped):
+        if 'selection_approval' in result:
+            approval=rekordbox_removal_plan.validate_selection_approval(result['selection_approval'])
+            selected=approval['selections'];files={row['path']:row for row in selected if row['exists']}
+            dialog=QMessageBox(self.window)
+            dialog.setWindowTitle('Delete from Collection and disk?');dialog.setIcon(QMessageBox.Warning)
+            track_word='track' if len(selected)==1 else 'tracks'
+            file_word='file' if len(files)==1 else 'files'
+            dialog.setText(f"Remove {len(selected)} selected {track_word} from rekordbox Collection and all their playlists?")
+            text=(f"Move up to {len(files)} identified {file_word} ({human(sum(row['size'] for row in files.values()))}) "
+                'to macOS Trash. Shared files stay. Changed or unverified files will not be deleted. '
+                'SoundBox history and saved musical data stay.')
+            if skipped:text+=f"\n{len(skipped)} entries have no verified file path; no file deletion is approved for them."
+            dialog.setInformativeText(text)
+            dialog.setDetailedText('\n\n'.join(row['display']['title']+'\n'+
+                (row['path'] or 'No verified path — no file deletion permitted') for row in selected))
+            dialog.setStandardButtons(QMessageBox.Cancel)
+            delete=dialog.addButton('Delete from Collection and disk',QMessageBox.DestructiveRole)
+            dialog.setDefaultButton(QMessageBox.Cancel);dialog.setEscapeButton(QMessageBox.Cancel)
+            dialog.exec();return dialog.clickedButton() is delete
         if result.get('plan',{}).get('native_only'):
             plan=result['plan'];dialog=QMessageBox(self.window);dialog.setWindowTitle('Remove from native Collection?')
             dialog.setText(f"Remove {len(plan['selections'])} selected songs from rekordbox Collection and its playlists?")
@@ -420,12 +913,25 @@ class RemovalController(QObject):
     def pump(self,*,retry=False):
         w=self.window;job=deepcopy(w.settings.get(KEY));reviews=w.settings.get(REVIEW,[])
         if self.closing or w._shutting_down:return
+        turn=self._prepared_turn
+        if turn is not None and turn.get('failure_message'):
+            self._save_failure_custody(turn['failure_job'],turn['failure_message'])
+            return
+        if turn is not None and not turn['confirmed']:
+            if not self._confirmation_error:self._commit_approved_plan()
+            return
+        if turn is not None and turn.get('native_result') is not None:
+            if not self._confirmation_error:self._commit_approved_ack(turn['active_job'],turn['native_result'])
+            return
+        if self.admission.pending or self.ack.pending:
+            self.schedule();return
         attention = attention_reason(w, self._permission_attention)
         if attention:
             self.timer.stop()
             self.status(attention)
             return
-        if self.preparing or self.tags.source_job_owned or w._refresh_worker is not None or w._device_operation_owned():
+        own_turn=turn is not None and self.tags.removal_turn_ready(turn['token'])
+        if self.preparing or self.tags.source_job_owned and not own_turn or w._refresh_worker is not None or w._device_operation_owned():
             self.schedule();return
         if w.lib is None or not self.tags.verified or w._state_maintenance:
             self.schedule();return
@@ -438,7 +944,7 @@ class RemovalController(QObject):
             if review is None:return
             try:
                 fields={'id','source','library_id','ids','error'}
-                valid=(isinstance(review,dict) and set(review) in (fields,fields|{'native_only','entries'})
+                valid=(isinstance(review,dict) and set(review) in (fields,fields|{'native_only','entries'},fields|{'approval'})
                     and ('native_only' not in review or review['native_only'] is True and isinstance(review['entries'],list)
                         and [entry['id'] for entry in review['entries']]==review['ids'])
                     and all(isinstance(review[k],str) for k in ('id','source','library_id','error'))
@@ -446,7 +952,11 @@ class RemovalController(QObject):
                     and isinstance(review['ids'],list) and 1<=len(review['ids'])<=10000
                     and all(isinstance(tid,str) and tid for tid in review['ids'])
                     and len(set(review['ids']))==len(review['ids']))
-            except (ValueError,TypeError,KeyError):valid=False
+                if valid and 'approval' in review:
+                    approval=rekordbox_removal_plan.validate_selection_approval(review['approval'])
+                    valid=((approval['source'],approval['library_id'])==(review['source'],review['library_id'])
+                        and [row['id'] for row in approval['selections']]==review['ids'])
+            except (ValueError,TypeError,KeyError,WriteProofError):valid=False
             if not valid:
                 self.status('Saved Delete selection is invalid; no files were touched');return
             if not review['error']:self._prepare_review(deepcopy(review))
@@ -473,6 +983,12 @@ class RemovalController(QObject):
         lib=w.lib
         area=w._state_repository.area;data_root=self.tags.data_root;loader=self.collection_loader
         if (str(lib.source),lib.source_library_id)!=(job['source'],job['library_id']):self.status('Deletion belongs to the original library; switch back to finish');return
+        if not job.get('native_only') and self._prepared_turn is None:
+            self._prepared_turn=dict(job=deepcopy(job),result=None,library=lib,repository=w._state_repository,
+                epoch=(w._state_repository.generation,w._state_repository.area.generation),
+                token=object(),confirmed=True,checkpoint_active=False)
+            self.tags.reserve_source_ack(self._prepared_turn['token'])
+        turn=self._prepared_turn
         permission = None
         if self.factory is None and self.tags.native_permission_intent_required(lib, 'removal'):
             permission = self.tags.capture_native_permission_intent(
@@ -494,7 +1010,8 @@ class RemovalController(QObject):
             result=store.apply(job['folder'],job['sha256'],job['selection_sha256'])
             if job.get('native_only'):
                 return self._collection_readback(store,plan,job,loader,data_root,area,lib)
-            return {**result,'library':self._readback(lib)}
+            return {**result,'library':self._readback(lib),'prepared_plan':plan,
+                'prepared_plan_raw':raw,'approved_delete':True}
         def finished(worker):
             if not worker.error and worker.result.get('permission_recheck'):
                 self.schedule()
@@ -507,9 +1024,12 @@ class RemovalController(QObject):
             if worker.error:
                 if self._fail(job,worker.error):w._resume_analysis_jobs()
                 return
-            self.acknowledge(job,worker.result)
-        if not self.tags.run_removal_job(work,finished):self.schedule()
-        else:self.status('Deleting selected songs…')
+            if worker.result.get('approved_delete'):
+                self._commit_approved_ack(job,worker.result)
+            else:self.acknowledge(job,worker.result)
+        options=dict(source_ack_token=turn['token']) if turn is not None else {}
+        if not self.tags.run_removal_job(work,finished,**options):self.schedule()
+        else:self._set_phase('Deleting selected songs…')
 
     def _retains(self,job):
         current=self.window.settings.get(KEY)
@@ -518,11 +1038,42 @@ class RemovalController(QObject):
 
     def _fail(self,job,message):
         retained=self._retains(job)
+        if retained and self._prepared_turn is not None:
+            self._confirmation_error=message
+            self._save_failure_custody(job,message)
+            return True
         if retained:
             self.window.settings[KEY]={**self.window.settings[KEY],'error':message}
             self.window._save_state();self.schedule()
         self.status('Delete needs attention — '+message)
         return retained
+
+    def _save_failure_custody(self,job,message):
+        """A failed native turn remains quit-safe only after its KEY is durable."""
+        turn=self._prepared_turn
+        if turn is None or turn.get('failure_active'):return False
+        if turn.get('ack_saved') or not self._retains(job):
+            self._confirmation_error='Deletion acknowledgement needs reconciliation; its saved result is retained'
+            self.status(self._confirmation_error);return False
+        turn['failure_job']=deepcopy(job);turn['failure_message']=message;turn['failure_active']=True
+        self._confirmation_error=message
+        self._set_phase('Saving Delete recovery status…')
+        def current():return self._turn_current(turn) and self._retains(job) and not turn.get('ack_saved')
+        def committed():
+            turn['failure_active']=False
+            self._release_turn()
+            self.status('Delete needs attention — '+message);self._pending_changed();self.schedule()
+        def failed(error):
+            turn['failure_active']=False
+            self._confirmation_error=message+'; its recovery status could not be saved — '+str(error)
+            self.status(self._confirmation_error);self._pending_changed()
+        try:
+            accepted=self.window._commit_tag_state({('settings',KEY,'error'):message},(),committed,failed,current=current)
+        except (OSError,ValueError,TypeError) as error:
+            failed(error);return True
+        if not accepted:
+            turn['failure_active']=False;self.schedule()
+        return accepted
 
     def acknowledge(self,job,result):
         w=self.window
@@ -536,6 +1087,7 @@ class RemovalController(QObject):
         if (library is None or library.source_kind!='rekordbox-db'
                 or (str(library.source),library.source_library_id)!=(job['source'],job['library_id'])):
             self._fail(job,'The resulting library readback is unavailable; retry to finish Delete');return
+        self._set_phase('Saving deletion receipt…')
         before=deepcopy(w.settings);old_hidden=set(w.hidden)
         path=Path(job['folder'])/'plan.json';_regular(path);raw=path.read_bytes();plan=json.loads(raw)
         if result.get('outcome')!='committed' or result.get('plan_sha256')!=job['sha256']:
@@ -565,6 +1117,7 @@ class RemovalController(QObject):
                 w._publish_created_library(library)
                 w._after_track_edit(f"Removed {len(job['ids'])} from native Collection; files kept",
                                     persist=False,refresh_devices=False)
+            self._clear_phase()
             self.schedule();return
         done=w.settings.get(DONE,{})
         targets={target['id']:target for target in plan.get('targets',[])}
@@ -605,6 +1158,9 @@ class RemovalController(QObject):
             if plan['audio']:message+=' — files are in Trash'
             if kept:message+=f"; kept {kept} shared file{'s' if kept!=1 else ''}"
             w._after_track_edit(message,persist=False,refresh_devices=False)
+        self._clear_phase()
         self.schedule()
 
-    def stop(self):self.closing=True;self.timer.stop();self.tags.foreground_waiting=False
+    def stop(self):
+        self.closing=True;self.timer.stop();self.tags.foreground_waiting=False
+        self.ack.stop();self.admission.stop()

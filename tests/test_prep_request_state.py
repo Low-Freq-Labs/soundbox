@@ -47,6 +47,7 @@ class PrepRequestState(unittest.TestCase):
         self.opaque={'nested':{'values':[1,2,3]}}
         self.settings={'analysis_results':self.results,'future':self.opaque,'alias':self.opaque}
         self.host=_RequestHost();self.host.events=[]
+        self.host.state_lane=SimpleNamespace(enabled=False,grid=lambda _tid:None)
         self.host.window=SimpleNamespace(
             settings=self.settings,lib=Library({'fixture':self.track},[],'synthetic'),
             player_bar=SimpleNamespace(current_track=lambda:'fixture',_dur=100000,

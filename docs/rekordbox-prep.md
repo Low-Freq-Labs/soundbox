@@ -12,7 +12,15 @@ Rating, Label, Color and Key. Factual file properties remain read-only. Track In
 keeps its complete existing presentation, including native states that are not
 browser columns. Complete artwork and the full form precede the first frame.
 
-Whole Save validates every selected field before publishing any intent. It binds
+Supported input first enters a bounded, source/song/Restore-bound RAM FIFO with
+immediate pending cells. Ordinary writer activity does not refuse a new edit.
+Each accepted gesture retains its own values and order across track changes;
+Key/Color retain native IDs separately from captions. The free canonical lane
+prepares and persists the existing complete Save before native dispatch. RAM
+pending feedback is not a durable acknowledgement. Local metadata uses sparse
+canonical leaves without native requests.
+
+Whole Save validates every selected field before publishing native intent. It binds
 exact native ID/UUID/raw path, typed raw predecessors, catalog/related identities,
 overlay tokens and source/repository ownership. Missing raw facts are unavailable,
 not SQL NULL or an empty string.
@@ -90,7 +98,11 @@ page/slot through page or modifier changes. [Keyboard](KEYBOARD.md) covers input
 Constant-grid controls provide bar start, shifts, double/halve BPM and manual BPM
 within supported row/analysis states. Analysis Lock blocks edits. Preview uses the
 loaded rows; native persistence still requires exact source metadata, bounds and
-full byte-preserving transforms.
+full byte-preserving transforms. Prepared grid commands share the ordered
+cue/grid admission lane, including mixed nudges, first beat, tempo changes and
+track revisits; a gesture does not synchronously drain an earlier save. Native
+commands are recomputed and verified on their worker. Local grid/cue drafts and
+their queue publish atomically through the same canonical worker.
 
 Primary DAT/PQTZ edits preserve unrelated sections. EXT secondary-grid invalidation
 has its own exact native form; other EXT/2EX/XML/audio stay intact. Nudges/downbeat
@@ -117,6 +129,15 @@ Delete uses its separate reviewed plan and recoverable Trash transaction. The
 native-only Collection-removal mode remains disabled by its production feature
 flag; this does not disable the existing confirmed Collection/disk Graveyard path.
 
+Graveyard shows its existing Delete confirmation immediately from the prepared
+selection. Confirming hides the selected rows as pending and keeps “Deleting
+tracks…” in the bottom-left status while work continues. Browsing and other
+tracks' cue, grid, BPM and metadata edits remain available; shared database writes
+take ordered turns. Earlier accepted edits on the selected tracks finish before
+removal preparation. Failures appear inline. A committed deletion with an
+unfinished acknowledgement retains its exact receipt for Retry without repeating
+the source mutation or file removal.
+
 ## Completion and failure
 
 Freeze all changed requests before the first whole-Save apply. Independent native
@@ -126,7 +147,10 @@ A source commit with failed ACK retains its receipt for exact replay.
 Verification loss transiently retries or stops in RAM attention. It must not save
 an old queue/error over another canonical writer's newer intention. Quit closes
 admission and drains accepted source/ACK owners; verified durable idle failures
-remain visible for restart. No automatic whole-library rollback is permitted.
+remain visible for restart. RAM admission failures retain their exact plan for
+Retry; departure, Restore and Quit account for these pending gestures. Permission
+revocation refuses while RAM metadata admission remains unfinished. No automatic
+whole-library rollback is permitted.
 
 [Runtime contracts](runtime-contracts.md) own detailed guards;
 [developer map](developer-map.md) locates the implementation.

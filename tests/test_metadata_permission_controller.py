@@ -31,6 +31,7 @@ class QueuedPermissionHost:
         self.owner = object()
         self.current = True
         self.drain = jobs.PermissionDrainStatus()
+        self.admission_blocker = ''
         self.capabilities = {(authority.field, authority.profile): authority}
         self.prepared_capture = lifecycle.capture_permission(data_root, authority)
         self.notifications = []
@@ -53,6 +54,9 @@ class QueuedPermissionHost:
     def permission_capture(self, owner, field, profile):
         return (self.prepared_capture if self.permission_owner_current(owner)
                 and (field, profile) == (self.authority.field, self.authority.profile) else None)
+
+    def permission_admission_blocker(self, _owner):
+        return self.admission_blocker
 
     def permission_drain_status(self, _owner):
         return self.drain
@@ -148,6 +152,27 @@ class PermissionControllerBoundary(unittest.TestCase):
         self.assertEqual(self.host.capabilities, {})
         self.assertIs(json.loads(self.path.read_bytes())['accepted'], False)
         self.assertFalse(self.request(), 'Disabled permission was reconstructed from prepared state')
+
+    def test_ram_admission_blocker_refuses_before_capture_or_permission_work(self):
+        self.host.admission_blocker = 'Finish accepted metadata edits before revoking this permission'
+        with mock.patch.object(self.host, 'permission_capture', side_effect=AssertionError('RAM edit was bypassed')):
+            self.assertFalse(self.request())
+        self.assertFalse(self.controller.pending)
+        self.assertIn('accepted metadata edits', self.controller.error)
+        self.assertIsNone(self.host.work)
+        self.assertEqual(self.path.read_bytes(), self.raw)
+
+    def test_reentrant_ram_admission_during_capture_refuses_before_closing_edit_admission(self):
+        original = self.host.permission_capture
+        def capture(*args):
+            result = original(*args)
+            self.host.admission_blocker = 'Finish accepted metadata edits before revoking this permission'
+            return result
+        with mock.patch.object(self.host, 'permission_capture', side_effect=capture):
+            self.assertFalse(self.request())
+        self.assertFalse(self.controller.pending)
+        self.assertIsNone(self.host.work)
+        self.assertEqual(self.path.read_bytes(), self.raw)
 
     def test_active_work_waits_without_dispatching_or_discarding_queued_intentions(self):
         self.host.drain = jobs.PermissionDrainStatus(waiting=True)
@@ -367,7 +392,7 @@ class CompositionPermissionRevocation(unittest.TestCase):
         from desktop.metadata_controller import KEY
         before = self.digest()
         with mock.patch.object(self.metadata, 'schedule'):
-            self.assertTrue(self.metadata.enqueue('1', {'year': '2026'}))
+            self.assertTrue(self.case.enqueue_durable('1', {'year': '2026'}))
             pending = deepcopy(self.metadata.pending)
             self.select('year')
             self.section.revoke_permission.click()
@@ -387,9 +412,42 @@ class CompositionPermissionRevocation(unittest.TestCase):
         self.assertEqual(self.metadata.pending[0]['request'], pending[0]['request'])
         self.assertEqual(self.digest(), before)
 
+    def test_held_ram_edit_refuses_revocation_and_then_saves_under_original_permission_epoch(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        repository = self.w._state_repository
+        original = repository.commit_patch
+        epoch = self.tags.metadata_permission_epoch
+        def held(patch):
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError('Generated RAM admission fixture timed out')
+            return original(patch)
+        with mock.patch.object(repository, 'commit_patch', side_effect=held):
+            try:
+                self.assertTrue(self.metadata.enqueue('1', {'year': '2026'}))
+                self.case.wait(entered.is_set)
+                self.assertTrue(self.metadata.admission_pending)
+                self.assertFalse(self.controller.request_revoke('year', fields.profile_for('year')))
+                self.assertFalse(self.controller.pending)
+                self.assertIn('accepted metadata edits', self.controller.error)
+                self.assertIs(self.tags.metadata_permission_epoch, epoch)
+                self.assertEqual(self.year.read_bytes(), self.original_year)
+            finally:
+                release.set()
+            self.case.wait(lambda: not self.metadata.admission_pending and self.case.done())
+        self.assertFalse(self.metadata.admission_error)
+        self.assertEqual(self.w.lib.tracks_by_id['1'].year, '2026')
+        self.assertIs(self.tags.metadata_permission_epoch, epoch)
+        self.assertTrue(self.controller.request_revoke('year', fields.profile_for('year')))
+        self.case.wait(self.complete)
+        self.assertFalse(self.controller.error)
+        self.assertIs(json.loads(self.year.read_bytes())['accepted'], False)
+        self.assertEqual(self.rating.read_bytes(), self.original_rating)
+
     def test_inactive_captured_request_blocks_revocation_and_preserves_exact_grant(self):
         with mock.patch.object(self.metadata, 'schedule'):
-            self.assertTrue(self.metadata.enqueue('1', {'year': '2026'}))
+            self.assertTrue(self.case.enqueue_durable('1', {'year': '2026'}))
             self.metadata.pump()
             self.case.wait(lambda: bool(self.metadata.pending[0]['request']['fields'][0]['request'])
                            and not self.tags.owned and not self.case.case.coordinator.pending)
@@ -511,7 +569,7 @@ class CompositionPermissionRevocation(unittest.TestCase):
     def test_malformed_saved_head_reaches_queue_attention_without_timer_exception_or_source_dispatch(self):
         from desktop.metadata_controller import KEY
         with mock.patch.object(self.metadata, 'schedule'):
-            self.assertTrue(self.metadata.enqueue('1', {'year': '2026'}))
+            self.assertTrue(self.case.enqueue_durable('1', {'year': '2026'}))
             self.select('year')
             self.section.revoke_permission.click()
             self.w.settings[KEY][0]['request']['fields'] = None

@@ -90,7 +90,15 @@ class Track:
 
     @property
     def native_path(self) -> Path:
-        return Path(self.source_native_path) if self.source_native_path else self.path
+        """Normalize exact current spelling; this cache supplies no file proof."""
+        raw = self.source_native_path
+        if not raw:
+            return self.path
+        cached = getattr(self, '_decoded_native_location', None)
+        if cached is None or cached[0] != raw:
+            cached = (raw, Path(raw))
+            self._decoded_native_location = cached
+        return cached[1]
 
     @property
     def path(self) -> Path:

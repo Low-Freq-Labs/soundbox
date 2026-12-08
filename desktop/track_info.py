@@ -60,6 +60,8 @@ def _native_form(window,track):
             except (ValueError,WriteProofError):continue
             for name,value in intents(job):
                 if name in metadata_catalog.TABLES:values[metadata_fields.field_contract(name).editor]=value
+        admission=getattr(controller,'admission',None)
+        if admission is not None:values.update(admission.editor_values(track))
     return {name:rows for name,rows in choices.items() if rows},values,catalogs,deepcopy(track.source_metadata_raw)
 
 
@@ -406,14 +408,15 @@ class TrackInfoMixin:
             return (self.art_cache.scope_owner is scope_owner and selected is not None
                     and _edit_current(self,edit_owner)
                     and _edit_identity(self.lib,selected)==identity)
-        def current():
+        def current(*,metadata_save=False):
             if not binding_current():
                 self._flash_status('The song identity changed; reopen Track information before editing');return False
-            if getattr(self,'_state_publication',False):
+            admission=getattr(getattr(self,'metadata_controller',None),'admission',None)
+            if getattr(self,'_state_publication',False) and not (metadata_save and admission is not None and admission.enabled):
                 self._flash_status('Finishing the current save; try the information edit again',8);return False
             return True
         def save(changes):
-            if not current():return False
+            if not current(metadata_save=True):return False
             return (self._save_track_info(tid,changes,native_catalogs=native_catalogs,native_observations=native_observations)
                     if native_catalogs is not None
                     else self._save_track_info(tid,changes))
@@ -435,6 +438,9 @@ class TrackInfoMixin:
             return (controller.enqueue(tid,changes,catalogs=native_catalogs,observations=native_observations)
                     if native_catalogs is not None
                     else controller.enqueue(tid,changes))
+        admission=getattr(controller,'admission',None)
+        if admission is not None and admission.enabled:
+            return admission.enqueue_local(tid,changes)
         extra=validate({k:v for k,v in changes.items() if k not in ('title','artist')})
         for key,limit in (('title',TITLE_MAX),('artist',ARTIST_MAX)):
             if key in changes and (not changes[key].strip() or len(changes[key])>limit):

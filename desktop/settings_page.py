@@ -11,7 +11,7 @@ time the gear opens.
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QColorDialog, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
@@ -250,9 +250,9 @@ class SettingsPageMixin:
         self._grave_storage=QLabel('');self._grave_storage.setObjectName('SettingsSub')
         gl.addWidget(self._grave_storage)
         self._grave_delete=QPushButton('Delete from Collection and disk…')
-        self._grave_delete.clicked.connect(self.removal_controller.request)
+        self._grave_delete.clicked.connect(self.removal_controller.button_clicked)
         self._grave_delete.setEnabled(False)
-        self._grave.itemSelectionChanged.connect(lambda:self._grave_delete.setEnabled(bool(self._grave.selectedItems())))
+        self._grave.itemSelectionChanged.connect(self.removal_controller.refresh_feedback)
         gl.addWidget(self._grave_delete,0,Qt.AlignRight)
         gsub = QLabel("Tracks removed from Collection (and removed from playlists) "
                       "rest here. Double-click to load and listen. Select one or "
@@ -601,21 +601,28 @@ class SettingsPageMixin:
         from .model import row_matches
         terms=self._search_terms()
         controller=getattr(self,'graveyard_controller',None)
-        for i in range(g.topLevelItemCount()):
-            item=g.topLevelItem(i);data=item.data(0,_GRAVE_ROLE)
-            if not data:continue
-            if not terms:
-                item.setHidden(False)
-                continue
-            tid=data[1];row=controller.info(tid) if controller else None
-            if row is None:
-                track=self.lib.tracks_by_id.get(tid) if self.lib else None
-                row=dict(title=item.text(0),artist=self.overrides.get(tid) or (track.artist if track else ''),
-                    bpm=track.bpm if track else '',key=track.key if track else '',
-                    genre=track.genre if track else '',format=track.path.suffix.lstrip('.') if track else '')
-            hidden=not row_matches(row,terms)
-            if hidden:item.setSelected(False)
-            item.setHidden(hidden)
+        removal=getattr(self,'removal_controller',None)
+        pending=getattr(removal,'pending_delete_ids',())
+        with QSignalBlocker(g):
+            for i in range(g.topLevelItemCount()):
+                item=g.topLevelItem(i);data=item.data(0,_GRAVE_ROLE)
+                if not data:continue
+                if data[1] in pending:
+                    item.setSelected(False)
+                    item.setHidden(True)
+                    continue
+                if not terms:
+                    item.setHidden(False)
+                    continue
+                tid=data[1];row=controller.info(tid) if controller else None
+                if row is None:
+                    track=self.lib.tracks_by_id.get(tid) if self.lib else None
+                    row=dict(title=item.text(0),artist=self.overrides.get(tid) or (track.artist if track else ''),
+                        bpm=track.bpm if track else '',key=track.key if track else '',
+                        genre=track.genre if track else '',format=track.path.suffix.lstrip('.') if track else '')
+                hidden=not row_matches(row,terms)
+                if hidden:item.setSelected(False)
+                item.setHidden(hidden)
         if controller:controller.selection_changed()
 
     def _grave_view_scope(self):
@@ -648,6 +655,11 @@ class SettingsPageMixin:
         if g.selectedItems():
             menu.addSeparator()
             menu.addAction('Delete from Collection and disk…',self._grave_menu_action(self.removal_controller.request))
+        admission=getattr(self.removal_controller,'admission',None)
+        if getattr(admission,'error','') and getattr(admission,'pending',False):
+            menu.addSeparator()
+            menu.addAction('Discard unsaved Delete selection',self._grave_menu_action(
+                self.removal_controller.discard_admission))
         exec_transient_menu(menu, g.mapToGlobal(pos))
 
     def _grave_load(self, item):
@@ -728,7 +740,7 @@ class SettingsPageMixin:
                 or getattr(getattr(self,'prep_controller',None),'admission_pending',False)
                 or getattr(getattr(self,'prep_controller',None),'admission_error','')
                 or any(getattr(getattr(self,name,None),'admission_pending',False)
-                       for name in ('playlist_controller','tag_definition_controller'))
+                       for name in ('playlist_controller','tag_definition_controller','metadata_controller','removal_controller'))
                 or getattr(getattr(getattr(self,'tag_controller',None),'tag_state_lane',None),'pending',False)
                 or getattr(getattr(getattr(self,'tag_controller',None),'tag_state_lane',None),'error','')
                 or self._device_coordinator.active is not None):

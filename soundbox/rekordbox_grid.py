@@ -127,9 +127,11 @@ def _validated(beats: tuple[Beat, ...]) -> tuple[Beat, ...]:
         raise WriteProofError('A grid needs at least one beat')
     previous = -1
     for i, beat in enumerate(beats):
-        if (not isinstance(beat, Beat)
-                or any(type(v) is not int for v in
-                       (beat.number, beat.tempo, beat.time_ms))
+        if not isinstance(beat, Beat):
+            raise WriteProofError('Invalid or discontinuous primary grid')
+        number, tempo, time_ms = beat.number, beat.tempo, beat.time_ms
+        if (type(number) is not int or type(tempo) is not int
+                or type(time_ms) is not int
                 or not 1 <= beat.number <= 4 or not 1 <= beat.tempo <= 65535
                 or not previous < beat.time_ms <= 0xffffffff
                 or (i and beat.number != beats[i - 1].number % 4 + 1)):

@@ -18,11 +18,12 @@ def song_pin(track):
     if (identity.startswith('sb-') and len(identity) == 15
             and all(value in '0123456789abcdef' for value in identity[3:])):
         return identity, '', '', str(track.path), str(track.path), ''
+    path = str(track.path)
     return (track.track_id, track.native_id, track.source_uuid,
-            str(track.path), str(track.native_path), track.source_native_path)
+            path, str(track.native_path) if track.source_native_path else path, track.source_native_path)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Entry:
     token: tuple
     song: tuple
@@ -76,11 +77,24 @@ def occurrence_tokens(rows, identity):
 
 
 def capture(library, view, rows, identity):
+    return _capture(library, view, rows, identity)
+
+
+def capture_rows(library, view, rows, identity) -> tuple[Order, tuple[int, ...]]:
+    """Capture occurrence-to-browser-row correspondence in the same pass."""
+    row_indices = []
+    order = _capture(library, view, rows, identity, row_indices=row_indices)
+    return order, tuple(row_indices)
+
+
+def _capture(library, view, rows, identity, *, row_indices=None):
     entries = []
-    for row, token in zip(rows, occurrence_tokens(rows, identity)):
+    for row_index, (row, token) in enumerate(zip(rows, occurrence_tokens(rows, identity))):
         track = library.tracks_by_id.get(row.get('id'))
         if track is not None:
             entries.append(Entry(token, song_pin(track)))
+            if row_indices is not None:
+                row_indices.append(row_index)
     return Order(source_scope(library), view, tuple(entries))
 
 

@@ -15,7 +15,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from scripts.test_suites import LEVELS, load_catalog, normalize_selector, suite_plan
+from scripts.test_suites import LEVELS, NATIVE_MODULES, load_catalog, normalize_selector, suite_plan
 
 
 _COCOA_TEST_ARGUMENTS = ('-ApplePersistenceIgnoreState','YES',
@@ -277,9 +277,9 @@ def main():
     cases = (focused_cases(args.focus) if args.focus else
              list(flatten(unittest.defaultTestLoader.discover(str(ROOT / 'tests')))))
     discovery_seconds=time.monotonic()-discovery_started
-    native = lambda case: case.__class__.__module__.split('.')[-1] == 'test_native_deck'
+    native = lambda case: case.__class__.__module__.split('.')[-1] in NATIVE_MODULES
     if args.focus and args.phase=='offscreen' and any(native(case) for case in cases):
-        parser.error('Native deck tests require --cocoa')
+        parser.error('Native Cocoa tests require --cocoa')
     selected = cases if args.focus else [case for case in cases if native(case) == (args.phase == 'native')]
     all_ids, ids = [c.id() for c in cases], [c.id() for c in selected]
     if len(set(all_ids)) != len(all_ids) or not ids:

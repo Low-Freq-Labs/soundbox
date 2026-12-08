@@ -24,6 +24,10 @@
         "test_graveyard_presentation",
         "test_graveyard_readiness",
         "test_graveyard_ui",
+        "test_removal_feedback",
+        "test_removal_plan",
+        "test_removal_checkpoint",
+        "test_removal_edit_concurrency",
         "test_import_analysis_flow",
         "test_import_relink_controller",
         "test_local_folder_deletion",
@@ -55,6 +59,8 @@
         "test_registration_pilot",
         "test_registration_proof",
         "test_registration_store",
+        "test_removal_lifecycle",
+        "test_removal_source_turn",
         "test_removal_store",
         "test_save_shutdown",
         "test_state_commit"
@@ -223,7 +229,11 @@
         "test_manual_metadata_context",
         "test_rekordbox_installations",
         "test_inline_metadata_editing",
-        "test_track_info_layout"
+        "test_track_info_layout",
+        "test_metadata_admission",
+        "test_metadata_presentation",
+        "test_metadata_occurrence_admission",
+        "test_mixed_track_native_writes"
       ],
       "recovery": [
         "test_rekordbox_metadata_store",
@@ -381,7 +391,10 @@
         "test_rekordbox_cue_metadata",
         "test_rekordbox_cues",
         "test_rekordbox_grid",
-        "test_prepared_live_grid"
+        "test_prepared_live_grid",
+        "test_prep_edit_pressure",
+        "test_prep_queue_publication_reuse",
+        "test_mixed_track_native_writes"
       ],
       "recovery": [
         "test_rekordbox_cue_store",
@@ -885,6 +898,9 @@
       "integration": [
         "test_app_icon",
         "test_app_preference_persistence",
+        "test_window_geometry",
+        "test_playlist_click_drag",
+        "test_graveyard_delete_cocoa",
         "test_artwork_completion",
         "test_choices",
         "test_desktop_runtime",
@@ -946,10 +962,12 @@
         "test_app_provenance"
       ],
       "integration": [
+        "test_finishing_benchmark",
         "test_startup_benchmark",
         "test_startup",
         "test_track_load_benchmark",
-        "test_native_deck.TrackLoadBenchmark"
+        "test_native_deck.TrackLoadBenchmark",
+        "test_edit_pipeline_pressure"
       ],
       "recovery": [
         "test_package_runtime_code",

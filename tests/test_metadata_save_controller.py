@@ -128,6 +128,9 @@ class CompleteSaveController(unittest.TestCase):
 
     def wait(self, predicate):self.case.wait(predicate)
 
+    def enqueue_durable(self, *args, **kwargs):
+        return self.case.enqueue_durable(*args, **kwargs)
+
     def configure_analysed_route(self, *, explicit=True):
         from soundbox.rekordbox_write import _connect
         connection = _connect(self.w.lib.source)
@@ -190,7 +193,7 @@ class CompleteSaveController(unittest.TestCase):
     def test_postcapture_later_noop_permission_revocation_blocks_first_switch_sql(self):
         self.configure_mixed_analysed_route(revoke_after_capture=True)
         counter = self.counter()
-        self.assertTrue(self.controller.enqueue('1',
+        self.assertTrue(self.enqueue_durable('1',
             {'hotCueAutoLoad': 'Off', 'lyricist': 'Unchanged lyricist'}))
         self.wait(self.finished_or_attention)
         self.assertTrue(self.controller.pending)
@@ -215,7 +218,7 @@ class CompleteSaveController(unittest.TestCase):
             return original(lib)
 
         with mock.patch.object(self.controller, '_readback', drift):
-            self.assertTrue(self.controller.enqueue('1',
+            self.assertTrue(self.enqueue_durable('1',
                 {'hotCueAutoLoad': 'Off', 'lyricist': 'Unchanged lyricist'}))
             self.wait(self.finished_or_attention)
         self.assertEqual(len(calls), 2)
@@ -229,25 +232,25 @@ class CompleteSaveController(unittest.TestCase):
         self.w.lib.tracks_by_id['1'].source_metadata_raw.pop('ServiceID', None)
         before = read_state(self.w._state_repository.path)
         with mock.patch.object(self.controller.whole_saves, '_store', side_effect=AssertionError('Gesture read source')):
-            self.assertFalse(self.controller.enqueue('1', {'hotCueAutoLoad': 'Off'}))
+            self.assertFalse(self.enqueue_durable('1', {'hotCueAutoLoad': 'Off'}))
         self.assertEqual(read_state(self.w._state_repository.path), before)
         self.assertFalse(self.controller.pending)
 
     def test_analysed_generated_noop_and_causal_off_on_complete_with_exact_raw_case(self):
         self.configure_analysed_route()
         counter = self.counter()
-        self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'On'}))
+        self.assertTrue(self.enqueue_durable('1', {'hotCueAutoLoad': 'On'}))
         self.wait(self.done)
         self.assertEqual(self.raw()['HotCueAutoLoad'], 'on')
         self.assertEqual(self.counter(), counter)
         with mock.patch.object(self.controller, 'schedule'):
-            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'Off'}))
-            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'On'}))
+            self.assertTrue(self.enqueue_durable('1', {'hotCueAutoLoad': 'Off'}))
+            self.assertTrue(self.enqueue_durable('1', {'hotCueAutoLoad': 'On'}))
             second = self.controller.pending[1]['request']['fields'][0]
             self.assertEqual((second['raw_expected'], second['expected'], second['value']), ('on', 'on', 'ON'))
             self.assertIsNotNone(second['predecessor'])
             held = deepcopy(self.controller.pending)
-            self.assertFalse(self.controller.enqueue('1', {'hotCueAutoLoad': 'Off'}))
+            self.assertFalse(self.enqueue_durable('1', {'hotCueAutoLoad': 'Off'}))
             self.assertEqual(self.controller.pending, held)
         self.controller.schedule()
         self.wait(self.done)
@@ -257,7 +260,7 @@ class CompleteSaveController(unittest.TestCase):
     def test_analysed_noop_reloads_permission_after_admission_before_ack(self):
         permission = self.configure_analysed_route()
         with mock.patch.object(self.controller, 'schedule'):
-            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'On'}))
+            self.assertTrue(self.enqueue_durable('1', {'hotCueAutoLoad': 'On'}))
             permission[0] = False
         self.controller.schedule()
         self.wait(self.finished_or_attention)
@@ -268,7 +271,7 @@ class CompleteSaveController(unittest.TestCase):
     def test_analysed_noop_rejects_service_drift_before_fresh_ack(self):
         self.configure_analysed_route()
         with mock.patch.object(self.controller, 'schedule'):
-            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'On'}))
+            self.assertTrue(self.enqueue_durable('1', {'hotCueAutoLoad': 'On'}))
             from soundbox.rekordbox_write import _connect
             connection = _connect(self.w.lib.source)
             try:
@@ -294,14 +297,14 @@ class CompleteSaveController(unittest.TestCase):
             return original(lib)
 
         with mock.patch.object(self.controller, '_readback', drift):
-            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'Off'}))
+            self.assertTrue(self.enqueue_durable('1', {'hotCueAutoLoad': 'Off'}))
             self.wait(self.finished_or_attention)
         self.assertTrue(self.controller.pending, 'Ineligible final readback retired the queued Save')
         self.assertTrue(self.controller.pending[0]['error'])
         self.assertEqual(self.raw()['HotCueAutoLoad'], '')
 
     def done(self):
-        return (not self.controller.pending and not self.w.settings.get(ACKS) and not self.tags.owned
+        return (not self.controller.admission_pending and not self.controller.pending and not self.w.settings.get(ACKS) and not self.tags.owned
                 and not self.case.coordinator.pending and not self.controller.tasks.pending)
 
     def raw(self):
@@ -346,7 +349,7 @@ class CompleteSaveController(unittest.TestCase):
 
     def test_whole_three_field_save_and_all_requests_are_durable_before_first_apply(self):
         self.prepare_native_values(HotCueAutoLoad='on')
-        c = self.controller; before = self.counter(); applies = []; apply = native.SourceMetadataFieldStore.apply
+        before = self.counter(); applies = []; apply = native.SourceMetadataFieldStore.apply
         def checked(store, request, **kwargs):
             queue = read_state(self.w._state_repository.path)['settings'][KEY]
             save = queue[0]['request']
@@ -354,7 +357,7 @@ class CompleteSaveController(unittest.TestCase):
             self.assertEqual(save['fields'][save['cursor']]['request'], request)
             applies.append(request['field']); return apply(store, request, **kwargs)
         with mock.patch.object(native.SourceMetadataFieldStore, 'apply', checked):
-            self.assertTrue(c.enqueue('1', {'year': '2026', 'rating': '5', 'hotCueAutoLoad': 'Off'}))
+            self.assertTrue(self.enqueue_durable('1', {'year': '2026', 'rating': '5', 'hotCueAutoLoad': 'Off'}))
             initial = read_state(self.w._state_repository.path)['settings'][KEY][0]
             self.assertTrue(jobs.is_save(initial))
             self.assertTrue(all(row['request'] is None for row in initial['request']['fields']))
@@ -368,8 +371,8 @@ class CompleteSaveController(unittest.TestCase):
     def test_queued_rating_then_initial_noop_resolves_the_causal_predecessor_with_older_ack(self):
         self.prepare_native_values(Rating=3)
         c = self.controller; before = self.counter()
-        self.assertTrue(c.enqueue('1', {'rating': '5'}))
-        self.assertTrue(c.enqueue('1', {'rating': '3'}))
+        self.assertTrue(self.enqueue_durable('1', {'rating': '5'}))
+        self.assertTrue(self.enqueue_durable('1', {'rating': '3'}))
         second = c.pending[1]['request']['fields'][0]
         self.assertTrue(second['noop']); self.assertIsNotNone(second['predecessor'])
         self.wait(self.done)
@@ -380,7 +383,7 @@ class CompleteSaveController(unittest.TestCase):
     def test_unmeasured_on_refuses_whole_mixed_gesture_before_state_or_source_admission(self):
         before=read_state(self.w._state_repository.path);raw=self.raw();counter=self.counter()
         with mock.patch.object(self.controller.whole_saves,'factory',side_effect=AssertionError('No source capture')):
-            self.assertFalse(self.controller.enqueue('1',{'year':'2026','hotCueAutoLoad':'On'}))
+            self.assertFalse(self.enqueue_durable('1',{'year':'2026','hotCueAutoLoad':'On'}))
         self.assertFalse(self.controller.pending)
         self.assertEqual(read_state(self.w._state_repository.path),before)
         self.assertEqual(self.raw(),raw);self.assertEqual(self.counter(),counter)
@@ -389,7 +392,7 @@ class CompleteSaveController(unittest.TestCase):
         self.prepare_native_values(HotCueAutoLoad='on')
         c=self.controller;before=self.counter()
         with mock.patch.object(c,'schedule'):
-            self.assertTrue(c.enqueue('1',{'hotCueAutoLoad':'Off'}))
+            self.assertTrue(self.enqueue_durable('1',{'hotCueAutoLoad':'Off'}))
             held=deepcopy(c.pending);state=read_state(self.w._state_repository.path)
             self.assertFalse(c.enqueue('1',{'hotCueAutoLoad':'On'}))
             self.assertEqual(c.pending,held)
@@ -400,7 +403,7 @@ class CompleteSaveController(unittest.TestCase):
 
     def test_catalog_save_keeps_native_ids_with_pending_camelot_and_verified_complete_rows(self):
         self.catalog_source(); catalogs = deepcopy(self.w.lib.source_metadata_catalogs)
-        self.assertTrue(self.controller.enqueue('1', {'key': '701', 'color': '7'}, catalogs=catalogs))
+        self.assertTrue(self.enqueue_durable('1', {'key': '701', 'color': '7'}, catalogs=catalogs))
         self.assertEqual(self.controller.display_fields(self.w.lib.tracks_by_id['1']), {'key': '9A', 'color': '7'})
         self.wait(self.done)
         self.assertEqual((self.raw()['KeyID'], self.raw()['ColorID']), ('701', '7'))
@@ -414,7 +417,7 @@ class CompleteSaveController(unittest.TestCase):
         connection = _connect(self.w.lib.source)
         try:connection.execute("UPDATE djmdKey SET ScaleName='F#m' WHERE ID='701'")
         finally:connection.close()
-        self.assertTrue(self.controller.enqueue('1', {'year': '2026', 'key': '701'}, catalogs=catalogs))
+        self.assertTrue(self.enqueue_durable('1', {'year': '2026', 'key': '701'}, catalogs=catalogs))
         self.wait(lambda: bool(self.controller.pending[0]['error']) and not self.tags.owned)
         self.assertEqual((self.raw()['ReleaseYear'], self.raw()['KeyID']), (0, '700'))
         self.assertEqual(self.counter(), 40)
@@ -429,7 +432,7 @@ class CompleteSaveController(unittest.TestCase):
         finally:connection.close()
         self.w.lib = rekordbox_db.load_live(self.w.lib.source, resolve_media_paths=False); self.tags.lib = self.w.lib
         before = deepcopy(self.w.settings)
-        self.assertFalse(self.controller.enqueue('1', {'year': '2026', 'rating': '5'}, observations=opening))
+        self.assertFalse(self.enqueue_durable('1', {'year': '2026', 'rating': '5'}, observations=opening))
         self.assertEqual(self.w.settings, before); self.assertEqual(self.counter(), 40)
         self.assertEqual((self.raw()['ReleaseYear'], self.raw()['Rating']), (2025, 0))
         self.assertFalse(self.case.published)
@@ -441,13 +444,13 @@ class CompleteSaveController(unittest.TestCase):
         try:connection.execute("UPDATE djmdContent SET Rating=5 WHERE ID='1'")
         finally:connection.close()
         self.w.lib = rekordbox_db.load_live(self.w.lib.source, resolve_media_paths=False); self.tags.lib = self.w.lib
-        self.assertTrue(self.controller.enqueue('1', {'year': '2026'}, observations=opening))
+        self.assertTrue(self.enqueue_durable('1', {'year': '2026'}, observations=opening))
         self.wait(self.done)
         self.assertEqual((self.raw()['ReleaseYear'], self.raw()['Rating']), (2026, 5))
         self.assertEqual(self.counter(), 42)
 
     def test_matching_analysis_precedes_capture_of_an_uncaptured_complete_save(self):
-        self.assertTrue(self.controller.enqueue('1', {'year': '2026'})); self.controller.timer.stop()
+        self.assertTrue(self.enqueue_durable('1', {'year': '2026'})); self.controller.timer.stop()
         self.w.settings['native_analysis_jobs'] = [dict(source=str(self.w.lib.source), library_id='123',
                                                        local_id='1', error='', state='queued')]
         publisher = SimpleNamespace(schedule=mock.Mock()); self.w.native_analysis_controller = publisher
@@ -478,7 +481,7 @@ class CompleteSaveController(unittest.TestCase):
     def test_normal_prepared_permissions_dispatch_mixed_save_without_injected_factory(self):
         self.use_prepared_permissions('title','artist','year')
         self.assertTrue(self.tags.metadata_fields_available(self.w.lib,('title','artist','year')))
-        self.assertTrue(self.controller.enqueue('1',{'title':'Normal title','artist':'Normal artist','year':'2026'}))
+        self.assertTrue(self.enqueue_durable('1',{'title':'Normal title','artist':'Normal artist','year':'2026'}))
         self.wait(self.done)
         self.assertEqual((self.w.lib.tracks_by_id['1'].name,self.w.lib.tracks_by_id['1'].artist,self.raw()['ReleaseYear']),
                          ('Normal title','Normal artist',2026))
@@ -488,10 +491,11 @@ class CompleteSaveController(unittest.TestCase):
         self.use_prepared_permissions('year')
         before=deepcopy(self.w.settings)
         with mock.patch.object(self.controller,'_enqueue_legacy',return_value=False) as legacy:
-            self.assertFalse(self.controller.enqueue('1',{'title':'Legacy title'}));legacy.assert_called_once()
-        self.assertFalse(self.controller.enqueue('1',{'title':'Unavailable title','year':'2026'}))
+            self.assertFalse(self.controller.enqueue('1',{'title':'Legacy title'}));legacy.assert_not_called()
+        self.assertFalse(self.controller.admission_pending)
+        self.assertFalse(self.enqueue_durable('1',{'title':'Unavailable title','year':'2026'}))
         self.assertEqual(self.w.settings,before);self.assertEqual(self.counter(),40)
-        self.assertTrue(self.controller.enqueue('1',{'year':'2026'}));self.wait(self.done)
+        self.assertTrue(self.enqueue_durable('1',{'year':'2026'}));self.wait(self.done)
         self.assertEqual(self.counter(),42)
 
     def test_prepared_permission_admission_has_no_io_and_revocation_blocks_worker_before_sql(self):
@@ -499,7 +503,7 @@ class CompleteSaveController(unittest.TestCase):
         self.use_prepared_permissions('title','year')
         with mock.patch.object(native,'load_authority',side_effect=AssertionError('Permission IO during gesture')), \
                 mock.patch.object(legacy,'load_authority',side_effect=AssertionError('Legacy permission IO during gesture')):
-            self.assertTrue(self.controller.enqueue('1',{'title':'Normal title','year':'2026'}))
+            self.assertTrue(self.enqueue_durable('1',{'title':'Normal title','year':'2026'}))
         permission=self.tags.data_root/native.authority_filename('year')
         permission.write_text(json.dumps({**json.loads(permission.read_text()),'accepted':False}))
         self.wait(lambda:bool(self.controller.pending[0]['error']) and not self.tags.owned)
@@ -570,7 +574,7 @@ class CompleteSaveController(unittest.TestCase):
     def test_unverified_same_library_cannot_dispatch_a_frozen_wrapper(self):
         self.enterContext(mock.patch.object(self.tags,'_prepare_native_version'))
         with mock.patch.object(self.controller,'schedule'):
-            self.assertTrue(self.controller.enqueue('1',{'year':'2026'}));self.controller.timer.stop();self.controller.pump()
+            self.assertTrue(self.enqueue_durable('1',{'year':'2026'}));self.controller.timer.stop();self.controller.pump()
             self.wait(lambda:bool(self.controller.pending[0]['request']['fields'][0]['request'])
                       and not self.tags.owned and not self.case.coordinator.pending)
         before=deepcopy(self.controller.pending)
@@ -587,7 +591,7 @@ class CompleteSaveController(unittest.TestCase):
         self.enterContext(mock.patch.object(self.tags,'_prepare_native_version'))
         entered=threading.Event();release=threading.Event();self.addCleanup(release.set)
         with mock.patch.object(self.controller,'schedule'):
-            self.assertTrue(self.controller.enqueue('1',{'year':'2026'}));self.controller.timer.stop();self.controller.pump()
+            self.assertTrue(self.enqueue_durable('1',{'year':'2026'}));self.controller.timer.stop();self.controller.pump()
             self.wait(lambda:bool(self.controller.pending[0]['request']['fields'][0]['request'])
                       and not self.tags.owned and not self.case.coordinator.pending)
             before=deepcopy(self.controller.pending)
@@ -624,7 +628,7 @@ class CompleteSaveController(unittest.TestCase):
             self.assertTrue(saved['settings'][alias_intents.ORIGINS])
             applies.append(request['field']);return apply(store,request,**kwargs)
         with mock.patch.object(native.SourceMetadataFieldStore,'apply',checked):
-            self.assertTrue(self.controller.enqueue('1',{'title':'Manual title','artist':'Manual artist','year':'2026'}))
+            self.assertTrue(self.enqueue_durable('1',{'title':'Manual title','artist':'Manual artist','year':'2026'}))
             pending=self.controller.pending[0]['request']
             self.assertEqual([row['field'] for row in pending['fields']],['title','artist','year'])
             self.assertTrue(all(row['curation'] is not None for row in pending['fields'][:2]))
@@ -637,7 +641,7 @@ class CompleteSaveController(unittest.TestCase):
         self.assertEqual(origin['provenance']['raw'],dict(title=raw_title,artist=''))
         self.assertEqual(set(origin['provenance']['acks']),{'title','artist'})
         self.assertNotIn('1',self.w.titles);self.assertEqual(self.w.overrides['1'],'Manual artist')
-        self.assertTrue(self.controller.enqueue('1',{'title':'','year':'2027'}))
+        self.assertTrue(self.enqueue_durable('1',{'title':'','year':'2027'}))
         self.wait(self.done)
         self.assertEqual((self.w.lib.tracks_by_id['1'].name,self.w.lib.tracks_by_id['1'].artist,self.raw()['ReleaseYear']),
                          (raw_title,'Manual artist',2027))
@@ -645,7 +649,7 @@ class CompleteSaveController(unittest.TestCase):
 
     def test_invalid_last_field_in_mixed_gesture_publishes_no_text_curation_or_native_write(self):
         before=deepcopy(self.w.settings);titles=self.w.titles;artists=self.w.overrides
-        self.assertFalse(self.controller.enqueue('1',{'title':'Manual title','artist':'Manual artist','rating':'6'}))
+        self.assertFalse(self.enqueue_durable('1',{'title':'Manual title','artist':'Manual artist','rating':'6'}))
         self.assertEqual(self.w.settings,before);self.assertIs(self.w.titles,titles);self.assertIs(self.w.overrides,artists)
         self.assertEqual(self.counter(),40);self.assertFalse(self.case.published)
 
@@ -655,7 +659,7 @@ class CompleteSaveController(unittest.TestCase):
         raw_title=self.w.lib.tracks_by_id['1'].name
         before=engine.track_row(self.w.lib.tracks_by_id['1'],self.w.overrides,self.w.titles,
                                 library=self.w.lib,registry=self.w.lib.artist_registry)
-        self.assertTrue(self.controller.enqueue('1',{'artist':'Manual artist','year':'2026'}))
+        self.assertTrue(self.enqueue_durable('1',{'artist':'Manual artist','year':'2026'}))
         desired={row['field']:row['value'] for row in self.controller.pending[0]['request']['fields']}
         self.assertEqual(desired,dict(title=before['title'],artist='Manual artist',year=2026))
         self.wait(self.done)
@@ -669,9 +673,9 @@ class CompleteSaveController(unittest.TestCase):
 
     def test_mixed_artist_save_retains_required_title_shield_after_all_field_acks(self):
         from soundbox import alias_intents, engine
-        self.assertTrue(self.controller.enqueue('1',{'title':'Song - Beta','artist':'Alpha'}));self.wait(self.done)
+        self.assertTrue(self.enqueue_durable('1',{'title':'Song - Beta','artist':'Alpha'}));self.wait(self.done)
         self.case.choose_manual_mode('clean')
-        self.assertTrue(self.controller.enqueue('1',{'artist':'Beta','year':'2026'}))
+        self.assertTrue(self.enqueue_durable('1',{'artist':'Beta','year':'2026'}))
         self.assertEqual([row['field'] for row in self.controller.pending[0]['request']['fields']],['artist','year'])
         self.assertEqual(self.w.titles['1'],'Song - Beta')
         self.wait(self.done)
@@ -684,7 +688,7 @@ class CompleteSaveController(unittest.TestCase):
 
     def test_stale_last_mixed_field_refuses_all_requests_before_first_text_write(self):
         from soundbox.rekordbox_write import _connect
-        self.assertTrue(self.controller.enqueue('1',{'title':'Manual title','artist':'Manual artist','year':'2026'}))
+        self.assertTrue(self.enqueue_durable('1',{'title':'Manual title','artist':'Manual artist','year':'2026'}))
         conn=_connect(self.w.lib.source)
         try:conn.execute("UPDATE djmdContent SET ReleaseYear=2025 WHERE ID='1'")
         finally:conn.close()
@@ -696,13 +700,16 @@ class CompleteSaveController(unittest.TestCase):
 
     def test_failed_mixed_admission_restores_all_curation_roots_but_preserves_newer_preference(self):
         before=deepcopy(self.w.settings);titles=self.w.titles;artists=self.w.overrides
-        def fail():
-            self.w.settings={**self.w.settings,'newer_preference':'Keep'};return False
-        with mock.patch.object(self.w,'_save_state',side_effect=fail):
-            self.assertFalse(self.controller.enqueue('1',{'title':'Manual title','artist':'Manual artist','year':'2026'}))
+        def fail(*args,**kwargs):raise OSError('Generated mixed admission storage refusal')
+        with mock.patch.object(self.w._state_repository,'commit_patch',side_effect=fail):
+            self.w.settings={**self.w.settings,'newer_preference':'Keep'}
+            self.assertFalse(self.enqueue_durable('1',{'title':'Manual title','artist':'Manual artist','year':'2026'}))
         self.assertEqual(self.w.settings,{**before,'newer_preference':'Keep'})
         self.assertIs(self.w.titles,titles);self.assertIs(self.w.overrides,artists)
         self.assertEqual(self.counter(),40)
+        self.assertTrue(self.controller.admission_pending)
+        self.assertIsNone(self.controller.admission.failure_retention_capture())
+        self.assertFalse(self.controller.can_quit_with_unadmitted_metadata())
 
     def test_failed_mixed_text_ack_replays_exact_receipt_and_commits_curation_with_cursor(self):
         from soundbox import alias_intents
@@ -713,7 +720,7 @@ class CompleteSaveController(unittest.TestCase):
                 failed.append(True);raise OSError('Generated text ACK refusal')
             return original(patch,**kwargs)
         with mock.patch.object(repository,'commit_patch',side_effect=commit):
-            self.assertTrue(self.controller.enqueue('1',{'title':'Manual title','year':'2026'}))
+            self.assertTrue(self.enqueue_durable('1',{'title':'Manual title','year':'2026'}))
             queued=deepcopy(self.controller.pending[0]['request'])
             self.wait(lambda:bool(self.controller._state_commit_error))
         saved=read_state(repository.path)
@@ -732,24 +739,25 @@ class CompleteSaveController(unittest.TestCase):
 
     def test_older_mixed_ack_preserves_later_text_curation_and_rebases_its_raw_predecessor(self):
         from soundbox import alias_intents
-        entered=threading.Event();release=threading.Event();apply=native.SourceMetadataFieldStore.apply
+        entered=threading.Event();release=threading.Event();apply=native.SourceMetadataFieldStore.apply;later_requests=[]
         self.addCleanup(release.set)
         def held(store,request,**kwargs):
+            if request['field']=='title' and request['value']=='Later title':later_requests.append(deepcopy(request))
             if request['field']=='title' and request['value']=='First title':
                 entered.set()
                 if not release.wait(10):raise RuntimeError('Generated worker release timed out')
             return apply(store,request,**kwargs)
         with mock.patch.object(native.SourceMetadataFieldStore,'apply',held):
-            self.assertTrue(self.controller.enqueue('1',{'title':'First title','year':'2026'}));self.wait(entered.is_set)
+            self.assertTrue(self.enqueue_durable('1',{'title':'First title','year':'2026'}));self.wait(entered.is_set)
             self.assertTrue(self.controller.enqueue('1',{'title':'Later title','rating':'5'}))
-            second=deepcopy(self.controller.pending[1]['request'])
-            self.assertIsNotNone(second['fields'][0]['predecessor'])
-            self.assertEqual(self.w.titles['1'],'Later title')
+            self.assertTrue(self.controller.admission_pending)
+            self.assertEqual(self.controller.display_fields(self.w.lib.tracks_by_id['1'])['title'],'Later title')
             release.set();self.wait(self.done)
         self.assertEqual((self.w.lib.tracks_by_id['1'].name,self.raw()['ReleaseYear'],self.raw()['Rating']),('Later title',2026,5))
         self.assertEqual(self.counter(),48)
         origin=next(iter(self.w.settings[alias_intents.ORIGINS].values()))
-        self.assertEqual(origin['provenance']['acks']['title']['operation'],second['fields'][0]['operation_id'])
+        self.assertEqual(len(later_requests),1)
+        self.assertEqual(origin['provenance']['acks']['title']['operation'],later_requests[0]['operation_id'])
         self.assertEqual(origin['provenance']['raw']['title'],'Artist - Song 1 (Original Mix)')
 
     def test_factory_cannot_redirect_complete_save_to_an_identically_keyed_database_copy(self):
@@ -762,7 +770,7 @@ class CompleteSaveController(unittest.TestCase):
         def redirected(lib,field):
             return self.factory(replace(lib,source=clone/'master.db'),field)
         self.controller.whole_saves.factory=redirected
-        self.assertTrue(self.controller.enqueue('1',{'title':'Manual title','year':'2026'}))
+        self.assertTrue(self.enqueue_durable('1',{'title':'Manual title','year':'2026'}))
         self.wait(lambda:bool(self.controller.pending[0]['error']) and not self.tags.owned)
         from soundbox.rekordbox_write import _connect
         conn=_connect(clone/'master.db',readonly=True)
@@ -774,7 +782,7 @@ class CompleteSaveController(unittest.TestCase):
 
     def test_stale_last_unchanged_field_blocks_entire_capture_before_any_title_sql(self):
         from soundbox.rekordbox_write import _connect
-        self.assertTrue(self.controller.enqueue('1',{'title':'Manual title','hotCueAutoLoad':'Off'}))
+        self.assertTrue(self.enqueue_durable('1',{'title':'Manual title','hotCueAutoLoad':'Off'}))
         conn=_connect(self.w.lib.source)
         try:conn.execute("UPDATE djmdContent SET HotCueAutoLoad='on' WHERE ID='1'")
         finally:conn.close()
@@ -786,7 +794,7 @@ class CompleteSaveController(unittest.TestCase):
     def test_unchanged_field_drift_after_freeze_blocks_first_sql_in_apply_transaction(self):
         from soundbox.rekordbox_write import _connect
         with mock.patch.object(self.controller,'schedule'):
-            self.assertTrue(self.controller.enqueue('1',{'title':'Manual title','hotCueAutoLoad':'Off'}))
+            self.assertTrue(self.enqueue_durable('1',{'title':'Manual title','hotCueAutoLoad':'Off'}))
             self.controller.timer.stop();self.controller.pump()
             self.wait(lambda:bool(self.controller.pending[0]['request']['fields'][0]['request'])
                       and not self.tags.owned and not self.case.coordinator.pending)
@@ -802,7 +810,7 @@ class CompleteSaveController(unittest.TestCase):
     def test_stale_unchanged_catalog_caption_blocks_entire_capture_before_sql(self):
         from soundbox.rekordbox_write import _connect
         self.catalog_source()
-        self.assertTrue(self.controller.enqueue('1',{'title':'Manual title','key':'700'}))
+        self.assertTrue(self.enqueue_durable('1',{'title':'Manual title','key':'700'}))
         conn=_connect(self.w.lib.source)
         try:conn.execute("UPDATE djmdKey SET ScaleName='F#m' WHERE ID='700'")
         finally:conn.close()
@@ -813,7 +821,7 @@ class CompleteSaveController(unittest.TestCase):
     def test_completed_prefix_drift_blocks_later_sql_and_preserves_unfinished_save(self):
         from soundbox.rekordbox_write import _connect
         with mock.patch.object(self.controller,'schedule'):
-            self.assertTrue(self.controller.enqueue('1',{'title':'Manual title','year':'2026'}))
+            self.assertTrue(self.enqueue_durable('1',{'title':'Manual title','year':'2026'}))
             self.controller.timer.stop();self.controller.pump()
             self.wait(lambda:bool(self.controller.pending[0]['request']['fields'][0]['request'])
                       and not self.tags.owned and not self.case.coordinator.pending)
@@ -844,7 +852,7 @@ class CompleteSaveController(unittest.TestCase):
                 changed.append(True)
             return loader(source)
         self.controller.loader=substituted
-        self.assertTrue(self.controller.enqueue('1',{'artist':'Manual artist','year':'2026'}))
+        self.assertTrue(self.enqueue_durable('1',{'artist':'Manual artist','year':'2026'}))
         self.wait(lambda:bool(self.controller.pending[0]['error']) and not self.tags.owned)
         self.assertIn('UUID',self.controller.pending[0]['error'])
         self.assertEqual(self.counter(),43);self.assertEqual(self.raw()['ReleaseYear'],0)
@@ -853,16 +861,18 @@ class CompleteSaveController(unittest.TestCase):
 
     def test_failed_admission_restores_owned_leaves_and_preserves_newer_independent_preference(self):
         before = deepcopy(self.w.settings)
-        def fail():
+        def fail(*args,**kwargs):raise OSError('Generated admission storage refusal')
+        with mock.patch.object(self.w._state_repository, 'commit_patch', side_effect=fail):
             self.w.settings = {**self.w.settings, 'newer_preference': 'Keep'}
-            return False
-        with mock.patch.object(self.w, '_save_state', side_effect=fail):
-            self.assertFalse(self.controller.enqueue('1', {'year': '2026'}))
+            self.assertFalse(self.enqueue_durable('1', {'year': '2026'}))
         self.assertEqual(self.w.settings, {**before, 'newer_preference': 'Keep'})
         self.assertEqual(self.counter(), 40); self.assertFalse(self.case.published)
+        self.assertTrue(self.controller.admission_pending)
+        self.assertIsNone(self.controller.admission.failure_retention_capture())
+        self.assertFalse(self.controller.can_quit_with_unadmitted_metadata())
 
     def test_legacy_batching_stops_before_any_complete_save_wrapper(self):
-        self.assertTrue(self.controller.enqueue('1', {'year': '2026'})); self.controller.timer.stop()
+        self.assertTrue(self.enqueue_durable('1', {'year': '2026'})); self.controller.timer.stop()
         wrapper = self.controller.pending[0]
         legacy = {key: value for key, value in wrapper.items() if key != 'format'}
         legacy.update(id='a' * 32, field='title', value='Manual title', request=None)
@@ -872,7 +882,7 @@ class CompleteSaveController(unittest.TestCase):
 
     def test_selected_ipod_projection_freezes_the_complete_nested_metadata_save(self):
         from desktop.ipod_export_capture import _canonical_projection
-        self.assertTrue(self.controller.enqueue('1', {'year': '2026'})); self.controller.timer.stop()
+        self.assertTrue(self.enqueue_durable('1', {'year': '2026'})); self.controller.timer.stop()
         expected, _ = _canonical_projection(self.w, [], ['1'])
         path = ('settings', KEY, 0, 'request')
         self.assertEqual(expected[path], self.controller.pending[0]['request'])
@@ -887,7 +897,7 @@ class CompleteSaveController(unittest.TestCase):
                 failed.append(True); raise OSError('Generated request storage refusal')
             return original(patch, **kwargs)
         with mock.patch.object(repository, 'commit_patch', side_effect=commit):
-            self.assertTrue(self.controller.enqueue('1', {'year': '2026'}))
+            self.assertTrue(self.enqueue_durable('1', {'year': '2026'}))
             self.wait(lambda: bool(self.controller._state_commit_error))
         saved = read_state(repository.path)['settings'][KEY][0]['request']
         self.assertIsNone(saved['fields'][0]['request']); self.assertEqual(self.counter(), 40)
@@ -903,7 +913,7 @@ class CompleteSaveController(unittest.TestCase):
                 failed.append(True); raise OSError('Generated ACK storage refusal')
             return original(patch, **kwargs)
         with mock.patch.object(repository, 'commit_patch', side_effect=commit):
-            self.assertTrue(self.controller.enqueue('1', {'year': '2026'}))
+            self.assertTrue(self.enqueue_durable('1', {'year': '2026'}))
             self.wait(lambda: bool(self.controller._state_commit_error))
         self.assertEqual(self.counter(), 42)
         self.assertEqual(read_state(repository.path)['settings'][KEY][0]['request']['cursor'], 0)
@@ -923,7 +933,7 @@ class CompleteSaveController(unittest.TestCase):
             if not release.wait(10):raise RuntimeError('Generated worker release timed out')
             return apply(store, request, **kwargs)
         with mock.patch.object(native.SourceMetadataFieldStore, 'apply', held):
-            self.assertTrue(self.controller.enqueue('1', {'year': '2026'}))
+            self.assertTrue(self.enqueue_durable('1', {'year': '2026'}))
             self.wait(entered.is_set)
             tokens = deepcopy(self.w.settings[jobs.TOKENS]); tokens['1']['year'] = 'f' * 32
             self.w.settings = {**self.w.settings, jobs.TOKENS: tokens,
@@ -940,7 +950,7 @@ class CompleteSaveController(unittest.TestCase):
             if not release.wait(10):raise RuntimeError('Generated readback release timed out')
             return library
         self.controller.loader = held
-        self.assertTrue(self.controller.enqueue('1', {'year': '2026'})); self.wait(entered.is_set)
+        self.assertTrue(self.enqueue_durable('1', {'year': '2026'})); self.wait(entered.is_set)
         changed = deepcopy(self.controller.pending)
         changed[0]['request']['fields'][0]['request']['value'] = 2026.0
         self.w.settings = {**self.w.settings, KEY: changed}; release.set()
@@ -953,7 +963,7 @@ class CompleteSaveController(unittest.TestCase):
     def test_external_same_field_conflict_stays_failed_on_retry_and_can_be_retained_for_quit(self):
         from desktop.quit_saves import QuitSaves, failed_intentions
         from soundbox.rekordbox_write import _connect
-        self.assertTrue(self.controller.enqueue('1', {'year': '2026'}))
+        self.assertTrue(self.enqueue_durable('1', {'year': '2026'}))
         connection = _connect(self.w.lib.source)
         try:connection.execute("UPDATE djmdContent SET ReleaseYear=2025 WHERE ID='1'")
         finally:connection.close()
@@ -976,7 +986,7 @@ class CompleteSaveController(unittest.TestCase):
 
     def crash_route(self, phase):
         with mock.patch.object(self.controller, 'schedule'):
-            self.assertTrue(self.controller.enqueue('1', {'year': '2026'}))
+            self.assertTrue(self.enqueue_durable('1', {'year': '2026'}))
             self.controller.timer.stop(); self.controller.pump()
             self.wait(lambda: bool(self.controller.pending[0]['request']['fields'][0]['request'])
                       and not self.tags.owned and not self.case.coordinator.pending)

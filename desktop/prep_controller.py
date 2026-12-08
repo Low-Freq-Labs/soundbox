@@ -215,7 +215,7 @@ class PrepEditController(QObject):
     @property
     def admission_error(self):return str(self.state_lane.failed[0][1]) if self.state_lane.failed else ''
 
-    def drain_admissions(self):self.state_lane.drain()
+    def drain_admissions(self):return self.state_lane.drain()
 
     def requested_cues(self, tid):return self.state_lane.cues(tid)
 
@@ -251,6 +251,8 @@ class PrepEditController(QObject):
     def _reason(self, tid, *, grid=False, presentation=False):
         if self.closing or self.window._shutting_down:return 'Finishing library edits…'
         if self.window._state_maintenance:return 'Restoring library state…'
+        removal=getattr(self.window,'removal_controller',None)
+        if tid in getattr(removal,'pending_delete_ids',()):return 'This track is being deleted'
         try:
             pending=self.pending
             if self._owned_queue_capture() is not None:
@@ -310,6 +312,15 @@ class PrepEditController(QObject):
 
     def grid_view(self, tid):
         w=self.window; track=w.lib.tracks_by_id.get(tid) if w.lib else None
+        pending_view = self.state_lane.grid(tid)
+        if pending_view is not None:
+            job = self.job(tid)
+            changed_bpm = self.state_lane.grid_changes_bpm(tid) or any(
+                op['kind']=='grid' and op['operation'] in ('bpm','double','halve')
+                for op in (job or {}).get('operations', ()))
+            if track and track.source_analysis_path and not changed_bpm:
+                return pending_view[0], _headline_bpm(track, pending_view[1])
+            return pending_view
         job=self.job(tid)
         if job and not self._job_matches(job,w.lib,track):return None
         if job and job['grid']:
@@ -411,29 +422,19 @@ class PrepEditController(QObject):
         selection = prepared(tid) if callable(prepared) and callable(supports_fast) and supports_fast() else None
         has_fast_pending = getattr(lane, 'fast_pending', None)
         pending_fast = callable(has_fast_pending) and has_fast_pending(tid)
-        if kind == 'grid' and operation == 'shift' and selection is not None:
-            pending = lane.pending_shifts(tid)
-            gate = grid_admission.shift_gate(selection, value, pending)
-            if gate == 'noop':
-                return True
-            if gate == 'shift' and len(lane.logical_prefix(selection)) < 2048:
-                return lane.admit_shift(selection, str(uuid4()), value)
+        if selection is None and pending_fast and callable(supports_fast) and supports_fast():
+            selection = lane.pending_selection(tid)
+        if kind == 'grid' and selection is not None:
+            try:
+                return lane.admit_grid(selection, str(uuid4()), operation, value)
+            except (ValueError, RuntimeError) as error:
+                self.window._flash_status(str(error), 10)
+                return False
         if kind == 'cue' and pending_fast and selection is not None:
             return lane.admit_overlap_cue(tid, str(uuid4()), cue['page'], cue['slot'],
                 operation, cue.get('position'))
-        if pending_fast:
-            # Unsupported math and an optional stale cue capture retain the old
-            # ordered full-freeze route, after already accepted predecessors.
-            entry_owner = self.current_grid_owner(tid)
-            lane.drain()
-            if entry_owner is not None and not grid_admission._same_owner(
-                    entry_owner, self.current_grid_owner(tid), selected=True):
-                self.window._flash_status('Track changed while confirming earlier grid edits', 10)
-                return False
-            reason = self.reason(tid, grid=kind == 'grid')
-            if reason:
-                self.window._flash_status(reason, 10)
-                return False
+        # The full captured admission follows pending commands through its
+        # projected prefix; it never drains storage on an input callback.
         w=self.window; missing=object()
         # Request preparation copies the selected job/record and replaces only
         # these namespaces. Retain their original references for exact rollback
@@ -455,7 +456,7 @@ class PrepEditController(QObject):
                                   kind,operation,value,**cue)
             if kind=='cue':after['grid']=job['grid']
             if after==job:return True
-            if lane and lane.enabled and (kind=='cue' or after['native_ready'] and self._native_cues(track)):
+            if lane and lane.enabled:
                 return lane.admit(track,old,after,cue_only=kind=='cue')
             record=w._analysis_result(track); updated=self._record(record,after)
             w.settings[edits.KEY]=[after if j['track_id']==tid else j for j in self.pending] if old else [*self.pending,after]
@@ -522,7 +523,8 @@ class PrepEditController(QObject):
             else:w._update_browser_bpm(tid,f'{view[1]:.2f}')
         if pb.current_track()==tid:
             pb.detected_analysis=w._analysis_result(track)
-            if not cue_only and result and result.get('beats') and not self.job(tid):
+            if (not cue_only and result and result.get('beats') and not self.job(tid)
+                    and self.state_lane.grid(tid) is None):
                 provenance=pb._analysis_parts.get('provenance',{})
                 pb._analysis_parts['provenance']={k:v for k,v in provenance.items() if k!='user_data'}
                 pb._analysis_parts['provenance']['grid']='rekordbox'
@@ -898,7 +900,7 @@ class PrepEditController(QObject):
             if not latest or (str(w.lib.source),w.lib.source_library_id,latest.native_id,latest.source_uuid,str(latest.path))!=(str(lib.source),lib.source_library_id,track.native_id,track.source_uuid,str(track.path)):
                 self._fail(tid,'Prep saved in the original library; intentions preserved for reconciliation');return
             if (owned_capture is not None and source_owner is not None and job['version'] == 2
-                    and self._owned_queue_capture() is not None and self.state_lane.supports_fast()
+                    and self._owned_queue_capture() is not None
                     and 'upgrade' not in result):
                 capture = self._owned_queue_capture()
                 kind = 'prepared' if 'prepared' in result else 'completed'
@@ -987,7 +989,7 @@ class PrepEditController(QObject):
         else:self._status('Updating beatgrid…' if operation_kind=='grid' else 'Updating cue…')
 
     def retry(self, *, obsolete_version_only=False):
-        if self.admission_pending or self.busy:return False
+        if self.busy or self.admission_pending and not self.state_lane.blocked_on_failed_capture:return False
         if obsolete_version_only:
             reason = getattr(self.tags, 'cue_authority_reason', None)
             if not callable(reason) or reason():

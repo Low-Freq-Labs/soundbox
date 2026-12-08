@@ -60,12 +60,26 @@ class MetadataPermissionWindowHost:
             return None
         return self.window.tag_controller.metadata_permission_capture(self.window.lib, field, profile)
 
+    def permission_admission_blocker(self, owner):
+        if not self.permission_owner_current(owner):
+            return 'The permission source or restored library changed'
+        metadata = self.window.metadata_controller
+        error = getattr(metadata, 'admission_error', '')
+        if error:
+            return 'Resolve the accepted metadata edit before revoking permission: ' + error
+        if getattr(metadata, 'admission_pending', False):
+            return 'Finish accepted metadata edits before revoking this permission'
+        return ''
+
     def permission_drain_status(self, owner):
         if not self.permission_owner_current(owner):
             return PermissionDrainStatus(blocker='The permission source or restored library changed')
         window = self.window
         tags = window.tag_controller
         metadata = window.metadata_controller
+        admission_blocker = self.permission_admission_blocker(owner)
+        if admission_blocker:
+            return PermissionDrainStatus(blocker=admission_blocker)
         if metadata._state_commit_error:
             return PermissionDrainStatus(blocker=metadata._state_commit_error)
         error = metadata.queue_error() or metadata._retirement_error()

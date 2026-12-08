@@ -11,7 +11,9 @@ Maintained build checks, fixture validation, isolated probes and explicit resear
 - `build_composition.py` / `app_provenance.py`: package membership, source fingerprint and signed identity.
 - `package_macos.py` / `installer_preflight.c`: app-only native beta installer; [build and upgrade](../docs/macos-installer.md).
 - `benchmark_startup.py` / `benchmark_cdj_*.py` / `benchmark_graveyard_disposals.py`: disposable startup/transaction/catalog/history timing, including pure Python reconciliation; not live-library or device acceptance.
+- `benchmark_finishing.py`: isolated source/package startup, complete 10k browser/search, uncached/long native loads, switching RSS and stock/dual/CDJ planning with retained CPU profiles; see [measurement scope](../docs/player-performance.md).
 - `benchmark_track_load.py` / `profile_player.py`: [cached player readiness and memory/trace probes](../docs/player-performance.md) using verified offline fixtures, muted native audio and disposable cache.
+- `benchmark_edit_pipeline.py`: mixed GUI admission/pending feedback and separate generated encrypted-store SQL/readback/ACK pressure; isolated source, no live library or audio qualification.
 - `prove_*`: scoped research tools; historical receipts do not authorize source publication.
 
 Run from the root with `PYTHONPATH=. ./.venv/bin/python scripts/NAME.py`.

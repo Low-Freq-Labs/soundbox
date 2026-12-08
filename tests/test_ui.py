@@ -85,6 +85,22 @@ def tearDownModule():
     _win.shutdown()
 
 
+def _finish_metadata_admission():
+    """Join real local durability/presentation before restoring shared inputs."""
+    from PySide6.QtTest import QTest
+    for _ in range(1000):
+        controller = _win.metadata_controller
+        if controller.admission_error:
+            raise AssertionError(controller.admission_error)
+        if _win._metadata_registry_error:
+            raise AssertionError(_win._metadata_registry_error)
+        if (not controller.admission_pending and not _win._metadata_registry_pending()
+                and not _win._metadata_registry_tasks.pending):
+            return
+        QTest.qWait(5)
+    raise AssertionError('Shared UI metadata admission/presentation did not finish')
+
+
 class _FakeArt:
     def __init__(self, kinds):
         self.kinds = kinds
@@ -536,13 +552,17 @@ class SettingsPage(unittest.TestCase):
     def test_track_info_refresh_reuses_its_successful_checkpoint(self):
         titles=dict(_win.titles);info=_win.settings.get('track_info')
         try:
-            with mock.patch.object(_win,'_save_state',wraps=_win._save_state) as save:
+            with mock.patch.object(_win._state_repository,'commit_patch',
+                    wraps=_win._state_repository.commit_patch) as save, \
+                    mock.patch.object(_win,'_save_state',side_effect=AssertionError('No GUI metadata save')):
                 self.assertTrue(_win._save_track_info('1',{'title':'Edited once','album':'Fixture album'}))
+                _finish_metadata_admission()
             save.assert_called_once()
             saved=StateRepository(_win._data_file).load()
             self.assertEqual(saved['title_overrides']['1'],'Edited once')
             self.assertEqual(saved['settings']['track_info']['1']['album'],'Fixture album')
         finally:
+            _finish_metadata_admission()
             _win.titles=titles
             if info is None:_win.settings.pop('track_info',None)
             else:_win.settings['track_info']=info
@@ -6752,7 +6772,7 @@ class PlayerHardening(unittest.TestCase):
 
     def test_qt_fallback_draws_every_beat_as_opaque_timing_ink(self):
         source = (
-            Path(__file__).parents[1] / "desktop" / "player.py"
+            Path(__file__).parents[1] / "desktop" / "waveform_view.py"
         ).read_text()
         grid = source.split("def _paint_grid", 1)[1].split(
             "@staticmethod", 1)[0]
@@ -7532,14 +7552,24 @@ class ArtistsView(unittest.TestCase):
         _win._art_fetch_one = lambda tid: None  # no worker threads in tests
         try:
             child.setText(0, "Bravo Deluxe")       # fires _on_artist_item_edited
+            _finish_metadata_admission()
             self.assertEqual(_win.titles.get("1"), "Bravo Deluxe")
             child.setText(1, "ZEDD")               # artist edit → override
+            _finish_metadata_admission()
             self.assertEqual(_win.overrides.get("1"), "ZEDD")
+            from desktop.app import ARTIST_TRACK_ROLE
+            child = next(item.child(index)
+                for at in range(_win.artists_view.topLevelItemCount())
+                for item in (_win.artists_view.topLevelItem(at),)
+                for index in range(item.childCount())
+                if item.child(index).data(0, ARTIST_TRACK_ROLE) == '1')
             long = "X" * 500                        # clamp like Collection
             child.setText(0, long)
+            _finish_metadata_admission()
             from soundbox.paths import TITLE_MAX
             self.assertEqual(len(_win.titles["1"]), TITLE_MAX)
         finally:
+            _finish_metadata_admission()
             _win._art_fetch_one = fetch
             _win.titles.pop("1", None)
             _win.overrides.pop("1", None)
@@ -8700,7 +8730,7 @@ class WaveformFill(unittest.TestCase):
         canonical = Path(self.cache) / "analysis"
         with (mock.patch("soundbox.rekordbox_analysis.read", return_value=imported),
               mock.patch("soundbox.track_analysis.analyze_soundfile") as fallback,
-              mock.patch("desktop.player.qt_detail_peaks") as qt):
+              mock.patch("desktop.audio_decode.qt_detail_peaks") as qt):
             WaveformFillWorker(lib, canonical).run()
         fallback.assert_not_called()
         qt.assert_not_called()
@@ -8743,7 +8773,7 @@ class WaveformFill(unittest.TestCase):
         worker.detail_ready.connect(refreshed.append)
         with (mock.patch("soundbox.rekordbox_analysis.read", return_value=imported),
               mock.patch("soundbox.track_analysis.analyze_soundfile") as fallback,
-              mock.patch("desktop.player.qt_detail_peaks") as qt):
+              mock.patch("desktop.audio_decode.qt_detail_peaks") as qt):
             worker.run()
         self.assertEqual(totals, [1])
         self.assertEqual(refreshed, [str(source)])
@@ -9011,7 +9041,7 @@ class WaveformFill(unittest.TestCase):
         with (
             mock.patch("soundbox.track_analysis.is_dataless_source", side_effect=[False, True]),
             mock.patch("soundbox.track_analysis.analyze_soundfile") as decode,
-            mock.patch("desktop.player.qt_detail_peaks") as fallback,
+            mock.patch("desktop.audio_decode.qt_detail_peaks") as fallback,
         ):
             worker.run()
         decode.assert_not_called()
@@ -9026,7 +9056,7 @@ class WaveformFill(unittest.TestCase):
         with (
             mock.patch("soundbox.track_analysis.is_dataless_source", return_value=True),
             mock.patch("soundbox.track_analysis.analyze_soundfile", return_value=None) as decode,
-            mock.patch("desktop.player.qt_detail_peaks", return_value=None),
+            mock.patch("desktop.audio_decode.qt_detail_peaks", return_value=None),
         ):
             worker.run()
         decode.assert_called_once()
@@ -9203,7 +9233,7 @@ class WaveformFill(unittest.TestCase):
         with patch(
                 "soundbox.track_analysis.analyze_soundfile",
                 return_value=None
-        ), patch("desktop.player.qt_detail_peaks", return_value=None):
+        ), patch("desktop.audio_decode.qt_detail_peaks", return_value=None):
             worker.run()
         self.assertEqual(worker.completed_forced_track_ids, set())
         self.assertEqual(cache_path.read_bytes(), before)
@@ -9425,7 +9455,7 @@ class WaveformFill(unittest.TestCase):
         with patch(
                 "soundbox.track_analysis.analyze_soundfile",
                 return_value=None
-        ), patch("desktop.player.qt_detail_peaks", return_value=None):
+        ), patch("desktop.audio_decode.qt_detail_peaks", return_value=None):
             worker.run()
         self.assertEqual(
             track_analysis.cache_path(canonical, "0").read_bytes(),
@@ -9976,7 +10006,7 @@ class WaveformRapidLoad(unittest.TestCase):
         worker.transient_analysis=True;visible=[]
         worker.overview_ready.connect(lambda *_:visible.append(True))
         with mock.patch('soundbox.track_analysis.analyze_soundfile',side_effect=AssertionError('Cached source must not decode')), \
-                mock.patch('desktop.player.qt_detail_peaks',side_effect=AssertionError('Cached AAC must not decode')), \
+                mock.patch('desktop.waveform_preparation.qt_detail_peaks',side_effect=AssertionError('Cached AAC must not decode')), \
                 mock.patch('soundbox.track_analysis.store',side_effect=AssertionError('Publication remains blocked')):
             worker.run()
         self.assertTrue(visible);self.assertEqual(target.read_bytes(),before)
@@ -10203,16 +10233,27 @@ class RowCache(unittest.TestCase):
         _win._row_cache.clear()
         _win._rows_for(_win.lib.tracks_by_id.values())
         other = _win._row_cache["2"]
-        _win._on_cell_edited("title", "1", "New Title")
-        self.assertNotIn("1", _win._row_cache)
-        self.assertIs(_win._row_cache["2"], other)
-        with mock.patch("desktop.app.engine.track_row", wraps=engine.track_row) as compute:
-            _win._rows_for(_win.lib.tracks_by_id.values())
-        self.assertEqual(compute.call_count, 1)
-        self.assertEqual(_win._row_cache["1"]["title"], "New Title")
-        _win.titles.pop("1", None)
-        _win._save_state()
-        _win._warm_timer.stop()
+        try:
+            # Observe completed cache invalidation before browser repaint and
+            # background warming consume it; this remains a cache-layer oracle.
+            with mock.patch.object(_win, '_metadata_admission_changed'), \
+                    mock.patch.object(_win, '_schedule_artists_refresh'), \
+                    mock.patch.object(_win._warm_timer, 'start'), \
+                    mock.patch.object(_win, '_art_fetch_one'):
+                self.assertTrue(_win._on_cell_edited("title", "1", "New Title"))
+                _finish_metadata_admission()
+                self.assertNotIn("1", _win._row_cache)
+                self.assertIs(_win._row_cache["2"], other)
+                with mock.patch("desktop.app.engine.track_row", wraps=engine.track_row) as compute:
+                    _win._rows_for(_win.lib.tracks_by_id.values())
+                self.assertEqual(compute.call_count, 1)
+                self.assertEqual(_win._row_cache["1"]["title"], "New Title")
+                _finish_metadata_admission()
+        finally:
+            _finish_metadata_admission()
+            _win.titles.pop("1", None)
+            _win._save_state()
+            _win._warm_timer.stop()
 
 
 class RefreshWhileViewingCollection(unittest.TestCase):

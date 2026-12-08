@@ -218,3 +218,16 @@ Never let an offscreen test access real libraries, accounts, devices or Keychain
 Entry points and focused checks are listed in the [engine](../soundbox/README.md),
 [desktop](../desktop/README.md), [native](../native/README.md) and
 [tooling](../scripts/README.md) folder guides.
+
+## Profiling and runtime qualification
+
+A cross-thread live-frame sampling diagnostic crashed its isolated Python 3.14.4
+process in `mark_stacks` during GC. The cause is unconfirmed; this does not prove
+an ordinary product defect, an introspection API misuse, or a sampler-only fault.
+Do not repeat that diagnostic method or disable GC to obtain passing evidence.
+Use finite ordinary workloads and primitive phase timings; qualify a patch-runtime
+change separately and compare source performance under the same interpreter.
+
+The personal requirements explicitly pin the Requests adapter and its dependencies.
+A clean environment must retain that adapter's HTTP/decompression regressions;
+an older environment's unlisted packages are not a reproducible dependency set.

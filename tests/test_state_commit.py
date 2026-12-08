@@ -163,6 +163,166 @@ class QtStateCommits(unittest.TestCase):
         self.assertIsInstance(failed.call_args.args[0], OSError)
         self.assertFalse(w._state_publication); self.assertFalse(w.tag_controller.state_commit_owned)
 
+    def test_worker_gui_preparation_failure_retains_exact_durable_commit_without_ack(self):
+        w = self.window
+        saved, failed = mock.Mock(), mock.Mock()
+        original = w._state_repository.commit_patch
+        commits = []
+        fault = ValueError('Generated postcommit decode fault')
+        def record(patch):
+            result = original(patch)
+            commits.append(result)
+            return result
+        with mock.patch.object(w._state_repository, 'commit_patch', side_effect=record), \
+                mock.patch('desktop.state_commit._prepare_gui_publication', side_effect=fault):
+            self.assertTrue(self.submit(saved, failed))
+            self.events_until(lambda: not self.committer.pending)
+        saved.assert_not_called()
+        failed.assert_called_once()
+        self.assertTrue(failed.call_args.args[0].durable)
+        self.assertIn('postcommit decode fault', str(failed.call_args.args[0]))
+        self.assertEqual(len(commits), 1)
+        self.assertIs(failed.call_args.args[0].commit, commits[0])
+        self.assertIs(failed.call_args.args[0].__cause__, fault)
+        self.assertEqual(w.titles['song'], 'Original')
+        self.assertEqual(read_state(w._state_repository.path)['title_overrides']['song'], 'Saved')
+        self.assertFalse(w.tag_controller.state_commit_owned)
+
+    def test_unprepared_v2_queue_publishes_private_worker_owner_without_gui_decode(self):
+        from tests.test_prep_grid_admission import PrepGridAdmission
+        from soundbox import prep_edits, prep_grid_admission
+        fixture = PrepGridAdmission()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        queue = deepcopy(fixture.jobs)
+        self.assertTrue(all(job['version'] == 2 and job['prepared'] is None for job in queue))
+        main = threading.get_ident()
+        from desktop import state_commit
+        original = state_commit._prepare_gui_publication
+        threads = []
+        def prepare(*args, **kwargs):
+            threads.append(threading.get_ident())
+            self.assertNotEqual(threads[-1], main)
+            return original(*args, **kwargs)
+        saved, failed = mock.Mock(), mock.Mock()
+        with mock.patch('desktop.state_commit._prepare_gui_publication', side_effect=prepare):
+            self.assertTrue(self.committer.submit({('settings', prep_edits.KEY): queue}, (), saved, failed))
+            self.events_until(lambda: not self.committer.pending)
+        saved.assert_called_once_with()
+        failed.assert_not_called()
+        self.assertEqual(len(threads), 1)
+        owned = self.window._prep_owned_queue
+        self.assertIs(owned.queue, self.window.settings[prep_edits.KEY])
+        self.assertIs(owned.repository, self.window._state_repository)
+        self.assertTrue(prep_grid_admission.capture_current(prep_grid_admission.capture_queue(owned)))
+        queue[0]['grid'][0][1] += 1
+        self.assertNotEqual(owned.queue, queue)
+        self.assertEqual(read_state(self.window._state_repository.path)['settings'][prep_edits.KEY], owned.queue)
+        capture = prep_grid_admission.capture_queue(owned)
+        owned.queue[0]['grid'][0][1] += 1
+        self.assertFalse(prep_grid_admission.capture_current(capture))
+
+    def test_following_canonical_queue_publication_reuses_only_exact_owned_components(self):
+        from tests.test_prep_grid_admission import PrepGridAdmission
+        from soundbox import prep_edits, prep_grid_admission
+        fixture = PrepGridAdmission()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        w = self.window
+        saved, failed = mock.Mock(), mock.Mock()
+        self.assertTrue(self.committer.submit({('settings', prep_edits.KEY): deepcopy(fixture.jobs)},
+                                              (), saved, failed))
+        self.events_until(lambda: not self.committer.pending)
+        failed.assert_not_called()
+        previous = w._prep_owned_queue
+        capture = prep_grid_admission.capture_queue(previous)
+        old_grid = previous.queue[0]['grid']
+        update = deepcopy(previous.queue)
+        update[0]['error'] = 'Retained header attention'
+        self.assertTrue(self.committer.submit({('settings', prep_edits.KEY): update}, (), saved, failed))
+        self.events_until(lambda: not self.committer.pending)
+        failed.assert_not_called()
+        current = w._prep_owned_queue
+        self.assertIsNot(current.queue, previous.queue)
+        self.assertIs(current.queue[0]['grid'], old_grid)
+        self.assertIs(current.queue[1]['grid'], previous.queue[1]['grid'])
+        self.assertEqual(current.queue[0]['error'], 'Retained header attention')
+        self.assertEqual(read_state(w._state_repository.path)['settings'][prep_edits.KEY], update)
+        self.assertTrue(prep_grid_admission.capture_current(capture))
+        new_capture = prep_grid_admission.capture_queue(current)
+        current.queue[0]['grid'][0][1] += 1
+        self.assertFalse(prep_grid_admission.capture_current(capture))
+        self.assertFalse(prep_grid_admission.capture_current(new_capture))
+        self.assertEqual(read_state(w._state_repository.path)['settings'][prep_edits.KEY], update)
+
+    def seed_owned_prep(self):
+        from tests.test_prep_grid_admission import PrepGridAdmission
+        from soundbox import prep_edits
+        fixture = PrepGridAdmission()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        saved, failed = mock.Mock(), mock.Mock()
+        self.assertTrue(self.committer.submit({('settings', prep_edits.KEY): deepcopy(fixture.jobs)},
+                                              (), saved, failed))
+        self.events_until(lambda: not self.committer.pending)
+        failed.assert_not_called()
+        saved.assert_called_once_with()
+        return self.window._prep_owned_queue
+
+    def test_expired_component_during_worker_observe_retains_exact_durable_commit_without_gui_ack(self):
+        from soundbox import mutation_domain, prep_edits
+        previous = self.seed_owned_prep()
+        w = self.window
+        update = deepcopy(previous.queue)
+        update[0]['error'] = 'Durable header changed'
+        saved, failed = mock.Mock(), mock.Mock()
+        fault = mutation_domain.MutationChanged('Generated component attachment race')
+        commits = []
+        original = w._state_repository.commit_patch
+        def record(patch):
+            result = original(patch)
+            commits.append(result)
+            return result
+        def changing(_publication):
+            previous.queue[0]['grid'][0][1] += 1
+            raise fault
+        with mock.patch.object(w._state_repository, 'commit_patch', side_effect=record), \
+                mock.patch('soundbox.prep_grid_admission.observe', side_effect=changing):
+            self.assertTrue(self.committer.submit({('settings', prep_edits.KEY): update}, (), saved, failed))
+            self.events_until(lambda: not self.committer.pending)
+        saved.assert_not_called()
+        failed.assert_called_once()
+        attention = failed.call_args.args[0]
+        self.assertTrue(attention.durable)
+        self.assertIs(attention.commit, commits[0])
+        self.assertIsInstance(attention.__cause__, StateChangedError)
+        self.assertIs(attention.__cause__.__cause__, fault)
+        self.assertIs(w._prep_owned_queue, previous)
+        self.assertNotEqual(w.settings[prep_edits.KEY], update)
+        self.assertEqual(read_state(w._state_repository.path)['settings'][prep_edits.KEY], update)
+        self.assertFalse(w.tag_controller.state_commit_owned)
+
+    def test_foreign_repository_owned_queue_refuses_before_any_commit(self):
+        from soundbox import prep_edits
+        previous = self.seed_owned_prep()
+        w = self.window
+        replacement = StateRepository(self.root / 'replacement/library.json')
+        replacement.save({'settings': {}})
+        before = replacement.path.read_bytes()
+        w._state_repository = replacement
+        saved, failed = mock.Mock(), mock.Mock()
+        with mock.patch.object(replacement, 'commit_patch') as publish:
+            self.assertTrue(self.committer.submit({('settings', prep_edits.KEY): deepcopy(previous.queue)},
+                                                  (), saved, failed))
+            publish.assert_not_called()
+        saved.assert_not_called()
+        failed.assert_called_once()
+        self.assertIsInstance(failed.call_args.args[0], StateChangedError)
+        self.assertEqual(replacement.path.read_bytes(), before)
+        self.assertIs(w._prep_owned_queue, previous)
+        self.assertFalse(self.committer.pending)
+        self.assertFalse(w._state_publication)
+
     def test_source_lane_remains_reserved_through_durable_gui_continuation(self):
         tags = self.window.tag_controller; observations = []
         def committed():
@@ -523,3 +683,39 @@ class QtStateCommits(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+    def test_hidden_track_checkpoint_keeps_newer_unrelated_ram_membership(self):
+        w=self.window
+        w.hidden_dates={'old':'2026-01-01'};w.hidden={'old'}
+        w._state_repository.save({'hidden_tracks':w.hidden_dates})
+        patch=w._state_repository.prepare_patch({('hidden_tracks','deleted'):'2026-02-02'})
+        saved=mock.Mock();failed=mock.Mock()
+        with self.held_commit() as (entered,release,_threads):
+            self.assertTrue(self.committer.submit_prepared_cache(patch,None,saved,failed,current=lambda:True))
+            self.events_until(entered.is_set)
+            w.hidden_dates={**w.hidden_dates,'newer':'2026-03-03'};w.hidden.add('newer')
+            self.assertNotIn('deleted',w.hidden)
+            release.set();self.events_until(lambda:saved.called)
+        failed.assert_not_called()
+        self.assertEqual(w.hidden,{'old','deleted','newer'})
+        self.assertEqual(w.hidden_dates['newer'],'2026-03-03')
+        self.assertEqual(read_state(w._state_repository.path)['hidden_tracks'],
+                         {'old':'2026-01-01','deleted':'2026-02-02'})
+
+    def test_prepared_checkpoint_can_delegate_gui_publication_after_durability(self):
+        w=self.window;seen=[];failed=mock.Mock()
+        patch=w._state_repository.prepare_patch({('settings','queue'):[],('title_overrides','song'):'Saved'})
+        def committed():
+            seen.append((read_state(w._state_repository.path)['settings']['queue'],
+                         deepcopy(w.settings['queue']),w.titles['song']))
+        with self.held_commit() as (entered,release,_threads):
+            self.assertTrue(self.committer.submit_prepared_cache(patch,None,committed,failed,
+                            current=lambda:True,publish_gui=False))
+            self.events_until(entered.is_set)
+            w.settings['queue'].append({'id':'newer'});w.titles['song']='Newer'
+            self.assertFalse(seen)
+            release.set();self.events_until(lambda:bool(seen))
+        failed.assert_not_called()
+        self.assertEqual(seen,[([],[{'id':'original'},{'id':'newer'}],'Newer')])
+        self.assertEqual(read_state(w._state_repository.path)['title_overrides']['song'],'Saved')
+        self.assertEqual(w.titles['song'],'Newer')

@@ -1,6 +1,8 @@
 """Separate normalized smart constructors over generated encrypted TEMP rows."""
 from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from itertools import count
 import unittest
 from unittest import mock
 
@@ -103,17 +105,55 @@ class NormalizedSmartCreation(unittest.TestCase):
                 with self.assertRaises(WriteProofError):writer.prepare_retry(request)
 
     def test_uuid_tag_xml_counter_and_ambiguous_destination_refuse_without_publication(self):
-        request=self.request('2000');before=self.inspect(),self.f.xml_path.read_bytes()
-        for field,value in (('parent_uuid',fixtures.native_uuid(999)),('smart_profile',store.SMART_CREATE_PROFILE)):
-            changed=deepcopy(request);changed[field]=value
-            with self.subTest(field=field),self.assertRaises((WriteProofError,ConflictError)):self.writer.apply(changed)
-            self.assertEqual((self.inspect(),self.f.xml_path.read_bytes()),before)
-        changed=deepcopy(request);changed['tags'][0]['uuid']=fixtures.native_uuid(999)
-        with self.assertRaises(ConflictError):self.writer.apply(changed)
-        changed=deepcopy(request);changed['smart_clocks']['sibling_timestamps']={'2001':changed['timestamp']}
-        with self.assertRaises(ValueError):self.writer.apply(changed)
-        changed=deepcopy(request);changed['smart_clocks']['parent_xml_timestamp']=0
-        with self.assertRaises(WriteProofError):store.validate_request(changed)
+        milliseconds = count()
+        epoch = datetime(2026, 12, 7, tzinfo=timezone.utc)
+
+        def ordered_clock():
+            now = epoch + timedelta(milliseconds=next(milliseconds))
+            stamp = now.strftime('%Y-%m-%d %H:%M:%S.') + f'{now.microsecond // 1000:03d} +00:00'
+            return stamp, int(now.timestamp() * 1000)
+
+        # Exercise distinct constructor/placement clocks, including on fast Macs.
+        with mock.patch.object(store, '_timestamps', side_effect=ordered_clock):
+            request = self.request('2000')
+        self.assertLess(request['timestamp'], request['smart_clocks']['position_timestamp'])
+        before = self.inspect(), self.f.xml_path.read_bytes()
+        for field, value in (
+                ('parent_uuid', fixtures.native_uuid(999)),
+                ('smart_profile', store.SMART_CREATE_PROFILE)):
+            changed = deepcopy(request)
+            changed[field] = value
+            with self.subTest(field=field), self.assertRaises((WriteProofError, ConflictError)):
+                self.writer.apply(changed)
+            self.assertEqual((self.inspect(), self.f.xml_path.read_bytes()), before)
+
+        changed = deepcopy(request)
+        changed['tags'][0]['uuid'] = fixtures.native_uuid(999)
+        with self.assertRaises(ConflictError):
+            self.writer.apply(changed)
+        self.assertEqual((self.inspect(), self.f.xml_path.read_bytes()), before)
+
+        changed = deepcopy(request)
+        changed['smart_clocks']['sibling_timestamps'] = {'2001': request['timestamp']}
+        with self.assertRaisesRegex(WriteProofError, 'Invalid normalized creation sibling clock'):
+            self.writer.apply(changed)
+        self.assertEqual((self.inspect(), self.f.xml_path.read_bytes()), before)
+
+        # A valid placement clock isolates the extra sibling binding refusal.
+        # The constructor timestamp may precede placement and fail an earlier guard.
+        changed = deepcopy(request)
+        changed['smart_clocks']['sibling_timestamps'] = {
+            '2001': request['smart_clocks']['position_timestamp']}
+        store.validate_request(changed)
+        with self.assertRaisesRegex(ValueError, 'Normalized constructor needs exact changed-sibling clocks'):
+            self.writer.apply(changed)
+        self.assertEqual((self.inspect(), self.f.xml_path.read_bytes()), before)
+
+        changed = deepcopy(request)
+        changed['smart_clocks']['parent_xml_timestamp'] = 0
+        with self.assertRaises(WriteProofError):
+            store.validate_request(changed)
+        self.assertEqual((self.inspect(), self.f.xml_path.read_bytes()), before)
 
     def test_explicit_failed_root_intention_can_retain_identity_and_tags_under_new_independent_profile(self):
         request=store.request_for(self.writer.snapshot(),'create_smart',name='INDIES',tags=self.f.tags)

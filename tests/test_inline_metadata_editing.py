@@ -70,6 +70,16 @@ class InlineMetadataEditing(unittest.TestCase):
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         self.app.processEvents()
 
+    def finish_admission(self):
+        controller = self.window.metadata_controller
+        for _ in range(500):
+            if not controller.admission_pending or controller.admission_error:
+                break
+            QTest.qWait(5)
+        self.assertFalse(controller.admission_error)
+        self.assertFalse(controller.admission_pending)
+        self.settle()
+
     @staticmethod
     def column(field):
         return next(i for i, row in enumerate(COLUMNS) if row[0] == field)
@@ -268,12 +278,13 @@ class InlineMetadataEditing(unittest.TestCase):
                       'releaseDate', 'playCount'):
             self.assertFalse(self.index(field).flags() & Qt.ItemIsEditable)
         editor = self.edit('comments', text='Local comment')
-        with mock.patch.object(w, '_save_state', return_value=True) as save, \
+        with mock.patch.object(w, '_save_state', side_effect=AssertionError('No GUI save')) as save, \
                 mock.patch.object(w, '_apply_and_refresh') as refresh, \
                 mock.patch.object(w.metadata_controller, 'enqueue') as enqueue:
             self.finish(editor)
-        save.assert_called_once_with()
-        refresh.assert_called_once_with(persist=False)
+            self.finish_admission()
+        save.assert_not_called()
+        refresh.assert_not_called()
         enqueue.assert_not_called()
         self.assertEqual(w.settings['track_info']['1']['comments'], 'Local comment')
 
@@ -412,6 +423,7 @@ class InlineMetadataEditing(unittest.TestCase):
         with mock.patch.object(w, '_apply_and_refresh'), \
                 mock.patch.object(w.metadata_controller, 'enqueue') as enqueue:
             self.finish(editor)
+            self.finish_admission()
         enqueue.assert_not_called()
         self.assertTrue(inline_metadata.current(w, context))
         self.assertIs(w._state_repository, repository)

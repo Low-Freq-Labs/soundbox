@@ -16,6 +16,7 @@ from soundbox.state_repository import StateChangedError, VerificationChanged
 from .task_owner import TaskOwner
 from .workers import OneShotTask
 from .metadata_batch import MetadataReadbackGroup, prefix as batch_prefix, staged_patch
+from .metadata_queue import MetadataQueueTurn, pending_initial_analysis
 from .tag_controller import device_blocks_library_work
 from . import metadata_save_controller as save_jobs
 
@@ -127,6 +128,8 @@ class MetadataController(QObject):
         self._retirement_group_ack=None
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.timeout.connect(self.pump)
         self.tags.idle.connect(self.schedule);self.tags.changed.connect(self.schedule)
+        from .metadata_admission import MetadataIntentAdmission
+        self.admission = MetadataIntentAdmission(self)
 
     def _commit_background_state(self,before,replacements,*,removals=(),committed,failed,message,verified_library=None):
         """Commit detached selected leaves; no source phase advances on admission.
@@ -946,10 +949,34 @@ class MetadataController(QObject):
             self.schedule()
         self.tasks.adopt(worker,completed);worker.start()
 
-    def display_fields(self,track):
+    @property
+    def admission_pending(self):
+        return self.admission.pending
+
+    @property
+    def admission_error(self):
+        return self.admission.error
+
+    def flush_admission(self):
+        return self.admission.flush()
+
+    def display_fields(self, track):
+        result = MetadataController._durable_display_fields(self, track)
+        admission = getattr(self, 'admission', None)
+        if admission is not None:
+            result.update(admission.display_fields(track))
+        return result
+
+    def _durable_display_fields(self,track):
         """Show a frozen pair until both fields acknowledge, then newer edits."""
         w=self.window;result={};descriptor=w.settings.get(source_truth.MIGRATION)
         targets=w.settings.get(source_truth.TARGETS,{})
+        pending_owner = w.settings.get(KEY, [])
+        if (isinstance(pending_owner, list) and not pending_owner
+                and descriptor is None and w.settings.get(alias_intents.NEXT) is None):
+            # No current overlay can contribute a cell. Admission, scheduling
+            # and workers still validate their own complete state before work.
+            return result
         try:pending=save_jobs.presentation_queue(self,track)
         except (ValueError,TypeError,KeyError,AttributeError,WriteProofError):return result
         if pending is None:
@@ -1417,7 +1444,7 @@ class MetadataController(QObject):
         A scoped pause can also retain an idle frozen backlog. Explicit queued
         edits and a pair already admitted to the FIFO must still drain normally.
         """
-        if self.queue_error():return False
+        if self.admission_pending or self.admission_error or self.queue_error():return False
         if (self._state_commit_pending or self.tasks.pending or self.tags.busy
                 or self.window.settings.get(ACKS)
                 or any(job.get('request') is not None for job in self.pending)):
@@ -1447,15 +1474,19 @@ class MetadataController(QObject):
             return not any(row['request'] is not None for row in job['request']['fields'])
         return job['request'] is None
 
-    def reason(self,*,check_permission=True,accepted_group=None):
+    def admission_reason(self):
+        """Prepared gesture guards; ordinary writer progress queues the input."""
+        return self.reason(admitting=True)
+
+    def reason(self,*,check_permission=True,accepted_group=None,admitting=False):
         w=self.window;lib=w.lib
         group_owned = (accepted_group is not None and accepted_group is self._readback_group
                        and accepted_group.current(self.pending, self._truth_epoch(), self._truth_source_context()))
         if self.permission_change_pending and not group_owned:
             return 'Finishing a metadata permission change'
         if self.queue_error():return self.queue_error()
-        if self._state_commit_pending:return 'Saving song updates…'
-        if self.closing or w._shutting_down or w._state_maintenance or getattr(w,'_state_publication',False):
+        if self._state_commit_pending and not admitting:return 'Saving song updates…'
+        if self.closing or w._shutting_down or w._state_maintenance or (getattr(w,'_state_publication',False) and not admitting):
             return 'Library operation in progress'
         if not lib or lib.source_kind!='rekordbox-db' or not self.tags.verified:return 'Refresh the native library before editing metadata'
         if self._production_source_admission:
@@ -1471,10 +1502,24 @@ class MetadataController(QObject):
             if plan and plan['scope']!=scope and (key==alias_intents.NEXT or plan.get('format')==_BUILDING
                     or plan.get('active') or plan.get('unresolved') or plan.get('cursor',0)<len(plan.get('order',[]))):
                 return 'Switch to the original library to finish its metadata saves'
-        if check_permission and not self.factory and native.load_authority(self.tags.data_root/'rekordbox-metadata-authority.json',
-                lib.source,lib.source_library_id) is None:
+        if check_permission and not self.factory:
             permission_reason = getattr(self.tags, 'native_permission_reason', None)
-            if (not self._production_source_admission or not callable(permission_reason)
+            if admitting and self._production_source_admission:
+                authority = getattr(self.tags, '_legacy_metadata_authority', None)
+                identity_current = getattr(self.tags, 'metadata_profile_identity_current', None)
+                legacy_ready = (
+                    isinstance(authority, native.MetadataAuthority)
+                    and authority.accepted
+                    and callable(identity_current)
+                    and identity_current(lib)
+                    and (authority.database, authority.library_id) == (str(lib.source), lib.source_library_id))
+                # A configured accepted legacy grant has its own worker's fresh
+                # permission check; it need not have a first-use broker candidate.
+                if not legacy_ready and (not callable(permission_reason) or permission_reason('metadata')):
+                    return EDITING_DISABLED_REASON
+            elif native.load_authority(self.tags.data_root/'rekordbox-metadata-authority.json',
+                    lib.source,lib.source_library_id) is None and (
+                    not self._production_source_admission or not callable(permission_reason)
                     or permission_reason('metadata')):
                 return EDITING_DISABLED_REASON
         return ''
@@ -1493,10 +1538,12 @@ class MetadataController(QObject):
         return rekordbox_db.load_metadata_readback(previous)
 
     def enqueue(self,track_id,changes,*,catalogs=None,observations=None):
-        """Persist intended effective values and local curation atomically."""
+        """Admit bound edits; canonical/source callbacks establish durability."""
         if self.permission_change_pending:
             self.window._flash_status('Finishing a metadata permission change', 8)
             return False
+        if self.admission.enabled and not self.admission.capturing:
+            return self.admission.enqueue(track_id, changes, catalogs=catalogs, observations=observations)
         if isinstance(changes,dict) and changes and (set(changes)-{'title','artist'} or
                 self._field_text_enabled and self.whole_saves.admits_text(changes)):
             return self.whole_saves.enqueue(track_id,changes,catalogs=catalogs,observations=observations)
@@ -1517,7 +1564,8 @@ class MetadataController(QObject):
         w=self.window
         # Pure planning uses prepared field permission admission in its caller;
         # it must not reread the unrelated historical permission on the GUI.
-        reason=self.reason(check_permission=False) if stage_only else self.reason()
+        reason=(self.reason(check_permission=False) if stage_only else
+                self.admission_reason() if self.admission.capturing else self.reason())
         if reason:w._flash_status(reason,12);return False
         if (not isinstance(changes,dict) or not changes or set(changes)-{'title','artist'}):
             w._flash_status('Those metadata fields need their separate native save profile',12);return False
@@ -1673,6 +1721,9 @@ class MetadataController(QObject):
                         jobs=deepcopy(queue[len(before_settings.get(KEY,[])):]),effective=dict(effective),
                         curation={field:provenance.snapshot(origin,field,titles if field=='title' else artists,
                                   info.get(field) if field not in changes else None) for field in set(wanted)|set(changes)})
+        if self.admission.capturing:
+            self.admission.capture_plan(dict(settings=before_settings, titles=before_titles, overrides=before_artists))
+            return True
         if not w._save_state():
             w.titles=before_titles;w.overrides=before_artists;w.settings=before_settings
             return False
@@ -1683,6 +1734,10 @@ class MetadataController(QObject):
         self.status('Metadata saves pending' if queue else '');self.schedule();return True
 
     def status(self,message,*,attention=False):
+        admission = getattr(self, 'admission', None)
+        if admission is not None and admission.error and not attention:
+            message = admission.error
+            attention = True
         previous=self._attention_message
         # A paused scheduler may synchronously run from changed.emit(). That
         # scheduling preference cannot dismiss a saved-state failure notice.
@@ -1798,65 +1853,129 @@ class MetadataController(QObject):
         self.timer.start(max(1,int(delay*1000)+1));return True
 
     def pump(self):
-        w=self.window
-        if self.closing or w._shutting_down or self._state_commit_pending:return
-        group=self._readback_group
-        if group is not None and not group.current(self.pending,self._truth_epoch(),self._truth_source_context()):
-            self._release_readback_group();group=None
-        if self._state_commit_error:self.status(self._state_commit_error,attention=True);return
-        if w._state_maintenance or getattr(w,'_state_publication',False):
-            if self.pending or self.migration_pending or w.settings.get(ACKS):self.timer.start(2000)
+        """Admit a current queue turn, then route its existing Save protocol."""
+        window = self.window
+        turn = self._admit_queue_turn(window)
+        if turn is None:
+            return
+        if save_jobs.is_save(self.pending[0]):
+            job = self.pending[0]
+            if (not any(row['request'] is not None for row in job['request']['fields'])
+                    and pending_initial_analysis(window.settings, job)):
+                publisher = getattr(window, 'native_analysis_controller', None)
+                if publisher:
+                    publisher.schedule()
+                self.timer.start(2000)
+                return
+            if time.monotonic() < self.not_before:
+                self.schedule()
+                return
+            self.whole_saves.pump(deepcopy(self.pending[0]))
+            return
+        self._dispatch_legacy_field(turn, window)
+
+    def _admit_queue_turn(self, window) -> MetadataQueueTurn | None:
+        """Evaluate guards lazily in priority order before capturing a job.
+
+        Retirement, source-truth and alias owners can observe or schedule work.
+        Keep each call in its original phase; a prepared UI fact grants no source
+        permission and cannot replace a fresh worker-side check.
+        """
+        w = window
+        if self.closing or w._shutting_down or self._state_commit_pending:
+            return
+        if self.admission.pending:
+            self.admission.schedule()
+            return
+        group = self._readback_group
+        if (group is not None
+                and not group.current(self.pending, self._truth_epoch(), self._truth_source_context())):
+            self._release_readback_group()
+            group = None
+        if self._state_commit_error:
+            self.status(self._state_commit_error, attention=True)
+            return
+        if w._state_maintenance or getattr(w, '_state_publication', False):
+            if self.pending or self.migration_pending or w.settings.get(ACKS):
+                self.timer.start(2000)
             return
         if self._background_state_busy():
-            if self.pending or self.migration_pending or w.settings.get(ACKS):self.timer.start(2000)
+            if self.pending or self.migration_pending or w.settings.get(ACKS):
+                self.timer.start(2000)
             return
-        if self._retirement_error():self.status(self._retirement_error(),attention=True);return
+        if self._retirement_error():
+            self.status(self._retirement_error(), attention=True)
+            return
         if w.settings.get(ACKS):
-            error=w.settings[ACKS][0]['error']
+            error = w.settings[ACKS][0]['error']
             if error:
-                self.status('Metadata receipt retirement needs attention — '+error,attention=True);return
-            self._resume_receipt_retirement();return
+                self.status('Metadata receipt retirement needs attention — ' + error, attention=True)
+                return
+            self._resume_receipt_retirement()
+            return
         if self._permission_holds_unstarted_work():
             return
-        descriptor=w.settings.get(source_truth.MIGRATION)
-        if self._migration_error():self.status(self._migration_error(),attention=True);return
-        if self.queue_error():self.status(self.queue_error(),attention=True);return
+        descriptor = w.settings.get(source_truth.MIGRATION)
+        if self._migration_error():
+            self.status(self._migration_error(), attention=True)
+            return
+        if self.queue_error():
+            self.status(self.queue_error(), attention=True)
+            return
         if self.background_paused and not self.pending:
-            if self._paused_progress_pending():self._source_truth_step()
-            self._show_paused_status();return
-        if self._background_migration_wait():return
-        if not self._ensure_truth_validation():return
-        next_plan=w.settings.get(alias_intents.NEXT)
+            if self._paused_progress_pending():
+                self._source_truth_step()
+            self._show_paused_status()
+            return
+        if self._background_migration_wait():
+            return
+        if not self._ensure_truth_validation():
+            return
+        next_plan = w.settings.get(alias_intents.NEXT)
         if next_plan and next_plan['error']:
-            self.status(next_plan['error'],attention=True);return
-        if next_plan and next_plan['state']=='building':self._resume_alias_build();return
+            self.status(next_plan['error'], attention=True)
+            return
+        if next_plan and next_plan['state'] == 'building':
+            self._resume_alias_build()
+            return
         if next_plan and not self.pending:
-            self._promote_alias();return
-        if descriptor and descriptor.get('format')==_BUILDING:self._resume_source_truth_build();return
+            self._promote_alias()
+            return
+        if descriptor and descriptor.get('format') == _BUILDING:
+            self._resume_source_truth_build()
+            return
         if not self.pending:
-            if self._resume_derived():return
-            self._source_truth_step();return
-        failed_job=next((row for row in self.pending if row['error']),None)
+            if self._resume_derived():
+                return
+            self._source_truth_step()
+            return
+        failed_job = next((row for row in self.pending if row['error']), None)
         if failed_job is not None:
-            self.status('Metadata save needs attention — '+failed_job['error'],attention=True);return
+            self.status('Metadata save needs attention — ' + failed_job['error'], attention=True)
+            return
         if self._path_change_pending(self.pending[0]['local_id']):
-            self.timer.start(2000);return
-        if (self.tags.source_job_owned and not self._owns_group_source() or self.tags.prep_priority or w._refresh_worker is not None
-                or w._state_maintenance or device_blocks_library_work(w)):self.timer.start(2000);return
-        imports=getattr(w,'shared_import_controller',None)
-        if imports and imports.source_priority:self.timer.start(2000);return
-        if save_jobs.is_save(self.pending[0]):
-            job=self.pending[0]
-            if (not any(row['request'] is not None for row in job['request']['fields'])
-                    and any((pending.get('source'),pending.get('library_id'))==(job['source'],job['library_id'])
-                        and pending.get(field)==job['local_id'] and not pending.get('error') and pending.get('state')!='failed'
-                        for key,field in (('analysis_jobs','track_id'),('native_analysis_jobs','local_id'))
-                        for pending in w.settings.get(key,[]))):
-                publisher=getattr(w,'native_analysis_controller',None)
-                if publisher:publisher.schedule()
-                self.timer.start(2000);return
-            if time.monotonic()<self.not_before:self.schedule();return
-            self.whole_saves.pump(deepcopy(self.pending[0]));return
+            self.timer.start(2000)
+            return
+        if (self.tags.source_job_owned and not self._owns_group_source()
+                or self.tags.prep_priority or w._refresh_worker is not None
+                or w._state_maintenance or device_blocks_library_work(w)):
+            self.timer.start(2000)
+            return
+        imports = getattr(w, 'shared_import_controller', None)
+        if imports and imports.source_priority:
+            self.timer.start(2000)
+            return
+        return MetadataQueueTurn(readback_group=group, import_controller=imports)
+
+    def _dispatch_legacy_field(self, turn: MetadataQueueTurn, window):
+        """Capture one field/group and retain its worker, readback and durable ACK.
+
+        Whole Saves use their own controller. This path keeps the historical text
+        request/receipt protocol, current source observations and grouped ACK order.
+        """
+        w = window
+        group = turn.readback_group
+        imports = turn.import_controller
         reason=self.reason(accepted_group=group)
         if reason:self.status(reason,attention=True);return
         if time.monotonic()<self.not_before:self.schedule();return
@@ -1880,10 +1999,7 @@ class MetadataController(QObject):
         captured_bindings=deepcopy(bindings_owner) if bindings_owner is not None else None
         if (str(lib.source),lib.source_library_id)!=(job['source'],job['library_id']):
             self.status('Switch to the original library to finish its metadata saves',attention=True);return
-        if job['request'] is None and any((pending.get('source'),pending.get('library_id'))==(job['source'],job['library_id'])
-                and pending.get(field)==job['local_id'] and not pending.get('error') and pending.get('state')!='failed'
-                for key,field in (('analysis_jobs','track_id'),('native_analysis_jobs','local_id'))
-                for pending in w.settings.get(key,[])):
+        if job['request'] is None and pending_initial_analysis(w.settings, job):
             publisher=getattr(w,'native_analysis_controller',None)
             if publisher:publisher.schedule()
             self.timer.start(2000);return
@@ -2140,7 +2256,11 @@ class MetadataController(QObject):
             except (ValueError,TypeError,KeyError,AttributeError) as exc:
                 w.settings=prior_settings;w.titles=prior_titles;w.overrides=prior_artists
                 self.fail(job,'Metadata saved in rekordbox; saved curation needs reconciliation: '+str(exc));return
+            acknowledged_jobs = (tuple(group.stage_before['settings'].get(KEY, ())[:len(group.jobs)])
+                                 if group is not None else (job,))
             def acknowledged():
+                for acknowledged_job in acknowledged_jobs:
+                    self.admission.note_legacy_ack(acknowledged_job, library)
                 if group is not None and self._readback_group is group:
                     group.acknowledged.update(group.staged);self._release_readback_group()
                 projected=worker.result.get('projected_bindings_owner')
@@ -2192,6 +2312,14 @@ class MetadataController(QObject):
         if not self.tags._run_source_job('metadata',work,completed,**options):self.timer.start(2000)
 
     def retry(self):
+        if self.admission.pending:
+            if self._state_commit_error:
+                previous = self._state_commit_error
+                self._state_commit_error = ''
+                if self.queue_error():
+                    self._state_commit_error = previous
+                    return False
+            return self.admission.retry()
         if (self._state_commit_pending or self.closing or self.tags.busy or getattr(self.tags,'checking',False)
                 or getattr(getattr(self.tags,'owner',None),'pending',0)):return False
         if self._truth_observed_error is not None:
@@ -2252,4 +2380,5 @@ class MetadataController(QObject):
         self.not_before=0;self.schedule();return True
 
     def stop(self):
+        self.admission.stop()
         self.closing=True;self.timer.stop();self.tasks.drain();self._release_readback_group()

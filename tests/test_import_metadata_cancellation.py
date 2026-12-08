@@ -46,17 +46,50 @@ class ImportMetadataCancellation(unittest.TestCase):
         self.w.tag_controller.configure(self.w.lib,True)
         self.assertTrue(self.w.tag_controller.set_native_version_observation(
             (str(self.w.lib.source), self.w.lib.source_library_id), metadata.NATIVE_VERSION))
+        # This dependency fixture already supplies a fake legacy authority and
+        # holds source dispatch. Model its corresponding prepared GUI fact;
+        # this is no qualification or grant for an actual native database.
+        tags=self.w.tag_controller
+        prepared=(str(self.w.lib.source),self.w.lib.source_library_id,tags.metadata_permission_epoch)
+        permission_reason=tags.native_permission_reason
+        def prepared_reason(domain,capability=None):
+            library=self.w.lib;authority=metadata.load_authority
+            if (domain=='metadata' and capability is None and library is not None
+                    and library.source_kind=='rekordbox-db' and tags.verified
+                    and (str(library.source),library.source_library_id,tags.metadata_permission_epoch)==prepared
+                    and not tags.native_version_reason() and isinstance(authority,mock.Mock)
+                    and authority.return_value is not None):
+                return ''
+            return permission_reason(domain,capability)
+        self.enterContext(mock.patch.object(tags,'native_permission_reason',side_effect=prepared_reason))
         self.path=self.root/'import.wav';self.path.write_bytes(b'generated import identity')
         self.track=Track('sb-import','Original','Artist',self.path.as_uri(),imported=True)
         self.w.lib.tracks_by_id[self.track.track_id]=self.track
         self.w.imported={self.track.track_id:dict(path=str(self.path),size=self.path.stat().st_size,time=0)}
         self.w.settings['analysis']=dict(automatic=False)
         self.assertTrue(self.w._queue_shared_import([self.track],dict(kind='collection')))
-        self.assertTrue(self.w.metadata_controller.enqueue(self.track.track_id,dict(title='Kept title')))
+        self.assertTrue(self.enqueue_durable(self.track.track_id,dict(title='Kept title')))
         self.before=deepcopy(StateRepository(self.w._data_file).load())
 
     def close(self):
         self.w.shutdown();self.w.close();self.w.deleteLater();self.app.processEvents()
+
+    def enqueue_durable(self,*args,**kwargs):
+        """Seed the real canonical dependency while native scheduling is held."""
+        controller=self.w.metadata_controller
+        blocked=controller.timer.blockSignals(True)
+        try:
+            accepted=controller.enqueue(*args,**kwargs)
+            controller.timer.stop()
+            if accepted and controller.admission_pending:
+                self.wait_for(lambda:not controller.admission_pending or bool(controller.admission_error))
+            self.assertFalse(controller.admission_error)
+            if accepted:
+                self.wait_for(lambda:not self.w._metadata_registry_pending()
+                    and not self.w._metadata_registry_tasks.pending)
+            return bool(accepted)
+        finally:
+            controller.timer.stop();controller.timer.blockSignals(blocked)
 
     def discard(self,*,confirm=None):
         with mock.patch('desktop.shared_imports.QMessageBox.question',
@@ -267,7 +300,7 @@ class ImportMetadataCancellation(unittest.TestCase):
 
     def test_all_uncaptured_fields_behind_failed_producer_are_retained_without_new_errors(self):
         w=self.w
-        self.assertTrue(w.metadata_controller.enqueue(self.track.track_id,dict(artist='Kept artist')))
+        self.assertTrue(self.enqueue_durable(self.track.track_id,dict(artist='Kept artist')))
         self.fail_registration();saved=StateRepository(w._data_file).load()
         self.assertEqual(len(w.metadata_controller.pending),2)
         self.assertIsNotNone(w.metadata_controller.import_failure_retention_capture())
@@ -394,7 +427,7 @@ class ImportMetadataCancellation(unittest.TestCase):
         native=Track('native-other','Native song','Artist',(self.root/'native.wav').as_uri(),
             source_native_id='42',source_uuid='00000000-0000-4000-8000-000000000042')
         w.lib.tracks_by_id[native.track_id]=native
-        self.assertTrue(controller.enqueue(native.track_id,dict(title='Independent native edit')))
+        self.assertTrue(self.enqueue_durable(native.track_id,dict(title='Independent native edit')))
         self.assertEqual(controller.pending[-1]['native_id'],'42')
         self.assertFalse(controller.pending[-1]['error']);self.assertIsNone(controller.pending[-1]['request'])
         self.assertEqual(controller.queue_error(),'')

@@ -5,10 +5,11 @@ import threading
 from collections import deque
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 
 from PySide6.QtCore import QObject, QThread, QTimer
 
-from soundbox.state_repository import StatePatch, apply_state_patch
+from soundbox.state_repository import StatePatch, apply_state_patch, _same_json
 from soundbox.state_io import StateChangedError
 from soundbox.operation_control import operation_scope,checkpoint
 from .task_owner import TaskOwner
@@ -22,7 +23,7 @@ class StatePublicationChangedError(StateChangedError):
 
 
 _ROOTS={'settings':'settings','title_overrides':'titles','artist_overrides':'overrides',
-        'artist_aliases':'aliases','playlist_removals':'removals'}
+        'artist_aliases':'aliases','playlist_removals':'removals','hidden_tracks':'hidden_dates'}
 PREFERENCE_KEYS=frozenset(('quantize','beat_jump_mode','waveform_zoom','autoplay_mode',
     'columns_state','columns_keys','browser_column_layouts','sidebar_split','sidebar_width','window_geometry','window_rect','keyboard',
     'analysis','waveform_mode','beat_count_mode','custom_playlist_expanded','theme_accent',
@@ -30,13 +31,45 @@ PREFERENCE_KEYS=frozenset(('quantize','beat_jump_mode','waveform_zoom','autoplay
     'stock_ipod_identity','stock_ipod_models','my_tag_order'))  # display history only, never writer/signing authority
 
 
+@dataclass(frozen=True)
+class _GuiPublication:
+    commit: object
+    replacements: dict
+    removals: tuple
+    prep_owned: object = None
+
+
+def _prepare_gui_publication(repository, commit, *, prepare_prep=False, prep_capture=None):
+    """Decode committed leaves on the worker, retaining exact result custody."""
+    replacements, removals = commit.patch.edits()
+    owned = None
+    if prepare_prep:
+        from soundbox import prep_edits
+        from soundbox.prep_grid_admission import PrepCaptureIneligible, prepare_owned_queue
+        path = ('settings', prep_edits.KEY)
+        proof, values = repository.capture_selected_values((path,))
+        if (not repository.current_commit(commit) or not repository.current_verification(proof)
+                or path not in values or not _same_json(values[path], replacements.get(path))):
+            raise StateChangedError('Saved prep publication changed before private decoding')
+        try:
+            owned = prepare_owned_queue(values[path], repository, previous_capture=prep_capture)
+        except PrepCaptureIneligible:
+            pass  # Readable legacy/malformed owners retain their original refusal.
+        if owned is not None:
+            replacements[path] = owned.queue
+    return _GuiPublication(commit, replacements, removals, owned)
+
+
 class _CommitTask(QThread):
     """An admitted durable continuation finishes even during shutdown drain."""
-    def __init__(self,repository,patch,expected_queues=None,library_cache=None,*,verified=None,ready=None):
+    def __init__(self,repository,patch,expected_queues=None,library_cache=None,*,verified=None,ready=None,prepare_prep=False,prep_capture=None):
         super().__init__();self.repository=repository;self.patch=patch;self.result=None
         self.expected_queues=expected_queues
         self.library_cache=library_cache
         self.verified=verified;self.ready=ready
+        self.prepare_prep=prepare_prep
+        self.prep_capture=prep_capture
+        self.publication=None;self.publication_error=None
 
     def run(self):
         try:
@@ -46,6 +79,13 @@ class _CommitTask(QThread):
                 self.patch,self.library_cache=prepare_cache_patch(self.repository,self.patch,library,service,retain=True)
             self.result=_checked_commit(self.repository,self.patch,self.expected_queues,self.library_cache)
         except Exception as exc:self.result=exc
+        if self.result is not None and not isinstance(self.result,Exception):
+            try:
+                self.publication=_prepare_gui_publication(self.repository,self.result,prepare_prep=self.prepare_prep,prep_capture=self.prep_capture)
+            except Exception as error:
+                # The transaction is already durable. Keep that exact commit;
+                # a presentation failure must not masquerade as precommit IO.
+                self.publication_error=error
 
 
 class _SaveTask(_CommitTask):
@@ -219,10 +259,17 @@ class _CheckpointTask(QThread):
 def apply_gui_patch(window,patch:StatePatch):
     """Merge committed leaves; unrelated navigation/preferences retain ownership."""
     replacements,removals=patch.edits()
+    apply_gui_edits(window,replacements,removals)
+
+
+def apply_gui_edits(window,replacements,removals):
+    """Publish detached worker leaves without decoding a large prep queue."""
     changed={path[0] for path in (*replacements,*removals)}
     roots={key:getattr(window,attribute) for key,attribute in _ROOTS.items() if key in changed}
     roots=apply_state_patch(roots,replacements,removals)
     for key,value in roots.items():setattr(window,_ROOTS[key],value)
+    if 'hidden_tracks' in changed:
+        window.hidden=set(window.hidden_dates)
 
 
 class StateCommitter(QObject):
@@ -388,9 +435,9 @@ class StateCommitter(QObject):
         """Reserve first; only a joined durable ACK can publish prepared prep."""
         from soundbox import prep_edits
         from soundbox.prep_grid_admission import (
-            CueRequest, ShiftRequest, SourceAckRequest, capture_queue, publish_prep_ack,
+            CueRequest, GridRequest, ShiftRequest, SourceAckRequest, capture_queue, publish_prep_ack,
         )
-        if type(request) not in (ShiftRequest, CueRequest, SourceAckRequest):
+        if type(request) not in (ShiftRequest, GridRequest, CueRequest, SourceAckRequest):
             raise ValueError('Prepared prep commits require a closed request')
         w = self.window
         if self._active or getattr(w, '_state_publication', False):
@@ -495,10 +542,10 @@ class StateCommitter(QObject):
             raise
         return True
 
-    def submit_prepared_cache(self,patch,payload,committed,failed,*,current):
+    def submit_prepared_cache(self,patch,payload,committed,failed,*,current,publish_gui=True):
         replacements,removals=patch.edits()
         return self._submit(replacements,removals,committed,failed,current=current,
-                            prepared_patch=patch,library_cache=payload)
+                            prepared_patch=patch,library_cache=payload,publish_gui=publish_gui)
 
     @property
     def direct_active(self):return self._direct_owner is not None
@@ -658,6 +705,26 @@ class StateCommitter(QObject):
         if any(len(path)<2 for path in removals):
             raise ValueError('Metadata commit cannot remove a canonical state root')
         repository=w._state_repository
+        # Legacy v1 upgrades retain their original complete source/ACK route.
+        # Prepared native requests also retain their existing ACK owner.
+        # Unprepared v2 queues can gain a worker-prepared presentation owner.
+        prep_path=('settings','pending_prep_edits')
+        prepare_prep=(prep_path in replacements and all(
+            isinstance(job,dict) and job.get('version')==2 and job.get('prepared') is None
+            for queue in (w.settings.get('pending_prep_edits',()), replacements[prep_path])
+            for job in queue))
+        prep_capture=None
+        if prepare_prep:
+            from soundbox.prep_grid_admission import capture_queue
+            owned=getattr(w,'_prep_owned_queue',None)
+            if owned is not None and w.settings.get(prep_path[1]) is getattr(owned,'queue',None):
+                try:
+                    prep_capture=capture_queue(owned)
+                    if prep_capture.owned.repository is not repository:
+                        raise StateChangedError('Prep publication belongs to another canonical repository')
+                except StateChangedError as error:
+                    failed(error)
+                    return True
         if expected_queues is not None:
             if (not isinstance(expected_queues,dict) or any(type(key) is not str or not key
                     or not isinstance(options,list) or not 1<=len(options)<=4
@@ -679,7 +746,7 @@ class StateCommitter(QObject):
         ready=threading.Event() if predecessors is not None and predecessors.pending else None
         if ready is not None:predecessors.drained.connect(ready.set)
 
-        def complete(result):
+        def complete(result,publication=None,publication_error=None):
             if self.token is not token:return
             try:
                 # Worker has joined. Release the state interlock before the
@@ -691,8 +758,21 @@ class StateCommitter(QObject):
                     failed(StateChangedError('Library changed before saved details could be published'))
                 elif not is_current():
                     failed(StatePublicationChangedError('Details were saved; newer library/view state was retained'))
+                elif publication_error is not None:
+                    attention=StatePublicationChangedError('Details were saved; GUI preparation needs attention: '+str(publication_error))
+                    attention.commit=result
+                    attention.__cause__=publication_error
+                    failed(attention)
                 else:
-                    if publish_gui:apply_gui_patch(w,result.patch)
+                    if publish_gui:
+                        if publication is not None:
+                            if publication.commit is not result:
+                                raise StateChangedError('Prepared GUI leaves lost their exact committed result')
+                            apply_gui_edits(w,publication.replacements,publication.removals)
+                            if publication.prep_owned is not None:
+                                w._prep_owned_queue=publication.prep_owned
+                        else:
+                            apply_gui_patch(w,result.patch)
                     if result.backup_warning:
                         LOG.warning('Library saved, but rotating backup failed: %s',result.backup_warning)
                     self._continuation_token=token
@@ -709,9 +789,10 @@ class StateCommitter(QObject):
             # work. Browsing has ended; never discard its durable continuation.
             if verified is not None:
                 owner=TaskOwner(self);worker=_CommitTask(repository,patch,expected_queues,library_cache,
-                                                        verified=verified,ready=ready)
+                                                        verified=verified,ready=ready,
+                                                        prepare_prep=prepare_prep,prep_capture=prep_capture)
                 w._oneshots=getattr(w,'_oneshots',[]);w._oneshots.append(worker)
-                owner.adopt(worker,lambda task:complete(task.result));worker.start()
+                owner.adopt(worker,lambda task:complete(task.result,task.publication,task.publication_error));worker.start()
                 try:owner.drain()
                 finally:
                     if worker in w._oneshots:w._oneshots.remove(worker)
@@ -721,6 +802,7 @@ class StateCommitter(QObject):
                 result=_checked_commit(repository,patch,expected_queues,library_cache)
             except Exception as exc:result=exc
             complete(result);return True
-        worker=_CommitTask(repository,patch,expected_queues,library_cache,verified=verified,ready=ready)
-        self.owner.adopt(worker,lambda task:complete(task.result))
+        worker=_CommitTask(repository,patch,expected_queues,library_cache,verified=verified,ready=ready,
+                           prepare_prep=prepare_prep,prep_capture=prep_capture)
+        self.owner.adopt(worker,lambda task:complete(task.result,task.publication,task.publication_error))
         worker.start();return True

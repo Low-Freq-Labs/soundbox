@@ -24,7 +24,7 @@ class AnalysisWaveformWorker(WaveformFillWorker):
         self.requestInterruption()
 
     def run(self):
-        from .player import qt_detail_peaks
+        from .audio_decode import qt_detail_peaks
         from soundbox.rekordbox_analysis import read
         from soundbox.waveform_detail import analyze_imported, complete_import
         track = self.track

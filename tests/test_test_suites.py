@@ -13,7 +13,7 @@ class TestSuitePlanning(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory(prefix='soundbox-suite-plan-')
         self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
         (self.root/'scripts').mkdir();(self.root/'tests').mkdir()
-        for module in ('test_alpha','test_beta','test_recovery','test_native_deck'):
+        for module in ('test_alpha','test_beta','test_recovery','test_native_deck','test_window_geometry','test_playlist_click_drag','test_graveyard_delete_cocoa'):
             (self.root/'tests'/f'{module}.py').write_text('''raise AssertionError('Catalog planning imported a test module')
 class Contract:
     def test_one(self):pass
@@ -58,6 +58,12 @@ class Contract:
         plan=suite_plan(['library','player'],root=self.root)
         self.assertEqual(plan['phases']['offscreen'],['test_alpha'])
         self.assertEqual(plan['phases']['native'],['test_native_deck.Contract.test_one'])
+        geometry=suite_plan([],selectors=['test_window_geometry.Contract.test_one'],root=self.root)
+        self.assertEqual(geometry['phases'],dict(offscreen=[],native=['test_window_geometry.Contract.test_one']))
+        clicks=suite_plan([],selectors=['test_playlist_click_drag.Contract.test_one'],root=self.root)
+        self.assertEqual(clicks['phases'],dict(offscreen=[],native=['test_playlist_click_drag.Contract.test_one']))
+        deletion=suite_plan([],selectors=['test_graveyard_delete_cocoa.Contract.test_one'],root=self.root)
+        self.assertEqual(deletion['phases'],dict(offscreen=[],native=['test_graveyard_delete_cocoa.Contract.test_one']))
         override=suite_plan(['library','player'],cocoa=True,root=self.root)
         self.assertEqual(override['phases']['offscreen'],[])
         self.assertEqual(override['phases']['native'],plan['selectors'])

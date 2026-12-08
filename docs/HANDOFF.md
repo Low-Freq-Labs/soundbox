@@ -1,71 +1,120 @@
-# Installed SoundBox 193
+# Installed SoundBox 197
 
-Build 193 is installed and running at `/Applications/Soundbox.app` after Sonny
-authorized the guarded replacement and normal launch. Build 191 remains the
-accepted ground-zero reference; current work comes from Sonny's explicit requests.
+Build 197 is installed at `/Applications/Soundbox.app` after Sonny's requested
+finishing, rapid-edit, manual-window, playlist-input and Graveyard work. Build 191
+remains the accepted ground-zero reference. Sonny accepted the working build and
+requested directory cleanup and repository closeout. Committing the completed
+source does not rewrite the installed package's recorded provenance below.
+This handoff creates no standing work queue.
 
 ## Installed identity
 
-- Build: 193, personal profile, explicit fresh local build number.
-- Recorded source revision: 5768d4300e3b5aed20a97bd394e2e1946e1d6fee.
-- Recorded Git build: 191; installed artifact was built with uncommitted source.
-- Application-code fingerprint: 77af4e864287ff94bbe9fbee16662bf64bdd9fd1fdac1d2692c4ea302fddfb62.
-- Executable SHA256: c2ec44c1e11cd4236c58cbb821ce1663b690cd6b239bc1f261539dec6e1182df.
-- Signed Contents manifest SHA256: e4f32a15a9e8957a0c35e4b4c09107a6e17a5c40aacb20d04466ea210507c28b.
+- Build 197, personal profile, fresh explicit local build number.
+- Recorded revision: 9b1db28c2f6b52e9c93f733041851979c18c8e15; Git build 192.
+- Local build true, source dirty true; embedded Python 3.14.10 and 60 pinned packages.
+- Application-code fingerprint: 81c435d3d649f9c3bd85ff0bef7afaae0f93ffaa7720942b14d348b6ae1deb70.
+- Executable SHA256: 19e562150b7969951ecb95410139897a86860875d6e6dc318135b2d9e10e1cb0.
+- Signed Contents compact-manifest SHA256: 5c9d549fa812700a0500a1afa75f82ff9e7545141e48344447ddca359afeba66.
 
-The Contents witness hashes the sorted JSON manifest of relative paths, types,
-modes, sizes, file digests and link targets. Packaged and pre-icon staged bundles
-passed strict signing verification. The installed app passes deep verification
-with its original Finder icon metadata, and its signed Contents match the package.
+The Contents witness uses sorted compact JSON of paths relative to `Contents`,
+types, modes, sizes, digests and link targets. Different spacing or an app-rooted
+inventory produces a different digest without changing the payload. The fresh
+package passes strict deep signing with Soundbox Self-Signed. With the custom
+Finder icon installed, direct strict verification reports root decoration; an
+exact private verification view omitting only that known decoration passes.
+Signed Contents and attributes remain unchanged. No notarization is claimed.
 
-## Current behavior
+## Current behavior and ownership
 
-Future SoundBox analysis completes supported near-zero opening beats at 0:00
-without moving later fitted beats. Deliberate offsets, pickups and quiet openings
-retain their evidence guards. Existing saved native/manual analysis is unchanged;
-the new detector has its own provenance while earlier detector records stay readable.
+Player decoding, waveform preparation, waveform interaction, cue controls,
+accepted-load submission and browser occurrence/navigation policy have separate
+owners. MainWindow retains composition, guarded GUI publication and lifecycle.
+Stock selection and dual playlist composition have separate owners; physical
+observations, permissions, transactions and recovery retain their existing owners.
 
-Normal launch displays the authored SVG on a centered transparent 412 × 85 splash.
-Its BOX fallback and the static application stylesheet default to white; saved
-custom accents, native cue colors and waveform palettes retain their meanings.
-Owned workers prepare runtime imports, canonical state, artwork metadata and helper
-processes. The complete desktop appears after readiness. Early Quit joins preparation;
-successful handoff releases the initial state/snapshot payload.
+Hot/Memory cues, first beat, grid shifts, double/half/manual BPM and supported
+metadata edits retain ordered track/source-bound intentions. Pending previews and
+cells appear before background persistence. Bounded RAM metadata admission yields
+to active writers; worker canonical admission precedes native dispatch. RAM
+acceptance is not durability. Failures retain captured intentions, native readback
+precedes durable canonical ACK, and source departure/Restore/Quit drain all owners.
+Sparse publication preserves newer drafts, selection, artwork and unrelated state.
+Exact source/schema/version/permission/CAS, journal and recovery guards remain.
 
-Supported edits retain the shared rekordbox writer, exact permission, readback and
-durable ACK paths. Interoperability and the Qt-free, source-neutral engine remain
-design requirements. A standalone library backend has not been implemented.
+Rapid Collection/playlist clicks consume deferred subthreshold pointer motion;
+intentional threshold-crossing playlist/device drags retain their existing rules.
+Graveyard's existing Delete confirmation opens from cached selection facts. On
+confirmation, rows disappear as pending and the bottom-left footer says
+“Deleting tracks…”. Other tracks remain available for browsing and cue/grid/BPM/
+metadata edits while selected earlier intentions and deletion serialize safely.
+Joined sparse confirmation/ACK checkpoints preserve concurrent drafts. Native
+readback and durable acknowledgement remain required; refused work restores rows
+or retains its captured retry custody without duplicate deletion or extra dialogs.
 
-## Verification and retention
+Normal window geometry restores before UI construction creates the native player
+host. Completed shutdown captures final window/browser preferences once across
+close and about-to-quit callbacks. Maximized/fullscreen behavior is unchanged.
+Complete desktop, artwork and coordinated audio/waveform readiness remain required.
+Existing native and Rust CDJ components retain their roles; no whole-app Rust port
+or new bridge was justified by the measurements.
 
-The complete bare `./check.sh --render` passed 7,561 tests exactly once across
-7,475 offscreen and 86 Cocoa cases, with zero skips or expected failures. Native
-and Rust builds, protected fixtures, lint, engine types and rendering passed.
-Both package profiles passed signing, actual runtime-code, startup-hook and privacy
-checks; personal/public verified 298/294 first-party modules respectively.
-Frozen native/process/SQLCipher/AES checks and complete synthetic startup passed.
+## Verification and limits
 
-The actual AppData instance lock guarded closed state, referenced records,
-permissions, preferences and icon capture. Installation preserved those exact bytes;
-normal runtime verified curation, saved analysis, preferences and original permissions.
-The visible curated library and native deck were verified after launch.
+The complete bare `./check.sh --render` passed lint, layout, native/Rust builds,
+protected fixtures, engine typing and render checks on the final runtime/test tree.
+All 7,720 discovered tests ran exactly once: 7,618 offscreen and 102 Cocoa, with
+zero skips or expected failures. Independent source, test, gate, package and
+installation-tool reviews passed. The desktop was explicitly available during the
+final qualification; temporary sleep assertions change no persistent settings.
 
-Temporary previous app, copied state, captures and duplicate packaging are retired
-after verified handoff. Compact current receipts remain under `build/source-review`.
-Live curation, original media/conversions, protected fixtures and unfinished recovery
-remain intact. Sonny authorized source commit/push by requesting session wrap-up.
-The installed bundle retains its as-built revision, local build number and dirty
-flag; committing matching source does not rebuild or restamp that artifact.
+The original native cadence case passed its unchanged threshold. Retained earlier
+samples include lower cadence; a separate joint trace proves timely application
+submission even for one unpresented frame. No cause for every observed drop or
+rendering fix is claimed. The [performance guide](player-performance.md) records
+that limit separately from the passing full gate.
 
-The structural review covers the authored source inventory. Detailed manual review
-focused on startup, grid detection and selected ownership boundaries; every source
-line has not received a complete semantic review. Confirmed large modules and dense
-orchestration remain recorded findings, not a claim that the codebase is perfect.
+Disposable encrypted-store/Trash, mixed-edit, publication/ACK/recovery and native
+input regressions cover the requested changes. Four package window cycles retain
+1417×917 and 1320×880 manual client sizes. Packaged runtime/process, SQLCipher/AES
+and first plus five complete 10k desktop launches passed. Packaged startup was
+4,220 ms first use and 3,977/4,034 ms warm median/p95; no matched package speed
+comparison is claimed.
 
-The current [next-session scope](NEXT_SESSION.md) is Sonny's explicitly requested
-structural cleanup, beginning with player preparation and presentation ownership.
-The [beta assessment](beta-readiness.md), [contributor guide](../CONTRIBUTING.md)
-and [loading probe](player-performance.md) document the remaining limits. The
-probe verifies cached selected-track readiness; the full profiler now uses the
-public waveform-section decoder. These tooling/docs changes leave runtime code
-identical to installed 193. No new package or installation is part of wrap-up.
+Matched edit timings belong to source `a439c7c0…`, not this later source pin.
+Representative accepted cue/grid handler p95 improved from 2.03/12.47 to
+1.38/7.37 ms; metadata enqueue p95 from 25.33 to 0.214 ms. Extreme two-hour grids
+still produced about 0.49 s GUI outliers. This is not a universal instant-response
+guarantee. Rekordbox 7, another Mac, physical device writes and physical audio
+latency remain unqualified.
+
+The isolated Python 3.14.4 live-frame sampling diagnostic crashed in GC; its cause
+remains unconfirmed and that method is retired. The qualified private patch runtime
+does not establish that crash's root cause. Homebrew was not changed.
+
+## Runtime handoff and retention
+
+Guarded app-only replacement held the actual instance lock and preserved canonical
+bytes, all 3,496 referenced records, permission namespaces, preferences and custom
+icon at the installation boundary. A separate closed-state witness confirms that
+preservation. One normal launch maps the exact installed executable and native
+libraries; its complete curated browser and saved 1297×1102 client size were
+observed without application input.
+
+Subsequent normal startup reconciled a derived artist and completed its exact ACK,
+replacing already completed metadata-plan history. Manual curation, unrelated
+queues, raw derivation/edit ownership and permissions remain preserved. Installation
+preservation and later normal activity have separate witnesses. No earlier capture
+is restored over current state.
+
+Compact current receipts live under `build/source-review/edit-pipeline` and
+`edit-pipeline-validation`; complete final reports are under `build/check`.
+The temporary previous app and completed captures/packaging/diagnostic scratch
+were retired after independently verified handoff, retaining compact receipts.
+Wrap-up also retires obsolete diagnostics and rebuildable compiler/Python caches;
+current source-run helpers and release evidence remain. Live curation,
+media/conversions, required fixtures, unfinished recovery and the original
+external venv remain intact.
+
+The [session scope](NEXT_SESSION.md), [beta assessment](beta-readiness.md),
+[developer map](developer-map.md) and [player guide](PLAYER.md) describe current
+boundaries. Further work comes from Sonny's testing and explicit requests.

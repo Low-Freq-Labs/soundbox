@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from PySide6.QtWidgets import QApplication
+from PySide6.QtTest import QTest
 
 from soundbox import analysis, local_cues, local_grid
 from soundbox.library import Library, Track
@@ -135,7 +136,13 @@ class LocalGridDesktop(_LocalGridFixture, unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_prep_field_commits_real_rows_and_browser_without_audio_reload_and_rolls_back_failed_save(self):
+    def wait_admission(self, controller):
+        for _ in range(1000):
+            if not controller.admission_pending:break
+            QTest.qWait(5)
+        self.assertFalse(controller.admission_pending)
+
+    def test_prep_field_updates_real_rows_without_reload_and_retains_failed_intent_for_retry(self):
         from desktop.app import MainWindow
         from desktop.model import TrackModel
         with mock.patch('soundbox.rekordbox_db.db_available', return_value=False), \
@@ -145,6 +152,7 @@ class LocalGridDesktop(_LocalGridFixture, unittest.TestCase):
             track = Track('sb-local', 'Synthetic', '', self.audio.as_uri(), imported=True)
             win.lib = Library({track.track_id:track}, [], 'synthetic')
             win.settings['analysis_results'] = {analysis.result_key(self.audio):deepcopy(self.record)}
+            self.assertTrue(win._save_state())
             win.tag_controller.configure(win.lib, False)
             win.grid_controller.configure()
             pb = win.player_bar
@@ -167,16 +175,34 @@ class LocalGridDesktop(_LocalGridFixture, unittest.TestCase):
                 late = pb._with_live_grid({'beats':self.record['beats'], '_detected_bpm':119.85})
                 self.assertEqual(late['_detected_bpm'],120)
                 self.assertEqual(late['beats'],pb._analysis_parts['beats'])
+                controller=win.prep_controller
+                self.wait_admission(controller)
+                self.assertFalse(controller.admission_error)
                 saved = deepcopy(win.settings['analysis_results'])
-                with mock.patch.object(win, '_save_state', return_value=False):
-                    self.assertFalse(win._edit_grid('bpm',12100))
+                disk_before=win._data_file.read_bytes()
+                calls=grid.call_count
+                with mock.patch.object(win._state_repository,'commit_patch',side_effect=OSError('fixture disk full')):
+                    self.assertTrue(win._edit_grid('bpm',12100))
+                    intended=deepcopy(controller.state_lane.queue[-1]['job'])
+                    self.assertEqual(pb._bpm,121)
+                    self.assertEqual(win.model._rows[0]['bpm'],'121.00')
+                    self.assertEqual(grid.call_count,calls+1)
+                    self.wait_admission(controller)
+                    self.assertIn('fixture disk full',controller.admission_error)
                 self.assertEqual(win.settings['analysis_results'],saved)
-                self.assertEqual(pb._bpm,120)
-                self.assertEqual(win.model._rows[0]['bpm'],'120.00')
-                self.assertEqual(grid.call_count,1)
+                self.assertEqual(win._data_file.read_bytes(),disk_before)
+                self.assertEqual(controller.state_lane.failed[0][0]['job'],intended)
+                self.assertEqual(grid.call_count,calls+1)
+                controller.retry();self.wait_admission(controller)
+                self.assertFalse(controller.admission_error)
+                self.assertEqual(controller.pending[0],intended)
+                self.assertEqual(pb._bpm,121)
+                self.assertEqual(win.model._rows[0]['bpm'],'121.00')
+                native_job.assert_not_called();reload_audio.assert_not_called()
             state = StateRepository(win._state_repository.path).load()
             record = state['settings']['analysis_results'][analysis.result_key(self.audio)]
-            self.assertEqual(local_grid.effective_result(record)['bpm'],120)
+            self.assertEqual(record['beats'],self.record['beats'])
+            self.assertEqual(local_grid.effective_result(record)['bpm'],121)
         finally:
             win.shutdown(); win.close(); win.deleteLater(); self.app.processEvents()
 

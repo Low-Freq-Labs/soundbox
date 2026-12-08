@@ -68,3 +68,59 @@ class AutoplayCandidates(unittest.TestCase):
         window,_=self.window(['a','missing','c'],{'a','c'})
         window._autoplay_mode='down';self.assertEqual(window.next(),2)
         window._autoplay_index=2;window._autoplay_mode='up';self.assertEqual(window.next(),0)
+
+
+    def test_cycle_refill_publishes_seen_and_remaining_bag_before_probe(self):
+        window, _available = self.window(['a', 'b', 'c'])
+        window._autoplay_index = 1
+        window._autoplay_random_seen = {'a', 'b', 'c'}
+        observed = []
+
+        def playable(index):
+            observed.append((index, set(window._autoplay_random_seen),
+                             list(window._autoplay_random_queue)))
+            return True
+
+        window._autoplay_playable = playable
+        index = window.next()
+        self.assertIn(index, (0, 2))
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0][1], {'b'})
+        self.assertEqual(len(observed[0][2]), 1)
+        self.assertNotIn(index, observed[0][2])
+        self.assertEqual(set(observed[0][2]) | {index}, {0, 2})
+
+    def test_candidate_callback_replacement_keeps_current_queue_and_directional_order(self):
+        window, _available = self.window(['a', 'b', 'c'])
+        window._autoplay_random_queue = [1]
+        probed = []
+
+        def random_playable(index):
+            probed.append(window._autoplay_order[index])
+            if len(probed) == 1:
+                window._autoplay_order = ['a', 'replacement', 'c']
+                window._autoplay_random_queue = [2]
+                window._autoplay_random_seen = {'a', 'replacement'}
+                return False
+            return True
+
+        window._autoplay_playable = random_playable
+        self.assertEqual(window.next(), 2)
+        self.assertEqual(probed, ['b', 'c'])
+        self.assertEqual(window._autoplay_random_seen, {'a', 'replacement'})
+        self.assertEqual(window._autoplay_random_queue, [])
+
+        window, _available = self.window(['a', 'b'])
+        window._autoplay_mode = 'down'
+        probed = []
+
+        def directional_playable(index):
+            probed.append(window._autoplay_order[index])
+            if len(probed) == 1:
+                window._autoplay_order = ['a', 'b', 'new-next']
+                return False
+            return True
+
+        window._autoplay_playable = directional_playable
+        self.assertEqual(window.next(), 2)
+        self.assertEqual(probed, ['b', 'new-next'])

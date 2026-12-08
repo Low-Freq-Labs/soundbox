@@ -18,7 +18,7 @@ from .mutation_domain import (
 )
 from .rekordbox_write import WriteProofError
 from .state_io import StateChangedError
-from .state_repository import InvalidState, SelectedValuesMismatch, StateRepository, StateVerification
+from .state_repository import InvalidState, SelectedValuesMismatch, StateRepository, StateVerification, _same_json
 
 
 _ISSUER = object()
@@ -156,26 +156,46 @@ def capture_queue(owned):
     return QueueCapture(owned, owned.revision)
 
 
-def prepare_owned_queue(private_decoded_queue, repository):
+def prepare_owned_queue(private_decoded_queue, repository, *, previous_capture=None):
     """Worker-only conversion of a privately owned actual canonical decode.
 
     Callers must not pass an exposed GUI list or caller-owned initial_state.
-    observe detaches raw descendants and retains already-observed worker-owned
-    publication children. No selection or native intention is created here.
+    observe detaches raw descendants. An exact current capture may contribute
+    unchanged grid/cue children; attaching a new parent retains both captures'
+    recursive mutation guards. No selection or native intention is created here.
     """
     if type(repository) is not StateRepository or type(private_decoded_queue) is not list:
         raise PrepCaptureIneligible('Prep conversion requires its private decoded queue')
     generation = repository.generation
     area_generation = repository.area.generation
+    if previous_capture is not None and (not capture_current(previous_capture)
+            or previous_capture.owned.repository is not repository):
+        raise StateChangedError('Prep publication reuse lost its exact owned queue capture')
     try:
         edits.validate(private_decoded_queue)
         if len({job['id'] for job in private_decoded_queue}) != len(private_decoded_queue):
             raise PrepCaptureIneligible('Duplicate legacy job IDs require the unchanged full-freeze route')
-        queue = observe(private_decoded_queue)
+        publication = private_decoded_queue
+        if previous_capture is not None:
+            previous = {job['id']: job for job in previous_capture.owned.queue}
+            publication = []
+            for job in private_decoded_queue:
+                staged = dict(job)
+                prior = previous.get(job['id'])
+                if prior is not None:
+                    for component in ('grid', 'cues'):
+                        child = prior[component]
+                        if type(child) is ObservedList and _same_json(job[component], child):
+                            staged[component] = child
+                publication.append(staged)
+        queue = observe(publication)
     except (ValueError, TypeError, KeyError, AttributeError) as error:
+        if previous_capture is not None and not capture_current(previous_capture):
+            raise StateChangedError('Prep mutable owner changed during publication conversion') from error
         raise PrepCaptureIneligible(str(error)) from error
     if (generation != area_generation or generation != repository.generation
-            or area_generation != repository.area.generation):
+            or area_generation != repository.area.generation
+            or previous_capture is not None and not capture_current(previous_capture)):
         raise StateChangedError('Prep canonical owner changed during conversion')
     return OwnedPrepQueue(queue, repository, generation, area_generation, queue.revision, _issuance=_ISSUER)
 
@@ -278,6 +298,13 @@ class ShiftRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class GridRequest(ShiftRequest):
+    """Ordered grid math on the same issued native-ready capture and lineage."""
+    operation: str = 'shift'
+    kind: ClassVar[str] = 'grid'
+
+
+@dataclass(frozen=True, slots=True)
 class CueRequest:
     selection: PreparedGridSelection
     operation_id: str
@@ -313,7 +340,7 @@ class SourceAckRequest:
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
 class PreparedPrepCommit:
-    request: ShiftRequest | CueRequest | SourceAckRequest
+    request: ShiftRequest | GridRequest | CueRequest | SourceAckRequest
     capture: QueueCapture
     queue: list
     publication: OwnedPrepQueue
@@ -484,7 +511,7 @@ def _lineage_facts(request):
 
 
 def _validate_request(request, capture):
-    if type(request) not in (ShiftRequest, CueRequest, SourceAckRequest):
+    if type(request) not in (ShiftRequest, GridRequest, CueRequest, SourceAckRequest):
         raise StateChangedError('Unknown prep command type')
     if type(request) is not SourceAckRequest:
         facts = _lineage_facts(request)
@@ -526,6 +553,11 @@ def _validate_request(request, capture):
     if type(request) is ShiftRequest:
         if type(request.value) is not int or request.value == 0:
             raise ValueError('A measured shift command must have its distinct integer value')
+    elif type(request) is GridRequest:
+        if (type(request.operation) is not str
+                or request.operation not in ('shift', 'downbeat', 'double', 'halve', 'bpm')
+                or type(request.value) is not int):
+            raise ValueError('Unknown ordered grid command')
     elif (request.page not in ('hot', 'memory') or type(request.slot) is not int or not 0 <= request.slot < 8
             or request.operation not in ('add', 'delete')
             or type(request.before_cues) is not FrozenList or type(request.after_cues) is not FrozenList
@@ -538,7 +570,7 @@ def _validate_request(request, capture):
 class _CapturedPrepInput:
     """Private worker input; unchanged rows were proved at this original token."""
     repository: StateRepository
-    request: ShiftRequest | CueRequest | SourceAckRequest
+    request: ShiftRequest | GridRequest | CueRequest | SourceAckRequest
     capture: QueueCapture
     proof: StateVerification
     queue: list
@@ -588,7 +620,7 @@ def prepare_captured_request(repository, request):
     Unselected patch rows are the exact immutable snapshots verified below;
     public mutable owners are reserved for GUI publication, never patch data.
     """
-    if type(repository) is not StateRepository or type(request) not in (ShiftRequest, CueRequest, SourceAckRequest):
+    if type(repository) is not StateRepository or type(request) not in (ShiftRequest, GridRequest, CueRequest, SourceAckRequest):
         raise StateChangedError('Prep capture requires its actual repository and closed request')
     capture = request.capture
     if (not capture_current(capture) or capture.owned.repository is not repository
@@ -672,7 +704,7 @@ def _compose_request(request, current_canonical_queue, *, capture, captured=None
         raise StateChangedError('Prep job presence differs from its committed lineage')
     if current is not None:
         current_body_digest = _body_digest(current)
-        if (captured is not None and type(request) in (ShiftRequest, CueRequest)
+        if (captured is not None and type(request) in (ShiftRequest, GridRequest, CueRequest)
                 and facts is not None and type(expected) is FrozenDict
                 and expected is _expected_body_anchor(request)):
             expected_body_digest = facts[4]
@@ -737,11 +769,12 @@ def _compose_request(request, current_canonical_queue, *, capture, captured=None
             base['prepared'] = None
             retired = (request.head_id,)
     else:
-        kind = 'grid' if type(request) is ShiftRequest else 'cue'
+        kind = 'grid' if type(request) in (ShiftRequest, GridRequest) else 'cue'
         before = base['grid' if kind == 'grid' else 'cues']
         if kind == 'grid':
-            after = edits.grid_edit(before, 'shift', request.value, base['duration'], native=True)
-            operation = dict(id=request.operation_id, kind='grid', operation='shift', value=request.value,
+            action = request.operation if type(request) is GridRequest else 'shift'
+            after = edits.grid_edit(before, action, request.value, base['duration'], native=True)
+            operation = dict(id=request.operation_id, kind='grid', operation=action, value=request.value,
                 page='', slot=0, position=None, before=edits.digest(before), after=edits.digest(after))
         else:
             if _frozen(before) != request.before_cues:
@@ -848,7 +881,7 @@ def bind_publication(prepared, current_owner=None):
     before = prepared.before_job
     after = prepared.after_job
     component_before = before
-    if before is None and type(prepared.request) in (ShiftRequest, CueRequest):
+    if before is None and type(prepared.request) in (ShiftRequest, GridRequest, CueRequest):
         component_before, _present = _base_job(prepared.request)
     if after is None:
         if before is None:
@@ -897,7 +930,7 @@ def publish_prep_ack(ack, current_capture):
 
 def rebase_request(request, ack):
     """GUI metadata-only advance through one privately verified committed edge."""
-    if (type(request) not in (ShiftRequest, CueRequest, SourceAckRequest)
+    if (type(request) not in (ShiftRequest, GridRequest, CueRequest, SourceAckRequest)
             or type(ack) is not PrepQueueAck or ack._issuance is not _ISSUER
             or not _same_capture(request.capture, ack.previous)):
         raise StateChangedError('Pending prep command has unknown publication lineage')

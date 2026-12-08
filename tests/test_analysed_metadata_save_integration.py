@@ -133,8 +133,8 @@ class CopiedAnalysedSave(unittest.TestCase):
 
         with mock.patch.object(native.SourceMetadataFieldStore, 'apply', admitted):
             with mock.patch.object(self.controller, 'schedule'):
-                self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'Off'}))
-                self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'On'}))
+                self.assertTrue(self.case.enqueue_durable('1', {'hotCueAutoLoad': 'Off'}))
+                self.assertTrue(self.case.enqueue_durable('1', {'hotCueAutoLoad': 'On'}))
                 successor = self.controller.pending[1]['request']['fields'][0]
                 self.assertEqual(successor['value'], 'ON')
                 self.assertIsNotNone(successor['predecessor'])
@@ -228,7 +228,7 @@ class CopiedAnalysedSave(unittest.TestCase):
 
     def test_revocation_after_durable_admission_blocks_sql_then_retry_keeps_operation(self):
         with mock.patch.object(self.controller, 'schedule'):
-            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'Off'}))
+            self.assertTrue(self.case.enqueue_durable('1', {'hotCueAutoLoad': 'Off'}))
             original = deepcopy(self.controller.pending[0]['request'])
             self.permission.write_text(json.dumps(asdict(replace(self.grant, accepted=False))))
         self.controller.schedule()
@@ -245,7 +245,7 @@ class CopiedAnalysedSave(unittest.TestCase):
 
     def test_stale_fresh_envelope_after_cached_admission_blocks_before_source_mutation(self):
         with mock.patch.object(self.controller, 'schedule'):
-            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'Off'}))
+            self.assertTrue(self.case.enqueue_durable('1', {'hotCueAutoLoad': 'Off'}))
             self.sql("UPDATE djmdContent SET ServiceID=1 WHERE ID='1'")
         self.controller.schedule()
         self.wait(self.attention)
@@ -284,7 +284,7 @@ class CopiedAnalysedSave(unittest.TestCase):
 
     def test_verification_loss_after_frozen_capture_fences_default_factory_and_sql(self):
         with mock.patch.object(self.controller, 'schedule'):
-            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'Off'}))
+            self.assertTrue(self.case.enqueue_durable('1', {'hotCueAutoLoad': 'Off'}))
             self.controller.pump()
             self.wait(lambda: bool(self.controller.pending[0]['request']['fields'][0]['request'])
                       and not self.tags.owned and not self.case.case.coordinator.pending)
@@ -317,7 +317,7 @@ class CopiedAnalysedSave(unittest.TestCase):
 
         with mock.patch.object(self.controller.whole_saves, 'profile_factory', held), \
                 mock.patch.object(self.controller, 'schedule'):
-            self.assertTrue(self.controller.enqueue('1', {'hotCueAutoLoad': 'Off'}))
+            self.assertTrue(self.case.enqueue_durable('1', {'hotCueAutoLoad': 'Off'}))
             self.controller.pump()
             self.wait(entered.is_set)
             self.w._state_repository.area.generation += 1

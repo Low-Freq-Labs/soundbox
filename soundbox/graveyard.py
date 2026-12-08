@@ -325,6 +325,12 @@ def catalog(source,library_id,track_ids,*,imported=None,bindings=(),remembered=N
                     dataless=bool(getattr(s,'st_flags',0)&getattr(stat,'SF_DATALESS',0x40000000)))
             entry.update(deepcopy(observed[canonical]),exists=True)
             entry['references']=deepcopy(native_paths.get(str(canonical),[]))
+        except FileNotFoundError as exc:
+            # Prepare the lexical/canonical distinction on this read worker,
+            # including absent leaves. Gesture-time approval never resolves it.
+            try:entry['canonical']=str(p.resolve(strict=False))
+            except (OSError,RuntimeError):pass
+            entry['error']=str(exc)
         except (OSError,RuntimeError,ValueError) as exc:entry['error']=str(exc)
         entries[tid]=entry
     return entries

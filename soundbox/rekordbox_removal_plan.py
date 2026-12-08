@@ -6,6 +6,7 @@ playlist/history gap closure and XML clocks; never purges unrelated metadata.
 from copy import deepcopy
 from datetime import datetime,timezone
 from pathlib import Path
+import math
 import time
 
 from . import rekordbox_playlist_xml as xml
@@ -17,6 +18,110 @@ TABLES=('djmdContent','contentFile','contentCue','djmdCue','djmdSongPlaylist',
         'djmdSongHistory','djmdSongMyTag','djmdMixerParam','agentRegistry')
 UNSUPPORTED=('djmdActiveCensor','contentActiveCensor','djmdSongHotCueBanklist',
              'djmdSongRelatedTracks','djmdSongSampler')
+APPROVAL_FORMAT='soundbox-graveyard-selection-approval-v1'
+_APPROVED_FIELDS=frozenset(('id','native_id','uuid','native_path','path','exists','epoch','size',
+    'display','native_active','resolved'))
+
+
+def validate_selection_approval(approval):
+    """A GUI selection approval is not a prepared native plan or write grant."""
+    if (not isinstance(approval,dict) or set(approval)!={'format','source','library_id','selections'}
+            or approval['format']!=APPROVAL_FORMAT or type(approval['source']) is not str
+            or not Path(approval['source']).is_absolute() or '\0' in approval['source']
+            or type(approval['library_id']) is not str or not approval['library_id']
+            or '\0' in approval['library_id'] or not isinstance(approval['selections'],list)
+            or not 1<=len(approval['selections'])<=10000):
+        raise WriteProofError('The approved Delete selection is invalid')
+    seen=set()
+    for row in approval['selections']:
+        if (not isinstance(row,dict) or set(row)!=_APPROVED_FIELDS
+                or any(type(row[key]) is not str or '\0' in row[key] or len(row[key])>8192
+                       for key in ('id','native_id','uuid','native_path','path'))
+                or not row['id'] or row['id'] in seen
+                or any(type(row[key]) is not bool for key in ('exists','native_active','resolved'))
+                or type(row['size']) is not int or row['size']<0 or not isinstance(row['display'],dict)
+                or type(row['display'].get('title')) is not str
+                or any(type(key) is not str or type(value) not in (str,int,float,bool,type(None))
+                       or type(value) is float and not math.isfinite(value)
+                       for key,value in row['display'].items())):
+            raise WriteProofError('The approved song identity is invalid')
+        seen.add(row['id'])
+        if row['resolved']:
+            if not row['native_id'] or not all(Path(row[key]).is_absolute() for key in ('native_path','path')):
+                raise WriteProofError('An approved file requires exact absolute paths')
+        elif row['path'] or row['native_path'] or row['exists'] or row['epoch'] is not None:
+            raise WriteProofError('An unresolved selection cannot approve a file')
+        if row['exists']:
+            if (not row['resolved'] or not isinstance(row['epoch'],list) or len(row['epoch'])!=5
+                    or any(type(value) is not int for value in row['epoch'])
+                    or any(value<0 for value in row['epoch'][:3])
+                    or row['epoch'][2]!=row['size']):
+                raise WriteProofError('The approved file identity needs a fresh storage check')
+        elif row['epoch'] is not None:
+            raise WriteProofError('A missing file cannot carry an approved physical identity')
+    return approval
+
+
+def selection_approval(library,ids,entries):
+    """Freeze prepared identities without resolving, opening or statting paths."""
+    if (library is None or library.source_kind!='rekordbox-db'
+            or not isinstance(ids,(list,tuple)) or not isinstance(entries,dict)):
+        raise WriteProofError('Select exact Graveyard songs from the verified library')
+    rows=[]
+    for tid in ids:
+        entry=entries.get(tid,{})
+        if not isinstance(entry,dict) or not isinstance(entry.get('native',{}),dict):
+            raise WriteProofError('The prepared Graveyard identity is invalid')
+        native=entry.get('native',{})
+        shown=entry.get('display') or {'title':tid}
+        if not isinstance(shown,dict):raise WriteProofError('The prepared Graveyard display is invalid')
+        display={key:shown[key] for key in ('title','artist') if key in shown}
+        resolved=bool(entry.get('path') and entry.get('display') and entry.get('native_id'))
+        exists=bool(resolved and entry.get('exists'))
+        row=dict(id=tid,native_id=entry.get('native_id',''),uuid=native.get('uuid',''),
+            native_path=entry.get('path','') if resolved else '',
+            path=(entry.get('canonical') or entry['path']) if resolved else '',
+            exists=exists,epoch=deepcopy(entry.get('epoch')) if exists else None,
+            size=entry.get('size',display.get('size',0)) if resolved else 0,
+            display=display,native_active=bool(native.get('active')),resolved=resolved)
+        current=library.tracks_by_id.get(tid)
+        if current is not None and resolved:
+            if ((current.native_id,current.source_uuid)!=(row['native_id'],row['uuid'])
+                    or (current.source_native_path or str(current.path))!=row['native_path']):
+                raise ConflictError('The displayed Graveyard song changed; refresh its storage identity')
+        rows.append(row)
+    return validate_selection_approval(dict(format=APPROVAL_FORMAT,source=str(library.source),
+        library_id=library.source_library_id,selections=rows))
+
+
+def verify_approved_plan(approval,plan):
+    """Fresh preparation may retain shared files; it cannot approve new bytes."""
+    validate_selection_approval(approval)
+    authority=plan.get('authority',{})
+    if ((authority.get('database'),authority.get('library_id'))!=(approval['source'],approval['library_id'])
+            or plan.get('native_only')):
+        raise ConflictError('The prepared Delete source differs from its approval')
+    approved=[row for row in approval['selections'] if row['resolved']]
+    selected=plan.get('selections')
+    if not isinstance(selected,list) or [row.get('id') for row in selected]!=[row['id'] for row in approved]:
+        raise ConflictError('The prepared Delete selection differs from its approval')
+    by_path:dict[str,list[dict]]={}
+    for before,after in zip(approved,selected,strict=True):
+        if (any(after.get(key)!=before[key] for key in ('id','native_id','uuid','native_path','path'))
+                or after.get('missing') is not (not before['exists'])
+                or after.get('native_active') is not before['native_active']):
+            raise ConflictError('An approved song path or native identity changed before Delete')
+        by_path.setdefault(before['path'],[]).append(before)
+    audio=plan.get('audio')
+    if not isinstance(audio,list):raise WriteProofError('Prepared audio identities are unavailable')
+    seen=set()
+    for item in audio:
+        path=item.get('path');rows=by_path.get(path)
+        if (not rows or path in seen or any(not row['exists'] or item.get('epoch')!=row['epoch']
+                or item.get('size')!=row['size'] for row in rows)):
+            raise ConflictError('An approved file changed or appeared before Delete; nothing was newly approved')
+        seen.add(path)
+    return plan
 
 
 def collection_selection(library,ids):

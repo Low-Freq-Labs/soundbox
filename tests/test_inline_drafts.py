@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QApplication, QLineEdit
 
 from desktop.choices import Menu
 from desktop.inline_drafts import add_recovery_actions
+from soundbox.state_repository import read_state
 from tests import test_prepared_native_publication as fixtures
 
 
@@ -207,14 +208,38 @@ class InlineDraftPublication(unittest.TestCase):
     def test_canonical_storage_failure_preserves_saved_value_and_the_typed_draft(self):
         w = self.window
         w.lib = replace(w.lib, source_kind='xml')
+        self.assertTrue(w._save_state())
         editor = self.edit()
-        with mock.patch.object(w, '_save_state', return_value=False) as save:
+        before = read_state(w._state_repository.path)
+        controller = w.metadata_controller
+        with mock.patch.object(w._state_repository, 'commit_patch', side_effect=OSError('Generated disk refusal')) as save, \
+                mock.patch.object(w, '_save_state', side_effect=AssertionError('No GUI metadata save')):
             QTest.keyClick(editor, Qt.Key_Return)
             self.settle()
-        save.assert_called_once_with()
+            for _ in range(500):
+                if controller.admission_error:
+                    break
+                QTest.qWait(5)
+            self.assertTrue(controller.admission_error)
+        save.assert_called_once()
         self.assertFalse(w.titles)
-        self.assertEqual(w.model._rows[0]['title'], 'Song 1')
-        self.assertEqual(next(iter(w._inline_drafts.retained.values())).text, 'Typed unsaved title')
+        self.assertEqual(read_state(w._state_repository.path), before)
+        self.assertEqual(w.lib.tracks_by_id['1'].name, 'Song 1')
+        # Acceptance transferred the draft into the bound RAM intent before
+        # the worker failed. Pending feedback must retain that exact text.
+        self.assertEqual(w.model._rows[0]['title'], 'Typed unsaved title')
+        self.assertTrue(controller.admission_pending)
+        self.assertEqual(controller.admission.staged[0].changes, {'title': 'Typed unsaved title'})
+        self.assertIsNone(controller.admission.failure_retention_capture())
+        self.assertTrue(w._pending_save_reason())
+        self.assertTrue(controller.retry())
+        for _ in range(500):
+            if not controller.admission_pending or controller.admission_error:
+                break
+            QTest.qWait(5)
+        self.assertFalse(controller.admission_error)
+        self.assertFalse(controller.admission_pending)
+        self.assertEqual(read_state(w._state_repository.path)['title_overrides']['1'], 'Typed unsaved title')
 
     def test_accepted_synchronous_reordering_callback_does_not_keep_an_already_saved_draft(self):
         w = self.window

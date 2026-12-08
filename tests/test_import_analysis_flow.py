@@ -216,24 +216,29 @@ class ImportAnalysisFlow(unittest.TestCase):
     def test_held_grid_shortcut_repeats_durable_edits_and_stops_on_release_or_new_track(self):
         first=self.track('held-grid');record=self.result(first)
         key=analysis.result_key(first.path);self.win.settings['analysis_results']={key:record}
+        self.assertTrue(self.win._save_state())
         pb=self.load(first,record);self.win.grid_controller.configure()
         router=self.win._keyboard_router;router.keymap.assign('grid.right','F3');router.keymap.assign('grid.right','F4')
         with mock.patch.object(QApplication,'focusWidget',return_value=self.win.table), \
                 mock.patch.object(pb.player,'set_grid'),mock.patch.object(pb,'_update_transport'):
             router.handle(QKeyEvent(QEvent.KeyPress,Qt.Key_F3,Qt.NoModifier),True)
             router.handle(QKeyEvent(QEvent.KeyPress,Qt.Key_F4,Qt.NoModifier),True)
-            start=local_grid.effective_result(self.win.settings['analysis_results'][key])['beats'][0][1]
+            start=self.win.prep_controller.grid_view(first.track_id)[0][0][1]
             QTest.qWait(500)
-            repeated=local_grid.effective_result(self.win.settings['analysis_results'][key])['beats'][0][1]
+            repeated=self.win.prep_controller.grid_view(first.track_id)[0][0][1]
             self.assertGreater(repeated,start)
             router.handle(QKeyEvent(QEvent.KeyRelease,Qt.Key_F3,Qt.NoModifier),False)
             QTest.qWait(110)
-            self.assertGreater(local_grid.effective_result(self.win.settings['analysis_results'][key])['beats'][0][1],repeated)
+            self.assertGreater(self.win.prep_controller.grid_view(first.track_id)[0][0][1],repeated)
             router.handle(QKeyEvent(QEvent.KeyRelease,Qt.Key_F4,Qt.NoModifier),False)
+            self.wait(lambda:not self.win.prep_controller.admission_pending)
+            self.assertFalse(self.win.prep_controller.admission_error)
             stopped=deepcopy(self.win.settings['analysis_results'][key]);QTest.qWait(150)
             self.assertEqual(self.win.settings['analysis_results'][key],stopped)
             router.handle(QKeyEvent(QEvent.KeyPress,Qt.Key_F3,Qt.NoModifier),True)
             second=self.track('different');self.load(second,self.result(second))
+            self.wait(lambda:not self.win.prep_controller.admission_pending)
+            self.assertFalse(self.win.prep_controller.admission_error)
             captured=deepcopy(self.win.settings['analysis_results'][key]);QTest.qWait(400)
             self.assertEqual(self.win.settings['analysis_results'][key],captured)
             self.assertNotIn(analysis.result_key(second.path),self.win.settings['analysis_results'])
@@ -558,6 +563,7 @@ class ImportAnalysisFlow(unittest.TestCase):
         track = self.track('existing'); record = self.result(track)
         key = analysis.result_key(track.path)
         self.win.settings['analysis_results'] = {key:record}
+        self.assertTrue(self.win._save_state())
         pb = self.load(track, record)
         pb._analysis_parts['beats'] = [[1,0,119.85]]  # stale fallback delivery
         self.win.model.set_rows([self.win._row_for(track)])
@@ -610,9 +616,13 @@ class ImportAnalysisFlow(unittest.TestCase):
     def test_held_grid_button_repeats_durable_moves_and_stops_on_release(self):
         track=self.track('held-grid');record=self.result(track);key=analysis.result_key(track.path)
         self.win.settings['analysis_results']={key:record};pb=self.load(track,record);self.win.show();self.app.processEvents()
+        self.assertTrue(self.win._save_state())
         self.win._sync_grid();button=self.win.grid_edit_buttons[2];self.assertTrue(button.isEnabled())
         with mock.patch.object(pb.player,'set_grid'),mock.patch.object(pb,'_update_transport'):
             QTest.mousePress(button,Qt.LeftButton);QTest.qWait(510);QTest.mouseRelease(button,Qt.LeftButton);self.app.processEvents()
+            self.assertGreaterEqual(self.win.prep_controller.grid_view(track.track_id)[0][0][1],2)
+            self.wait(lambda:not self.win.prep_controller.admission_pending)
+            self.assertFalse(self.win.prep_controller.admission_error)
             saved=deepcopy(self.win.settings['analysis_results'][key]);self.assertGreaterEqual(saved['grid_draft']['revision'],2)
             QTest.qWait(180);self.assertEqual(self.win.settings['analysis_results'][key],saved)
         self.assertEqual(StateRepository(self.win._data_file).load()['settings']['analysis_results'][key],saved)
@@ -1511,6 +1521,7 @@ class ImportAnalysisFlow(unittest.TestCase):
     def test_bare_native_identity_keeps_completed_grid_and_cue_drafts_editable_without_reanalysis(self):
         track=self.track('registered');record=self.result(track);key=analysis.result_key(track.path)
         self.win.settings['analysis_results']={key:record};pb=self.load(track,record)
+        self.assertTrue(self.win._save_state())
         native=replace(track,imported=False,source_native_id='42',source_uuid='native-uuid',source_cues=[])
         self.win.lib.tracks_by_id[track.track_id]=native
         self.win.tag_controller.configure(self.win.lib,False);self.win.grid_controller.configure()
@@ -1535,6 +1546,7 @@ class ImportAnalysisFlow(unittest.TestCase):
     def test_import_prep_is_durable_while_publication_refresh_and_device_work_are_busy(self):
         track=self.track('immediate');record=self.result(track);key=analysis.result_key(track.path)
         self.win.settings['analysis_results']={key:record};pb=self.load(track,record)
+        self.assertTrue(self.win._save_state())
         native=replace(track,imported=False,source_native_id='42',source_uuid='native-uuid',source_cues=[])
         self.win.lib.tracks_by_id[track.track_id]=native
         self.win.tag_controller.configure(self.win.lib,False)
@@ -1583,6 +1595,9 @@ class ImportAnalysisFlow(unittest.TestCase):
         key=analysis.result_key(track.path);controller=self.win.prep_controller
         with mock.patch.object(pb.player,'set_grid'),mock.patch.object(pb,'_update_transport'):
             self.assertTrue(self.win._edit_grid('shift',1))
+            self.wait(lambda:not controller.admission_pending)
+            self.assertFalse(controller.admission_error)
+            self.addCleanup(setattr,self.win.tag_controller,'busy',False)
             self.win.tag_controller.busy=True
             self.assertTrue(self.win._edit_local_cue(track,'hot',0,'add',777))
         intended=deepcopy(controller.state_lane.queue[-1]['job']['operations'])
@@ -1610,6 +1625,8 @@ class ImportAnalysisFlow(unittest.TestCase):
         self.assertNotEqual(analysis.identity(track.path.stat()),record['epoch'])
         with mock.patch.object(pb.player,'set_grid'),mock.patch.object(pb,'_update_transport'):
             self.assertTrue(self.win._edit_grid('shift',1))
+            self.wait(lambda:not controller.admission_pending)
+            self.assertFalse(controller.admission_error)
             self.win.tag_controller.busy=True
             try:
                 self.assertTrue(self.win._edit_local_cue(track,'hot',0,'add',777))
@@ -1639,6 +1656,9 @@ class ImportAnalysisFlow(unittest.TestCase):
         controller=self.win.prep_controller
         with mock.patch.object(pb.player,'set_grid'),mock.patch.object(pb,'_update_transport'):
             self.assertTrue(self.win._edit_grid('shift',1))
+            self.wait(lambda:not controller.admission_pending)
+            self.assertFalse(controller.admission_error)
+            self.addCleanup(setattr,self.win.tag_controller,'busy',False)
             self.win.tag_controller.busy=True
             self.assertTrue(self.win._edit_local_cue(track,'hot',0,'add',777))
         before=self.win.settings['pending_prep_edits']
@@ -1828,24 +1848,38 @@ class ImportAnalysisFlow(unittest.TestCase):
         self.assertNotIn(key,self.win.settings.get('analysis_results',{}))
         self.assertEqual(self.win.settings[analysis_jobs.KEY][0]['state'],'queued')
 
-    def test_failed_prep_persistence_does_not_paint_or_admit_an_unsaved_edit(self):
+    def test_failed_prep_persistence_retains_preview_and_exact_intent_until_durable_retry(self):
         track=self.track('disk-full');record=self.result(track);key=analysis.result_key(track.path)
         self.win.settings['analysis_results']={key:record};pb=self.load(track,record)
+        self.assertTrue(self.win._save_state())
+        controller=self.win.prep_controller
         before=deepcopy(self.win.settings)
-        disk_before=self.win._data_file.read_bytes() if self.win._data_file.exists() else None
-        with mock.patch.object(self.win,'_save_state',return_value=False), \
+        disk_before=self.win._data_file.read_bytes()
+        with mock.patch.object(self.win._state_repository,'commit_patch',side_effect=OSError('fixture disk full')), \
                 mock.patch.object(pb,'refresh_live_grid') as paint, \
                 mock.patch.object(self.win,'_flash_status') as status:
-            self.assertFalse(self.win._edit_grid('shift',1))
-        self.assertEqual(self.win.settings,before);paint.assert_not_called()
-        self.assertEqual(self.win._data_file.read_bytes() if self.win._data_file.exists() else None,disk_before)
-        self.assertIn('could not be saved',status.call_args.args[0])
-        # Storage recovery needs no sticky input veto or manual Retry action.
-        self.assertEqual(self.win.prep_controller.reason(track.track_id),'')
-        self.assertTrue(self.win._edit_grid('shift',1))
-        self.assertTrue(self.win.prep_controller.pending)
-        self.assertEqual(StateRepository(self.win._data_file).load()['settings']['pending_prep_edits'],
-                         self.win.prep_controller.pending)
+            self.assertTrue(self.win._edit_grid('shift',1))
+            self.assertTrue(controller.admission_pending)
+            intended=deepcopy(controller.state_lane.queue[-1]['job'])
+            self.assertEqual(controller.grid_view(track.track_id)[0][0][1],1)
+            paint.assert_called()
+            self.assertEqual(paint.call_args.args[2][0][1],1)
+            paints=paint.call_count
+            self.wait(lambda:not controller.admission_pending)
+            self.assertEqual(paint.call_count,paints)
+            self.assertIn('fixture disk full',controller.admission_error)
+            self.assertIn('could not be confirmed',status.call_args.args[0])
+        self.assertEqual(self.win.settings,before)
+        self.assertEqual(self.win._data_file.read_bytes(),disk_before)
+        self.assertFalse(controller.pending)
+        self.assertEqual(controller.state_lane.failed[0][0]['job'],intended)
+        controller.retry()
+        self.wait(lambda:not controller.admission_pending)
+        self.assertFalse(controller.admission_error)
+        saved=StateRepository(self.win._data_file).load()['settings']
+        self.assertEqual(saved['pending_prep_edits'],[intended])
+        self.assertEqual(saved['analysis_results'][key]['beats'],record['beats'])
+        self.assertEqual(local_grid.effective_result(saved['analysis_results'][key])['beats'][0][1],1)
 
     def test_cmd_r_renames_focused_playlist_inline_and_keeps_membership(self):
         from desktop.trees import CUSTOM_ROLE

@@ -203,6 +203,16 @@ class GraveyardCatalog(unittest.TestCase):
         finally:conn.close()
         row=self.catalog()['1'];self.assertFalse(row['native']['active']);self.assertEqual(row['references'],[])
 
+    def test_missing_raw_alias_keeps_worker_prepared_canonical_path_without_approving_a_file(self):
+        raw=str(self.root)+'/./missing.wav'
+        conn=_connect(self.db)
+        try:conn.execute("UPDATE djmdContent SET FolderPath=? WHERE ID='1'",(raw,))
+        finally:conn.close()
+        row=self.catalog()['1']
+        self.assertEqual(row['path'],raw)
+        self.assertEqual(row['canonical'],str(self.root/'missing.wav'))
+        self.assertFalse(row['exists']);self.assertNotIn('epoch',row)
+
     def test_historical_reference_recovers_numeric_row_but_wrong_library_or_uuid_cannot_replace_identity(self):
         entry=self.catalog()['1'];history=dict(id='1',uuid=UUID,path=str(self.audio),source=str(self.db),library_id='123',
             display=entry['display'],proof=entry['proof'])

@@ -283,19 +283,22 @@ class TagCreationMixin:
         self._publish_created_library(library,changed_ids=changed_ids,
             projected_bindings_owner=projected_bindings_owner,projected_scope=projected_scope)
 
-    def _publish_created_library(self, library, *, changed_ids=(),projected_bindings_owner=None,projected_scope=None):
+    def _publish_created_library(self, library, *, changed_ids=(),projected_bindings_owner=None,projected_scope=None,
+                                 removal_checkpoint=None):
         seat = self._browser_seat() if self.stack.currentIndex() == 0 else None
         diagnostic=getattr(self,'_browser_selection_diagnostic',None)
         before=diagnostic() if seat is not None and callable(diagnostic) else None
         rows = self.model._rows if seat is not None else None
         projection=({'projected_bindings_owner':projected_bindings_owner,'projected_scope':projected_scope}
                     if projected_scope is not None else {})
-        self._on_refresh_done(library,prepared_native_ids=changed_ids,**projection)
+        if removal_checkpoint is not None:projection['removal_checkpoint']=removal_checkpoint
+        accepted=self._on_refresh_done(library,prepared_native_ids=changed_ids,**projection)
         if (seat is not None and self.stack.currentIndex() == 0
                 and self.model._rows is not rows):self._restore_browser_seat(seat)
         if before is not None:self._log_browser_selection('tag-definition-refresh',before=before)
         self._finish_tag_refresh()
         self._finish_edit_status()
+        return accepted is not False
 
     def _new_tag(self):
         from soundbox import rekordbox_tag_definitions as definitions

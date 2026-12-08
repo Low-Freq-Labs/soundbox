@@ -60,7 +60,9 @@ def main():
                 from soundbox import mac_process
                 from .startup_check import runtime_crypto_check, runtime_sql_check
                 win.grab().save(str(report_dir / "window.png"))
-                report = {"profile": win.providers.profile,
+                report = {"python": sys.version,
+                          "python_gil_enabled": sys._is_gil_enabled(),
+                          "profile": win.providers.profile,
                           "modules": list(win.providers.modules),
                           "actions": list(win.providers.actions),
                           "native": bool(win.player_bar.player.is_native),
