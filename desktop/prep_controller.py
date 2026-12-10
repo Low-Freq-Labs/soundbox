@@ -417,6 +417,8 @@ class PrepEditController(QObject):
         reason=self.reason(tid,grid=kind=='grid')
         if reason:self.window._flash_status(reason,10);return False
         lane = getattr(self, 'state_lane', None)
+        if lane is not None and lane.enabled and lane.prepares_large_grid(tid, kind):
+            return lane.admit_preparation(self.window.lib.tracks_by_id[tid], kind, operation, value, **cue)
         prepared = getattr(self, 'prepared_grid_selection', None)
         supports_fast = getattr(lane, 'supports_fast', None)
         selection = prepared(tid) if callable(prepared) and callable(supports_fast) and supports_fast() else None
@@ -474,7 +476,27 @@ class PrepEditController(QObject):
         else:self.refresh(tid)
         self.schedule();return True
 
-    def request_grid(self, tid, operation, value):return self._request(tid,'grid',operation,value)
+    def defers_grid_preparation(self, tid):
+        """Use the existing scalar admission decision before tempo projection."""
+        lane = getattr(self, 'state_lane', None)
+        return bool(lane is not None and lane.enabled and lane.prepares_large_grid(tid, 'grid'))
+
+    def request_grid(self, tid, operation, value):
+        if operation == 'double' and not self.defers_grid_preparation(tid):
+            from soundbox.grid_tempo_intents import resolve_grid_gesture
+            view = self.grid_view(tid)
+            resolved, resolved_value = resolve_grid_gesture(view[0] if view else (), operation, value)
+            if resolved == 'bpm':
+                reason = self.window.grid_controller.bpm_reason(tid)
+                if reason:
+                    self.window._flash_status(reason, 10)
+                    return False
+            operation, value = resolved, resolved_value
+        accepted = self._request(tid,'grid',operation,value)
+        if accepted:
+            epochs = getattr(self, '_analysis_grid_epochs', {})
+            self._analysis_grid_epochs = {**epochs, tid: epochs.get(tid, 0) + 1}
+        return accepted
     def request_cue(self, tid, page, slot, operation, position):
         return self._request(tid,'cue',operation,page=page,slot=slot,position=position)
 
@@ -793,6 +815,9 @@ class PrepEditController(QObject):
                 op = job['operations'][0]
                 if op['id'] != head_id or not grid_admission.capture_current(owned_capture):
                     raise StateChangedError('Prep source head changed during worker snapshot')
+            if job.get('analysis_audio'):
+                from soundbox.reanalysis import verify_audio
+                verify_audio(track.path, {'sha256': job['sha256'], 'epoch': list(job['epoch'])})
             with phase('prep_source_guard'):
                 try:assert_rekordbox_closed()
                 except WriteProofError as exc:
@@ -845,7 +870,12 @@ class PrepEditController(QObject):
                 raise WriteProofError('Prepared prep target changed; intentions preserved')
             if snapshot.revision==request.revision:
                 with phase('prep_grid_apply' if op['kind']=='grid' else 'prep_cue_apply'):
+                    if job.get('analysis_audio'):
+                        from soundbox.reanalysis import check_audio_epoch
+                        check_audio_epoch(track.path, {'sha256': job['sha256'], 'epoch': list(job['epoch'])})
                     (grid if op['kind']=='grid' else cue_store).apply(request)
+                    if job.get('analysis_audio'):
+                        check_audio_epoch(track.path, {'sha256': job['sha256'], 'epoch': list(job['epoch'])})
             else:
                 self._verify_receipt(lib,track,request,op['kind'],snapshot)
             post_grid=grid
@@ -1043,3 +1073,5 @@ class PrepEditController(QObject):
         self._grid_capture_wanted = None
         self._grid_selections.clear()
         self._grid_capture_tasks.drain()
+        self.state_lane.timer.stop()
+        self.state_lane._bulk_owner.drain()

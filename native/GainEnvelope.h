@@ -55,6 +55,13 @@ public:
         finish();
     }
 
+    // Cue release may arrive while a seek/refill has already silenced PCM.
+    // Its fade-to-zero still owns a bounded audio-clock tail. A pending attack
+    // must instead retain its zero start until actual samples are available.
+    void silence_tail(uint64_t frames) noexcept {
+        if (frames && destination_ == 0.0f) silence(frames);
+    }
+
     void finish() noexcept {
         if (!remaining_) {
             gain_ = destination_;

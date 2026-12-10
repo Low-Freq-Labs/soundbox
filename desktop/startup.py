@@ -159,11 +159,21 @@ class Startup(QObject):
         # startup payload for the session would pin obsolete library generations.
         self.prepared = None
         self.application.aboutToQuit.connect(self.window.shutdown)
+        destroyed = getattr(self.window, 'destroyed', None)
+        if destroyed is not None:
+            destroyed.connect(self.stop)
         delay = max(0, 1200 - self.splash.elapsed.elapsed())
         QTimer.singleShot(delay, self, self._reveal)
 
     def _reveal(self):
-        if self.stopping:
+        if self.stopping or self.window is None:
+            return
+        if getattr(self.window, '_shutting_down', False):
+            self.stop()
+            return
+        from .browser_preparation import presentation_ready
+        if not presentation_ready(self.window):
+            QTimer.singleShot(10, self, self._reveal)
             return
         self.window.show()
         self.splash.close()

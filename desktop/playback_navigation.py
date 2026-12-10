@@ -23,6 +23,16 @@ def song_pin(track):
             path, str(track.native_path) if track.source_native_path else path, track.source_native_path)
 
 
+def song_pin_values(identity, native_id, source_uuid, location_uri, native_path):
+    """Prepare the same immutable pin from scalar metadata, without file I/O."""
+    from soundbox.paths import decode_location
+    path = str(decode_location(location_uri))
+    if (identity.startswith('sb-') and len(identity) == 15
+            and all(value in '0123456789abcdef' for value in identity[3:])):
+        return identity, '', '', path, path, ''
+    return identity, native_id, source_uuid, path, str(Path(native_path)) if native_path else path, native_path
+
+
 @dataclass(frozen=True, slots=True)
 class Entry:
     token: tuple
@@ -142,6 +152,18 @@ class Navigation:
         self.sequence += 1
         self.requested = cursor
         return self.sequence
+
+    def reserve(self, cursor=None):
+        """Fence an asynchronous gesture before its complete order exists."""
+        self.sequence += 1
+        self.requested = cursor
+        return self.sequence
+
+    def stage_reserved(self, sequence, cursor):
+        if sequence != self.sequence:
+            return False
+        self.requested = cursor
+        return True
 
     def start(self, sequence):
         if sequence != self.sequence or self.requested is None:

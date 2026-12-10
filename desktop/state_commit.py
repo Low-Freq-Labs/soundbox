@@ -22,7 +22,7 @@ class StatePublicationChangedError(StateChangedError):
     durable = True
 
 
-_ROOTS={'settings':'settings','title_overrides':'titles','artist_overrides':'overrides',
+_ROOTS={'settings':'settings','custom':'custom','title_overrides':'titles','artist_overrides':'overrides',
         'artist_aliases':'aliases','playlist_removals':'removals','hidden_tracks':'hidden_dates'}
 PREFERENCE_KEYS=frozenset(('quantize','beat_jump_mode','waveform_zoom','autoplay_mode',
     'columns_state','columns_keys','browser_column_layouts','sidebar_split','sidebar_width','window_geometry','window_rect','keyboard',
@@ -62,7 +62,7 @@ def _prepare_gui_publication(repository, commit, *, prepare_prep=False, prep_cap
 
 class _CommitTask(QThread):
     """An admitted durable continuation finishes even during shutdown drain."""
-    def __init__(self,repository,patch,expected_queues=None,library_cache=None,*,verified=None,ready=None,prepare_prep=False,prep_capture=None):
+    def __init__(self,repository,patch,expected_queues=None,library_cache=None,*,verified=None,ready=None,prepare_prep=False,prep_capture=None,prepare=None):
         super().__init__();self.repository=repository;self.patch=patch;self.result=None
         self.expected_queues=expected_queues
         self.library_cache=library_cache
@@ -70,10 +70,12 @@ class _CommitTask(QThread):
         self.prepare_prep=prepare_prep
         self.prep_capture=prep_capture
         self.publication=None;self.publication_error=None
+        self.prepare=prepare
 
     def run(self):
         try:
             if self.ready is not None:self.ready.wait()
+            if self.prepare is not None:self.patch=self.prepare()
             if self.verified is not None:
                 library,service=self.verified
                 self.patch,self.library_cache=prepare_cache_patch(self.repository,self.patch,library,service,retain=True)
@@ -291,10 +293,15 @@ class StateCommitter(QObject):
         self.window.tag_controller.idle.connect(self._pump_checkpoints)
         self.window.tag_controller.idle.connect(self._schedule_deliveries)
         self.owner.drained.connect(self._schedule_deliveries)
+        from .local_state_admission import LocalStateAdmission
+        self.local=LocalStateAdmission(self)
+        self.owner.drained.connect(self.local.schedule)
+        self.window.tag_controller.idle.connect(self.local.schedule)
 
     @property
     def pending(self):return (self._active or self.direct_active or self._save_token is not None
-                             or self.preferences_pending or bool(self._checkpoints) or bool(self._deliveries))
+                             or self.preferences_pending or self.local.pending
+                             or bool(self._checkpoints) or bool(self._deliveries))
 
     def defer_delivery(self,callback):
         """Retain accepted import results while another canonical/source owner joins."""
@@ -386,6 +393,8 @@ class StateCommitter(QObject):
         if self._synchronous_waiters:return False
         if self._checkpoints:
             self._pump_checkpoints();return False
+        if self.local.pending and not self.local.error:
+            self.local.pump();return False
         if (not self._preferences or self._preference_inflight or self._preference_error is not None
                 or self._active or self.owner.stopping or w._state_maintenance
                 or w._shutting_down and not allow_shutdown):return False
@@ -430,6 +439,19 @@ class StateCommitter(QObject):
     def submit(self,replacements,removals,committed,failed,*,current=None,expected_queues=None,verified=None):
         return self._submit(replacements,removals,committed,failed,current=current,
                             expected_queues=expected_queues,verified=verified)
+
+    def submit_local_playlist(self,name,track_ids,committed,failed,*,current=None):
+        """Accept one local playlist intention; only its callback means saved."""
+        return self.local.submit_playlist(name,track_ids,committed,failed,current=current)
+
+    def adopt_prepared_turn(self, token):
+        """Transfer an exact joined preparation lease into its durable command."""
+        if (self._active or self._save_token is not None
+                or not self.window._state_publication
+                or getattr(self.window.tag_controller, '_state_commit_token', None) is not token):
+            raise StateChangedError('Prepared intention lost its shared canonical turn')
+        self._save_token = token
+        self.window._state_publication = False
 
     def submit_prep_grid(self, request, committed, failed, *, current):
         """Reserve first; only a joined durable ACK can publish prepared prep."""
@@ -531,8 +553,7 @@ class StateCommitter(QObject):
                     w._oneshots.remove(worker)
                     owner.deleteLater()
             else:
-                self.owner.adopt(worker, complete)
-                worker.start()
+                self.owner.start(worker, complete)
         except Exception:
             if self.token is token:
                 self.token = None
@@ -688,7 +709,7 @@ class StateCommitter(QObject):
             reject(exc);return False
 
     def _submit(self,replacements,removals,committed,failed,*,publish_gui=True,current=None,expected_queues=None,
-                prepared_patch=None,library_cache=None,verified=None):
+                prepared_patch=None,library_cache=None,verified=None,prepare=None):
         w=self.window
         if self._active or getattr(w,'_state_publication',False):return False
         if library_cache is not None and self.owner.stopping:return False
@@ -732,7 +753,8 @@ class StateCommitter(QObject):
                     for key,options in expected_queues.items())):
                 raise ValueError('Source queue guards require bounded exact canonical alternatives')
             expected_queues=deepcopy(expected_queues)
-        patch=prepared_patch if prepared_patch is not None else repository.prepare_patch(replacements,removals)
+        patch=(None if prepare is not None else prepared_patch if prepared_patch is not None
+               else repository.prepare_patch(replacements,removals))
         token=object();self.token=token;w._state_publication=True
         tags=w.tag_controller
         if self._save_token is not None and self._save_token is getattr(tags,'_state_commit_token',None):
@@ -755,9 +777,13 @@ class StateCommitter(QObject):
                 w._state_publication=False
                 if isinstance(result,Exception):failed(result)
                 elif w._state_repository is not repository or not repository.current_commit(result):
-                    failed(StateChangedError('Library changed before saved details could be published'))
+                    attention=StatePublicationChangedError('Details were saved; the canonical owner changed before publication')
+                    attention.commit=result
+                    failed(attention)
                 elif not is_current():
-                    failed(StatePublicationChangedError('Details were saved; newer library/view state was retained'))
+                    attention=StatePublicationChangedError('Details were saved; newer library/view state was retained')
+                    attention.commit=result
+                    failed(attention)
                 elif publication_error is not None:
                     attention=StatePublicationChangedError('Details were saved; GUI preparation needs attention: '+str(publication_error))
                     attention.commit=result
@@ -785,6 +811,9 @@ class StateCommitter(QObject):
                 self._schedule_preferences()
 
         if self.owner.stopping:
+            if prepare is not None:
+                self.token=None;w._state_publication=False;tags.release_state_commit(token)
+                return False
             # Shutdown/maintenance still reconciles already admitted source
             # work. Browsing has ended; never discard its durable continuation.
             if verified is not None:
@@ -803,6 +832,6 @@ class StateCommitter(QObject):
             except Exception as exc:result=exc
             complete(result);return True
         worker=_CommitTask(repository,patch,expected_queues,library_cache,verified=verified,ready=ready,
-                           prepare_prep=prepare_prep,prep_capture=prep_capture)
-        self.owner.adopt(worker,lambda task:complete(task.result,task.publication,task.publication_error))
-        worker.start();return True
+                           prepare_prep=prepare_prep,prep_capture=prep_capture,prepare=prepare)
+        self.owner.start(worker,lambda task:complete(task.result,task.publication,task.publication_error))
+        return True

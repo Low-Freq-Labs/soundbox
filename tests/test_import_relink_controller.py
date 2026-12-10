@@ -323,6 +323,22 @@ class ManualRelinkController(unittest.TestCase):
 
     def test_missing_row_menu_binds_exact_file_picker_to_its_original_song(self):
         w=self.window
+        # The fixture installs its imported source directly after MainWindow
+        # construction. Complete the ordinary prepared filesystem hint before
+        # opening a menu; the gesture itself must only consume joined results.
+        # Qt dispatch also admits the ordinary startup repair. Its busy menu
+        # deliberately defers the exact-file picker until that owner joins.
+        observations=w._browser_observations
+        observations.schedule()
+        deadline=time.monotonic()+5
+        while (observations.owner.pending or observations.requested
+                or self.tid not in observations.missing()
+                or w._import_location_worker is not None) and time.monotonic()<deadline:
+            QTest.qWait(5)
+        self.assertEqual(observations.owner.pending,0)
+        self.assertFalse(observations.requested)
+        self.assertEqual(observations.missing(),{self.tid})
+        self.assertIsNone(w._import_location_worker)
         w.model.set_rows([w.lib.tracks_by_id[self.tid].to_row()])
         position=w.table.visualRect(w.model.index(0,0)).center()
         for changed in (False,True):

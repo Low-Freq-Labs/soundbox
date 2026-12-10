@@ -35,9 +35,14 @@ def same_job(left, right):
 def validate_job(job):
     expected = {'format', 'id', 'source', 'library_id', 'local_id', 'native_id', 'track_uuid', 'path',
                 'field', 'value', 'request', 'retry', 'error'}
-    if type(job) is not dict or set(job) != expected or job['field'] != 'save' or job['value'] != '':
+    if type(job) is not dict or not expected <= set(job) <= expected | {'analysis_audio'} or job['field'] != 'save' or job['value'] != '':
         raise ValueError('Unknown complete metadata Save wrapper')
+    if 'analysis_audio' in job:
+        from soundbox.reanalysis import validate_audio
+        validate_audio(job['analysis_audio'])
     save = saves.validate(job['request'])
+    if 'analysis_audio' in job and [row['field'] for row in save['fields']] != ['key']:
+        raise ValueError('Detected Key audio ownership requires a Key-only Save')
     binding = save['binding']; scope = save['scope']
     if (save['error'] or job['id'] != save['id'] or job['source'] != scope['source']
             or job['library_id'] != scope['library_id'] or any(job[key] != binding[key]
@@ -337,6 +342,45 @@ class MetadataSaveController:
         if reload:QTimer.singleShot(0, w, reload)
         c.status('Metadata saves pending'); c.schedule(); return True
 
+    def stage_analysis_key(self, track, value, capture, audio):
+        """Stage the existing Key Save with its Analyze-time raw/profile owner.
+
+        The analysis checkpoint publishes this queue and its detector result
+        together. This method performs no save, source mutation or dispatch.
+        """
+        c = self.controller
+        w = c.window
+        lib = w.lib
+        if (lib is None or lib.source_kind != 'rekordbox-db' or not c.tags.verified
+                or track.imported or not track.source_uuid or c.queue_error()
+                or len(c.pending) >= 256 or getattr(c, 'permission_change_pending', False)):
+            raise ValueError('Key saving is unavailable for this library')
+        raw = raw_track(track)
+        if not fields.same_raw(raw.get('KeyID'), capture['key_raw']):
+            raise ValueError('The saved Key changed after Analyze; the newer value is preserved')
+        profiles = self._profiles(lib, track, ('key',))
+        if profiles != {'key': capture['key_profile']}:
+            raise ValueError('The Key save permission changed during analysis')
+        if self.available is not None and not self.available(lib, profiles):
+            raise WriteProofError('Saving Key is unavailable for this library')
+        if lib.source_metadata_catalogs.get('key') != capture['catalogs'].get('key'):
+            raise ValueError('The native Key catalog changed during analysis')
+        info = w.settings.get('track_info', {})
+        overlays, tokens = saves.capture_overlays(info, w.settings.get(TOKENS, {}), track.track_id, ('key',))
+        binding = dict(local_id=track.track_id, native_id=track.native_id,
+            track_uuid=track.source_uuid, path=track.source_native_path or str(track.path))
+        save = saves.build(source_truth.scope(lib), binding, {'key': value}, raw,
+            profiles=profiles, overlays=overlays, related_names=related_names(track),
+            predecessors=[job['request'] for job in c.pending if is_save(job)],
+            catalogs=capture['catalogs'])
+        job = dict(format=FORMAT, id=save['id'], source=str(lib.source), library_id=lib.source_library_id,
+            **binding, field='save', value='', request=save, retry=False, error='', analysis_audio=deepcopy(audio))
+        from .metadata_controller import KEY, _validate_queue
+        queue = [*c.pending, job]
+        _validate_queue(queue)
+        w.settings[KEY] = queue
+        w.settings[TOKENS] = tokens
+
     def pump(self, job):
         c = self.controller; w = c.window
         if self.factory is None and self.profile_factory is None:
@@ -367,6 +411,9 @@ class MetadataSaveController:
                     and not c.closing and not w._shutting_down and not w._state_maintenance)
 
         def perform_work():
+            if 'analysis_audio' in job:
+                from soundbox.reanalysis import verify_audio
+                verify_audio(job['path'], job['analysis_audio'])
             if not current():raise WriteProofError('The complete metadata Save owner changed')
             try:assert_rekordbox_closed()
             except WriteProofError as error:
@@ -416,8 +463,13 @@ class MetadataSaveController:
                 if not current() or not repository.current_verification(proof):return dict(recheck=True)
                 following = tuple(item['request'] for item in save['fields'][save['cursor']+1:] if not item['noop'])
                 assertions = confirmed_assertions(save)
+                if 'analysis_audio' in job:
+                    from soundbox.reanalysis import check_audio_epoch
+                    check_audio_epoch(job['path'], job['analysis_audio'])
                 written = store.apply(row['request'], **({'following': following} if following else {}),
                                       **({'assertions': assertions} if assertions else {}))
+                if 'analysis_audio' in job:
+                    check_audio_epoch(job['path'], job['analysis_audio'])
                 retirement = store.retirement_entry(row['request'])
             library = c._readback(lib)
             if bindings is not None:library = shared_imports.project(library, bindings, unavailable={})

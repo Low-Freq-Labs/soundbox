@@ -6,8 +6,8 @@ Captures are local to one synchronous operation, not a model or source cache.
 """
 from __future__ import annotations
 
-from bisect import bisect_left
-from collections.abc import Callable, Sequence
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -25,12 +25,221 @@ class NavigationPosition:
     total: int
 
 
+class _ArtistPositions(Mapping):
+    def __init__(self, rows):
+        self.rows = rows
+
+    def __getitem__(self, identity):
+        name, offset = self.rows.group_positions[identity]
+        if (name not in self.rows.starts or not 0 <= offset < len(self.rows.groups[name])
+                or self.rows.groups[name][offset].get('id') != identity):
+            raise KeyError(identity)
+        return self.rows.starts[name] + offset
+
+    def __iter__(self):
+        return iter(self.rows.group_positions)
+
+    def __len__(self):
+        return len(self.rows.group_positions)
+
+
+class _ArtistSeats(Mapping):
+    def __init__(self, positions):
+        self.positions = positions
+
+    def __getitem__(self, token):
+        if type(token) is not tuple or len(token) != 2 or token[0] != 'artist-track':
+            raise KeyError(token)
+        return self.positions[token[1]]
+
+    def __iter__(self):
+        return (('artist-track', identity) for identity in self.positions)
+
+    def __len__(self):
+        return len(self.positions)
+
+
+class ArtistPlaybackRows(Sequence):
+    """Flat prepared Artists rows without constructing one record per song.
+
+    Construct when the model publishes visibility. Only group prefixes are
+    added; the prepared group rows and song positions retain their ownership.
+    Collapsed groups remain in playback order, matching the browser contract.
+    """
+    def __init__(self, groups, group_positions):
+        self.groups = groups
+        self.group_positions = group_positions
+        self.names = tuple(groups)
+        self.starts = {}
+        self._prefixes = []
+        count = 0
+        for name in self.names:
+            self.starts[name] = count
+            self._prefixes.append(count)
+            count += len(groups[name])
+        self._count = count
+        self.positions = _ArtistPositions(self)
+        self.seats = _ArtistSeats(self.positions)
+
+    def __len__(self):
+        return self._count
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[position] for position in range(*index.indices(len(self)))]
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        group = bisect_right(self._prefixes, index) - 1
+        name = self.names[group]
+        return self.groups[name][index - self.starts[name]]
+
+    def __iter__(self):
+        return (row for name in self.names for row in self.groups[name])
+
+
+_UNPREPARED = object()
+
+
+class PreparedNavigationIndex:
+    """Candidate-only navigation over one complete prepared presentation.
+
+    The publishing owner supplies complete identity maps from the same rows and
+    source generation. Completeness is proved during preparation, not inferred
+    from a fast lookup. This index grants no file freshness or source authority;
+    current cursor song/source validation still precedes every indexed lookup.
+    """
+    def __init__(self, library, view, rows, *, positions, seats, objects=None,
+                 baseline=None, complete=False, unique=False):
+        self.library = library
+        self.source = source_scope(library)
+        self.mapping = library.tracks_by_id
+        self.track_count = len(self.mapping)
+        self.view = view
+        self.rows = rows
+        self.baseline = rows if baseline is None else baseline
+        self.positions = positions
+        self.seats = seats
+        self.objects = objects
+        self.unique = unique
+        self.complete = bool(complete and positions is not None and seats is not None
+                             and (unique or objects is not None))
+        if type(seats) is dict and rows and not seats:
+            self.complete = False
+
+    def current(self, library, view, rows):
+        return (self.complete and library is self.library and rows is self.rows and view == self.view
+                and library.tracks_by_id is self.mapping and len(self.mapping) == self.track_count
+                and source_scope(library) == self.source)
+
+    def _row(self, position, track_id):
+        if type(position) is not int or not 0 <= position < len(self.rows):
+            return _UNPREPARED
+        row = self.rows[position]
+        return row if row.get('id') == track_id else _UNPREPARED
+
+    def _candidates(self, track_id):
+        position = self.positions.get(track_id)
+        if position is None:
+            return ()
+        if type(position) is not int or not 0 <= position < len(self.baseline):
+            return _UNPREPARED
+        baseline_row = self.baseline[position]
+        if baseline_row.get('id') != track_id:
+            return _UNPREPARED
+        if self.unique:
+            return (position,)
+        current = self.objects.get(id(baseline_row))
+        if current is None:
+            # Compact query views intentionally exclude filtered occurrences.
+            return () if getattr(self.rows, 'baseline', None) is self.baseline else _UNPREPARED
+        return current if type(current) is tuple else (current,)
+
+    def token_for(self, library, view, rows, identity, position):
+        if not self.current(library, view, rows) or not 0 <= position < len(rows):
+            return _UNPREPARED
+        row = rows[position]
+        token = tuple(identity(row))
+        if not token:
+            return _UNPREPARED
+        if token[0] != 'track':
+            return token
+        if self.objects is None:
+            return (*token, 0) if self.unique else _UNPREPARED
+        candidates = self.objects.get(id(row))
+        if type(candidates) is int:
+            return (*token, 0) if candidates == position else _UNPREPARED
+        if type(candidates) is not tuple:
+            return _UNPREPARED
+        ordinal = bisect_left(candidates, position)
+        if ordinal >= len(candidates) or candidates[ordinal] != position:
+            return _UNPREPARED
+        return (*token, ordinal)
+
+    def position(self, library, view, rows, identity, track_id, cursor, target, *, row=None):
+        if not self.current(library, view, rows):
+            return None
+        total = len(rows)
+        same_view = cursor is not None and cursor.order.view == view
+        if same_view:
+            token = cursor.entry.token
+            if not token:
+                return None
+            if token[0] == 'track':
+                if len(token) < 2 or type(token[-1]) is not int or token[-1] < 0:
+                    return None
+                seat = self.seats.get(token[:-1])
+                if seat is None:
+                    return NavigationPosition(None, total)
+                candidate = self._row(seat, track_id)
+                if candidate is _UNPREPARED or tuple(identity(candidate)) != token[:-1]:
+                    return None
+                candidates = self.objects.get(id(candidate)) if self.objects is not None else seat
+                if type(candidates) is int:
+                    position = candidates if token[-1] == 0 else None
+                elif type(candidates) is tuple:
+                    position = candidates[token[-1]] if token[-1] < len(candidates) else None
+                else:
+                    return None
+                if position is None:
+                    return NavigationPosition(None, total)
+            else:
+                try:
+                    position = self.seats.get(token)
+                except TypeError:
+                    return None
+                if position is None:
+                    return NavigationPosition(None, total)
+        elif cursor is None and type(row) is int and 0 <= row < total and rows[row].get('id') == track_id:
+            position = row
+        else:
+            candidates = self._candidates(track_id)
+            if candidates is _UNPREPARED:
+                return None
+            if not candidates:
+                return NavigationPosition(None, total)
+            position = candidates[0]
+        candidate = self._row(position, track_id)
+        if candidate is _UNPREPARED:
+            return None
+        if same_view and self.token_for(library, view, rows, identity, position) != cursor.entry.token:
+            return None
+        track = library.tracks_by_id.get(candidate.get('id'))
+        if track is None or track.track_id != track_id:
+            return None
+        if cursor is not None and track is not target and song_pin(track) != cursor.entry.song:
+            return None
+        return NavigationPosition(position, total)
+
+
 @dataclass(frozen=True)
 class BrowserPlaybackRows:
     view: tuple
     rows: Sequence[dict]
     identity: Callable[[dict], tuple]
     table: bool = False
+    prepared: PreparedNavigationIndex | None = None
 
     def capture(self, library: Library) -> BrowserPlaybackCapture:
         order, row_indices = capture_rows(library, self.view, self.rows, self.identity)
@@ -67,6 +276,12 @@ class BrowserPlaybackRows:
         same_view = cursor is not None and cursor.order.view == self.view
         prefer_row = (cursor is None and self.table and row is not None
                       and 0 <= row < len(self.rows))
+        if self.prepared is not None:
+            prepared = self.prepared.position(
+                library, self.view, self.rows, self.identity, track_id, cursor, target,
+                row=row if prefer_row else None)
+            if prepared is not None:
+                return prepared
         preferred_ordinal = None
         preferred_match = None
         found = None
@@ -173,11 +388,22 @@ def selection_stamp(
 def table_selection_stamp(
         library: Library, view: tuple, rows: Sequence[dict],
         identity: Callable[[dict], tuple], search_text: str,
-        current_row: int, selected_rows: Sequence[int]) -> tuple:
+        current_row: int, selected_rows: Sequence[int], *,
+        prepared: PreparedNavigationIndex | None = None) -> tuple:
     # A seat owns only selected/current occurrences. Preserve their exact
     # duplicate ordinals while leaving the unused suffix unobserved.
     wanted = {index for index in (current_row, *selected_rows) if 0 <= index < len(rows)}
     tokens = {}
+    if prepared is not None:
+        for index in wanted:
+            token = prepared.token_for(library, view, rows, identity, index)
+            if token is _UNPREPARED:
+                tokens.clear()
+                break
+            tokens[index] = token
+        if len(tokens) == len(wanted):
+            return selection_stamp(library, view, search_text, tokens.get(current_row),
+                frozenset(tokens.get(row) for row in selected_rows))
     if wanted:
         last = max(wanted)
         for index, token in enumerate(occurrence_tokens(rows, identity)):

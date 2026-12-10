@@ -1,6 +1,6 @@
 # Player and prep
 
-Current SoundBox 191 behavior and implementation boundaries. Playback is separate
+Current SoundBox behavior and implementation boundaries. Playback is separate
 from native source-write permission. See the [runtime contracts](runtime-contracts.md)
 for source/state/device ownership and [gotchas](GOTCHAS.md) for lifecycle traps.
 
@@ -19,7 +19,9 @@ owns cache reads, optional analysis and generation-checked complete surface uplo
 `desktop.audio_decode` supplies worker-only Qt analysis decoding. Waveform pointer
 interaction and marker geometry live in `desktop.waveform_view`; Hot/Memory slot
 controls live in `desktop.cue_panel`. Existing imports from `desktop.player` remain
-available. `desktop.native_deck` adapts the native C ABI. One CoreAudio/Metal
+available. The beat/bar jump menu includes 32 BARS (128 beats) and matches its button width.
+The layout selector shows Single, Dual, Simple and Browser in full; only Single
+is currently enabled. `desktop.native_deck` adapts the native C ABI. One CoreAudio/Metal
 deck owns playback and the scrolling waveform; there is no alternate playback
 engine with different timing or visuals.
 
@@ -27,6 +29,16 @@ engine with different timing or visuals.
   audio and rendering. `WaveformShader.h` supplies the production Metal source.
 - Decoder preparation overlaps waveform preparation. Complete selected overview
   and detail surfaces gate audible Play/autoplay and `track_ready`.
+- Every required native detail/palette upload must acknowledge acceptance; a
+  changed buffer shape or accepted overview cannot substitute for that receipt.
+- Same-source refreshes coalesce behind the current uploader's actual joined
+  retirement. Preparation tickets reject obsolete callbacks, including callbacks
+  superseded synchronously by a diagnostic signal. Resident complete surfaces
+  and transport remain available; a new track generation starts independently.
+- Paused display requests remain owed until an actual positive presentation for
+  their generation and request epoch. A submitted or GPU-completed drawable is
+  insufficient. Dropped or unavailable frames retry with bounded backoff; a new
+  user request wakes immediately, and an acknowledged static surface sleeps.
 - Prepared cue/grid metadata can position the paused deck before that surface
   arrives. A partial first paint does not satisfy readiness.
 - Retain newer Play/Pause, Stop, seek and held/released cue intentions through
@@ -42,7 +54,7 @@ engine with different timing or visuals.
 `browser_playback` owns per-call occurrence/selection/autoplay policy over captured
 rows and scalars. Navigation arrows validate their one bound song and scan visible
 occurrence tokens; they do not pin every visible audio path. Deliberate loads keep
-the complete supplying order. Captures are not retained as a source/model cache.
+the complete supplying order. Large prepared browsers reserve a gesture immediately and freeze the complete supplying order on a joined worker. Selected media availability is checked on that worker; guarded submission still validates the current selected song and source. Pin snapshots are disposable preparation inputs, never source authority.
 `playback_loading.PlaybackLoadController` stages a desktop occurrence, reserves the
 PlayerBar load token, captures typed preparation inputs and commits/cancels only
 its navigation sequence. Its start result carries the committed cursor (including
@@ -89,7 +101,7 @@ refill/seek PAUSED snapshot does not cancel ordinary requested playback.
 - Previous/next follows the supplying view's order and preserves paused/playing
   intention. Grid-aware jumps retain the within-beat offset and variable-tempo
   intervals, clamp only at available audio boundaries, and never alter saved rows.
-- Jump sizes are 4/8/16 beats or bars. Held controls repeat with their captured
+- Jump sizes are 4/8/16 beats and 4/8/16/32 bars. Held controls repeat with their captured
   direction until release, focus loss or track change.
 - Autoplay up/down retains its supplying playlist snapshot. Shuffle uses a bag
   without an immediate cycle-boundary repeat. Browsing elsewhere does not retarget
@@ -135,6 +147,31 @@ letter. Memory ordering and equal-time identity/color information stay exact.
 - Marker timelines can use resident waveform duration before decoder header
   duration. A new timeline wakes paused rendering; wrong-source manifests cannot
   restore older markers or grid state.
+- Beat-grid stems use white cores with a thin near-black rim at close zoom.
+  Lighter gray (#7D8494) triangles identify ordinary beats; red triangles
+  identify downbeats. The six widest stops (24–128 points/second) show only
+  slim top/bottom ticks, white for ordinary beats and red for downbeats.
+  Over 24–128, a smooth focus grows ordinary ticks from 0.9×3 to 1.15×6
+  points and downbeat ticks from 1.1×4 to 1.4×7, extending inward from fixed
+  edges. At 184 and inward, white full strokes and colored triangles return. Triangles grow
+  with guide width up to eight points wide and five points deep, extending
+  inward from fixed top/bottom bases. Ordinary core width eases from 0.9 to 1.8
+  points over 64–384; downbeat cores grow from 1.1 to 2 points over 128–256.
+  Close rims reach 0.5 points per side over 128–256. Analytic core/rim coverage
+  preserves fractional centers in one native pass. The Qt fallback shares the
+  tick threshold, white cores, marker identities and thin rim policy.
+- Main Hot Cue stems grow from 1.1 to two points over 128–256. Coincident
+  interior guides yield before blending, while wide ticks remain visible.
+  Bottom beat triangles/ticks mask only their actual footprint over a complete
+  cue stem, so it joins the tip without a clearance gap and remains visible
+  beside the shape. Bottom triangles and cue masking share the same continuous
+  coverage and projected center, including fractional edge pixels. Only cue
+  fragments in the small bottom strip query nearby
+  beats in the captured immutable grid; its private twelve-vertex packet stride
+  is checked during preparation. No copied grid, extra draw or full-grid frame
+  scan is added. Cue/index buffers publish and reset together; distinct nearby
+  guides retain their identities. Flags, letters, mini cues and Memory/Session
+  precedence retain their existing presentation; no cue gets the grid tick mask.
 - Quantize is SoundBox-local, initially off and persisted with settings. It snaps
   new cue/session-anchor captures to the nearest valid current beat, choosing the
   earlier beat on a tie. No usable grid means the original exact position.
@@ -143,6 +180,13 @@ letter. Memory ordering and equal-time identity/color information stay exact.
 - Five grid controls set bar start, shift left/right, double and halve. Shift
   amounts follow zoom and are captured as exact integer deltas before queueing.
   BPM entry uses the dedicated manual-BPM path and its separate capability.
+- If halving or an existing late anchor leaves Double outside the qualified
+  native short-lead transform, the gesture becomes an actual manual-BPM intention
+  at twice the current tempo. That path preserves the current first timestamp
+  and bar phase, requires the existing manual-BPM capability, and retains its
+  own native bookkeeping/CAS/journal/readback/ACK. Ordinary qualified doubling
+  keeps its existing leading half-beat behavior. Large queued grids resolve the
+  gesture against their actual prepared predecessor on a worker.
 - Loaded RAM grid previews update both waveform scales, BPM, jump and Quantize
   targets immediately. Their checked native base still must match before SQL.
   A refused gesture leaves the prior state intact. Background admission failure
@@ -200,6 +244,22 @@ transport's source/load ownership; the overview never inherits detail zoom.
 - Signed extrema, source lattice, interpolation weights, fine occupancy and LOD
   preserve detail through motion/zoom. Do not replace signed data with magnitudes
   or recover colors from a varying geometric-bound denominator.
+- BLUE/RGB use one piecewise-linear curve through the finest signed packet
+  cells at every zoom. A physical pixel's source footprint expands the queried
+  interval by its excess over one finest cell; interpolated endpoints and all
+  interior knots determine exact signed extrema. The nested window changes
+  continuously with zoom, without per-stop gains, kernel switches or coarser
+  detail overrides. Finest knot timestamps and original palette fields remain fixed.
+- Their vertical padding is always two points, so zoom changes time/detail rather
+  than vertical gain. Quiet and one-sided intervals keep their signed geometry;
+  genuine close carrier gaps remain visible. 3BAND and overview retain their own
+  existing geometry, headroom and palette behavior.
+- A dyadic index over 32-cell finest blocks bounds range queries to edge cells
+  plus logarithmic interior reads. It is appended to the existing shared Metal
+  detail allocation during selected-track upload; source mip rows remain exact.
+  Buffer and index descriptors publish/reset together under the existing owner,
+  with generation cancellation and representable-rate/count guards. This changes
+  neither the cache format nor public deck ABI, and adds no audio-callback work.
 - Paused/static rendering draws a dirty frame then pauses the display link.
   Moving/interactive rendering uses the display's negotiated cadence; it does not
   force a high refresh rate onto a slower display.
@@ -209,7 +269,10 @@ transport's source/load ownership; the overview never inherits detail zoom.
 ## Native audio boundary
 
 AVAudioFile decodes on a background thread into a lock-free stereo-float ring.
-The Audio Unit render callback owns sample time and gain-envelope progress. It
+The Audio Unit render callback owns sample time and gain-envelope progress.
+Silent seek/refill output completes a cue-release fade to zero; a pending fade-in
+waits for actual PCM. This keeps the captured cue return from waiting on decoder
+refill while retaining coordinated audio and waveform ownership. It
 never decodes, reads files, allocates, enters Python or takes a blocking mutex.
 
 Native commands and terminal/start transitions use epochs. Startup normally needs
@@ -245,9 +308,22 @@ logical user state, not disposable waveform records.
   or queues a needed rescan. Never equate an inactive timer with lost work.
 - Globally removed tracks are outside reachable cache preparation. In-flight
   cooks cannot republish them; playlist-only removal retains their analysis.
-- Local detection preserves native/manual grids and cues. Partial/inconclusive
-  components retain prior data and provenance. New results cannot overwrite a
-  newer captured manual draft while their worker was running.
+- Automatic detection preserves native/manual grids and cues. Explicit Analyze
+  Track refreshes the selected BPM/Key components without rebuilding waveform
+  payloads or adding cues. BPM uses the existing constant-grid tempo transform,
+  preserving its starting beat and bar phase. Native results use the established
+  manual-BPM and exact-catalog Key writers with their normal permissions, source
+  guards, journal, readback and durable ACK. Partial/inconclusive components and
+  newer manual edits survive; late results remain bound to their captured audio.
+  Interrupted explicit detection requires a fresh request after restart; already
+  staged source saves retain their existing recovery. Separate waveform
+  preparation and initial native analysis retain their roles.
+- A fresh explicit request can supersede an automatic or earlier captured job.
+  Only successful durable admission prunes its old queue IDs and cancels an
+  obsolete detector; owned workers still join normally. Failed replacement
+  admission preserves the original worker, queue and saved intention. Explicit
+  retry refreshes the selected components again; legacy automatic phase-resume
+  behavior remains separate.
 - Supported initial WAV and CBR native publication is a separate transaction after
   durable local results. Detection or registration alone is not native persistence.
 - Do not wipe warm records or recook a library to simplify cleanup, mode switching,

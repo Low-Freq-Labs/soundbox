@@ -282,6 +282,9 @@ class PlaylistEditController(QObject):
     def _admission_changed(self,outcome):
         w=self.window
         if outcome=='failed':
+            invalidate = getattr(w, '_native_invalidate_browser_views', None)
+            if callable(invalidate):
+                invalidate()
             self.status('Playlist intention NOT saved — '+self.admission.error)
             w._flash_status('Playlist intention NOT saved — retry or discard the pending intention',15)
         else:
@@ -1441,10 +1444,19 @@ class NativePlaylistsMixin:
         if not self.model.reorder_occurrences(rows, self._native_row_identity):self._set_refreshed_rows(rows)
         self._restore_browser_seat(seat)
 
+    def _native_invalidate_browser_views(self):
+        """Retire derived order when pending/error presentation policy changes."""
+        self._browser_structure_revision = getattr(self, '_browser_structure_revision', 0) + 1
+        self._browser_views = None
+        schedule = getattr(self, '_schedule_artists_refresh', None)
+        if schedule is not None:
+            schedule(())
+
     def _native_pending_changed(self, *, rebuild=False,presentation=None,membership_order=None):
         # The small test controller host has no sidebar; source behavior remains
         # independently testable. The desktop applies this in the admission turn.
         if not hasattr(self,'tree') or self.lib is None:return
+        self._native_invalidate_browser_views()
         if membership_order is not None:
             self._native_reload_membership_order(membership_order, presentation=presentation)
             return

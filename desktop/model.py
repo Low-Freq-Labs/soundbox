@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import re
 import json
+from bisect import bisect_left
 from dataclasses import dataclass
 from typing import Callable
 from collections import defaultdict, deque
@@ -109,31 +109,8 @@ _RIGHT_ALIGNMENT = int(Qt.AlignRight | Qt.AlignVCenter)
 # Fields the search bar looks in — the whole musically-meaningful row, not just
 # the title. Matching an artist, genre, key, BPM or format is the whole point
 # (searching "rezz" must find Rezz's sets even when her name isn't in the title).
-_SEARCH_FIELDS = ("title", "artist", "genre", "key", "bpm", "format")
+from soundbox.browser_values import row_matches, _sort_value
 
-
-def row_matches(r: dict, terms: list[str]) -> bool:
-    """True when every search term hits some searchable field of the row.
-    Shared by the table filter and the Artists-tree filter so both browsers
-    search identically."""
-    hay = _haystack(r)
-    return all(t in hay for t in terms)
-
-
-def _haystack(r: dict) -> str:
-    """One lowercase blob of a row's searchable fields, cached on the row so a
-    fast typist doesn't rebuild it per keystroke (rebuilt whenever rows are set).
-    BPM is also stored bare ('140' as well as '140.00') so a plain-number search
-    hits."""
-    hay = r.get("_hay")
-    if hay is None:
-        parts = [str(r.get(f) or "") for f in _SEARCH_FIELDS]
-        bpm = str(r.get("bpm") or "")
-        if "." in bpm:
-            parts.append(bpm.split(".", 1)[0])  # "140.00" also searchable as "140"
-        hay = " ".join(parts).lower()
-        r["_hay"] = hay
-    return hay
 
 # Art status ("art" row key) → glyph + tooltip. Status set by the app from the
 # art cache; sorting groups covers → avatars → managed defaults → blanks.
@@ -151,10 +128,6 @@ _ART_TIP = {"cover": "Cover art found",
             "": "Not fetched yet"}
 _ART_RANK = {"cover": 0, "avatar": 1, "default": 2,
              "miss": 3, "blocked": 4, "": 5}
-
-_CAMELOT = re.compile(r"^\s*(\d{1,2})\s*([ABab])\s*$")
-_DURATION = re.compile(r"^\s*(?:(\d+):)?(\d+):(\d{2})\s*$")
-
 
 def row_display_value(row: dict, key: str):
     """Shared display text for the table and Artists-tree track rows."""
@@ -174,34 +147,6 @@ def row_display_value(row: dict, key: str):
     return val
 
 
-def _sort_value(key: str, row: dict):
-    """Type-aware sort key: numbers as numbers, M:SS/H:MM:SS as seconds,
-    Camelot keys on the wheel (2A < 10A), art by usefulness; empties group."""
-    v = row.get(key) or ""
-    if key == "art":
-        return (0, _ART_RANK.get(v, 4))
-    s = str(v).strip()
-    if not s:
-        return (1, 0)  # empties group at the end of ascending
-    if key in ("bpm", "bitrate"):
-        try:
-            return (0, float(s))
-        except ValueError:
-            return (1, 0)
-    if key == "time":
-        m = _DURATION.match(s)
-        if m:
-            hours = int(m.group(1) or 0)
-            return (0, hours * 3600 + int(m.group(2)) * 60 + int(m.group(3)))
-        return (1, 0)
-    if key == "key":
-        m = _CAMELOT.match(s)
-        if m:
-            return (0, (int(m.group(1)), m.group(2).upper()))
-        return (0, (99, s.lower()))  # non-Camelot keys after the wheel
-    return (0, s.lower())
-
-
 class TrackModel(QAbstractTableModel):
     cell_edited = Signal(str, str, str)  # (field, track_id, new_value) for overrides
 
@@ -212,6 +157,16 @@ class TrackModel(QAbstractTableModel):
         self._filter = ""
         self._sort: tuple[str, bool] | None = None  # (row key, descending) — view-only
         self._sort_dirty = False
+        self._projection = None
+        self.query_request = None
+        self.query_pending = False
+        self._published_projection = None
+        self._published_filter = ''
+        self._published_objects = None
+        self._published_revision = None
+        self._pending_projection = None
+        self.view_key = None
+        self._pending_view_key = None
         self.metadata_editable: Callable[[str, str], bool] | None = None
         self.metadata_context: Callable[[str, str], InlineMetadataContext | None] | None = None
         self.metadata_context_current: Callable[[InlineMetadataContext], bool] | None = None
@@ -219,10 +174,101 @@ class TrackModel(QAbstractTableModel):
         self._metadata_commit_result: bool | None = None
 
     def set_rows(self, rows: list[dict]) -> None:
+        self._projection = None
+        self._pending_projection = None
+        self._pending_view_key = None
+        self.view_key = None
         self._all_rows = list(rows)
         for r in self._all_rows:
             r.pop("_hay", None)  # force a fresh search index (title/artist may have changed)
         self._apply_filter()
+
+    def set_projection(self, projection, *, reset_sort=False, view_key=None):
+        """Select complete retained data without copying or indexing every row."""
+        sort_changed = reset_sort and self._sort is not None
+        if reset_sort:
+            self._sort = None
+        self._pending_projection = None
+        self._pending_view_key = None
+        if self._projection is projection and view_key is not None:
+            self.view_key = view_key
+        if self._projection is projection and not self._sort_dirty and not sort_changed:
+            if self._published_revision != projection.revision:
+                self._apply_filter()
+                if self._rows:
+                    self.dataChanged.emit(self.index(0, 0), self.index(len(self._rows)-1, len(COLUMNS)-1),
+                                          [Qt.DisplayRole, Qt.EditRole])
+            return
+        changed = self._projection is not projection
+        self._pending_projection = projection if changed else None
+        if changed:
+            self._pending_view_key = view_key
+        elif view_key is not None:
+            self.view_key = view_key
+        self._apply_filter(switching=changed)
+
+    def prepared_positions(self):
+        projection = self._projection
+        if projection is None:
+            return None
+        if self._rows is projection.rows:
+            return projection.seats
+        for key, rows in projection.filtered.items():
+            if rows is self._rows:
+                return projection.filtered_positions.get(key)
+        return None
+
+    def visible_track_rows(self, track_id):
+        projection = self._projection
+        if projection is None or projection.rows is not self._all_rows:
+            return None
+        first = projection.positions.get(track_id)
+        if first is None:
+            return ()
+        offsets = projection.duplicate_positions.get(track_id, (first,))
+        if self._rows is projection.rows:
+            return offsets
+        from soundbox.browser_views import ProjectedRows
+        if isinstance(self._rows, ProjectedRows) and self._rows.baseline is projection.rows:
+            return tuple(position for offset in offsets
+                         if (position := self._rows.position_of_base(offset)) is not None)
+        return None
+
+    def patch_prepared_rows(self, updates):
+        """Update shared scalar cells without traversing authored occurrences."""
+        projection = self._projection
+        if projection is None or projection.rows is not self._all_rows:
+            return False
+        if any(identity not in projection.positions or row.get('id') != identity for identity, row in updates.items()):
+            return False
+        visible = {identity: self.visible_track_rows(identity) for identity in updates}
+        if any(indices is None for indices in visible.values()):
+            return False
+        fields = set()
+        for identity, cells in updates.items():
+            row = self._all_rows[projection.positions[identity]]
+            base = row.base if hasattr(row, 'base') else row
+            changed = {key for key, value in cells.items() if key != '_hay' and base.get(key) != value}
+            for key in changed:
+                base[key] = cells[key]
+            if changed:
+                base.pop('_hay', None)
+            fields.update(changed)
+        if not fields:
+            return True
+        projection.revision += 1
+        projection.filtered.clear()
+        projection.filtered_positions.clear()
+        projection.filtered_objects.clear()
+        if self._filter or self._sort and self._sort[0] in fields:
+            self._sort_dirty = True
+            self._apply_filter(unchanged_ok=True)
+        for indices in visible.values():
+            for index in indices:
+                if index < len(self._rows):
+                    self.dataChanged.emit(self.index(index, 0), self.index(index, len(COLUMNS)-1),
+                                          [Qt.DisplayRole, Qt.EditRole, Qt.ToolTipRole])
+        return True
 
     def patch_rows(self, updates: dict[str, dict]) -> bool:
         """Patch a unique-song inventory; reset only if visible order changes.
@@ -230,6 +276,9 @@ class TrackModel(QAbstractTableModel):
         Return False without mutation for an occurrence-based/obsolete target,
         so the caller can retain its ordinary complete rendering path.
         """
+        if self._projection is not None:
+            self._projection.revision += 1
+            self._projection.filtered.clear()
         by_id={row.get('id'):row for row in self._all_rows}
         if (len(by_id)!=len(self._all_rows) or any(type(key) is not str or not key for key in by_id)
                 or updates.keys()-by_id.keys()
@@ -251,7 +300,14 @@ class TrackModel(QAbstractTableModel):
                 visible.sort(key=lambda row:_sort_value(field,row),reverse=descending)
                 order_changed=[row['id'] for row in visible]!=[row['id'] for row in self._rows]
         for key,row in changed.items():
-            by_id[key].clear();by_id[key].update(row)
+            previous = by_id[key]
+            base = previous.base if hasattr(previous, 'base') else previous
+            replace_cells = getattr(base, 'replace_cells', None)
+            if callable(replace_cells):
+                replace_cells(row)
+            else:
+                base.clear()
+                base.update(row)
         if membership_changed or order_changed:
             self._apply_filter()
         else:
@@ -282,17 +338,68 @@ class TrackModel(QAbstractTableModel):
         self._sort = sorting
         self._apply_filter(unchanged_ok=True,reorder=True)
 
-    def _apply_filter(self, *, unchanged_ok=False, reorder=False) -> None:
-        if self._filter:
+    def _apply_filter(self, *, unchanged_ok=False, reorder=False, switching=False) -> None:
+        projection = self._pending_projection or self._projection
+        cache_key = (self._filter, self._sort)
+        cached = projection.filtered.get(cache_key) if projection is not None else None
+        if (cached is None and projection is not None and self.query_request is not None
+                and (self._filter or self._sort)
+                and self.query_request(self._filter, self._sort)):
+            return
+        if self._pending_projection is not None:
+            self._projection = projection
+            self._all_rows = projection.rows
+            self.view_key = self._pending_view_key
+            self._pending_view_key = None
+            self._pending_projection = None
+        if cached is not None and not self._sort_dirty:
+            rows = cached
+        elif self._filter:
             terms = self._filter.split()
             rows = [r for r in self._all_rows if row_matches(r, terms)]
         else:
-            rows = list(self._all_rows)
-        if self._sort:
+            rows = self._all_rows if not self._sort else list(self._all_rows)
+        if self._sort and (cached is None or self._sort_dirty):
             key, desc = self._sort
             rows.sort(key=lambda r: _sort_value(key, r), reverse=desc)
+        if projection is not None:
+            if len(projection.filtered) >= 8:
+                projection.filtered.clear()
+                projection.filtered_positions.clear()
+                projection.filtered_objects.clear()
+            projection.filtered[cache_key] = rows
         self._sort_dirty = False
-        if unchanged_ok and len(rows)==len(self._rows) and all(a is b for a,b in zip(rows,self._rows)):
+        self.query_pending = False
+        prepared_objects = (projection.objects if projection is not None and rows is projection.rows else
+                            projection.filtered_objects.get(cache_key) if projection is not None else None)
+        previous_objects = self._published_objects
+        prepared_reorder = (reorder and projection is not None and projection is self._published_projection
+                            and self._filter == self._published_filter
+                            and projection.revision == self._published_revision
+                            and len(rows) == len(self._rows)
+                            and prepared_objects is not None and previous_objects is not None)
+        self._published_projection = projection
+        self._published_filter = self._filter
+        self._published_objects = prepared_objects
+        self._published_revision = projection.revision if projection is not None else None
+        if rows is self._rows:
+            return
+        if not prepared_reorder and unchanged_ok and len(rows)==len(self._rows) and all(a is b for a,b in zip(rows,self._rows)):
+            return
+        if prepared_reorder:
+            self.layoutAboutToBeChanged.emit()
+            previous = self.persistentIndexList()
+            revised = []
+            for index in previous:
+                identity = id(self._rows[index.row()])
+                old = previous_objects[identity]
+                new = prepared_objects[identity]
+                ordinal = bisect_left(old, index.row()) if isinstance(old, tuple) else 0
+                position = new[ordinal] if isinstance(new, tuple) else new
+                revised.append(self.index(position, index.column()))
+            self._rows = rows
+            self.changePersistentIndexList(previous, revised)
+            self.layoutChanged.emit()
             return
         if reorder and self._reorder_rows(rows):return
         self.beginResetModel()
@@ -321,6 +428,12 @@ class TrackModel(QAbstractTableModel):
         """Replace unchanged musical rows by their stable occurrence identity."""
         if self._filter or self._sort:return False
         if not self._reorder_rows(rows, identity=identity):return False
+        self._projection = None
+        self._pending_projection = None
+        self._pending_view_key = None
+        self.view_key = None
+        self._published_projection = None
+        self._published_objects = None
         self._all_rows = list(rows)
         self._sort_dirty = False
         return True
@@ -329,6 +442,9 @@ class TrackModel(QAbstractTableModel):
         """Update the art-status column in place as the background fill progresses
         (kind_for_id: track_id -> cover/avatar/default/miss/blocked/'').
         Cheap; no reset."""
+        if self._projection is not None:
+            self._projection.revision += 1
+            self._projection.filtered.clear()
         changed = False
         for r in self._all_rows:
             k = kind_for_id(r.get("id", ""))
@@ -350,6 +466,9 @@ class TrackModel(QAbstractTableModel):
         if (not values or set(values) - {'bpm', 'key', 'bpm_estimated'}
                 or 'bpm_estimated' in values and type(values['bpm_estimated']) is not bool):
             raise ValueError('Invalid analysis columns')
+        if self._projection is not None:
+            self._projection.revision += 1
+            self._projection.filtered.clear()
         changed: set[str] = set()
         for row in self._all_rows:
             if row.get('id') == track_id:

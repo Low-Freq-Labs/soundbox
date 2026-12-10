@@ -1,11 +1,54 @@
 """Ordered native prep intentions and acknowledgements on the shared state worker."""
 from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import uuid4
 
-from PySide6.QtCore import QObject, QEventLoop, QTimer
+from PySide6.QtCore import QObject, QEventLoop, QTimer, Signal
 
 from soundbox import analysis, local_grid, local_cues, prep_edits as edits
 from soundbox import prep_grid_admission as grid_admission
 from soundbox.state_io import StateChangedError
+from soundbox.mutation_domain import FrozenDict, FrozenList, freeze_private_json
+from soundbox.grid_presentation import prepare_grid_geometry
+from .task_owner import TaskOwner
+
+_BULK_GRID_ROWS = 2048
+_MAX_BULK_GESTURES = 128
+
+
+@dataclass(frozen=True)
+class PrepGesture:
+    operation_id: str
+    kind: str
+    operation: str
+    value: int = 0
+    page: str = ''
+    slot: int = 0
+    position: int | None = None
+
+
+@dataclass(frozen=True)
+class NativePrepSeed:
+    job_id: str
+    owner: object
+    epoch: tuple[int, ...]
+    duration: float
+    grid: FrozenList
+    cues: FrozenList
+
+
+def _native_seed_job(seed, kind):
+    owner = seed.owner
+    epoch = analysis.identity(Path(owner.path).stat())
+    if tuple(epoch) != seed.epoch:
+        raise StateChangedError('Loaded audio changed before its first prep intention')
+    return dict(version=2, id=seed.job_id, track_id=owner.track_id, path=owner.path,
+        epoch=epoch, native_ready=True, sha256='', duration=seed.duration,
+        source=owner.source, library_id=owner.library_id,
+        grid=seed.grid if kind == 'grid' else freeze_private_json([]), cues=edits.cues(seed.cues),
+        operations=[], prepared=None, error='', native_id=owner.native_id,
+        source_uuid=owner.track_uuid, native_path=owner.native_path)
 
 
 def _binding(window, tid):
@@ -17,6 +60,9 @@ def _binding(window, tid):
 
 class PrepStateLane(QObject):
     """Immediate track-bound cue overlays, then ordered durable intentions."""
+    gesture_prepared = Signal(str, object)
+    gesture_durable = Signal(str)
+
     def __init__(self, controller):
         super().__init__(controller)
         self.controller=controller;self.window=controller.window
@@ -27,6 +73,8 @@ class PrepStateLane(QObject):
         self.timer.timeout.connect(self.pump)
         self.controller.tags.idle.connect(self.schedule)
         self.controller.tags.changed.connect(self.schedule)
+        self._bulk_owner = TaskOwner(self)
+        self._native_seeds = {}
 
     @property
     def enabled(self):return callable(getattr(self.window,'_commit_tag_state',None))
@@ -49,6 +97,8 @@ class PrepStateLane(QObject):
     def _bound(self, row):
         if row['kind'] == 'fast':
             return self.controller._source_job_current(row['request'].job_owner)
+        if row['kind'] == 'bulk' and not self.controller._source_job_current(row['owner']):
+            return False
         repository=row['repository']
         return (self.window._state_repository is repository
             and (repository.generation,repository.area.generation)==row['epoch']
@@ -57,7 +107,7 @@ class PrepStateLane(QObject):
     def cues(self, tid):
         row=self.overlays.get(tid)
         if row and self._bound(row):
-            values = row['cue_values'] if row['kind'] == 'fast' else row['job']['cues']
+            values = row['cue_values'] if 'cue_values' in row else row['job']['cues']
             return [dict(cue) for cue in values]
         return None
 
@@ -118,6 +168,10 @@ class PrepStateLane(QObject):
             elif row['kind'] == 'fast' and type(row['request']) is grid_admission.GridRequest:
                 if row['request'].operation in ('bpm', 'double', 'halve'):
                     return True
+            elif row['kind'] == 'bulk' and row.get('job') is not None:
+                if any(operation['kind'] == 'grid' and operation['operation'] in ('bpm', 'double', 'halve')
+                       for operation in row['job']['operations']):
+                    return True
         return False
 
     def projected_job(self, tid):
@@ -127,6 +181,10 @@ class PrepStateLane(QObject):
         success or a substitute for the worker's captured canonical proof.
         """
         rows = [row for row in self.queue if row['tid'] == tid]
+        prepared = [row for row in rows if row['kind'] == 'bulk' and row.get('job') is not None]
+        if prepared:
+            row = prepared[-1]
+            return row['job'] if self._bound(row) else None
         admitted = [row for row in rows if row['kind'] == 'admit']
         if admitted:
             row = admitted[-1]
@@ -152,6 +210,349 @@ class PrepStateLane(QObject):
                 job = edits.operation(job, 'grid', operation, request.value)
             job['operations'][-1]['id'] = request.operation_id
         return job
+
+    def prepares_large_grid(self, tid, kind=None):
+        """Only actual worker-owned native queues enter deferred preparation."""
+        capture = self.controller._owned_queue_capture()
+        if self.controller.current_grid_owner(tid) is None:
+            return False
+        if capture is None:
+            if self.controller.pending:
+                return False
+        elif any(job.get('version') != 2 or job.get('prepared') is not None for job in capture.owned.queue):
+            return False
+        job = self.controller.job(tid)
+        if job and (job['grid'] or any(row['kind'] == 'bulk' and row['tid'] == tid for row in self.queue)):
+            return bool(job['native_ready'] and (len(job['grid']) >= _BULK_GRID_ROWS
+                or any(row['kind'] == 'bulk' and row['tid'] == tid for row in self.queue)))
+        if job and kind == 'cue':
+            return False
+        track = self.window.lib.tracks_by_id.get(tid)
+        parts = self.window.player_bar._analysis_parts
+        epoch = parts.get('_prep_audio_epoch')
+        return bool(track and not track.imported and track.source_analysis_path
+            and type(parts.get('beats')) is FrozenList and len(parts['beats']) >= _BULK_GRID_ROWS
+            and type(epoch) is tuple and len(epoch) == 5 and all(type(value) is int for value in epoch))
+
+    def admit_preparation(self, track, kind, operation, value=0, **cue):
+        """Capture scalar intent now; prepare complete long-grid results later."""
+        if len(self.queue) >= _MAX_BULK_GESTURES or self._bulk_owner.stopping:
+            self.window._flash_status('Wait for pending cue/grid edits to finish', 10)
+            return False
+        gesture = PrepGesture(str(uuid4()), kind, operation, value,
+                              cue.get('page', ''), cue.get('slot', 0), cue.get('position'))
+        repository = self.window._state_repository
+        job = self.controller.job(track.track_id)
+        owner = self.controller.current_grid_owner(track.track_id)
+        seed = None
+        if job is None or not job['grid'] and kind == 'grid':
+            parts = self.window.player_bar._analysis_parts
+            seed = self._native_seeds.get(track.track_id)
+            if seed is None:
+                seed = NativePrepSeed(job['id'] if job else str(uuid4()), owner, parts['_prep_audio_epoch'],
+                    self.window.player_bar._dur / 1000, parts['beats'],
+                    freeze_private_json(edits.cues(track.source_cues)))
+                self._native_seeds[track.track_id] = seed
+            elif (not self.controller._source_job_current(seed.owner)
+                    or seed.epoch != parts['_prep_audio_epoch']):
+                self.window._flash_status('The original pending grid belongs to different audio or source', 10)
+                return False
+        row = dict(kind='bulk', tid=track.track_id, gesture=gesture, job_id=job['id'] if job else seed.job_id,
+            binding=_binding(self.window, track.track_id), repository=repository,
+            epoch=(repository.generation, repository.area.generation), phase='captured',
+            cue_only=kind == 'cue', owner=owner,
+            admission_capture=self.controller._owned_queue_capture(), seed=seed)
+        if kind == 'grid' and operation == 'double':
+            # Deferred predecessors may change the first row before this
+            # gesture is prepared. This is feedback only; source admission
+            # still checks the actual manual-BPM profile and fresh authority.
+            row['manual_bpm_reason'] = self.window.grid_controller.manual_bpm_capability_reason(track.track_id)
+        if row['owner'] is None:
+            self.window._flash_status('Load this track before preparing its long grid', 10)
+            return False
+        if kind == 'cue':
+            before = self.cues(track.track_id)
+            if before is None:
+                before = job['cues'] if job else seed.cues
+            try:
+                row['cue_values'] = edits.cue_edit(before, gesture.page, gesture.slot,
+                                                   gesture.operation, gesture.position)
+            except ValueError as error:
+                self.window._flash_status(str(error), 10)
+                return False
+        self.queue.append(row)
+        if kind == 'cue':
+            self.overlays[track.track_id] = row
+            self.controller.publish_cues(track.track_id)
+        self.controller._status('Preparing cue/grid edit…')
+        self.schedule()
+        return True
+
+    def _bulk_failed(self, row, error):
+        self._release_preparation_turn(row)
+        self.failed.append((row, error))
+        self._retire(row)
+        for dependent in tuple(self.queue):
+            if dependent['kind'] == 'bulk' and dependent['job_id'] == row['job_id']:
+                self.queue.remove(dependent)
+                self.failed.append((dependent, error))
+        self.controller.errors[row['tid']] = str(error)
+        self.controller._status('Prep edits need attention: ' + str(error))
+        self.window._flash_status('Cue/grid intention could not be confirmed: ' + str(error), 15)
+
+    def _release_preparation_turn(self, row):
+        token = row.pop('preparation_token', None)
+        tags = self.controller.tags
+        if token is not None and getattr(tags, '_state_commit_token', None) is token:
+            self.window._state_publication = False
+            tags.release_state_commit(token)
+
+    def _pump_bulk(self, row):
+        w = self.window
+        controller = self.controller
+        repository = row['repository']
+        if row['phase'] == 'captured':
+            capture = controller._owned_queue_capture()
+            current = controller.job(row['tid'])
+            bootstrap = (current is None and row.get('seed') is not None
+                         or current is not None and not current['grid'])
+            same_capture = ((capture is None and row['admission_capture'] is None and not controller.pending)
+                or capture is not None and grid_admission.capture_current(row['admission_capture'])
+                and capture.owned is row['admission_capture'].owned
+                and capture.revision == row['admission_capture'].revision)
+            if (not self._bound(row) or not same_capture
+                    or current is not None and current['id'] != row['job_id'] or not bootstrap and
+                    (current is None or current['id'] != row['job_id'] or current['prepared'] is not None)):
+                self._bulk_failed(row, StateChangedError('Long-grid intention lost its original source or queue owner'))
+                return
+            row['capture'] = capture
+            row['bootstrap'] = bootstrap
+            row['queue_present'] = edits.KEY in w.settings
+            row['preparation_queue'] = w.settings.get(edits.KEY)
+            gesture = row['gesture']
+            token = object()
+            if not controller.tags.reserve_state_commit(token):
+                self.timer.start(25)
+                return
+            row['preparation_token'] = token
+            w._state_publication = True
+            issued_selection = controller.prepared_grid_selection(row['tid']) if not bootstrap else None
+            if (issued_selection is not None and
+                    (issued_selection.capture.owned is not capture.owned
+                     or not grid_admission.selection_owners_current(issued_selection, row['owner']))):
+                issued_selection = None
+
+            def prepare():
+                if capture is not None and not grid_admission.capture_current(capture):
+                    raise StateChangedError('Long-grid queue changed before preparation')
+                # Explicitly prepare this large immutable component once. A
+                # later job/cue snapshot can reuse it through the existing
+                # alias-aware memo without caching every scalar beat row.
+                if current is not None:
+                    current['grid'].frozen_snapshot()
+                base_queue = (capture.owned.queue.frozen_snapshot() if capture is not None
+                              else freeze_private_json([]))
+                job = (_native_seed_job(row['seed'], gesture.kind) if current is None else
+                       next(job for job in base_queue if job['track_id'] == row['tid']))
+                if gesture.kind == 'grid' and not job['grid']:
+                    if row['seed'] is None:
+                        raise StateChangedError('First grid edit lost its captured immutable timeline')
+                    job = {**job, 'grid': row['seed'].grid}
+                if job['id'] != row['job_id']:
+                    raise StateChangedError('Long-grid preparation found a different pending job')
+                original = row.get('base_job')
+                if original is not None and original != job:
+                    raise StateChangedError('Long-grid retry retained its original predecessor')
+                # A cue owns no grid transform. Its unchanged deeply immutable
+                # grid retains the same rows instead of thawing/refreezing every
+                # beat merely to append a bounded cue operation.
+                copied = grid_admission._plain({key: value for key, value in job.items()
+                    if key != 'grid'}) if gesture.kind == 'cue' else grid_admission._plain(job)
+                if gesture.kind == 'cue':
+                    copied['grid'] = []
+                operation, value = gesture.operation, gesture.value
+                if gesture.kind == 'grid' and operation == 'double':
+                    from soundbox.grid_tempo_intents import resolve_grid_gesture
+                    operation, value = resolve_grid_gesture(copied['grid'], operation, value)
+                    if operation == 'bpm' and row.get('manual_bpm_reason'):
+                        raise ValueError(row['manual_bpm_reason'])
+                after = edits.operation(copied, gesture.kind,
+                    operation, value, page=gesture.page,
+                    slot=gesture.slot, position=gesture.position)
+                if gesture.kind == 'cue':
+                    after['grid'] = job['grid']
+                if after == job:
+                    path = ('settings', edits.KEY)
+                    repository.verify_selected_values({path: base_queue} if row['queue_present'] else {},
+                        missing=() if row['queue_present'] else (path,))
+                    return base_queue, job, None, None
+                after['operations'][-1]['id'] = gesture.operation_id
+                if gesture.kind == 'cue':
+                    frozen = dict.__new__(FrozenDict)
+                    dict.update(frozen, freeze_private_json({key: value for key, value in after.items()
+                        if key != 'grid'}))
+                    dict.__setitem__(frozen, 'grid', job['grid'])
+                else:
+                    frozen = freeze_private_json(after)
+                selection = issued_selection
+                if not bootstrap:
+                    if selection is None:
+                        selection = grid_admission.capture_selection(capture, row['owner'])
+                    elif not grid_admission.selection_owners_current(selection, row['owner']):
+                        raise StateChangedError('Long-grid preparation lost its exact issued selection')
+                if bootstrap:
+                    request = None
+                elif gesture.kind == 'grid':
+                    request = grid_admission.GridRequest(selection, gesture.operation_id,
+                        value, selection.predecessor_ids, operation=operation)
+                else:
+                    request = grid_admission.CueRequest(selection, gesture.operation_id,
+                        gesture.page, gesture.slot, gesture.operation, gesture.position,
+                        selection.predecessor_ids, selection.frozen_job['cues'], frozen['cues'])
+                if gesture.kind == 'grid':
+                    prepare_grid_geometry(frozen['grid'])
+                if capture is not None and not grid_admission.capture_current(capture):
+                    raise StateChangedError('Long-grid queue changed during preparation')
+                return base_queue, job, frozen, request
+
+            from .workers import OneShotTask
+            worker = OneShotTask(prepare)
+            self.active = True
+
+            def prepared(task):
+                result = task.result
+                if isinstance(result, Exception):
+                    self._bulk_failed(row, result)
+                    return
+                if (not self._bound(row) or w.settings.get(edits.KEY) is not row['preparation_queue']
+                        or capture is not None and not grid_admission.capture_current(capture)
+                        or capture is None and controller.pending):
+                    self._bulk_failed(row, StateChangedError('Long-grid preparation belongs to an older source or Restore'))
+                    return
+                baseline, original, after, request = result
+                row['base_queue'] = baseline
+                row['base_job'] = original
+                if after is None:
+                    if self.overlays.get(row['tid']) is row:
+                        self.overlays.pop(row['tid'], None)
+                    self.gesture_prepared.emit(gesture.operation_id, original)
+                    self.gesture_durable.emit(gesture.operation_id)
+                    self._release_preparation_turn(row)
+                    self._retire(row)
+                    return
+                row['job'] = after
+                row['request'] = request
+                row['phase'] = 'prepared'
+                if gesture.kind == 'grid':
+                    row['grid_values'] = after['grid']
+                elif self.overlays.get(row['tid']) is None:
+                    self.overlays[row['tid']] = row
+                self.staged[row['tid']] = after
+                self.active = False
+                # One complete pending preview publishes before canonical
+                # admission. Browsing elsewhere never retargets its track.
+                controller.refresh(row['tid'], cue_only=gesture.kind == 'cue')
+                self.gesture_prepared.emit(gesture.operation_id, after)
+                # Preserve the same canonical proof through preparation and
+                # durable admission. Releasing this lease for one event turn
+                # would let an unrelated ACK invalidate the issued witness.
+                self._pump_bulk(row)
+
+            self._bulk_owner.start(worker, prepared)
+            return
+        capture = row['capture']
+        previous = w.settings.get(edits.KEY)
+
+        def current():
+            return (self._bound(row) and w.settings.get(edits.KEY) is previous
+                    and (grid_admission.capture_current(capture) if capture is not None else not controller.pending))
+
+        def committed(ack=None):
+            if self.overlays.get(row['tid']) is row:
+                self.overlays.pop(row['tid'], None)
+            if ack is None:
+                try:
+                    self._publish_bootstrap_capture(row)
+                except Exception as error:
+                    from .state_commit import StatePublicationChangedError
+                    attention = StatePublicationChangedError('First prep intention was saved; presentation needs reconciliation')
+                    attention.__cause__ = error
+                    self._bulk_failed(row, attention)
+                    return
+            self._retire(row)
+            if ack is not None:
+                self._advance_issued_requests(ack)
+                controller._publish_grid_ack(ack)
+            # The already complete pending grid remains current; durability
+            # changes ownership without rebuilding all its presentation rows.
+            controller.refresh(row['tid'], cue_only=True)
+            self.gesture_durable.emit(row['gesture'].operation_id)
+
+        self.active = True
+        token = row.get('preparation_token')
+        try:
+            if token is not None:
+                from .state_commit import StateCommitter
+                if w._state_committer is None:
+                    w._state_committer = StateCommitter(w)
+                w._state_committer.adopt_prepared_turn(token)
+                row.pop('preparation_token', None)
+            if row['request'] is None:
+                path = ('settings', edits.KEY)
+
+                def bootstrap_patch():
+                    seed = row['seed']
+                    if seed is not None and tuple(analysis.identity(Path(seed.owner.path).stat())) != seed.epoch:
+                        raise StateChangedError('Audio changed before the first prep intention was saved')
+                    baseline = (capture.owned.queue.frozen_snapshot() if capture is not None
+                                else freeze_private_json([]))
+                    proof = repository.verify_selected_values({path: baseline} if row['queue_present'] else {},
+                        missing=() if row['queue_present'] else (path,))
+                    existing = next((job for job in baseline if job['track_id'] == row['tid']), None)
+                    if existing is not None and existing['id'] != row['job_id']:
+                        raise StateChangedError('First prep intention found a different current job')
+                    queue = ([row['job'] if job['track_id'] == row['tid'] else job for job in baseline]
+                             if existing is not None else [*baseline, row['job']])
+                    edits.validate(queue)
+                    return repository.prepare_patch({path: queue}, base=proof)
+
+                accepted = w._state_committer._submit({path: []}, (), committed,
+                    lambda error: self._bulk_failed(row, error), current=current, prepare=bootstrap_patch)
+            else:
+                accepted = w._commit_prep_grid(row['request'], committed,
+                    lambda error: self._bulk_failed(row, error), current=current)
+        except Exception as error:
+            self._bulk_failed(row, error)
+            return
+        finally:
+            committer = getattr(w, '_state_committer', None)
+            if token is not None and committer is not None and committer._save_token is token:
+                committer._release_save_token()
+        if not accepted:
+            self.active = False
+            self.timer.start(25)
+
+    def _publish_bootstrap_capture(self, row):
+        """Adopt only the exact first-job edge just acknowledged by our writer."""
+        capture = self.controller._owned_queue_capture()
+        saved = self.controller.job(row['tid'])
+        if (capture is None or saved is None or saved['id'] != row['job_id']
+                or not saved['operations'] or saved['operations'][-1]['id'] != row['gesture'].operation_id):
+            raise StateChangedError('First prep publication lost its exact operation')
+        previous = row['admission_capture']
+        renew = []
+        for pending in self.queue:
+            if pending is row or pending['kind'] != 'bulk':
+                continue
+            original = pending['admission_capture']
+            matches = (original is previous if original is None or previous is None else
+                       original.owned is previous.owned and original.revision == previous.revision)
+            if not matches or pending['owner'].source_session is not row['owner'].source_session:
+                raise StateChangedError('Pending first prep gesture has an unknown intervening owner')
+            renew.append(pending)
+        for pending in renew:
+            pending['admission_capture'] = capture
+        self._native_seeds.pop(row['tid'], None)
 
     def admit_grid(self, selection, operation_id, operation, value):
         tid = selection.owner.track_id
@@ -220,10 +621,49 @@ class PrepStateLane(QObject):
 
     @staticmethod
     def _native_failure(row, error):
-        if (type(row['request']) is grid_admission.SourceAckRequest
+        if (type(row.get('request')) is grid_admission.SourceAckRequest
                 and not row.get('native_notified', False)):
             row['native_notified'] = True
             row['failed'](error)
+
+    def _advance_issued_requests(self, ack):
+        """Advance captured work only through this exact durable queue edge."""
+        def advance(row):
+            if row['kind'] == 'fast':
+                row['request'] = grid_admission.rebase_request(row['request'], ack)
+            elif row['kind'] == 'bulk':
+                capture = row['admission_capture']
+                if (capture is None or capture.owned is not ack.previous.owned
+                        or capture.revision != ack.previous.revision):
+                    raise StateChangedError('Long-grid input has an unknown intervening queue owner')
+                request = row.get('request')
+                renewed = grid_admission.rebase_request(request, ack) if request is not None else None
+                row['admission_capture'] = ack.current
+                if renewed is not None:
+                    row['request'] = renewed
+                    row['capture'] = renewed.capture
+
+        for pending in tuple(self.queue):
+            if pending['kind'] not in ('fast', 'bulk'):
+                continue
+            try:
+                advance(pending)
+            except StateChangedError as error:
+                self.queue.remove(pending)
+                self.failed.append((pending, error))
+                self.controller.errors[pending['tid']] = str(error)
+                self._native_failure(pending, error)
+        retained = []
+        for pending, error in self.failed:
+            if (pending['kind'] in ('fast', 'bulk') and not isinstance(error, StateChangedError)
+                    and not getattr(error, 'durable', False)):
+                try:
+                    advance(pending)
+                except StateChangedError as changed:
+                    changed.__cause__ = error
+                    error = changed
+            retained.append((pending, error))
+        self.failed = retained
 
     def _pump_fast(self, row):
         controller = self.controller
@@ -257,29 +697,7 @@ class PrepStateLane(QObject):
             if self.overlays.get(row['tid']) is row:
                 self.overlays.pop(row['tid'], None)
             self._retire(row)
-            for pending in tuple(self.queue):
-                if pending['kind'] != 'fast':
-                    continue
-                try:
-                    pending['request'] = grid_admission.rebase_request(pending['request'], ack)
-                except StateChangedError as error:
-                    self.queue.remove(pending)
-                    self.failed.append((pending, error))
-                    controller.errors[pending['tid']] = str(error)
-                    self._native_failure(pending, error)
-            # A later unrelated success may advance custody of a still-retryable
-            # precommit failure. Durable/unknown-state failures never rebase.
-            retained = []
-            for pending, error in self.failed:
-                if (pending['kind'] == 'fast' and not isinstance(error, StateChangedError)
-                        and not getattr(error, 'durable', False)):
-                    try:
-                        pending['request'] = grid_admission.rebase_request(pending['request'], ack)
-                    except StateChangedError as changed:
-                        changed.__cause__ = error
-                        error = changed
-                retained.append((pending, error))
-            self.failed = retained
+            self._advance_issued_requests(ack)
             controller._publish_grid_ack(ack)
             if type(request) is grid_admission.SourceAckRequest:
                 row['native_notified'] = True
@@ -404,10 +822,15 @@ class PrepStateLane(QObject):
 
     def _retire(self, row):
         if self.queue and self.queue[0] is row:self.queue.popleft()
-        self.staged={entry['tid']:entry['job'] for entry in self.queue if entry['kind']=='admit'}
+        self.staged={entry['tid']:entry['job'] for entry in self.queue
+                     if entry['kind'] in ('admit', 'bulk') and entry.get('job') is not None}
         live={entry['job']['id'] for entry in self.queue if entry['kind']=='admit'}
         live.update(entry['job']['id'] for entry,_error in self.failed if entry['kind'] == 'admit')
         self.retired={key:value for key,value in self.retired.items() if key in live}
+        seeded = {entry['job_id'] for entry in self.queue if entry['kind'] == 'bulk'}
+        seeded.update(entry['job_id'] for entry, _error in self.failed if entry['kind'] == 'bulk')
+        self._native_seeds = {identity: seed for identity, seed in self._native_seeds.items()
+                              if seed.job_id in seeded}
         self.active=False
         self.schedule();self.controller.schedule()
 
@@ -419,6 +842,9 @@ class PrepStateLane(QObject):
             self.timer.start(25);return
         if row['kind'] == 'fast':
             self._pump_fast(row)
+            return
+        if row['kind'] == 'bulk':
+            self._pump_bulk(row)
             return
         previous=w.settings.get(edits.KEY)
         def failed(error):

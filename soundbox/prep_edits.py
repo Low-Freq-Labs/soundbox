@@ -94,6 +94,11 @@ def validate(queue):
                 or job.get('prepared') is not None and not isinstance(job['prepared'], dict)):
             raise ValueError('Invalid pending prep identity')
         if job['version']==2 and not job['native_ready']:raise ValueError('Native prep requires registered analysis')
+        if 'analysis_audio' in job:
+            if job['analysis_audio'] is not True or job['version'] != 2:
+                raise ValueError('Invalid detected BPM audio ownership')
+            from .reanalysis import validate_audio
+            validate_audio({'sha256': job['sha256'], 'epoch': list(job['epoch'])})
         binding_keys=('native_id','source_uuid','native_path')
         if any(key in job for key in binding_keys):
             if (any(not isinstance(job.get(key),str) or not job[key] or '\0' in job[key]

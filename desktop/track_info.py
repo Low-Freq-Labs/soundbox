@@ -152,7 +152,8 @@ class TrackInfoDialog(QDialog):
         actions=QHBoxLayout()
         note=QLabel('Edits are saved to the shared rekordbox library.' if native_values is not None else
                     'Edits are saved in SoundBox and used for USB export.');note.setObjectName('SettingsSub')
-        note.setVisible(save is not None);actions.addWidget(note);actions.addStretch()
+        if save is None:note.hide()
+        actions.addWidget(note);actions.addStretch()
         buttons=QDialogButtonBox(QDialogButtonBox.Close);buttons.rejected.connect(self.reject)
         if save:
             apply=buttons.addButton('Save',QDialogButtonBox.AcceptRole);apply.clicked.connect(self._save)
@@ -236,7 +237,6 @@ class TrackInfoDialog(QDialog):
         for at,(key,label) in enumerate(visible):
             field=QWidget();fl=QVBoxLayout(field);fl.setContentsMargins(0,0,0,0);fl.setSpacing(4)
             caption=QLabel(label);caption.setObjectName('SettingsSub');fl.addWidget(caption)
-            control=QPlainTextEdit() if key=='comments' else QLineEdit()
             value=self._editor_value(key)
             if key in ('color','rating','hotCueAutoLoad') or key in self._native_choices:
                 control=QComboBox()
@@ -252,9 +252,11 @@ class TrackInfoDialog(QDialog):
                              'None' if value=='0' else '—' if not value else str(self.row.get(key) or 'Unavailable'))
                     control.addItem(caption,value);index=control.count()-1
                 control.setCurrentIndex(index);control.setFixedHeight(28)
-            elif isinstance(control,QPlainTextEdit):
+            elif key=='comments':
+                control=QPlainTextEdit()
                 control.setObjectName('TrackComments');control.setPlainText(value);control.setFixedHeight(64)
-            else:control.setText(value)
+            else:
+                control=QLineEdit();control.setText(value)
             control.setAccessibleName(label)
             editable=self.save_callback is not None and key in EDITABLE|{'title','artist'}|self._native_editors
             if isinstance(control,QComboBox):control.setEnabled(editable)
@@ -338,6 +340,8 @@ class TrackInfoMixin:
                          dialog._artwork_cache is None or dialog._artwork_cache is self.art_cache)
                     and (dialog._artwork_current is None or dialog._artwork_current())):
                 dialog._load_artwork()
+        preparation=vars(self).get('_track_info_preparation')
+        if preparation is not None:preparation.schedule()
 
     def _open_track_info(self):
         from .usb_device_view import CdjSong
@@ -391,12 +395,22 @@ class TrackInfoMixin:
                 track=self._loaded_info_track()
         if track is None:
             self._flash_status('Select a track to view its information');return
+        preparation=vars(self).get('_track_info_preparation')
+        if (preparation is not None and (grave is None or not grave.isVisible())
+                and preparation.open(track)):
+            return
+        dialog=self._make_track_info_dialog(track)
+        if dialog is not None:_exec_info(dialog)
+
+    def _make_track_info_dialog(self,track,*,wait_manual=True):
+        """Build one captured editor; hidden preparation never waits on input."""
         tid=track.track_id
         identity=_edit_identity(self.lib,track)
         edit_owner=_edit_owner(self)
         requests=getattr(self,'_art_requests',None)
         if requests is not None:
-            requests.wait_for_manual(tid)
+            if not wait_manual and requests.manual_pending(tid):return None
+            if wait_manual:requests.wait_for_manual(tid)
             selected=self.lib.tracks_by_id.get(tid) if self.lib else None
             if selected is None or _edit_identity(self.lib,selected)!=identity or not _edit_current(self,edit_owner):
                 self._flash_status('The song identity changed; reopen Track information before editing');return
@@ -427,7 +441,7 @@ class TrackInfoMixin:
         dialog=TrackInfoDialog(row,native_choices=native_choices,native_values=native_values,
             artwork=lambda:self.art_cache.image_path(tid) if binding_current() else None,
             pick_art=pick_art,save=save,parent=self,artwork_current=binding_current,artwork_cache=cache)
-        _exec_info(dialog)
+        return dialog
 
     def _save_track_info(self,tid,changes,*,native_catalogs=None,native_observations=None):
         from copy import deepcopy

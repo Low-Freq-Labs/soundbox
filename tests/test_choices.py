@@ -114,13 +114,21 @@ class Choices(unittest.TestCase):
     def test_player_popup_keeps_its_check_gutter_inside_the_field(self):
         from desktop.player import PlayerLayoutSelector
         combo = PlayerLayoutSelector()
-        combo.addItems(['1 Player', '2 Player', 'Simple', 'Browser'])
+        combo.addItems(['Single', 'Dual', 'Simple', 'Browser'])
         combo.setFixedSize(90, 28); combo.show(); combo.showPopup()
         self.app.processEvents()
         view = combo.view()
         popup = view.window()
         self.assertEqual(popup.width(), combo.width())
         self.assertLessEqual(view.mapTo(popup, view.rect().topRight()).x(), popup.width()-1)
+        left, right = combo.popup_text_insets
+        for row in range(combo.count()):
+            index = combo.model().index(row, 0)
+            option = QStyleOptionViewItem()
+            combo.itemDelegate().initStyleOption(option, index)
+            from PySide6.QtGui import QFontMetrics
+            self.assertLessEqual(QFontMetrics(option.font).horizontalAdvance(combo.itemText(row)),
+                                 view.visualRect(index).width() - left - right)
         combo.hidePopup(); combo.close(); combo.deleteLater()
 
     def test_accent_text_role_tracks_saved_theme(self):

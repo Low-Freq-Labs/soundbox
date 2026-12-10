@@ -16,7 +16,10 @@ def disable_packaged_press_and_hold() -> None:
     transition before its widget event filters settle.  The preference is
     deliberately bundle-local, so accent entry remains unchanged everywhere
     outside Soundbox.  Run this before importing Qt in the packaged entrypoint.
+    Explicit disposable diagnostics never write the ordinary app preference.
     """
+    if sys.argv[1:2] in (['--isolated-check'], ['--benchmark-startup'], ['--isolated-trash-check']):
+        return
     if sys.platform != "darwin" or not getattr(sys, "frozen", False):
         return
     try:

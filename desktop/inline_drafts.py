@@ -58,7 +58,9 @@ def target_for(window, view, index, *, ordinal=None):
 
 
 def _context(window):
-    return (getattr(window, '_view_key', None),
+    model = getattr(window, 'model', None)
+    key = (getattr(model, 'view_key', None) if window.stack.currentIndex() == 0 else None)
+    return (key or getattr(window, '_view_key', None),
             window.stack.currentIndex(), window.body_stack.currentIndex())
 
 
@@ -496,6 +498,20 @@ def observe_inline_commit(method):
 
 
 def add_recovery_actions(window, menu):
+    local = getattr(vars(window).get('_state_committer'), 'local', None)
+    if local is not None and local.error:
+        captured = local._requests[0] if local._requests else None
+        error = local.error
+        def owned(action):
+            def invoke():
+                if (local.error is error and local._requests and local._requests[0] is captured
+                        and local._scope() == captured.scope):
+                    return action()
+            return invoke
+        recovery = menu.addMenu('Pending playlist save')
+        recovery.addAction('Retry', owned(local.retry))
+        discard = recovery.addAction('Discard unsaved playlist changes', owned(local.discard))
+        discard.setEnabled(not local._durable and not local.active)
     owner = vars(window).get('_inline_drafts')
     if owner is None or not owner.retained:
         return

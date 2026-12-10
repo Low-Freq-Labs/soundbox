@@ -37,7 +37,7 @@ class WorkerProcess:
     """
     def __init__(self, mode: str, root: Path, *, command: Sequence[str] | None = None,
                  startup_timeout: float = 5):
-        if mode not in ('cache', 'native-read') or not Path(root).is_absolute():
+        if mode not in ('cache', 'native-read', 'browser') or not Path(root).is_absolute():
             raise ValueError('Invalid worker mode or owned root')
         if startup_timeout <= 0:
             raise ValueError('Worker startup timeout must be positive')

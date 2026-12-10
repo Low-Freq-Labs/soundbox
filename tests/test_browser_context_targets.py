@@ -2,6 +2,7 @@
 from dataclasses import replace
 from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -279,6 +280,27 @@ class BrowserContextTargets(unittest.TestCase):
         self.table_menu(action='Remove from Playlist', during=lambda: w.custom['Set'].append('C'))
         w._remove_from_custom.assert_not_called()
 
+    def _local_lane(self):
+        from desktop.state_commit import StateCommitter
+        from desktop.tag_controller import TagEditController
+        w = self.window
+        w.tag_controller = TagEditController(w._data_file.parent, w, store_factory=lambda _: None)
+        w._state_committer = StateCommitter(w)
+        w._submit_local_playlist = MainWindow._submit_local_playlist.__get__(w)
+        w._reload_current_view = mock.Mock()
+        def close():
+            w._state_committer.local.timer.stop()
+            w._state_committer.owner.drain()
+            w.tag_controller.owner.drain()
+        self.addCleanup(close)
+
+    def _local_until(self, predicate):
+        deadline = time.monotonic() + 4
+        while not predicate() and time.monotonic() < deadline:
+            self.app.processEvents()
+            QTest.qWait(1)
+        self.assertTrue(predicate(), 'Local playlist intention did not settle')
+
     def test_local_playlist_remove_save_failure_preserves_membership_until_durable_retry(self):
         from soundbox.state_repository import StateRepository,read_state
         w=self.window
@@ -294,22 +316,28 @@ class BrowserContextTargets(unittest.TestCase):
                      '_refresh_devices','_refresh_graveyard'):
             setattr(w,name,mock.Mock())
         w._view_key='sb:Set';self.assertTrue(w._save_state())
+        self._local_lane()
         prior=w.custom;selected=w.custom['Set'];other=w.custom['Other'];before=read_state(w._data_file)
-        with mock.patch.object(w._state_repository,'save',side_effect=OSError('generated local playlist storage failure')):
+        with mock.patch.object(w._state_repository,'commit_patch',side_effect=OSError('generated local playlist storage failure')):
             self.table_menu(clicked='A',action='Remove from Playlist')
+            self._local_until(lambda: w._state_committer.local.error is not None)
         self.assertIs(w.custom,prior);self.assertIs(w.custom['Set'],selected);self.assertIs(w.custom['Other'],other)
         self.assertEqual(w.custom,{'Set':['A','B','A'],'Other':['C']})
         self.assertEqual(read_state(w._data_file),before)
         w._refresh_custom.assert_not_called();w._apply_settings_to_lib.assert_not_called()
         w._refresh_devices.assert_not_called();w._refresh_graveyard.assert_not_called()
         self.assertFalse(any('Removed' in call.args[0] for call in w._flash_status.call_args_list))
-        self.assertTrue(any('NOT saved' in call.args[0] for call in w._flash_status.call_args_list))
+        self.assertTrue(any('needs attention' in call.args[0] for call in w._flash_status.call_args_list))
+        self.assertEqual(w._state_committer.local.projected_playlist('Set'), ('B',))
         def publish():
             self.assertEqual(read_state(w._data_file)['custom'],{'Set':['B'],'Other':['C']})
         w._refresh_custom.side_effect=publish
-        with mock.patch.object(w._state_repository,'save',wraps=w._state_repository.save) as save:
-            self.table_menu(clicked='A',action='Remove from Playlist')
-        save.assert_called_once();w._refresh_custom.assert_called_once_with()
+        w._reload_current_view.side_effect=publish
+        with mock.patch.object(w._state_repository,'commit_patch',wraps=w._state_repository.commit_patch) as commit:
+            self.assertTrue(w._state_committer.local.retry())
+            self._local_until(lambda: not w._state_committer.pending)
+        commit.assert_called_once();w._refresh_custom.assert_called_once_with()
+        w._reload_current_view.assert_called_once_with()
         self.assertEqual(w.custom,{'Set':['B'],'Other':['C']});self.assertIs(w.custom['Other'],other)
         self.assertEqual(w.hidden,set());self.assertEqual(set(w.lib.tracks_by_id),{'A','B','C'})
 
@@ -333,6 +361,7 @@ class BrowserContextTargets(unittest.TestCase):
             setattr(w,name,getattr(MainWindow,name).__get__(w))
         w._title_junk=lambda:[];w._refresh_custom=mock.Mock();w._show_custom=mock.Mock()
         self.assertTrue(w._save_state())
+        self._local_lane()
         return w
 
     def test_local_add_menu_retains_exact_owners_on_save_failure_then_publishes_after_retry(self):
@@ -340,16 +369,48 @@ class BrowserContextTargets(unittest.TestCase):
         w=self._local_add_storage();prior=w.custom;bag=prior['Set'];other=prior['Other']
         before=read_state(w._data_file);w.stack.setCurrentWidget(w.artists_view)
         def add():self.artist_menu(w._artists_browser._tracks['B'],action='Add to Playlist',submenu=True)
-        with mock.patch.object(w._state_repository,'save',side_effect=OSError('generated add storage failure')):
+        with mock.patch.object(w._state_repository,'commit_patch',side_effect=OSError('generated add storage failure')):
             add()
+            self._local_until(lambda: w._state_committer.local.error is not None)
         self.assertIs(w.custom,prior);self.assertIs(w.custom['Set'],bag);self.assertIs(w.custom['Other'],other)
         self.assertEqual(read_state(w._data_file),before);self.assertEqual(w.custom['Set'],['A'])
         w._refresh_custom.assert_not_called();w._show_custom.assert_not_called()
-        self.assertIn('NOT saved',w._flash_status.call_args.args[0])
+        self.assertIn('needs attention',w._flash_status.call_args.args[0])
+        self.assertEqual(w._state_committer.local.projected_playlist('Set'), ('A','B'))
         def publish():self.assertEqual(read_state(w._data_file)['custom'],{'Set':['A','B'],'Other':['C']})
         w._refresh_custom.side_effect=publish
-        with mock.patch.object(w._state_repository,'save',wraps=w._state_repository.save) as save:add()
-        save.assert_called_once();w._refresh_custom.assert_called_once_with();self.assertIs(w.custom['Other'],other)
+        w._reload_current_view.side_effect=publish
+        with mock.patch.object(w._state_repository,'commit_patch',wraps=w._state_repository.commit_patch) as commit:
+            self.assertTrue(w._state_committer.local.retry())
+            self._local_until(lambda: not w._state_committer.pending)
+        commit.assert_called_once();w._refresh_custom.assert_called_once_with();self.assertIs(w.custom['Other'],other)
+        w._reload_current_view.assert_called_once_with()
+
+    def test_retained_recovery_menu_cannot_discard_a_later_playlist_failure(self):
+        from desktop.choices import Menu
+        from desktop.inline_drafts import add_recovery_actions
+        from soundbox.state_repository import read_state
+        w = self._local_add_storage()
+        before = read_state(w._data_file)
+        local = w._state_committer.local
+        with mock.patch.object(w._state_repository, 'commit_patch', side_effect=OSError('Generated save failure')):
+            self.assertTrue(w._submit_local_playlist('Set', ['A', 'B'], 'First saved'))
+            self._local_until(lambda: local.error is not None)
+            menu = Menu(w)
+            self.addCleanup(menu.deleteLater)
+            add_recovery_actions(w, menu)
+            recovery = next(action.menu() for action in menu.actions() if action.text() == 'Pending playlist save')
+            discard = next(action for action in recovery.actions() if action.text() == 'Discard unsaved playlist changes')
+            self.assertTrue(local.discard())
+            self.assertTrue(w._submit_local_playlist('Set', ['A', 'C'], 'Second saved'))
+            self._local_until(lambda: local.error is not None)
+            latest_error = local.error
+            discard.trigger()
+        self.assertIs(local.error, latest_error)
+        self.assertTrue(local.pending)
+        self.assertEqual(local.projected_playlist('Set'), ('A', 'C'))
+        self.assertEqual(w.custom['Set'], ['A'])
+        self.assertEqual(read_state(w._data_file), before)
 
     def _duplicate_add_during(self,change):
         from desktop.duplicate_dialog import DuplicateAddDialog
@@ -393,25 +454,27 @@ class BrowserContextTargets(unittest.TestCase):
         from soundbox.state_repository import read_state
         w=self._local_add_storage();w._view_key='sb:Set';prior=w.custom
         with mock.patch.object(w,'_confirm_duplicate_add',return_value=False), \
-                mock.patch.object(w._state_repository,'save',wraps=w._state_repository.save) as save:
+                mock.patch.object(w._state_repository,'commit_patch',wraps=w._state_repository.commit_patch) as commit:
             w._on_tracks_dropped('Set',['A'])
-        save.assert_not_called();self.assertIs(w.custom,prior);w._refresh_custom.assert_not_called()
-        def publish(name):
-            self.assertEqual(name,'Set');self.assertEqual(read_state(w._data_file)['custom']['Set'],['A','A','B'])
-        w._show_custom.side_effect=publish
+        commit.assert_not_called();self.assertIs(w.custom,prior);w._refresh_custom.assert_not_called()
+        def publish():
+            self.assertEqual(read_state(w._data_file)['custom']['Set'],['A','A','B'])
+        w._refresh_custom.side_effect=publish
+        w._reload_current_view.side_effect=publish
         self._duplicate_add_during(lambda:None)
-        self.assertEqual(w.custom['Set'],['A','A','B']);w._show_custom.assert_called_once_with('Set')
+        self._local_until(lambda: not w._state_committer.pending)
+        self.assertEqual(w.custom['Set'],['A','A','B']);w._reload_current_view.assert_called_once_with()
 
     def test_local_add_shutdown_maintenance_and_absent_playlist_do_not_prompt_or_save(self):
         w=self._local_add_storage()
         with mock.patch.object(w,'_confirm_duplicate_add') as prompt, \
-                mock.patch.object(w._state_repository,'save') as save:
+                mock.patch.object(w._state_repository,'commit_patch') as commit:
             for flag in ('_shutting_down','_state_maintenance'):
                 setattr(w,flag,True)
                 try:w._on_tracks_dropped('Set',['A','B'])
                 finally:setattr(w,flag,False)
             w._on_tracks_dropped('Absent',['A'])
-        prompt.assert_not_called();save.assert_not_called();self.assertNotIn('Absent',w.custom)
+        prompt.assert_not_called();commit.assert_not_called();self.assertNotIn('Absent',w.custom)
 
     def test_admitted_action_returns_its_existing_callback_result(self):
         from desktop.track_menu import capture_tracks

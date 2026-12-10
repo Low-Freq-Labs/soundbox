@@ -166,24 +166,27 @@ class GridEditController(QObject):
         reason = self._reason(tid,allow_checking=True,presentation=True)
         return reason, reason or (self._bpm_reason(tid) if include_bpm else '')
 
-    def _bpm_reason(self, tid):
+    def manual_bpm_capability_reason(self, tid):
+        """Read only the manual writer capability, without walking grid rows."""
         if self.is_local(tid):
             track = self._track(tid)
-            if (track and track.source_analysis_path and self._requires_authority
-                    and not getattr(self._authority, 'manual_bpm_accepted', False)):
-                if self._authority is not None:
-                    return 'Manual BPM editing awaits native acceptance for this library'
-                reason = self.shared.native_permission_reason('grid', 'constant-grid-manual-bpm')
-                if reason:
-                    return reason
-            rows = self.view(tid)[0]
-            return '' if len({r[2] for r in rows}) == 1 else 'Manual BPM requires a constant-tempo grid'
+            if not track or not track.source_analysis_path:
+                return ''
         if self._requires_authority and not getattr(self._authority, 'manual_bpm_accepted', False):
             if self._authority is not None:
                 return 'Manual BPM editing awaits native acceptance for this library'
             reason = self.shared.native_permission_reason('grid', 'constant-grid-manual-bpm')
             if reason:
                 return reason
+        return ''
+
+    def _bpm_reason(self, tid):
+        reason = self.manual_bpm_capability_reason(tid)
+        if reason:
+            return reason
+        if self.is_local(tid):
+            rows = self.view(tid)[0]
+            return '' if len({r[2] for r in rows}) == 1 else 'Manual BPM requires a constant-tempo grid'
         snapshot = self._snapshots.get(tid)
         if snapshot is not None:
             if snapshot.content_file is None:
@@ -259,9 +262,20 @@ class GridEditController(QObject):
     def request(self, tid, operation, value=0, *, preview_rows=None):
         if self.reason(tid, allow_checking=True):
             return False
-        if operation == 'bpm' and self.bpm_reason(tid):
-            self.rejected.emit(self.bpm_reason(tid))
-            return False
+        if operation == 'double':
+            prep = getattr(self.parent(), 'prep_controller', None)
+            defer = getattr(prep, 'defers_grid_preparation', None)
+            deferred = callable(defer) and defer(tid)
+            if not deferred:
+                from soundbox.grid_tempo_intents import resolve_grid_gesture
+                current_view = self.view(tid)
+                rows = current_view[0] if current_view is not None else (preview_rows or ())
+                operation, value = resolve_grid_gesture(rows, operation, value)
+        if operation == 'bpm':
+            reason = self.bpm_reason(tid)
+            if reason:
+                self.rejected.emit(reason)
+                return False
         if self.is_local(tid):
             prep=getattr(self.parent(),'prep_controller',None)
             if prep is not None:return prep.request_grid(tid,operation,value)

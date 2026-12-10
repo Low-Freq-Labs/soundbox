@@ -12,8 +12,9 @@ Maintained build checks, fixture validation, isolated probes and explicit resear
 - `package_macos.py` / `installer_preflight.c`: app-only native beta installer; [build and upgrade](../docs/macos-installer.md).
 - `benchmark_startup.py` / `benchmark_cdj_*.py` / `benchmark_graveyard_disposals.py`: disposable startup/transaction/catalog/history timing, including pure Python reconciliation; not live-library or device acceptance.
 - `benchmark_finishing.py`: isolated source/package startup, complete 10k browser/search, uncached/long native loads, switching RSS and stock/dual/CDJ planning with retained CPU profiles; see [measurement scope](../docs/player-performance.md).
-- `benchmark_track_load.py` / `profile_player.py`: [cached player readiness and memory/trace probes](../docs/player-performance.md) using verified offline fixtures, muted native audio and disposable cache.
-- `benchmark_edit_pipeline.py`: mixed GUI admission/pending feedback and separate generated encrypted-store SQL/readback/ACK pressure; isolated source, no live library or audio qualification.
+- `benchmark_responsiveness.py`: isolated 10k/100k native/local/smart browsing, duplicate occurrences, search/sort/selection, settings, menus, complete Track Info and generated USB/stock tabs; retains first use plus30 repeats, GUI gaps, CPU/RSS and explicit unmeasured scopes.
+- `benchmark_player_readiness.py` / `benchmark_track_load.py` / `profile_player.py`: [distinct-codec/first-use/cached readiness, memory and traces](../docs/player-performance.md), using generated or verified offline sources, muted native audio and disposable cache.
+- `benchmark_edit_pipeline.py`: retained-history mixed-edit/SQL/readback/ACK stress; `benchmark_prep_responsiveness.py`: bounded full-value evidence for paced long-grid edits and rapid bursts, with independent replay; see [browser responsiveness](../docs/browser-responsiveness.md).
 - `prove_*`: scoped research tools; historical receipts do not authorize source publication.
 
 Run from the root with `PYTHONPATH=. ./.venv/bin/python scripts/NAME.py`.
@@ -21,5 +22,4 @@ Use `./check.sh --list-suites`, then `--suite AREA... --level LEVEL`; `--plan` p
 Exact `--focus SELECTOR... [--cocoa]` remains available; run relevant static checks too.
 Before commit/push run `./check.sh --render`; never filter away its exit status.
 Tools must isolate AppData, disable discovery and avoid live Keychain/source/device access by default.
-
 See [release gate](../docs/test-release-gate.md) and [layout/retention](../docs/PROJECT_LAYOUT.md).

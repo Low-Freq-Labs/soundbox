@@ -48,7 +48,7 @@ def _validate_queue(queue):
     seen=set()
     for job in queue:
         whole=save_jobs.is_save(job)
-        if (not isinstance(job,dict) or not _JOB<=set(job) or set(job)-_JOB-({'format'} if whole else {'companion_conflict','curation'})
+        if (not isinstance(job,dict) or not _JOB<=set(job) or set(job)-_JOB-({'format','analysis_audio'} if whole else {'companion_conflict','curation'})
                 or not native._operation(job['id']) or job['id'] in seen
                 or any(type(job[k]) is not str for k in _JOB-{'request','retry'})
                 or not Path(job['source']).is_absolute() or not job['library_id'] or not job['local_id']

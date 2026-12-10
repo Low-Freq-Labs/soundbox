@@ -70,7 +70,7 @@ class ArtistProfileAction(unittest.TestCase):
         w.overrides['chosen']='Different Artist';self.assertFalse(run.call_args.kwargs['guard']())
 
     def test_menu_removes_old_actions_and_places_artist_profile_directly_above_remove(self):
-        w=self.window;w.model.set_rows([w._row_for(w.lib.tracks_by_id['chosen'])])
+        w=self.window;w.model.set_rows(w._annotate_art([w._row_for(w.lib.tracks_by_id['chosen'])]))
         w.table.setCurrentIndex(w.model.index(0,0));menu=mock.Mock();actions=[]
         menu.addAction.side_effect=lambda title,*args:actions.append(title)
         with mock.patch('desktop.app.QMenu',return_value=menu),mock.patch.object(w.table,'indexAt',return_value=w.model.index(0,0)):

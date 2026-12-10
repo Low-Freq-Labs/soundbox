@@ -55,6 +55,33 @@ def _plain(value):
     return value
 
 
+def _exclusive_component(queue, selected, component):
+    """Reuse cannot introduce aliases with another current musical subtree."""
+    target = selected[component]
+    identities = set()
+    pending = [target]
+    while pending:
+        value = pending.pop()
+        if not isinstance(value, (dict, list)) or id(value) in identities:
+            continue
+        identities.add(id(value))
+        pending.extend(value.values() if isinstance(value, dict) else value)
+    visited = set()
+    pending = [queue]
+    while pending:
+        value = pending.pop()
+        if not isinstance(value, (dict, list)) or id(value) in visited:
+            continue
+        if id(value) in identities:
+            return False
+        visited.add(id(value))
+        if value is selected:
+            pending.extend(child for key, child in value.items() if key != component)
+        else:
+            pending.extend(value.values() if isinstance(value, dict) else value)
+    return True
+
+
 @dataclass(frozen=True, slots=True, eq=False, init=False)
 class OwnedPrepQueue:
     queue: ObservedList
@@ -189,6 +216,9 @@ def prepare_owned_queue(private_decoded_queue, repository, *, previous_capture=N
                             staged[component] = child
                 publication.append(staged)
         queue = observe(publication)
+        for job in queue:
+            if len(job['grid']) >= 2048:
+                job['grid'].frozen_snapshot()
     except (ValueError, TypeError, KeyError, AttributeError) as error:
         if previous_capture is not None and not capture_current(previous_capture):
             raise StateChangedError('Prep mutable owner changed during publication conversion') from error
@@ -806,6 +836,17 @@ def _compose_request(request, current_canonical_queue, *, capture, captured=None
     if _queue_identity_order(queue) != tuple(expected_order):
         raise StateChangedError('Composed prep queue membership changed')
     publication_rows = [row if row['id'] == owner.job_id else observed_by_id[row['id']] for row in queue]
+    if (after_job is not None and observed_job is not None
+            and type(request) in (CueRequest, SourceAckRequest)
+            and len(after_job['grid']) >= 2048
+            and type(observed_job.get('grid')) is ObservedList
+            and _same_json(after_job['grid'], observed_job['grid'])
+            and _exclusive_component(capture.owned.queue, observed_job, 'grid')):
+        # Fresh canonical composition proved these exact cells unchanged. Keep
+        # the selected grid's existing mutation owner just as unselected jobs
+        # retain theirs; shared/aliased musical trees keep the detached route.
+        publication_rows = [{**row, 'grid': observed_job['grid']} if row['id'] == owner.job_id else row
+                            for row in publication_rows]
     if not capture_current(capture):
         raise StateChangedError('GUI prep ownership changed before publication observation')
     if captured is not None:
@@ -826,6 +867,8 @@ def _compose_request(request, current_canonical_queue, *, capture, captured=None
         _publication_index, publication_job = _find_job(publication.queue, owner)
         if publication_job is None:
             raise StateChangedError('Prepared prep publication lost its selected job')
+        if len(publication_job['grid']) >= 2048:
+            publication_job['grid'].frozen_snapshot()
         # Prime the actual mutable publication owner. Queue verification, the
         # replacement view and its new witness can then share this exact job.
         frozen_after = publication_job.frozen_snapshot()

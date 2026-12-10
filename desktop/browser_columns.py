@@ -125,7 +125,7 @@ class BrowserColumns(QObject):
                 w.settings[KEY]=value
             return encoded(['local',*source(lib),token]) if token else encoded(['local-unset',*source(lib),name])
         if view.startswith('rb:'):
-            path=view[3:];presentation=w._native_presentation()
+            path=view[3:]
             if lib.source_kind=='rekordbox-db':
                 # Sidebar items carry the exact native identity even when two
                 # playlists have the same display path. Folder navigation keeps
@@ -138,6 +138,7 @@ class BrowserColumns(QObject):
                     if (binding.get('source'),binding.get('library_id'))!=(str(lib.source),lib.source_library_id):return None
                     if binding.get('id')!=identity or not binding.get('uuid'):return None
                     return self.native(binding.get('id'),binding.get('uuid'))
+            presentation=w._native_presentation()
             selected=[p for p in presentation.playlists if p.display_path==path]
             if len(selected)!=1:return None
             playlist=selected[0]

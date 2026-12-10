@@ -37,6 +37,13 @@ class StartedTrackLoad:
     cursor: Cursor
 
 
+@dataclass(frozen=True)
+class ReservedTrackLoad:
+    load_request: object
+    sequence: int
+    previous: Cursor | None
+
+
 class PlaybackLoadController:
     """One submission's transport adapter; Navigation retains shared cursors."""
 
@@ -44,17 +51,34 @@ class PlaybackLoadController:
         self.player = player
         self.navigation = navigation
 
+    def reserve(self, occurrence: Cursor | None = None) -> ReservedTrackLoad:
+        load_request = self.player.reserve_load_request()
+        previous = self.navigation.committed
+        sequence = self.navigation.reserve(occurrence)
+        return ReservedTrackLoad(load_request, sequence, previous)
+
     def load(
             self, occurrence: Cursor, *,
             prepare: Callable[[], PreparedTrackLoad],
             on_started: Callable[[StartedTrackLoad], None],
-            on_navigation_changed: Callable[[], None]) -> None:
-        load_request = self.player.reserve_load_request()
-        previous = self.navigation.committed
-        sequence = self.navigation.stage(occurrence)
+            on_navigation_changed: Callable[[], None],
+            reservation: ReservedTrackLoad | None = None) -> bool:
+        if reservation is None:
+            load_request = self.player.reserve_load_request()
+            previous = self.navigation.committed
+            sequence = self.navigation.stage(occurrence)
+        else:
+            load_request, sequence, previous = reservation.load_request, reservation.sequence, reservation.previous
+            if (not self.player.load_request_current(load_request)
+                    or not self.navigation.stage_reserved(sequence, occurrence)):
+                return False
         # Capture only after reserving/staging: a preparation callback can reenter
         # the GUI, and a newer accepted intent must keep its own token/sequence.
         prepared = prepare()
+        if (not self.player.load_request_current(load_request)
+                or self.navigation.sequence != sequence
+                or self.navigation.requested is None):
+            return False
 
         def started():
             if not self.navigation.start(sequence):
@@ -82,3 +106,4 @@ class PlaybackLoadController:
                 and previous.entry.song == occurrence.entry.song
                 and previous.entry.token != occurrence.entry.token))
         on_navigation_changed()
+        return True

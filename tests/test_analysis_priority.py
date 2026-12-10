@@ -90,7 +90,7 @@ class WaveformPriority(unittest.TestCase):
         self.assertFalse(track_analysis.is_ready(self.cache,self.track.track_id,self.audio))
         self.assertEqual(previous.read_bytes(),original_bytes)
 
-    def test_window_runs_waveform_then_bpm_then_key_and_saves_each_dependency(self):
+    def test_automatic_analysis_runs_waveform_then_bpm_then_key_and_saves_each_dependency(self):
         from desktop.app import MainWindow
         with mock.patch('soundbox.rekordbox_db.db_available', return_value=False), \
                 mock.patch.object(MainWindow, '_refresh_devices'):
@@ -120,7 +120,7 @@ class WaveformPriority(unittest.TestCase):
                 key='8A' if prefs['key'] else None, first_cue=None)
         with mock.patch.object(track_analysis, 'analyze_soundfile', side_effect=build), \
                 mock.patch.object(analysis, 'analyze', side_effect=detect):
-            win._analyze_tracks([self.track.track_id])
+            win._analyze_tracks([self.track.track_id], automatic=True)
             end = time.monotonic() + 10
             while win.settings.get(analysis_jobs.KEY) and time.monotonic() < end:QTest.qWait(5)
         self.assertEqual(events, ['waveform','bpm','key'])
@@ -170,7 +170,7 @@ class WaveformPriority(unittest.TestCase):
         with mock.patch.object(win.playlist_controller,'pump',side_effect=source_pump), \
                 mock.patch.object(track_analysis,'analyze_soundfile',side_effect=build), \
                 mock.patch.object(analysis,'analyze',side_effect=detect):
-            win._analyze_tracks([self.track.track_id,second.track_id])
+            win._analyze_tracks([self.track.track_id,second.track_id], automatic=True)
             end=time.monotonic()+15
             while (win.settings.get(analysis_jobs.KEY) or win.tag_controller.busy) and time.monotonic()<end:
                 QTest.qWait(5)

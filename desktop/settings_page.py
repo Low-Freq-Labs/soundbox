@@ -207,7 +207,6 @@ class SettingsPageMixin:
         self._settings_tabs = QTabBar()
         self._settings_tabs.setObjectName("SettingsTabs")
         self._settings_tabs.setExpanding(False)
-        self._settings_tabs.currentChanged.connect(lambda _index: self._sync_rekordbox_connection())
         hh.addWidget(self._settings_tabs, 0, 1, Qt.AlignCenter)
         v.addWidget(head)
         pages = QStackedWidget()
@@ -751,6 +750,15 @@ class SettingsPageMixin:
             self._flash_status('Finish cue/grid updates before backup/restore', 8)
             return False
         self._state_maintenance = True
+        for name in ('_playback_preparation', '_browser_refresh',
+                     '_browser_observations', '_track_info_preparation'):
+            preparation = vars(self).get(name)
+            if preparation is not None:
+                preparation.suspend()
+        queries = vars(self).get('_browser_queries')
+        if queries is not None:
+            queries.configure(None)
+            queries.owner.join()
         if restoring:
             from .export_wait import cancel_source_syncs
             cancel_source_syncs(self)
@@ -822,6 +830,22 @@ class SettingsPageMixin:
         self._stop_pulse()
         if not self._shutting_down:
             from PySide6.QtCore import QTimer
+            playback = vars(self).get('_playback_preparation')
+            if playback is not None:
+                playback.configure(self.lib, self._prep_source_occurrence())
+            queries = vars(self).get('_browser_queries')
+            if queries is not None:
+                queries.configure(self._browser_views)
+            observations = vars(self).get('_browser_observations')
+            if observations is not None:
+                observations.schedule()
+            info = vars(self).get('_track_info_preparation')
+            if info is not None:
+                info.schedule()
+            refresh = vars(self).get('_browser_refresh')
+            if refresh is not None and refresh.owes():
+                QTimer.singleShot(0, self, lambda: self._prepare_browser_views(
+                    self._visible_collection_tracks(), updates={}))
             for timer, interval in getattr(self, "_maintenance_timers", []):
                 timer.start(interval)
             if self._maintenance_resume_art:

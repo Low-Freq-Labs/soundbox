@@ -218,6 +218,7 @@ class MetadataIntentAdmission(QObject):
             w._flash_status(str(error), 12)
             return False
         self.staged.append(gesture)
+        self._record_key_gesture(gesture)
         self._notify((track_id,))
         c.status('Metadata edits pending — saving locally')
         self.schedule()
@@ -296,10 +297,20 @@ class MetadataIntentAdmission(QObject):
             w._flash_status(str(error), 12)
             return False
         self.staged.append(gesture)
+        self._record_key_gesture(gesture)
         self._notify((track_id,))
         c.status('Metadata edits pending — saving locally')
         self.schedule()
         return True
+
+    def _record_key_gesture(self, gesture):
+        if 'key' not in gesture.changes:
+            return
+        epochs = getattr(self.controller, '_analysis_key_epochs', None)
+        if epochs is None:
+            epochs = self.controller._analysis_key_epochs = {}
+        track_id = gesture.binding[0]
+        epochs[track_id] = epochs.get(track_id, 0) + 1
 
     def _local_plan(self, gesture):
         replacements = {}

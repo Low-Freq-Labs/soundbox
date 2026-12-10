@@ -161,17 +161,24 @@ class BluePreviewUpload(unittest.TestCase):
             diagnostic_detail_shape=lambda: 0,
             _set_waveform_streams=lambda *args: events.append('streams') or True,
             _set_detail_bands=lambda *args: False,
-            _set_audio_detail=lambda *args: events.append('audio'))
+            _set_audio_detail=lambda *args: events.append('audio') or True)
         host._set_blue_preview = lambda rows, generation: NativeDeckBackend._set_blue_preview(host, rows, generation)
         host._set_three_band_preview = lambda rows, generation: NativeDeckBackend._set_three_band_preview(host, rows, generation)
         return host, events, packets
 
+    @staticmethod
+    def complete_detail():
+        return {'_blue_detail': b'\xff', '_rgb_detail': b'\xe0\x7c',
+                '_detail_bands': b'\x40\x20\x10',
+                '_audio_detail': {'rate': 1000., 'heights': b'\x80'}}
+
     def test_palette_and_empty_next_track_publish_inside_the_group(self):
         host, events, packets = self.host()
-        self.assertEqual(NativeDeckBackend.set_complete_analysis(host, {}, {'_blue_preview': ROWS}, 7), (True, True))
+        detail = {**self.complete_detail(), '_blue_preview': ROWS}
+        self.assertEqual(NativeDeckBackend.set_complete_analysis(host, {}, detail, 7), (True, True))
         self.assertEqual(events, ['begin', 'overview', 'streams', 'audio', 'blue', 'end'])
         host._analysis_generation = 8
-        self.assertEqual(NativeDeckBackend.set_complete_analysis(host, {}, {}, 8), (True, True))
+        self.assertEqual(NativeDeckBackend.set_complete_analysis(host, {}, self.complete_detail(), 8), (True, True))
         self.assertEqual(packets, [(7, ROWS, 1200), (8, b'', 0)])
 
     def test_stale_generation_or_failed_palette_rejects_complete_readiness(self):

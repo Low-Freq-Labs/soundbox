@@ -10,6 +10,8 @@ from .choices import ComboBox as QComboBox
 
 from soundbox import analysis, analysis_jobs, local_cues, local_grid
 from .task_owner import TaskOwner
+from . import reanalysis as refresh_analysis
+from soundbox import reanalysis as refresh_policy
 
 
 class AnalysisControls(QWidget):
@@ -106,6 +108,11 @@ class AnalysisWorker(QThread):
         self.stop = threading.Event()
         self.result = None
         self.expected_sha256 = None
+        self.raw_results = {}
+        self.grid_intention = None
+        self.refresh_capture = None
+        self.capture_grid = None
+        self.refresh_epoch = None
 
     def cancel(self):
         self.stop.set()
@@ -119,11 +126,15 @@ class AnalysisWorker(QThread):
                 arguments=dict(should_cancel=self.stop.is_set)
                 if self.automatic:arguments['automatic']=True
                 if self.expected_sha256:arguments['expected_sha256']=self.expected_sha256
+                snapshot = self.capture_grid() if self.capture_grid is not None else None
                 result = analysis.analyze(self.library, track, self.preferences, **arguments)
                 if result is None:continue
                 if self.expected_sha256 and result.get('sha256')!=self.expected_sha256:
                     raise ValueError('Audio identity changed between preparation phases; saved results are preserved')
                 key = analysis.result_key(result['path'])
+                self.raw_results[key] = deepcopy(result)
+                if snapshot is not None:
+                    self.grid_intention = refresh_analysis.native_grid_intention(track, result, snapshot)
                 previous = deepcopy(self.previous.get(key))
                 results[key] = analysis.merge_result(previous, result, self.preferences)
             self.result = results
@@ -141,6 +152,9 @@ class _CompletedAnalysis:
     job_id: str
     stop: threading.Event
     epoch: tuple
+    raw_results: dict
+    grid_intention: object
+    refresh_epoch: object
 
 
 class AnalysisMixin:
@@ -226,19 +240,34 @@ class AnalysisMixin:
         if not tracks: return
         prefs = analysis.options(self.settings.get('analysis'))
         if not (prefs['bpm'] or prefs['key']):
-            if not automatic:self._reanalyze_tracks([track.track_id for track in tracks])
+            if not automatic:self._flash_status('Select BPM / Grid or Key in analysis settings', 10)
             return
+        if not automatic:prefs = {**prefs, 'first_cue': False}
         previous=self.settings.get(analysis_jobs.KEY,[])
         try:
+            captures = None if automatic else {track.track_id: refresh_analysis.capture(self, track, prefs) for track in tracks}
             jobs=analysis_jobs.admit(previous,self.lib,tracks,prefs,retry_failed=not automatic,
-                                     rebuild_waveform=not automatic,automatic=automatic)
-        except ValueError as exc:
+                                     rebuild_waveform=False,automatic=automatic,reanalysis=captures)
+        except (ValueError, RuntimeError) as exc:
             self._flash_status(str(exc),15);return
         if jobs!=previous:
             self.settings[analysis_jobs.KEY]=jobs
             if not self._save_state():
                 self.settings[analysis_jobs.KEY]=previous
                 return
+            # A fresh explicit request may replace an automatic or earlier
+            # captured job. Retire only those exact superseded identities after
+            # the replacement is durable; TaskOwner still owns their joins.
+            retained = {job['id'] for job in jobs}
+            self._analysis_queue = [entry for entry in getattr(self, '_analysis_queue', [])
+                                    if entry[3] in retained]
+            worker = getattr(self, '_analysis_worker', None)
+            if worker is not None and worker.job_id not in retained:
+                cancel = getattr(worker, 'cancel', None)
+                if callable(cancel):
+                    cancel()
+                else:
+                    worker.stop.set()
         self._resume_analysis_jobs()
 
     def _resume_analysis_jobs(self):
@@ -290,6 +319,14 @@ class AnalysisMixin:
                     if not self._save_state():self.settings[analysis_jobs.KEY]=before
                     self._flash_status(message,15)
                 continue
+            if 'reanalysis' in job and job['reanalysis']['session'] != refresh_policy.SESSION:
+                before = self.settings.get(analysis_jobs.KEY, [])
+                message = 'Interrupted Analyze needs a fresh request; earlier saved results are preserved'
+                self.settings[analysis_jobs.KEY] = analysis_jobs.failed(before, identity, message)
+                if not self._save_state():self.settings[analysis_jobs.KEY] = before
+                self._analysis_queue.pop(0)
+                self._flash_status(message, 15)
+                continue
             ready=getattr(self,'_analysis_prerequisite_ready',None)
             if ready is not None and not ready(current,job):
                 self._schedule_next_analysis(500)
@@ -310,6 +347,15 @@ class AnalysisMixin:
             # canonical result key, retaining alias support without GUI I/O.
             worker = AnalysisWorker(self.lib, [deepcopy(current)], analysis_jobs.component_preferences(job),
                                     dict(self.settings.get('analysis_results', {})),automatic=job.get('automatic',False))
+            if 'reanalysis' in job:
+                worker.refresh_capture = job['reanalysis']
+                worker.refresh_epoch = refresh_analysis.epoch(self)
+                if job['reanalysis']['native'] and worker.preferences['bpm']:
+                    captured_library = self.lib
+                    captured_track = deepcopy(current)
+                    captured_refresh = deepcopy(job['reanalysis'])
+                    factory = self.grid_controller._factory
+                    worker.capture_grid = lambda lib=captured_library, song=captured_track, intent=captured_refresh, store_factory=factory: refresh_analysis.native_grid_snapshot(store_factory, lib, song, intent)
             getattr(self, '_analysis_local_admitted', lambda: None)()
             self._analysis_worker = worker
             worker.job_id=identity
@@ -348,7 +394,9 @@ class AnalysisMixin:
                     worker = _CompletedAnalysis(
                         worker.library, tuple(worker.tracks), dict(worker.preferences),
                         worker.result, worker.job_id, worker.stop,
-                        (repository, repository.generation, repository.area.generation))
+                        (repository, repository.generation, repository.area.generation),
+                        getattr(worker, 'raw_results', {}), getattr(worker, 'grid_intention', None),
+                        getattr(worker, 'refresh_epoch', None))
                     self._analysis_worker = worker
                 # A busy canonical lane is neither storage failure nor a reason
                 # to discard a finished detector. Keep its ownership until the
@@ -379,29 +427,48 @@ class AnalysisMixin:
             job=next((j for j in pending if j['id']==worker.job_id),None)
             if job is None:raise ValueError('Analysis intention was replaced before completion')
             rebuild=job.get('waveform',False)
+            raw_results = getattr(worker, 'raw_results', {})
+            if 'reanalysis' in job and getattr(worker, 'refresh_epoch', None) != refresh_analysis.epoch(self):
+                raise ValueError('Analyze belongs to its original source and state; analyze the current song again')
+            if 'reanalysis' in job:
+                for raw in raw_results.values():
+                    refresh_policy.check_audio_epoch(current.path, {'sha256': raw['sha256'], 'epoch': raw['epoch']})
+                component = 'bpm' if worker.preferences['bpm'] else 'key'
+                refresh_analysis.current(self, current, job['reanalysis'], component=component)
             results = {key: analysis.merge_result(before.get(key), result, worker.preferences)
                        for key, result in worker.result.items()}
+            if 'reanalysis' in job and not job['reanalysis']['native']:
+                results = {key: refresh_policy.merge_local(before.get(key), raw, worker.preferences, job['reanalysis'])
+                           for key, raw in raw_results.items()}
             prep=getattr(self,'prep_controller',None)
             # attach_result detaches its selected job and replaces the queue.
             # Keep the published queue for exact rollback; copying unrelated
             # pending grids here stalls every detector completion on the GUI.
             prep_before=self.settings.get('pending_prep_edits',[])
-            if prep:
-                results={key:prep.attach_result(current,result) for key,result in results.items()}
-            if results:
-                digest=next(iter(results.values()))['sha256']
-                retirement=analysis_jobs.advance(pending,worker.job_id,digest)
-            else:
-                # Automatic duration exclusion is terminal, not a key retry.
-                retirement=analysis_jobs.finish(pending,worker.job_id)
-            terminal=not any(j['id']==worker.job_id for j in retirement)
-            self.settings['analysis_results'] = {**before, **results}
-            self.settings[analysis_jobs.KEY]=retirement
+            metadata_before = {key: (key in self.settings, self.settings.get(key)) for key in ('pending_metadata_edits', 'metadata_field_tokens', 'track_info')}
             publisher = getattr(self, 'native_analysis_controller', None)
             native_key = 'native_analysis_jobs'
             native_existed = native_key in self.settings
             native_before = self.settings.get(native_key)
             try:
+                if ('reanalysis' in job and not job['reanalysis']['native'] and worker.preferences['bpm']
+                        and raw_results):
+                    refresh_analysis.stage_local_grid(self, current, before.get(analysis.result_key(current.path)),
+                        next(iter(raw_results.values())))
+                if prep:
+                    results={key:prep.attach_result(current,result) for key,result in results.items()}
+                if results:
+                    digest=next(iter(results.values()))['sha256']
+                    retirement=analysis_jobs.advance(pending,worker.job_id,digest)
+                else:
+                    # Automatic duration exclusion is terminal, not a key retry.
+                    retirement=analysis_jobs.finish(pending,worker.job_id)
+                terminal=not any(j['id']==worker.job_id for j in retirement)
+                self.settings['analysis_results'] = {**before, **results}
+                self.settings[analysis_jobs.KEY]=retirement
+                if 'reanalysis' in job and raw_results:
+                    raw = next(iter(raw_results.values()))
+                    refresh_analysis.stage(self, current, job, raw, getattr(worker, 'grid_intention', None))
                 if terminal and results and publisher is not None:
                     publisher.stage_accepted((track.track_id,))
                 if not self._save_state():
@@ -410,11 +477,18 @@ class AnalysisMixin:
                 self.settings['analysis_results'] = before
                 self.settings[analysis_jobs.KEY]=pending
                 self.settings['pending_prep_edits']=prep_before
+                for name, (existed, value) in metadata_before.items():
+                    if existed:self.settings[name] = value
+                    else:self.settings.pop(name, None)
                 if native_existed:
                     self.settings[native_key] = native_before
                 else:
                     self.settings.pop(native_key, None)
                 raise
+            if 'reanalysis' in job:
+                if prep is not None:prep.schedule()
+                metadata = getattr(self, 'metadata_controller', None)
+                if metadata is not None:metadata.schedule()
             self._invalidate_rows([track.track_id])
             self._refresh_analysis_row(track.track_id)
             if not terminal:

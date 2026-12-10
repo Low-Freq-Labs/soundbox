@@ -15,6 +15,8 @@ import time
 from enum import IntEnum
 from pathlib import Path
 
+from soundbox.grid_presentation import native_grid_buffers
+
 from PySide6.QtCore import QEvent, QObject, QTimer, QUrl, Signal
 from PySide6.QtGui import QGuiApplication
 
@@ -1139,18 +1141,20 @@ class NativeDeckBackend(QObject):
         try:
             overview_ok = bool(self.set_overview(overview, generation))
             if overview_ok:
-                before = self.diagnostic_detail_shape()
-                streams_ok = self._set_waveform_streams(
-                    detail, float(overview.get("sample_rate") or 150.0),
-                    overview, generation)
+                if '_blue_detail' in detail or '_rgb_detail' in detail:
+                    palette_ok = self._set_waveform_streams(
+                        detail, float(overview.get("sample_rate") or 150.0),
+                        overview, generation)
+                elif '_detail_bands' in detail:
+                    palette_ok = self._set_detail_bands(detail['_detail_bands'])
+                else:
+                    palette_ok = True
                 if generation and generation != self._analysis_generation:
                     return False, False
-                band_ok = streams_ok or self._set_detail_bands(
-                    detail.get("_detail_bands"))
                 audio_detail = detail.get("_audio_detail")
                 if audio_detail is None and "heights" in detail:
                     audio_detail = detail
-                self._set_audio_detail(audio_detail, generation)
+                audio_ok = self._set_audio_detail(audio_detail, generation)
                 blue_ok = self._set_blue_preview(detail.get('_blue_preview'), generation)
                 if generation and generation != self._analysis_generation:
                     return False, False
@@ -1158,7 +1162,7 @@ class NativeDeckBackend(QObject):
                 if generation and generation != self._analysis_generation:
                     return False, False
                 detail_ok = bool(
-                    blue_ok and three_band_ok and (band_ok or self.diagnostic_detail_shape() != before))
+                    palette_ok and audio_ok and blue_ok and three_band_ok)
         finally:
             self._lib.sb_deck_end_waveform_update(self._handle)
         return overview_ok, detail_ok
@@ -1229,10 +1233,16 @@ class NativeDeckBackend(QObject):
 
     def set_grid(self, beats, generation: int = 0, *, pinned=True):
         """Replace only grid geometry/ruler positions; preserve audio and waves."""
-        rows = list(beats or [])
+        rows = beats if beats is not None else []
+        if not hasattr(rows, '__len__'):
+            rows = list(rows)
         count = len(rows)
-        seconds = (ctypes.c_double * count)(*(float(r[1]) / 1000 for r in rows)) if count else None
-        numbers = (ctypes.c_uint8 * count)(*(int(r[0]) for r in rows)) if count else None
+        if count:
+            packed_seconds, packed_numbers = native_grid_buffers(rows)
+            seconds = (ctypes.c_double * count).from_buffer_copy(packed_seconds)
+            numbers = (ctypes.c_uint8 * count).from_buffer_copy(packed_numbers)
+        else:
+            seconds = numbers = None
         expected = int(generation or self._analysis_generation)
         return bool(self._lib.sb_deck_set_grid_for_generation(
             self._handle, expected, seconds, numbers, count, int(pinned)))
@@ -1290,10 +1300,10 @@ class NativeDeckBackend(QObject):
 
     def _set_audio_detail(self, detail, generation: int = 0):
         if not isinstance(detail, dict):
-            return
+            return False
         rate = float(detail.get("rate") or 0)
         if rate <= 0:
-            return
+            return False
         expected = int(generation or self._analysis_generation)
         minimum_levels = detail.get("range_min_mips")
         maximum_levels = detail.get("range_max_mips")
@@ -1317,7 +1327,7 @@ class NativeDeckBackend(QObject):
                     or len(minimum_levels[index]) != int(counts[index]) * 2
                     or len(maximum_levels[index]) != int(counts[index]) * 2
                     for index in range(level_count)):
-                return
+                return False
             flat_minimum = b"".join(minimum_levels)
             flat_maximum = b"".join(maximum_levels)
             # This native entrypoint consumes/copies the complete arrays
@@ -1331,7 +1341,7 @@ class NativeDeckBackend(QObject):
                 *(int(value) for value in counts))
             packed_divisors = (ctypes.c_uint32 * level_count)(
                 *(int(value) for value in divisors))
-            self._lib.sb_deck_set_audio_detail_range_mips_i16_for_generation(
+            return bool(self._lib.sb_deck_set_audio_detail_range_mips_i16_for_generation(
                 self._handle,
                 expected,
                 packed_minimum,
@@ -1341,11 +1351,10 @@ class NativeDeckBackend(QObject):
                 level_count,
                 int(detail.get("base_count") or 0),
                 rate,
-            )
-            return
+            ))
         heights = detail.get("heights")
         if not isinstance(heights, bytes) or not heights:
-            return
+            return False
         if detail.get("encoding") == "linear-u16le":
             lower = detail.get("lower_heights")
             count = min(
@@ -1353,7 +1362,7 @@ class NativeDeckBackend(QObject):
                 len(lower) // 2 if isinstance(lower, bytes) else len(heights) // 2,
             )
             if not count:
-                return
+                return False
             packed = (ctypes.c_uint16 * count).from_buffer_copy(
                 heights[:count * 2])
             if isinstance(lower, bytes):
@@ -1375,27 +1384,23 @@ class NativeDeckBackend(QObject):
                         self._lib
                         .sb_deck_set_audio_detail_polarity_range_u16_i16_for_generation
                     )
-                    set_polarity_range(
+                    return bool(set_polarity_range(
                         self._handle, expected, packed, packed_lower,
-                        packed_minimum, packed_maximum, range_count, rate)
-                    return
-                self._lib.sb_deck_set_audio_detail_polarity_u16_for_generation(
-                    self._handle, expected, packed, packed_lower, count, rate)
-                return
-            self._lib.sb_deck_set_audio_detail_u16_for_generation(
-                self._handle, expected, packed, count, rate)
-            return
+                        packed_minimum, packed_maximum, range_count, rate))
+                return bool(self._lib.sb_deck_set_audio_detail_polarity_u16_for_generation(
+                    self._handle, expected, packed, packed_lower, count, rate))
+            return bool(self._lib.sb_deck_set_audio_detail_u16_for_generation(
+                self._handle, expected, packed, count, rate))
         packed = (ctypes.c_uint8 * len(heights)).from_buffer_copy(heights)
         if expected:
-            self._lib.sb_deck_set_audio_detail_for_generation(
-                self._handle, expected, packed, len(heights), rate)
-        else:
-            self._lib.sb_deck_set_audio_detail(
-                self._handle, packed, len(heights), rate)
+            return bool(self._lib.sb_deck_set_audio_detail_for_generation(
+                self._handle, expected, packed, len(heights), rate))
+        return bool(self._lib.sb_deck_set_audio_detail(
+            self._handle, packed, len(heights), rate))
 
     def set_audio_detail(self, detail, generation: int = 0):
         """Upgrade the loaded waveform when background preparation completes."""
-        self._set_audio_detail(detail, generation)
+        return self._set_audio_detail(detail, generation)
 
     def _poll(self, force_emit: bool = False):
         if not self._handle:

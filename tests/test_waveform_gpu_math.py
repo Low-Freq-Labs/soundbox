@@ -70,10 +70,10 @@ inline float4 audit_three_band_layers(thread const float *lowHeights,
     LAYERS
 }
 '''.replace('LAYERS',layers)
-    selection_start = shader.index('        const float detailFootprint =')
-    selection_end = shader.index('        const uint detailDivisor =', selection_start)
-    selection = shader[selection_start:selection_end].replace(
-        'u.audioDetailMipDivisors', 'auditDivisors').replace('u.audioDetailMipCount', '12u')
+    footprint_start = shader.index('        const float detailFootprint =')
+    footprint = shader[footprint_start:shader.index(';', footprint_start)+1]
+    signed_helper = shader.split('inline EnvelopeTap footprint_envelope_tap(', 1)[1].split('\n}', 1)[0]
+    radius = re.search(r'    const float radius =[^;]+;', signed_helper)[0]
     return shader + wrapper + r'''
 constexpr Uniforms overview_test_uniforms(uint kind) {
     Uniforms u{};
@@ -89,7 +89,6 @@ constexpr Uniforms overview_test_uniforms(uint kind) {
 constant Uniforms overviewTestUniforms = overview_test_uniforms(0);
 constant Uniforms overviewNoDetail = overview_test_uniforms(1);
 constant Uniforms overviewThreeBand = overview_test_uniforms(2);
-constant uint auditDivisors[12] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64};
 kernel void audit_math(device const float *inputs [[buffer(0)]],
                        device float *outputs [[buffer(1)]], uint id [[thread_position_in_grid]]) {
     device const float *a = inputs + id * 64;
@@ -168,9 +167,13 @@ kernel void audit_math(device const float *inputs [[buffer(0)]],
     } else if (op == 5) {
         Uniforms u{}; u.audioDetailSamplesPerSecond = a[1];
         u.pixelsPerSecond = a[2]; float scale = a[3]; u.waveformMode = uint(a[4]);
-        DETAIL_SELECTION
-        out[0] = float(auditDivisors[detailLevel]);
-        out[1] = float(auditDivisors[physicalDetailLevel]);
+        DETAIL_FOOTPRINT
+        const uint divisor = uint(a[5]);
+        const float footprint = detailFootprint;
+        DETAIL_RADIUS
+        out[0] = detailFootprint;
+        out[1] = radius;
+        out[2] = 1.0 + 2.0 * radius;
     } else if (op == 9) {
         device const AudioEnvelopeSample *fine = (device const AudioEnvelopeSample *)(a + 16);
         float occupancy = signed_interval_occupancy(fine, 0, uint(a[1]), uint(a[2]),
@@ -220,7 +223,7 @@ kernel void audit_math(device const float *inputs [[buffer(0)]],
         out[0] = color.r; out[1] = color.g; out[2] = color.b;
     }
 }
-'''.replace('PROFILE', block).replace('OUTER', outer).replace('EXPRESSION', expression).replace('DETAIL_SELECTION', selection)
+'''.replace('PROFILE', block).replace('OUTER', outer).replace('EXPRESSION', expression).replace('DETAIL_FOOTPRINT', footprint).replace('DETAIL_RADIUS', radius)
 
 
 def linear_color(rgb):
@@ -746,36 +749,42 @@ class WaveformGPUMath(unittest.TestCase):
         np.testing.assert_allclose(actual, np.repeat(actual[:, :1], 4, axis=1),
                                    atol=1e-4, rtol=0)
 
-    def test_every_zoom_uses_resolvable_extrema_at_each_drawable_scale(self):
+    def test_every_zoom_uses_its_physical_footprint_without_quantized_mip_selection(self):
         rows = []
-        for scale in (1, 2):
-            for zoom in (24, 32, 48, 64, 92, 128, 184, 256, 384, 576, 864, 1152, 1500):
-                row = np.zeros(64); row[:4] = [5, 1000, zoom, scale]
-                rows.append(row)
-        actual = self.execute(rows)[:, 0]
-        for row, divisor in zip(rows, actual):
-            # Each retained cell must cover the physical source footprint,
-            # allowing the established six-percent reconstruction tolerance.
-            self.assertGreaterEqual(divisor, max(1, .94*row[1]/(row[2]*row[3])))
-        choices = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)
-        expected = [next(d for d in choices if d >= max(1, .94*row[1]/(row[2]*row[3])))
-                    for row in rows]
-        np.testing.assert_array_equal(actual, expected)
+        expected = []
+        for rate in (1000, 6300):
+            for divisor in (1, 8, 128):
+                for scale in (1, 2):
+                    for zoom in (24, 32, 48, 64, 92, 128, 184, 256, 384,
+                                 576, 864, 1152, 1500):
+                        row = np.zeros(64); row[:6] = [5, rate, zoom, scale, 2, divisor]
+                        rows.append(row)
+                        physical = rate/(zoom*scale)
+                        # The existing finest packet already spans one cell.
+                        # Its excess reconstruction window must change with
+                        # the physical pixel rather than jump between mips.
+                        extra = max(0, (physical-divisor)/(2*divisor))
+                        expected.append([physical, extra, max(1, physical/divisor)])
+        actual = self.execute(rows)[:, :3]
+        np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=1e-7)
 
-    def test_logical_rgb_detail_only_changes_the_two_accepted_retina_stops(self):
+    def test_signed_window_is_mode_independent_and_monotone_across_all_retina_stops(self):
         rows = []
-        for mode in (1, 2, 3):
-            for scale in (1, 2):
-                for zoom in (24, 32, 48, 64, 92, 128, 184, 256, 384,
-                             576, 864, 1152, 1500):
-                    row = np.zeros(64); row[:5] = [5, 1000, zoom, scale, mode]
-                    rows.append(row)
-        actual = self.execute(rows)
-        for row, values in zip(rows, actual):
-            if row[4] == 2 and row[3] == 2 and row[2] in (576, 864):
-                np.testing.assert_array_equal(values[:2], [2, 1])
-            else:
-                self.assertEqual(values[0], values[1])
+        for rate in (1000, 6300):
+            for mode in (1, 2):
+                for scale in (1, 2):
+                    for zoom in (24, 32, 48, 64, 92, 128, 184, 256, 384,
+                                 576, 864, 1152, 1500):
+                        row = np.zeros(64); row[:6] = [5, rate, zoom, scale, mode, 1]
+                        rows.append(row)
+        actual = self.execute(rows)[:, :3].reshape(2, 2, 2, 13, 3)
+        # BLUE/RGB share every scale, not two exceptional RGB Retina stops.
+        np.testing.assert_array_equal(actual[:, 0], actual[:, 1])
+        self.assertTrue(np.all(np.diff(actual[..., 0], axis=3) < 0))
+        self.assertTrue(np.all(np.diff(actual[..., 2], axis=3) <= 0))
+        np.testing.assert_allclose(actual[:, :, 0, :, 0],
+                                   actual[:, :, 1, :, 0]*2, atol=0, rtol=0)
+        self.assertTrue(np.all(actual[:, :, 0, :, 2] >= actual[:, :, 1, :, 2]))
 
     def test_coarse_interval_color_preserves_fine_area_against_dense_oracle(self):
         rng = np.random.default_rng(851)

@@ -9,6 +9,7 @@ there is no roadmap, archive or inherited work queue.
 - [Current beta/developer assessment](beta-readiness.md)
 - [Runtime contracts](runtime-contracts.md) · [Gotchas](GOTCHAS.md)
 - [Player](PLAYER.md) · [Keyboard](KEYBOARD.md)
+- [Browser responsiveness](browser-responsiveness.md)
 - [Devices](DEVICES.md) · [CDJ USB export](cdj-usb-export.md) · [Media compatibility](cdj-media-compatibility.md)
 - [Native library editing](rekordbox-prep.md) · [Playlist ordering](native-playlist-order.md)
 - [First launch](first-launch.md) · [SoundCloud connection](soundcloud-connection.md)

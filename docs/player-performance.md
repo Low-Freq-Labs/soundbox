@@ -1,4 +1,187 @@
-# Measuring selected-track loading
+# Measuring player loading and presentation
+
+## Zoom reconstruction and measurement scope
+
+[HANDOFF](HANDOFF.md) identifies the installed package. [PLAYER](PLAYER.md)
+records the current BLUE/RGB reconstruction: one finest signed curve, continuous
+physical time footprint and constant vertical scale through all thirteen zooms.
+The range index changes query cost, not waveform data. Source packets, authored
+palette fields, overview, 3BAND, grid styling and audio timing retain their owners.
+
+Independent numerical Metal checks compare interpolated boundaries and interior
+knots against float64 source-space oracles, including quiet/asymmetric carriers,
+all zooms and drawable scales, dense intermediate footprints, padded indexed
+ranges and track boundaries. Actual Cocoa pixels separately check invariant
+constant-source height and physical palette positions. Neither evidence alone
+establishes every media/display combination or user visual acceptance.
+
+The runtime index is built once during the existing selected waveform upload,
+inside its shared Metal allocation. An isolated extracted-helper workload at
+300,000 finest cells measured 2.27 ms median index preparation and 262,144 extra
+bytes, 4.15% over its original mip allocation. This is an index-only synthetic
+measurement, not complete track-load latency or audio response. The source and
+workload receipt is `build/source-review/zoom-scale/range-index/helper-receipt.json`.
+Current rendering receipts are under `build/source-review/zoom-scale`; loading
+measurements retain the independent source identities below.
+
+The paired headless renderer comparison is pinned to source
+`60938854d5b394427f968b6f114e69bcac8ddeaea1076f1d2782fddbdd2ded6c`.
+It executes the production compute/vertex/fragment paths against the signed
+installed renderer's extracted shader, using identical buffers and viewports.
+Across 104 performance cases, the immutable-fixture Retina median GPU command
+cost is 2.496→2.215 ms. A derived 6300-Hz representation changes 1.886→2.334 ms;
+its worst warm zoom median is 3.771 ms. These finite sequential measurements
+include attribute printing and drawing, exclude compilation/upload, and establish
+neither a general speedup nor input/audio/track-load latency.
+
+Twenty-four synthetic groups span three difficult signed patterns, four physical
+footprints and both drawable scales. Selected actual RGB pixels match an
+independent float64 dense pixel model within one display code. Across 2,304
+fractional-phase column comparisons, the worst grouped photometric RMS error is
+0.149% of mean energy. Dense carriers can show more high-frequency contrast than
+the older coarse representation; some whole-crop energy pulse metrics also rise.
+Those counterexamples remain in the receipt. The independent model explains the
+selected changes without demonstrating added sampling error; this does not
+establish universal alias reduction or every pixel/media/display combination.
+The comparison movie shows the same passage through all thirteen stops and does
+not establish user visual acceptance.
+
+The responsiveness-pass player loading/upload results below remain pinned to build-201
+source `400415f461d99f8341ce54f51e51deda4288b91aaeeb47327e800040c3bdc550`
+and native library
+`4a8d9a828f8cf6b00227c8deab607564e781f128104c486e13e877b8a2f14b24`.
+Their matched earlier source is
+`e7438fe658eba446ba265861db2e4818747c6728d7cfab2cd604cffe30291082`.
+They are not new performance measurements of the current renderer. Other scoped comparisons
+below retain their original source/build pins. Loading receipts remain in their named player measurement directories.
+
+## Whole-player probe
+
+`scripts/benchmark_player_readiness.py` measures distinct generated WAV, MP3,
+AAC and ALAC sources through the actual muted PlayerBar and optional isolated
+MainWindow. Corpus generation precedes fresh measured children. Each codec has
+separate first-use, genuinely distinct cache misses, repeated hits, alternating
+hits and unique hits. It never substitutes repeated requests for distinct media.
+
+```sh
+QT_QPA_PLATFORM=cocoa PYTHONPATH=. .venv/bin/python \
+  scripts/benchmark_player_readiness.py \
+  --corpus-dir build/check/player-corpus --out build/check/player.json \
+  --seconds 12 --unique-tracks 20 --runs 30 --modes BLUE,RGB,3BAND
+```
+
+`--autoplay` includes replacement of an actively playing source and its outgoing
+fade, with native output muted. `--main-window` adds the generated library/browser
+path. `--qt-paint` is a separate widget-paint proxy. Generated sources are
+nonsparse, content-distinct and hash-checked. Protected reference media/cache
+bytes, complete source ownership, cue positions, surfaces, worker joins and
+transport must remain exact. Reusing another corpus specification is rejected.
+
+The request's expected generation fences every observation, including a forced
+reload of the same track while its old decoder is still fading. Positive decoder
+duration means header readiness; polled PLAYING is a transport proxy. Complete
+native surfaces and a subsequent actual presentation counter are required.
+The latter is a post-completion dirty-frame proxy, not a generation-tagged first
+pixel or physical input/audio latency measurement. Native bounded frame traces
+separately verify pixels and positive actual presentation timestamps.
+
+Memory observations use current task RSS, natural allocation/GC and joined
+shutdown. A retained allocator plateau alone does not prove a leak. No Python
+live-frame sampler, forced GC or GC suppression qualifies these measurements.
+
+## Current native loading behavior
+
+Paused requests retain a generation/request ticket until a positive actual
+presentation. GPU completion and zero-time dropped callbacks do not retire the
+request. The display link stays awake for that acknowledgement, then sleeps.
+Eight dropped-frame attempts bound a wake burst; missing callbacks and unavailable
+drawables/geometry use bounded deadlines and 100/250/500/1000 ms backoff. New
+requests bypass backoff. Continuous playback and cue preview retain their cadence.
+
+Signed audio-detail mips fill one shared Metal allocation directly. Original
+signed LUT values and envelope payload bytes remain exact. Current intentional
+rendering changes are scoped separately above. Periodic
+generation checks abandon superseded fills before publication. Selected-cache
+reads share one descriptor/header within a single checked receipt, retaining
+section checksums and fresh audio/cache epoch checks. Mutable standalone reads
+retain their existing validation. Worker manifest transfer preserves immutable
+grid geometry while detaching mutable metadata. Quiet Qt decoders poll worker
+cancellation, stop and dispose on their owning thread.
+
+The native phase probe uses identical generated 1 kHz signed envelopes, no
+decoder/source I/O and five warm uploads per size. Its two-hour input is an upload
+stress case, not fresh analysis of two hours of music.
+
+| Native upload | Before warm median | After warm median |
+| --- | ---: | ---: |
+| 10 minutes | 5.52 ms | 2.62 ms |
+| Two hours | 55.51 ms | 30.81 ms |
+
+Observed two-hour post-upload RSS fell from 757.45 to 607.09 MB after removing a
+151.5 MB temporary envelope allocation. Exhaustive signed-value/mixed-mip output
+matches the pinned pre-change 961,200-byte oracle. Before the separately requested
+non-red grid color and zoom-policy adjustments, six sampled paused/playing BGRA
+captures matched exactly. That earlier result is not whole-frame parity for the
+current appearance. Current ordinary guides and the BLUE/RGB 48-scale change have
+the separate scoped checks above. All three modes across thirteen zooms retain
+their palette/cadence checks. After the measured eight-attempt wake policy,
+the isolated dirty/seek/geometry traces observed actual presentation roughly
+41.5–41.6 ms after the first display callback and flat paused idle counters.
+These are bounded local observations, not universal latency or pixel-parity
+claims. Native component receipts are in `build/source-review/player-native`;
+broader player reports use `build/source-review/player-readiness`.
+
+Audio decode, playback and Metal rendering already run natively. The measured
+paused-display lifecycle, cache ownership and redundant-copy costs do not require
+a Rust port; replacing their implementation language would not fix those policies.
+
+## Broader pinned player measurements
+
+The matched RGB muted-autoplay runs use the same frozen probe, generated
+12-second corpus, twenty distinct tracks per codec and thirty repeats, with
+unchanged protected inputs. Each run contains 401 samples, including a separately
+identified pinned reference. Complete-waveform timing includes the outgoing
+playing source's fade; it is not just cache-read/upload time.
+
+| Codec | Before repeated complete p95 | Final repeated complete p95 |
+| --- | ---: | ---: |
+| WAV | 48.32 ms | 49.63 ms |
+| MP3 | 44.28 ms | 46.23 ms |
+| AAC | 53.99 ms | 46.71 ms |
+| ALAC | 46.25 ms | 45.34 ms |
+
+These results are mixed; they do not establish a universal faster playing-track
+replacement. Median settled time remains roughly 82 ms, including the explicit
+post-completion presentation proxy. Observed pre-shutdown RSS in this workload
+is 390.31 → 344.56 MiB, and joined shutdown 371.78 → 326.11 MiB; allocator/codec
+retention and this finite workload limit that comparison.
+
+Final paused checks cover all three modes, with 401 samples each. RGB repeated
+complete median/p95 is WAV 6.24/7.14 ms, MP3 3.07/3.67 ms, AAC 3.98/4.73 ms and
+ALAC 3.24/4.03 ms. The pre-change broader paused workload failed actual-presentation
+readiness, so no successful before paused timing is invented for that workload.
+
+A separate final four-minute corpus has four distinct sources per codec and
+273 3BAND samples. Repeated complete medians are 8.29–12.27 ms, p95 10.00–12.80 ms;
+maximum warm GUI gaps by codec are 4.05–24.64 ms, retaining an AAC outlier. First
+uncached complete analysis is 1.31–1.99 seconds across those four codec firsts,
+with a 24.64 ms largest GUI gap over the entire workload. This measures real generated nonsparse decode and
+analysis, unlike the separate two-hour native-upload stress. Fresh waveform
+analysis still costs work proportional to its source.
+
+The final 400-sample MainWindow lane additionally exercises generated library/source
+acquisition, complete selection/loading, joins and Qt painting. An explicitly
+reused already-complete selection (120 samples) is labeled reuse, not a new
+preparation. Its maximum observed GUI gap is 61.67 ms; the Qt-paint proxy and
+first-use callbacks remain visible costs rather than an instant-click claim. None
+of these probes operates Sonny's installed app, library, accounts or devices.
+
+The same pinned-reference probe also retains thirty forced warm loads per mode
+before and after. Complete-waveform p95 is BLUE 11.11 → 10.06 ms, RGB 9.80 →
+9.10 ms and 3BAND 9.68 → 9.21 ms. That smaller cached-track improvement is distinct
+from the larger native-upload stress gain. It has no actual-presentation endpoint.
+
+## Pinned cached-track probe
 
 `scripts/benchmark_track_load.py` loads the pinned offline MP3 and waveform
 reference through the actual `PlayerBar`, `WaveformWorker` and CoreAudio/Metal
@@ -64,7 +247,7 @@ the public `waveform_sections.decode_sections` codec. Timing and memory probes
 are diagnostics; they do not replace the [full release gate](test-release-gate.md)
 or authorize tests against a live source.
 
-## Current source-cleanup comparison
+## Prepared-load extraction comparison
 
 The preparation/view/accepted-load extraction used the same native library,
 probe, protected fixture and 20 warm forced loads per mode before and after.
@@ -156,9 +339,9 @@ maximum from its six normal before/after reports. Full generated state/grid
 payloads are represented by hashes. No profiler, OS sampler, live-frame access
 or GC configuration change was used in these comparison runs.
 
-Installed build 197 extends that measured source with window-geometry, playlist
-input and pending-deletion changes at `81c435d3…`. These timings remain
-observations of `a439c7c…`; they have not been relabelled as measurements of 197.
+Those edit-pressure timings qualify source `a439c7c…`, before the separately
+packaged window-geometry, playlist-input and pending-deletion changes at
+`81c435d3…`. They have not been relabeled as measurements of the installed build.
 
 Each GUI burst mixes 194 cue/grid/metadata commands over three generated orders,
 with repeated track switches and a 200 ms held local writer. It covers all eight
@@ -235,8 +418,8 @@ there is no matched package speed comparison. Four frozen native Startup/normal
 quit launches retained saved manual client sizes 1417×917 and 1320×880. Separate
 Cocoa regressions cover actual resizing, close events and fresh-process reopening.
 
-The complete 7,720-case gate passes the original native cadence criterion on this
-120 Hz display, including its 114 FPS minimum. Earlier retained observations
+The 7,720-case gate for that pinned comparison passed the original native
+cadence criterion on its 120 Hz display, including the 114 FPS minimum. Earlier retained observations
 included about 113 FPS. A separate visible native diagnostic joined all 120
 drawables to their command buffers and system presentation requests: every CPU
 request and GPU completion preceded its deadline, including one unpresented

@@ -6,13 +6,16 @@ and the prepared model. PlayerBar owns transport, loading and worker lifetime.
 from __future__ import annotations
 
 from array import array
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from math import ceil, exp, floor
 import sys
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPainterPathStroker, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
+
+from soundbox.grid_presentation import prepare_grid_geometry
+from soundbox.mutation_domain import FrozenList
 
 from . import theme
 from .cue_panel import _HOT_CUE_FALLBACKS, _MEMORY_CUE_COLOR
@@ -107,6 +110,8 @@ class WaveformBar(QWidget):
         self._beats: list[list[float]] = []  # [beat-in-bar, position-ms, bpm]
         self._beat_times: list[int] = []
         self._beat_positions: list[tuple[int, int, int]] = []
+        self._paint_grid_times = []
+        self._paint_grid_positions = []
         self._cues: list[dict] = []
         self._memory_times: list[int] = []
         self.beat_count_mode = 0
@@ -269,34 +274,27 @@ class WaveformBar(QWidget):
         self._rgb_columns = prepared_columns
         self._overview_cache_width = 0
         self._overview_columns = []
-        self._beats = list(data.get("beats") or [])
         self.set_cues(list(data.get("cues") or []), repaint=False)
+        beats = data.get("beats") or []
         prepared_times = data.get("_beat_times")
         if prepared_times is None:
-            prepared_times = sorted(
-                int(row[1]) for row in self._beats
-                if isinstance(row, (list, tuple)) and len(row) >= 2
-            )
+            prepared_times = (prepare_grid_geometry(beats).times
+                              if type(beats) is FrozenList else sorted(
+                                  int(row[1]) for row in beats
+                                  if isinstance(row, (list, tuple)) and len(row) >= 2))
             data["_beat_times"] = prepared_times
-        self._beat_times = prepared_times
-        self.set_grid(self._beats, prepared_times=prepared_times)
+        self.set_grid(beats, prepared_times=prepared_times)
 
     def set_grid(self, beats, *, prepared_times=None):
         """Replace only timing metadata, retaining waveform and cue geometry."""
-        self._beats = list(beats or [])
+        incoming = beats if beats is not None else []
+        geometry = prepare_grid_geometry(incoming)
+        self._beats = incoming if type(incoming) is FrozenList else list(incoming)
         self._beat_times = (prepared_times if prepared_times is not None else
-                            sorted(int(r[1]) for r in self._beats if len(r) >= 2))
-        self._beat_positions = []
-        bar = 0
-        for index, row in enumerate(self._beats):
-            if len(row) < 2:
-                continue
-            beat = int(row[0])
-            if beat not in (1, 2, 3, 4):
-                beat = index % 4 + 1
-            if beat == 1:
-                bar += 1
-            self._beat_positions.append((int(row[1]), bar, beat))
+                            geometry.times)
+        self._beat_positions = geometry.positions
+        self._paint_grid_times = geometry.paint_times
+        self._paint_grid_positions = geometry.paint_positions
         self._repaint()
 
     def set_cues(self, cues: list[dict], repaint: bool = True):
@@ -766,19 +764,73 @@ class WaveformBar(QWidget):
         if not self._beats:
             return
         center = self._song_x(self._position_ms)
-        for ms, bar, beat in self._beat_positions:
+        # Visible geometry is independent of the total track length. Include
+        # exact boundary candidates; the existing pixel guard retains ownership
+        # of half-open clipping and fractional waveform coordinates.
+        scale = self.PIXELS_PER_SECOND
+        # Match the native ordinary-guide width: wide views favor the waveform,
+        # while close views give beat work a full-width, steady timing guide.
+        focus = max(0.0, min(1.0, (scale - 64.0) / 320.0))
+        focus = focus * focus * (3.0 - 2.0 * focus)
+        ordinary_width = 0.9 * (1.0 + focus)
+        contrast = max(0.0, min(1.0, (scale - 128.0) / 128.0))
+        contrast = contrast * contrast * (3.0 - 2.0 * contrast)
+        left = self._position_ms - head_x * 1000 / scale
+        right = self._position_ms + (self.width() - head_x) * 1000 / scale
+        hot_cue_times = {int(cue["position_ms"]) for cue in self._cues
+                         if cue["kind"] == "hot"}
+        start = bisect_left(self._paint_grid_times, left)
+        stop = bisect_right(self._paint_grid_times, right)
+        for ms, bar, beat in self._paint_grid_positions[start:stop]:
             # Use the same continuous song coordinate as the RGB raster, so
             # waveform and grid translate as one phase-locked surface.
             x = head_x + self._song_x(ms) - center
             if not 0 <= x < self.width():
                 continue
-            if beat == 1:
-                color = QColor(255, 55, 88)
-                p.setPen(QPen(color, 1))
-                p.drawLine(QPointF(x, _ZOOM_TOP), QPointF(x, height))
+            downbeat = beat == 1
+            if downbeat:
+                marker_color = QColor(255, 55, 88)
+                line_width = 1.0 + contrast
+                tick_height = 4
             else:
-                p.setPen(QPen(QColor(120, 135, 158), 1))
+                marker_color = QColor(125, 132, 148)
+                line_width = ordinary_width
+                tick_height = 3
+            if scale <= 128.0:
+                tick_focus = max(0.0, min(1.0, (scale - 24.0) / 104.0))
+                tick_focus = tick_focus * tick_focus * (3.0 - 2.0 * tick_focus)
+                line_width = (1.1 + 0.3 * tick_focus if downbeat
+                              else 0.9 + 0.25 * tick_focus)
+                tick_height += 3.0 * tick_focus
+            color = QColor(255, 255, 255)
+            if ms in hot_cue_times and scale > 128.0:
+                pass  # A coincident cue owns the stem, including edge coverage.
+            elif scale <= 128.0:
+                p.setPen(QPen(marker_color if downbeat else color, line_width))
+                p.drawLine(QPointF(x, _ZOOM_TOP), QPointF(x, min(height, _ZOOM_TOP + tick_height)))
+                p.drawLine(QPointF(x, max(_ZOOM_TOP, height - tick_height)), QPointF(x, height))
+            else:
+                p.setPen(QPen(QColor(5, 6, 8), line_width + contrast))
                 p.drawLine(QPointF(x, _ZOOM_TOP), QPointF(x, height))
+                p.setPen(QPen(color, line_width))
+                p.drawLine(QPointF(x, _ZOOM_TOP), QPointF(x, height))
+            if scale > 128.0:
+                marker_scale = (0.55 + 0.45 * contrast if downbeat
+                                else 0.5 + 0.5 * focus)
+                marker_half = 4 * marker_scale
+                marker_depth = 5 * marker_scale
+                p.setPen(Qt.NoPen)
+                p.setBrush(marker_color)
+                p.drawPolygon(QPolygonF([
+                    QPointF(x - marker_half, _ZOOM_TOP),
+                    QPointF(x + marker_half, _ZOOM_TOP),
+                    QPointF(x, _ZOOM_TOP + marker_depth),
+                ]))
+                p.drawPolygon(QPolygonF([
+                    QPointF(x - marker_half, height),
+                    QPointF(x + marker_half, height),
+                    QPointF(x, height - marker_depth),
+                ]))
 
     @staticmethod
     def _hot_cue_color(cue: dict) -> QColor:
@@ -800,12 +852,20 @@ class WaveformBar(QWidget):
 
     def _paint_hot_cue(self, p: QPainter, cue: dict, anchor: float,
                        top: float, marker_width: float,
-                       marker_height: float, line_bottom: float):
+                       marker_height: float, line_bottom: float, *,
+                       stem_width: float = 1.0, stem_clip: QPainterPath | None = None):
         color = self._hot_cue_color(cue)
-        p.setPen(QPen(color, 1))
+        if stem_clip is not None:
+            # Bottom beat markers cover the stem's actual shape; the flag
+            # keeps its existing precedence outside this saved clip.
+            p.save()
+            p.setClipPath(stem_clip, Qt.IntersectClip)
+        p.setPen(QPen(color, stem_width))
         p.drawLine(
             QPointF(anchor, top + marker_height),
             QPointF(anchor, line_bottom))
+        if stem_clip is not None:
+            p.restore()
         left = self._bounded_marker_left(
             anchor, marker_width, self.width())
         box = QRectF(left, top, marker_width, marker_height)
@@ -829,6 +889,66 @@ class WaveformBar(QWidget):
             QPointF(anchor - 6, base_y),
             QPointF(anchor + 6, base_y),
         ]))
+
+    def _hot_cue_stem_clip(self, position: int, anchor: float, height: int,
+                           stem_width: float, drawable_scale: float) -> QPainterPath | None:
+        """Let nearby bottom marker shapes show in front of a complete stem."""
+        scale = self.PIXELS_PER_SECOND
+        fringe = 1.0 / max(1.0, drawable_scale)
+        cue_half = stem_width * 0.5
+        radius_ms = (4.0 + cue_half + fringe) * 1000.0 / scale
+        first = bisect_left(self._paint_grid_times, position - radius_ms)
+        last = bisect_right(self._paint_grid_times, position + radius_ms)
+        bottom_markers = QPainterPath()
+        bottom_markers.setFillRule(Qt.WindingFill)
+        for index in range(first, last):
+            millis, _bar, beat = self._paint_grid_positions[index]
+            downbeat = beat == 1
+            if scale <= 128.0:
+                focus = max(0.0, min(1.0, (scale - 24.0) / 104.0))
+                focus = focus * focus * (3.0 - 2.0 * focus)
+                marker_half = (0.55 + 0.15 * focus if downbeat
+                               else 0.45 + 0.125 * focus)
+                marker_depth = (4.0 if downbeat else 3.0) + 3.0 * focus
+            else:
+                if downbeat:
+                    focus = (scale - 128.0) / 128.0
+                    minimum_scale = 0.55
+                    scale_growth = 0.45
+                else:
+                    focus = (scale - 64.0) / 320.0
+                    minimum_scale = 0.5
+                    scale_growth = 0.5
+                focus = max(0.0, min(1.0, focus))
+                focus = focus * focus * (3.0 - 2.0 * focus)
+                marker_scale = minimum_scale + scale_growth * focus
+                marker_half = 4.0 * marker_scale
+                marker_depth = 5.0 * marker_scale
+            distance = abs(millis - position) * scale / 1000.0
+            if distance > marker_half + cue_half + fringe:
+                continue
+            marker_x = anchor + (millis - position) * scale / 1000.0
+            marker = QPainterPath()
+            if scale <= 128.0:
+                marker.moveTo(marker_x, height - marker_depth)
+                marker.lineTo(marker_x, height)
+                stroke = QPainterPathStroker()
+                stroke.setWidth(2.0 * marker_half)
+                stroke.setCapStyle(Qt.SquareCap)
+                bottom_markers.addPath(stroke.createStroke(marker))
+            else:
+                marker.addPolygon(QPolygonF([
+                    QPointF(marker_x - marker_half, height),
+                    QPointF(marker_x + marker_half, height),
+                    QPointF(marker_x, height - marker_depth),
+                ]))
+                marker.closeSubpath()
+                bottom_markers.addPath(marker)
+        if bottom_markers.isEmpty():
+            return None
+        clip = QPainterPath()
+        clip.addRect(QRectF(0.0, 0.0, float(self.width()), float(height)))
+        return clip.subtracted(bottom_markers)
 
     def _paint_cues(self, p: QPainter, head_x: int, height: int):
         """Draw hot-cue identity and memory arrows in both waveform scales."""
@@ -854,9 +974,14 @@ class WaveformBar(QWidget):
                     p, cue, overview_x, 0.0, 18.0, 15.0,
                     _OVERVIEW_HEIGHT - 1.0)
                 if -12 <= detail_x <= self.width() + 12:
+                    focus = max(0.0, min(1.0, (self.PIXELS_PER_SECOND - 128.0) / 128.0))
+                    focus = focus * focus * (3.0 - 2.0 * focus)
+                    stem_width = 1.1 + 0.9 * focus
+                    stem_clip = self._hot_cue_stem_clip(
+                        position, detail_x, height, stem_width, p.device().devicePixelRatioF())
                     self._paint_hot_cue(
                         p, cue, detail_x, float(_ZOOM_TOP),
-                        22.0, 17.0, float(height))
+                        22.0, 17.0, float(height), stem_width=stem_width, stem_clip=stem_clip)
             else:
                 self._paint_memory_cue(
                     p, overview_x,

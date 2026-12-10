@@ -5,6 +5,7 @@
 #include "GainEnvelope.h"
 #include "WaveformShader.h"
 #include "PresentedFrameState.h"
+#include "PausedPresentation.h"
 #import "SoundboxDeck.h"
 
 #import <AppKit/AppKit.h>
@@ -205,6 +206,92 @@ struct AudioEnvelopeSample {
     int16_t maximum;
 };
 
+constexpr size_t kAudioDetailRangeBlockSize = 32;
+
+struct AudioDetailRangeLayout {
+    uint32_t offset = 0;
+    uint32_t leafCount = 0;
+    size_t sampleCount = 0;
+};
+
+static bool audioDetailRangeLayout(
+        size_t originalCount, size_t finestCount,
+        AudioDetailRangeLayout &layout) {
+    const size_t maximumCount = std::numeric_limits<uint32_t>::max();
+    if (!originalCount || !finestCount || finestCount > originalCount
+            || originalCount > maximumCount) {
+        return false;
+    }
+    if (finestCount > std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+    const size_t blockCount = 1 + (finestCount - 1) / kAudioDetailRangeBlockSize;
+    size_t leafCount = 1;
+    while (leafCount < blockCount) {
+        leafCount *= 2;
+    }
+    const size_t treeCount = 2 * leafCount;
+    if (treeCount > maximumCount - originalCount
+            || originalCount + treeCount
+                > std::numeric_limits<size_t>::max() / sizeof(AudioEnvelopeSample)) {
+        return false;
+    }
+    layout.offset = static_cast<uint32_t>(originalCount);
+    layout.leafCount = static_cast<uint32_t>(leafCount);
+    layout.sampleCount = originalCount + treeCount;
+    return true;
+}
+
+static AudioEnvelopeSample mergeAudioEnvelope(
+        const AudioEnvelopeSample &left, const AudioEnvelopeSample &right) {
+    return {
+        std::max(left.upper, right.upper),
+        std::max(left.lower, right.lower),
+        std::min(left.minimum, right.minimum),
+        std::max(left.maximum, right.maximum),
+    };
+}
+
+static bool buildAudioDetailRangeIndex(
+        AudioEnvelopeSample *samples, uint32_t finestOffset, uint32_t finestCount,
+        const AudioDetailRangeLayout &layout,
+        const std::atomic<uint64_t> &generation, uint64_t expectedGeneration) {
+    // Only this finest stream defines the reconstructed curve. Irregular
+    // source mip divisors need not share its cells, so they cannot supply
+    // exact range queries. A small block tree bounds the shader's work while
+    // retaining every original mip and sharing its one Metal allocation.
+    AudioEnvelopeSample *tree = samples + layout.offset;
+    constexpr AudioEnvelopeSample empty{
+        0, 0, std::numeric_limits<int16_t>::max(),
+        std::numeric_limits<int16_t>::min(),
+    };
+    const auto obsolete = [&] {
+        return expectedGeneration
+            && generation.load(std::memory_order_acquire) != expectedGeneration;
+    };
+    for (size_t index = 0; index < 2 * size_t(layout.leafCount); ++index) {
+        if ((index & 4095) == 0 && obsolete()) {
+            return false;
+        }
+        tree[index] = empty;
+    }
+    for (size_t index = 0; index < finestCount; ++index) {
+        if ((index & 4095) == 0 && obsolete()) {
+            return false;
+        }
+        AudioEnvelopeSample &block =
+            tree[layout.leafCount + index / kAudioDetailRangeBlockSize];
+        block = mergeAudioEnvelope(block, samples[finestOffset + index]);
+    }
+    for (size_t node = layout.leafCount - 1; node > 0; --node) {
+        if ((node & 4095) == 0 && obsolete()) {
+            return false;
+        }
+        tree[node] = mergeAudioEnvelope(tree[node * 2], tree[node * 2 + 1]);
+    }
+    return !obsolete();
+}
+
 struct GridVertex {
     uint32_t songMillis;
     float songMillisPhase;
@@ -220,6 +307,9 @@ struct GridVertex {
     float beatSpacingSeconds = 0.0f;
     uint32_t beatKind = 0;
 };
+
+// One stem rectangle and two edge triangles form each immutable beat packet.
+constexpr size_t kBeatGridVerticesPerBeat = 12;
 
 struct BeatPosition {
     double seconds;
@@ -313,6 +403,10 @@ struct Uniforms {
     uint32_t frameTraceSequence;
     uint32_t blueOverviewCount;
     uint32_t threeBandOverviewCount;
+    uint32_t audioDetailRangeOffset;
+    uint32_t audioDetailRangeLeafCount;
+    uint32_t hotCueCount;
+    uint32_t beatGridCount;
 };
 
 struct AudioRing {
@@ -433,6 +527,7 @@ public:
 
     bool beginTrack(uint64_t generation) {
         renderGeneration_.store(generation, std::memory_order_release);
+        pausedPresentation_->beginGeneration(generation);
         previewActive_.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(presentedFrames_->mutex);
@@ -453,6 +548,8 @@ public:
         gridBuffer_ = nil;
         gridOverrideActive_ = false;
         cueBuffer_ = nil;
+        hotCueBuffer_ = nil;
+        hotCueCount_ = 0;
         sessionCueBuffer_ = nil;
         waveSampleCount_ = 0;
         detailSampleCount_ = 0;
@@ -472,6 +569,8 @@ public:
         audioDetailMipOffsets_.fill(0);
         audioDetailMipCounts_.fill(0);
         audioDetailMipDivisors_.fill(0);
+        audioDetailRangeOffset_ = 0;
+        audioDetailRangeLeafCount_ = 0;
         threeBandActive_ = false;
         displayWaveformActive_ = false;
         for (DisplayWaveform &waveform : displayWaveforms_) {
@@ -645,7 +744,7 @@ public:
     }
 
     void requestDisplay() {
-        displayDirty_.store(true, std::memory_order_release);
+        pausedPresentation_->request();
         CFRunLoopRef runLoop = nullptr;
         {
             std::lock_guard<std::mutex> lock(displayRunLoopMutex_);
@@ -1184,11 +1283,15 @@ public:
             audioDetailMipCount_ = 0;
             audioDetailMipOffsets_.fill(0);
             audioDetailMipDivisors_.fill(0);
+            audioDetailRangeOffset_ = 0;
+            audioDetailRangeLeafCount_ = 0;
             waveformRevision_.fetch_add(1, std::memory_order_acq_rel);
             audioDetailMipCounts_.fill(0);
             gridBuffer_ = nil;
             gridVertexCount_ = 0;
             cueBuffer_ = nil;
+            hotCueBuffer_ = nil;
+            hotCueCount_ = 0;
             cueVertexCount_ = 0;
             cueMarkerCount_ = 0;
             memoryCueSeconds_.clear();
@@ -1345,7 +1448,12 @@ public:
         const double *beatSeconds, const uint8_t *beatInBar, size_t beatCount,
         std::vector<GridVertex> &grid, std::vector<BeatPosition> &positions) {
         if (beatCount && !beatSeconds) return false;
-        grid.reserve(beatCount * 6);
+        if (beatCount > std::numeric_limits<uint32_t>::max()
+                / kBeatGridVerticesPerBeat) {
+            return false;
+        }
+        const size_t firstVertex = grid.size();
+        grid.reserve(beatCount * kBeatGridVerticesPerBeat);
         positions.reserve(beatCount);
         uint32_t bar = 0;
         double previous = -1.0;
@@ -1366,7 +1474,7 @@ public:
             positions.push_back({t, bar, beat});
             addBeatGrid(grid, millis, downbeat, beatSeconds, beatCount, i);
         }
-        return true;
+        return grid.size() - firstVertex == beatCount * kBeatGridVerticesPerBeat;
     }
 
     // renderMutex_ must be held. Both the drawable and diagnostic ABI use
@@ -1488,6 +1596,8 @@ public:
         audioDetailMipOffsets_.fill(0);
         audioDetailMipCounts_.fill(0);
         audioDetailMipDivisors_.fill(0);
+        audioDetailRangeOffset_ = 0;
+        audioDetailRangeLeafCount_ = 0;
         if (!gridOverrideActive_) {
             gridBuffer_ = gridBuffer;
             gridVertexCount_ = grid.size();
@@ -1495,6 +1605,8 @@ public:
         }
         waveformRevision_.fetch_add(1, std::memory_order_acq_rel);
         cueBuffer_ = nil;
+        hotCueBuffer_ = nil;
+        hotCueCount_ = 0;
         cueVertexCount_ = 0;
         cueMarkerCount_ = 0;
         memoryCueSeconds_.clear();
@@ -1666,6 +1778,8 @@ public:
         if (!positions || !kinds || !slots || !rgb || !count) {
             std::lock_guard<std::mutex> lock(renderMutex_);
             cueBuffer_ = nil;
+            hotCueBuffer_ = nil;
+            hotCueCount_ = 0;
             cueVertexCount_ = 0;
             cueMarkerCount_ = 0;
             memoryCueSeconds_.clear();
@@ -1675,6 +1789,7 @@ public:
         markers.reserve(count * 420);
         size_t markerCount = 0;
         std::vector<double> memoryCues;
+        std::vector<uint32_t> hotCueMillis;
         for (size_t i = 0; i < count; ++i) {
             const uint32_t t = positions[i];
             const bool hot = kinds[i] == 1;
@@ -1687,6 +1802,7 @@ public:
             const float g = hot ? rgb[i * 3 + 1] / 255.0f : 0.204f;
             const float b = hot ? rgb[i * 3 + 2] / 255.0f : 0.204f;
             if (hot) {
+                hotCueMillis.push_back(t);
                 // Whole-track marker: cue-colored identity, black one-point
                 // box, and a song-absolute stem into the mini waveform.
                 addGridRect(markers, t, 0.0f, -0.5f, 15.0f,
@@ -1702,8 +1818,14 @@ public:
 
                 // Scrolling marker: the same identity box plus an exact cue
                 // line through the main waveform and beat grid.
+                const size_t stemStart = markers.size();
                 addGridRect(markers, t, 0.0f, -0.5f, kZoomTop + 17.0f,
-                            0.5f, 4096.0f, r, g, b, 1.0f);
+                            0.5f, 4096.0f, r, g, b, 1.0f, false, true);
+                // Kind 3 widens only the main cue stem; grid opacity/ticks
+                // never apply to it, or to the unchanged cue flag/overview.
+                for (size_t vertex = stemStart; vertex < markers.size(); ++vertex) {
+                    markers[vertex].beatKind = 3u;
+                }
                 addGridRect(markers, t, 0.0f, -11.0f, kZoomTop,
                             11.0f, kZoomTop + 17.0f,
                             0.02f, 0.024f, 0.031f, 1.0f);
@@ -1730,6 +1852,17 @@ public:
             }
             ++markerCount;
         }
+        std::sort(hotCueMillis.begin(), hotCueMillis.end());
+        hotCueMillis.erase(std::unique(hotCueMillis.begin(), hotCueMillis.end()),
+                           hotCueMillis.end());
+        id<MTLBuffer> hotCueBuffer = hotCueMillis.empty() ? nil
+            : [device_ newBufferWithBytes:hotCueMillis.data()
+                length:hotCueMillis.size() * sizeof(uint32_t)
+                options:MTLResourceStorageModeShared];
+        if (!hotCueMillis.empty() && !hotCueBuffer) {
+            setError(-44, "Metal hot-cue position buffer allocation failed");
+            return false;
+        }
         id<MTLBuffer> buffer = markers.empty() ? nil
             : [device_ newBufferWithBytes:markers.data()
                 length:markers.size() * sizeof(GridVertex)
@@ -1740,6 +1873,8 @@ public:
         }
         std::lock_guard<std::mutex> lock(renderMutex_);
         cueBuffer_ = buffer;
+        hotCueBuffer_ = hotCueBuffer;
+        hotCueCount_ = static_cast<uint32_t>(hotCueMillis.size());
         cueVertexCount_ = markers.size();
         cueMarkerCount_ = markerCount;
         std::sort(memoryCues.begin(), memoryCues.end());
@@ -2084,7 +2219,19 @@ public:
                     != expectedGeneration) {
             return false;
         }
-        if (!heights || !count || samplesPerSecond <= 0) {
+        if (!heights || !count) {
+            return false;
+        }
+        if (!std::isfinite(samplesPerSecond)) {
+            return false;
+        }
+        if (samplesPerSecond <= 0) {
+            return false;
+        }
+        if (samplesPerSecond > std::numeric_limits<float>::max()) {
+            return false;
+        }
+        if (count > std::numeric_limits<int32_t>::max()) {
             return false;
         }
         std::vector<AudioEnvelopeSample> detail;
@@ -2113,7 +2260,19 @@ public:
                     != expectedGeneration) {
             return false;
         }
-        if (!heights || !count || samplesPerSecond <= 0) {
+        if (!heights || !count) {
+            return false;
+        }
+        if (!std::isfinite(samplesPerSecond)) {
+            return false;
+        }
+        if (samplesPerSecond <= 0) {
+            return false;
+        }
+        if (samplesPerSecond > std::numeric_limits<float>::max()) {
+            return false;
+        }
+        if (count > std::numeric_limits<int32_t>::max()) {
             return false;
         }
         std::vector<AudioEnvelopeSample> detail;
@@ -2146,7 +2305,19 @@ public:
                     != expectedGeneration) {
             return false;
         }
-        if (!upper || !lower || !count || samplesPerSecond <= 0) {
+        if (!upper || !lower || !count) {
+            return false;
+        }
+        if (!std::isfinite(samplesPerSecond)) {
+            return false;
+        }
+        if (samplesPerSecond <= 0) {
+            return false;
+        }
+        if (samplesPerSecond > std::numeric_limits<float>::max()) {
+            return false;
+        }
+        if (count > std::numeric_limits<int32_t>::max()) {
             return false;
         }
         const auto displaySigned = [](int16_t encoded) {
@@ -2287,7 +2458,16 @@ public:
         }
         if (!minimum || !maximum || !levelCounts || !levelDivisors
                 || !levelCount || levelCount > kWaveMipLevels
-                || !baseCount || samplesPerSecond <= 0) {
+                || !baseCount) {
+            return false;
+        }
+        if (!std::isfinite(samplesPerSecond)) {
+            return false;
+        }
+        if (samplesPerSecond <= 0) {
+            return false;
+        }
+        if (samplesPerSecond > std::numeric_limits<float>::max()) {
             return false;
         }
         std::array<uint32_t, kWaveMipLevels> mipOffsets{};
@@ -2297,7 +2477,7 @@ public:
         for (size_t level = 0; level < levelCount; ++level) {
             const uint32_t divisor = levelDivisors[level];
             const size_t expectedCount =
-                divisor ? (baseCount + divisor - 1) / divisor : 0;
+                divisor ? baseCount / divisor + (baseCount % divisor != 0) : 0;
             if (!divisor || !levelCounts[level]
                     || levelCounts[level] != expectedCount
                     || totalCount > std::numeric_limits<uint32_t>::max()
@@ -2309,10 +2489,25 @@ public:
             mipDivisors[level] = divisor;
             totalCount += levelCounts[level];
         }
+        AudioDetailRangeLayout rangeLayout;
+        if (!audioDetailRangeLayout(totalCount, mipCounts[0], rangeLayout)) {
+            return false;
+        }
         const auto &displaySigned = signedWaveformDisplayTable();
-        std::vector<AudioEnvelopeSample> pyramid;
-        pyramid.reserve(totalCount);
+        id<MTLBuffer> buffer = [device_ newBufferWithLength:
+            rangeLayout.sampleCount * sizeof(AudioEnvelopeSample)
+            options:MTLResourceStorageModeShared];
+        if (!buffer) {
+            setError(-43, "Metal audio-detail mip allocation failed");
+            return false;
+        }
+        auto *pyramid = static_cast<AudioEnvelopeSample *>(buffer.contents);
         for (size_t index = 0; index < totalCount; ++index) {
+            if ((index & 4095) == 0 && expectedGeneration
+                    && renderGeneration_.load(std::memory_order_acquire)
+                        != expectedGeneration) {
+                return false;
+            }
             if (minimum[index] > maximum[index]) {
                 return false;
             }
@@ -2324,15 +2519,13 @@ public:
                 static_cast<int>(displayedMaximum) * 2, 0, 65535));
             const uint16_t lower = static_cast<uint16_t>(std::clamp(
                 -static_cast<int>(displayedMinimum) * 2, 0, 65535));
-            pyramid.push_back({
+            pyramid[index] = {
                 upper, lower, displayedMinimum, displayedMaximum,
-            });
+            };
         }
-        id<MTLBuffer> buffer = [device_ newBufferWithBytes:pyramid.data()
-            length:pyramid.size() * sizeof(AudioEnvelopeSample)
-            options:MTLResourceStorageModeShared];
-        if (!buffer) {
-            setError(-43, "Metal audio-detail mip allocation failed");
+        if (!buildAudioDetailRangeIndex(
+                pyramid, mipOffsets[0], mipCounts[0], rangeLayout,
+                renderGeneration_, expectedGeneration)) {
             return false;
         }
         std::lock_guard<std::mutex> lock(renderMutex_);
@@ -2349,6 +2542,8 @@ public:
         audioDetailMipOffsets_ = mipOffsets;
         audioDetailMipCounts_ = mipCounts;
         audioDetailMipDivisors_ = mipDivisors;
+        audioDetailRangeOffset_ = rangeLayout.offset;
+        audioDetailRangeLeafCount_ = rangeLayout.leafCount;
         waveformRevision_.fetch_add(1, std::memory_order_acq_rel);
         return true;
     }
@@ -2357,6 +2552,15 @@ public:
         std::vector<AudioEnvelopeSample> detail,
         size_t count, double samplesPerSecond,
         uint64_t expectedGeneration) {
+        if (!std::isfinite(samplesPerSecond)) {
+            return false;
+        }
+        if (samplesPerSecond <= 0) {
+            return false;
+        }
+        if (samplesPerSecond > std::numeric_limits<float>::max()) {
+            return false;
+        }
         // Upper and lower polarity peaks stay independent through every
         // song-anchored mip. Use footprint-matched integer divisors instead of
         // power-of-two-only levels: choosing 8 source cells for a 4.2-cell
@@ -2368,6 +2572,9 @@ public:
         std::array<uint32_t, kWaveMipLevels> mipOffsets{};
         std::array<uint32_t, kWaveMipLevels> mipCounts{};
         std::array<uint32_t, kWaveMipLevels> mipDivisors{};
+        if (detail.empty() || detail.size() > std::numeric_limits<int32_t>::max()) {
+            return false;
+        }
         std::vector<AudioEnvelopeSample> pyramid;
         size_t mipCount = 0;
         for (const uint32_t divisor : kAudioDetailMipDivisors) {
@@ -2388,6 +2595,11 @@ public:
                 const size_t end = std::min(
                     detail.size(), start + divisor);
                 for (size_t i = start; i < end; ++i) {
+                    if ((i & 4095) == 0 && expectedGeneration
+                            && renderGeneration_.load(std::memory_order_acquire)
+                                != expectedGeneration) {
+                        return false;
+                    }
                     peak.upper = std::max(peak.upper, detail[i].upper);
                     peak.lower = std::max(peak.lower, detail[i].lower);
                     peak.minimum = std::min(
@@ -2396,6 +2608,9 @@ public:
                         peak.maximum, detail[i].maximum);
                 }
                 level.push_back(peak);
+            }
+            if (pyramid.size() > std::numeric_limits<uint32_t>::max() - level.size()) {
+                return false;
             }
             mipOffsets[mipCount] = static_cast<uint32_t>(pyramid.size());
             mipCounts[mipCount] = static_cast<uint32_t>(level.size());
@@ -2406,11 +2621,22 @@ public:
                 break;
             }
         }
-        id<MTLBuffer> buffer = [device_ newBufferWithBytes:pyramid.data()
-            length:pyramid.size() * sizeof(AudioEnvelopeSample)
+        AudioDetailRangeLayout rangeLayout;
+        if (!audioDetailRangeLayout(pyramid.size(), mipCounts[0], rangeLayout)) {
+            return false;
+        }
+        id<MTLBuffer> buffer = [device_ newBufferWithLength:
+            rangeLayout.sampleCount * sizeof(AudioEnvelopeSample)
             options:MTLResourceStorageModeShared];
         if (!buffer) {
             setError(-43, "Metal audio-detail waveform allocation failed");
+            return false;
+        }
+        auto *samples = static_cast<AudioEnvelopeSample *>(buffer.contents);
+        std::memcpy(samples, pyramid.data(), pyramid.size() * sizeof(AudioEnvelopeSample));
+        if (!buildAudioDetailRangeIndex(
+                samples, mipOffsets[0], mipCounts[0], rangeLayout,
+                renderGeneration_, expectedGeneration)) {
             return false;
         }
         std::lock_guard<std::mutex> lock(renderMutex_);
@@ -2426,6 +2652,8 @@ public:
         audioDetailMipOffsets_ = mipOffsets;
         audioDetailMipCounts_ = mipCounts;
         audioDetailMipDivisors_ = mipDivisors;
+        audioDetailRangeOffset_ = rangeLayout.offset;
+        audioDetailRangeLeafCount_ = rangeLayout.leafCount;
         waveformRevision_.fetch_add(1, std::memory_order_acq_rel);
         return true;
     }
@@ -2473,27 +2701,34 @@ public:
     }
 
     void draw(CAMetalDisplayLinkUpdate *update) {
-        if (!pipeline_ || !attributePipeline_ || !update.drawable) {
-            return;
-        }
         const CFTimeInterval displayCallbackTime = CACurrentMediaTime();
-        // Overview and ultra buffers are prepared independently but become
-        // one visible waveform. Skip presentation while a grouped upload is
-        // in flight so a long set cannot briefly paint the coarse silhouette
-        // and then visibly change size when ultra geometry arrives.
-        if (waveformUpdateDepth_.load(std::memory_order_acquire) > 0) {
-            return;
-        }
         const bool continuous =
             playback_.requested()
             || previewActive_.load(std::memory_order_acquire);
-        if (!continuous
-                && !displayDirty_.exchange(false, std::memory_order_acq_rel)) {
+        const auto pausedDecision = pausedPresentation_->beginDraw(
+            continuous, displayCallbackTime);
+        if (pausedDecision.action == SBPausedPresentation::Action::Pause) {
             displayLink_.paused = YES;
+            return;
+        }
+        if (pausedDecision.action
+                == SBPausedPresentation::Action::AwaitPresentation) {
+            return;
+        }
+        if (!pipeline_ || !attributePipeline_ || !update.drawable) {
+            postponePausedDisplay(pausedDecision.ticket, displayCallbackTime);
+            return;
+        }
+        // Overview and ultra buffers become one visible waveform. A paused
+        // deck can sleep while their group is incomplete; the group's final
+        // end wakes its completed surface immediately, bypassing backoff.
+        if (waveformUpdateDepth_.load(std::memory_order_acquire) > 0) {
+            postponePausedDisplay(pausedDecision.ticket, displayCallbackTime);
             return;
         }
         const CGSize size = metalLayer_.bounds.size;
         if (size.width <= 1 || size.height <= 1) {
+            postponePausedDisplay(pausedDecision.ticket, displayCallbackTime);
             return;
         }
         id<MTLCommandBuffer> commands = [commandQueue_ commandBuffer];
@@ -2531,6 +2766,7 @@ public:
         id<MTLBuffer> gridBuffer = nil;
         id<MTLBuffer> sessionCueBuffer = nil;
         id<MTLBuffer> cueBuffer = nil;
+        id<MTLBuffer> hotCueBuffer = nil;
         NSUInteger gridVertexCount = 0;
         NSUInteger sessionCueVertexCount = 0;
         NSUInteger cueVertexCount = 0;
@@ -2542,7 +2778,7 @@ public:
             // snapshot that intermediate surface; endWaveformUpdate wakes the
             // completed group, and the skipped frame still owes a repaint.
             if (waveformUpdateDepth_.load(std::memory_order_acquire) > 0) {
-                displayDirty_.store(true, std::memory_order_release);
+                postponePausedDisplay(pausedDecision.ticket, displayCallbackTime);
                 return;
             }
             // The attribute-cache revision belongs to these exact buffers.
@@ -2618,10 +2854,16 @@ public:
             threeBandOverviewBuffer = threeBandOverviewBuffer_;
             uniforms.blueOverviewCount = static_cast<uint32_t>(blueOverviewCount_);
             uniforms.threeBandOverviewCount = static_cast<uint32_t>(threeBandOverviewCount_);
+            uniforms.audioDetailRangeOffset = audioDetailRangeOffset_;
+            uniforms.audioDetailRangeLeafCount = audioDetailRangeLeafCount_;
             gridBuffer = gridBuffer_;
             sessionCueBuffer = sessionCueBuffer_;
             cueBuffer = cueBuffer_;
+            hotCueBuffer = hotCueBuffer_;
+            uniforms.hotCueCount = hotCueCount_;
             gridVertexCount = gridVertexCount_;
+            uniforms.beatGridCount = static_cast<uint32_t>(
+                gridVertexCount / kBeatGridVerticesPerBeat);
             sessionCueVertexCount = sessionCueVertexCount_;
             cueVertexCount = cueVertexCount_;
             hasCurrentBeat = rulerPosition(currentSeconds, currentBeat);
@@ -2867,6 +3109,9 @@ public:
             0.004024717, 0.004391442, 0.006048833, 1.0);
         id<MTLRenderCommandEncoder> encoder =
             [commands renderCommandEncoderWithDescriptor:pass];
+        [encoder setFragmentBytes:&uniforms
+                           length:sizeof(uniforms)
+                          atIndex:1];
         if (waveBuffer && uniforms.sampleCount) {
             [encoder setRenderPipelineState:pipeline_];
             [encoder setFragmentBuffer:waveBuffer offset:0 atIndex:0];
@@ -2882,11 +3127,26 @@ public:
                 offset:(waveAttributeBuffer_ ? waveAttributeCount_ * sizeof(float) * 8 : 0) atIndex:7];
             [encoder setFragmentBuffer:(threeBandOverviewBuffer ? threeBandOverviewBuffer : waveBuffer)
                 offset:0 atIndex:8];
-            [encoder setFragmentBytes:&uniforms
-                               length:sizeof(uniforms)
-                              atIndex:1];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle
                         vertexStart:0 vertexCount:3];
+        }
+        // Snapshot the small cue-position index with its marker buffer.
+        // Exact coincident grid stems yield to cues before edge blending.
+        if (hotCueBuffer) {
+            [encoder setVertexBuffer:hotCueBuffer offset:0 atIndex:2];
+        } else {
+            const uint32_t emptyCue = 0;
+            [encoder setVertexBytes:&emptyCue length:sizeof(emptyCue) atIndex:2];
+        }
+        // Reuse the captured immutable beat packet for local cue masking;
+        // this is the same grid snapshot/count consumed by the grid draw.
+        if (gridBuffer && gridVertexCount) {
+            [encoder setVertexBuffer:gridBuffer offset:0 atIndex:3];
+            [encoder setFragmentBuffer:gridBuffer offset:0 atIndex:9];
+        } else {
+            const GridVertex emptyBeat{};
+            [encoder setVertexBytes:&emptyBeat length:sizeof(emptyBeat) atIndex:3];
+            [encoder setFragmentBytes:&emptyBeat length:sizeof(emptyBeat) atIndex:9];
         }
         if (gridBuffer && gridVertexCount) {
             [encoder setRenderPipelineState:gridPipeline_];
@@ -2965,8 +3225,21 @@ public:
             presentedFrames_;
         const CFTimeInterval submittedTarget =
             update.targetPresentationTimestamp;
+        const std::shared_ptr<SBPausedPresentation> pausedPresentation =
+            pausedPresentation_;
+        const auto pausedTicket = pausedDecision.ticket;
+        const bool ownsPausedRequest =
+            pausedTicket.generation == submittedGeneration;
+        if (ownsPausedRequest) {
+            pausedPresentation->submitted(
+                pausedTicket, CACurrentMediaTime(), submittedTarget);
+        }
         [update.drawable addPresentedHandler:^(id<MTLDrawable> drawable) {
             const CFTimeInterval actualTime = drawable.presentedTime;
+            if (ownsPausedRequest) {
+                pausedPresentation->presented(
+                    pausedTicket, actualTime, CACurrentMediaTime());
+            }
             if (frameTraceIndex != std::numeric_limits<uint32_t>::max()) {
                 std::lock_guard<std::mutex> lock(frameTrace->mutex);
                 FrameTraceRecord &completed =
@@ -2987,13 +3260,20 @@ public:
         }];
         [commands presentDrawable:update.drawable];
         [commands commit];
-        if (!continuous
-                && !displayDirty_.load(std::memory_order_acquire)) {
+        // A paused drawable must remain scheduled until its actual
+        // presentation is acknowledged. The next display callback retires
+        // the link after acknowledgement; dropped drawables retry boundedly.
+    }
+
+private:
+    void postponePausedDisplay(
+            SBPausedPresentation::Ticket ticket, double now) {
+        pausedPresentation_->unavailable(ticket, now);
+        if (!ticket.continuous) {
             displayLink_.paused = YES;
         }
     }
 
-private:
     static void addBeatGrid(
         std::vector<GridVertex> &v, uint32_t millis, bool downbeat,
         const double *beats, size_t count, size_t index) {
@@ -3008,23 +3288,38 @@ private:
         const float halfWidth = downbeat ? 0.55f : 0.45f;
         addGridRect(v, millis, 0.0f, -halfWidth, kZoomTop,
                     halfWidth, 4096.0f,
-                    downbeat ? 1.0f : 0.47f,
-                    downbeat ? 0.22f : 0.53f,
-                    downbeat ? 0.34f : 0.62f,
+                    downbeat ? 1.0f : 82.0f / 255.0f,
+                    downbeat ? 0.22f : 88.0f / 255.0f,
+                    downbeat ? 0.34f : 103.0f / 255.0f,
                     1.0f, false, true);
         for (size_t i = first; i < v.size(); ++i) {
             v[i].beatSpacingSeconds = static_cast<float>(spacing);
             v[i].beatKind = downbeat ? 2u : 1u;
         }
+        const size_t markerStart = v.size();
         if (downbeat) {
             addGridTriangle(v, millis, 0.0f,
-                            -2.0f, kZoomTop, 2.0f, kZoomTop,
-                            0.0f, kZoomTop + 2.5f,
+                            -4.0f, kZoomTop, 4.0f, kZoomTop,
+                            0.0f, kZoomTop + 5.0f,
                             1.0f, 0.22f, 0.34f, 1.0f);
             addGridTriangle(v, millis, 0.0f,
-                            -2.0f, -0.01f, 2.0f, -0.01f,
-                            0.0f, -2.5f,
+                            -4.0f, -0.01f, 4.0f, -0.01f,
+                            0.0f, -5.0f,
                             1.0f, 0.22f, 0.34f, 1.0f);
+        } else {
+            addGridTriangle(v, millis, 0.0f,
+                            -4.0f, kZoomTop, 4.0f, kZoomTop,
+                            0.0f, kZoomTop + 5.0f,
+                            125.0f / 255.0f, 132.0f / 255.0f,
+                            148.0f / 255.0f, 1.0f);
+            addGridTriangle(v, millis, 0.0f,
+                            -4.0f, -0.01f, 4.0f, -0.01f,
+                            0.0f, -5.0f,
+                            125.0f / 255.0f, 132.0f / 255.0f,
+                            148.0f / 255.0f, 1.0f);
+        }
+        for (size_t i = markerStart; i < v.size(); ++i) {
+            v[i].beatKind = downbeat ? 5u : 4u;
         }
     }
 
@@ -3464,6 +3759,9 @@ private:
                     @autoreleasepool {
                         [runLoop runMode:NSDefaultRunLoopMode
                              beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+                        if (pausedPresentation_->retryDue(CACurrentMediaTime())) {
+                            link.paused = NO;
+                        }
                     }
                 }
                 [link invalidate];
@@ -3517,6 +3815,7 @@ private:
             // gain envelope. Finish it against the silent output clock so its
             // completion does not wait for another song to supply PCM.
             if (playback & SBPlaybackState::Ended) gainEnvelope_.silence(frames);
+            else gainEnvelope_.silence_tail(frames);
             renderCallbacks_.fetch_sub(1, std::memory_order_acq_rel);
             return noErr;
         }
@@ -3527,6 +3826,7 @@ private:
                 || decodedGeneration_.load(std::memory_order_acquire) != generation
                 || decodedSeekSerial_.load(std::memory_order_acquire) != seek
                 || playback_.snapshot() != playback) {
+            gainEnvelope_.silence_tail(frames);
             renderCallbacks_.fetch_sub(1, std::memory_order_acq_rel);
             return noErr;
         }
@@ -3544,6 +3844,7 @@ private:
             left[i] = ring_.left[index] * gain;
             right[i] = ring_.right[index] * gain;
         }
+        gainEnvelope_.silence_tail(frames - count);
         gainEnvelope_.finish();
         ring_.read.store(read + count, std::memory_order_release);
         const uint64_t position = startPosition + count;
@@ -3974,6 +4275,8 @@ private:
     id<MTLBuffer> gridBuffer_ = nil;
     bool gridOverrideActive_ = false;
     id<MTLBuffer> cueBuffer_ = nil;
+    id<MTLBuffer> hotCueBuffer_ = nil;
+    uint32_t hotCueCount_ = 0;
     id<MTLBuffer> sessionCueBuffer_ = nil;
     NSUInteger waveSampleCount_ = 0;
     NSUInteger detailSampleCount_ = 0;
@@ -3985,6 +4288,8 @@ private:
     std::array<uint32_t, kWaveMipLevels> audioDetailMipOffsets_{};
     std::array<uint32_t, kWaveMipLevels> audioDetailMipCounts_{};
     std::array<uint32_t, kWaveMipLevels> audioDetailMipDivisors_{};
+    uint32_t audioDetailRangeOffset_ = 0;
+    uint32_t audioDetailRangeLeafCount_ = 0;
     float waveSamplesPerSecond_ = 0.0f;
     float detailSamplesPerSecond_ = 0.0f;
     float audioDetailSamplesPerSecond_ = 0.0f;
@@ -4014,7 +4319,6 @@ private:
     CAMetalDisplayLink *displayLink_ = nil;
     std::thread displayThread_;
     std::atomic<bool> displayStop_{false};
-    std::atomic<bool> displayDirty_{true};
     std::mutex displayRunLoopMutex_;
     CFRunLoopRef displayRunLoop_ = nullptr;
     // Presentation callbacks, unlike display-link submissions, identify
@@ -4052,6 +4356,8 @@ private:
     std::atomic<uint64_t> decodedGeneration_{0};
     std::atomic<uint32_t> renderCallbacks_{0};
     std::atomic<uint64_t> generation_{0};
+    const std::shared_ptr<SBPausedPresentation> pausedPresentation_ =
+        std::make_shared<SBPausedPresentation>();
     std::atomic<uint64_t> renderGeneration_{0};
     std::atomic<uint64_t> positionFrames_{0};
     std::atomic<uint64_t> durationFrames_{0};

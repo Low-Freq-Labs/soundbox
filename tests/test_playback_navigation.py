@@ -2,11 +2,13 @@
 from dataclasses import replace
 from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 from PySide6.QtCore import QItemSelectionModel, QModelIndex, Qt
+from PySide6.QtTest import QTest
 
 from desktop.cdj import CdjDeviceMixin
 from desktop.model import COLUMNS
@@ -542,6 +544,10 @@ class BrowserPlaybackNavigation(unittest.TestCase):
             dialog.deleteLater()
         with mock.patch('desktop.track_info._exec_info', side_effect=info):
             self.w._open_track_info()
+            deadline = time.monotonic() + 3
+            while not opened and time.monotonic() < deadline:
+                self.app.processEvents()
+                QTest.qWait(1)
         self.assertEqual(opened, ['b'])
 
     def clear_selection(self):
@@ -559,6 +565,10 @@ class BrowserPlaybackNavigation(unittest.TestCase):
             opened.append(dialog.row['id']);dialog.deleteLater()
         with mock.patch('desktop.track_info._exec_info', side_effect=info):
             self.w._open_track_info()
+            deadline = time.monotonic() + 3
+            while not opened and time.monotonic() < deadline:
+                self.app.processEvents()
+                QTest.qWait(1)
         self.assertEqual(opened, ['a'])
 
     def test_unselected_info_rejects_replaced_source_song_uuid_or_player_path(self):

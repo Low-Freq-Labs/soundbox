@@ -6,7 +6,7 @@ from .worker_protocol import PipeChannel
 
 
 def main(arguments: list[str]) -> int:
-    if len(arguments) != 4 or arguments[0] not in ('cache', 'native-read'):
+    if len(arguments) != 4 or arguments[0] not in ('cache', 'native-read', 'browser'):
         return 2
     channel = None
     try:
@@ -21,6 +21,9 @@ def main(arguments: list[str]) -> int:
         if mode == 'cache':
             from .cache_process import serve as cache_serve
             return cache_serve(channel, root)
+        elif mode == 'browser':
+            from .browser_query import serve as browser_serve
+            return browser_serve(channel, root)
         else:
             from .native_reader_worker import serve as native_serve
             native_serve(channel, root)

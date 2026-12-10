@@ -669,6 +669,35 @@ class NativeDeckContract(unittest.TestCase):
                         self.deck._poll_timer.stop()
                     self.assertEqual(_sha256(audio), original)
 
+    def test_paused_cue_release_tail_finishes_without_pcm_or_a_late_attack(self):
+        self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
+        self._wait_until(lambda: self.deck.duration() == 2000)
+        self.deck.pause()
+        self.deck.setPosition(317)
+        completed = []
+        latencies = []
+        for index in range(3):
+            # No Play is issued: this callback has silence even though source
+            # preparation/refill may already own decoded samples in its ring.
+            self.deck.set_gain(1)
+            started = time.perf_counter()
+            self.deck.ramp_gain(0, 3, lambda: completed.append(True))
+            self._wait_until(lambda: len(completed) == index + 1, 250)
+            latencies.append((time.perf_counter() - started) * 1000)
+            self.assertEqual(self.deck.playbackState(), PlaybackState.PAUSED)
+            self.assertEqual(self.deck.position(), 317)
+        self.assertLess(max(latencies), 100, latencies)
+        # The same silent callbacks must not consume the next cue's attack.
+        # Its first real sample still needs the pending zero-to-volume fade.
+        self.deck.set_gain(0)
+        self.deck.ramp_gain(1, 3, lambda: completed.append('premature attack'))
+        QTest.qWait(40)
+        self.deck.synchronize()
+        self.assertEqual(completed, [True, True, True])
+        self.assertTrue(self.deck._ramp_token)
+        self.assertEqual(self.deck.position(), 317)
+        self.deck.set_gain(0)
+
     def test_eof_gain_envelopes_finish_and_latest_completion_keeps_ownership(self):
         self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
         self._wait_until(lambda: self.deck.duration() == 2000)
@@ -1384,6 +1413,392 @@ class NativeDeckContract(unittest.TestCase):
         self.assertEqual(self.deck.diagnostic_analysis_shape(), (0, 0.0))
         self.assertTrue(self.deck.set_analysis(packed, 42))
 
+    def _capture_zoom_guide_frame(self, zoom, name, *, offset=50.25, crop_width=512):
+        import numpy as np
+
+        self.deck.set_zoom(zoom)
+        self.deck.set_visual_position(20000-offset*1000/zoom, True)
+        QTest.qWait(20)
+        self.deck.diagnostic_begin_frame_trace(4, crop_width, include_overview=True)
+        self.deck.request_display()
+        self._wait_until(lambda: self.deck.diagnostic_frame_trace_status()[
+            'presentation_completed_frames'] == 4)
+        self._wait_until(lambda: self.deck.diagnostic_frame_trace_status()[
+            'gpu_completed_frames'] == 4)
+        output = Path(self.temp.name)/f'{self._testMethodName}-{name}'
+        self.deck.diagnostic_finish_frame_trace(output)
+        metadata = json.loads((output/'manifest.json').read_text())
+        with (output/'frames.csv').open() as stream:
+            rows = list(csv.DictReader(stream))
+        actual = [i for i,row in enumerate(rows) if float(row['actual_presented_time']) > 0]
+        self.assertTrue(actual, 'no actual positive presentation in bounded trace')
+        index = actual[-1]
+        row = rows[index]
+        frames = np.frombuffer((output/'frames.bgra').read_bytes(), dtype='u1').reshape(
+            len(rows), metadata['crop_height_pixels'], metadata['crop_width_pixels'], 4)
+        return frames[index], row
+
+    def test_wide_grid_guides_keep_only_edge_ticks_and_restore_full_strokes_at_seventh_zoom(self):
+        """Real Metal guide pixels on a blank synthetic, source-free surface."""
+        import numpy as np
+
+        self.host.resize(800, 166)
+        self.app.processEvents()
+        generation = 705
+        self.assertTrue(self.deck.begin_track(generation))
+        self.assertTrue(self.deck.set_analysis(dict(
+            _overview_heights=bytes(6000), _overview_rgb=bytes(18000),
+            sample_rate=150.), generation))
+        background = np.array([18, 14, 13])
+        def linear(value):
+            return np.where(value <= .04045, value/12.92, ((value+.055)/1.055)**2.4)
+
+        zooms = (24, 32, 48, 64, 92, 128, 184, 256, 384, 576, 864, 1152, 1500)
+        wide_widths={1:[],2:[]}
+        wide_lengths={1:[],2:[]}
+        for beat in (2, 1):
+            self.assertTrue(self.deck.set_grid([[beat, 20000, 120]], generation))
+            for zoom in zooms:
+                with self.subTest(beat=beat, zoom=zoom):
+                    focus = max(0., min(1., (zoom-128)/128))
+                    contrast = focus*focus*(3-2*focus)
+                    ink = np.array(([88,55,255] if beat==1 else [255,255,255])
+                                   if zoom<=128 else [255,255,255])
+                    frame, row = self._capture_zoom_guide_frame(zoom, f'guide-{beat}-{zoom}')
+                    scale = float(row['drawable_scale'])
+                    center = frame.shape[1]/2 + 50.25*scale
+                    x0, x1 = int(center-6*scale), int(center+6*scale)+1
+                    # Wide views have only white edge ticks; inward markers
+                    # return at close zoom with the guide-width focus.
+                    points = (50.,164.) if zoom <= 128 else (65.,145.)
+                    widths = []
+                    for point in points:
+                        pixels = frame[round(point*scale), x0:x1, :3].astype(float)/255
+                        channel = int(np.argmax(np.abs(ink-background)))
+                        coverage = np.clip((linear(pixels[:, channel])-linear(background[channel]/255))
+                            /(linear(ink[channel]/255)-linear(background[channel]/255)), 0, 1)
+                        # Interior opacity retains the accepted independent
+                        # downbeat/ordinary contrast curve.
+                        base_opacity = .92 if beat == 1 else .88
+                        opacity = 1. if zoom <= 128 else base_opacity+(1-base_opacity)*contrast
+                        coverage /= opacity
+                        total = float(coverage.sum())
+                        self.assertGreater(total, 0)
+                        measured = float(np.dot(np.arange(x0,x1)+.5, coverage)/total)
+                        self.assertAlmostEqual(measured, center, delta=.08*scale)
+                        widths.append(total/scale)
+                        if zoom <= 128:
+                            expected_linear = linear(background/255) + coverage[:,None]*(
+                                linear(ink/255)-linear(background/255))
+                            expected_color = np.where(expected_linear <= .0031308,
+                                expected_linear*12.92, 1.055*expected_linear**(1/2.4)-.055)
+                            self.assertLessEqual(float(np.abs((pixels-expected_color)*255).max()), 2)
+                        else:
+                            core = pixels[coverage > .99]*255
+                            self.assertGreater(len(core), 0)
+                            expected_linear = linear(background/255)+opacity*(
+                                linear(ink/255)-linear(background/255))
+                            expected_core = np.where(expected_linear <= .0031308,
+                                expected_linear*12.92,1.055*expected_linear**(1/2.4)-.055)*255
+                            self.assertLessEqual(float(np.abs(core-expected_core).max()), 2)
+                    if len(widths) > 1:
+                        self.assertAlmostEqual(widths[0], widths[1], delta=.04)
+                    expected_marker=[87,56,255] if beat==1 else [148,132,125]
+                    width_focus=max(0.,min(1.,(zoom-64)/320))
+                    width_focus=width_focus*width_focus*(3-2*width_focus)
+                    factor=(.55+.45*contrast) if beat==1 else (.5+.5*width_focus)
+                    # Actual top and bottom marker extents/area scale with
+                    # guide focus; wide views contain no colored triangles.
+                    for low,high,base,top in ((47.,55.,49.,True),(160.,166.,166.,False)):
+                        triangle=frame[round(low*scale):round(high*scale),x0:x1,:3]
+                        mask=np.max(np.abs(triangle.astype(int)-expected_marker),axis=2)<=1
+                        if zoom <=128:
+                            # Colored tick cores keep guide width. A triangle
+                            # would paint these otherwise empty outer flanks.
+                            for x in (round(center-3*scale),round(center+3*scale)):
+                                np.testing.assert_array_equal(
+                                    frame[round((49. if top else low)*scale):round(high*scale),x,:3],
+                                    np.broadcast_to(background,(round(high*scale)-round((49. if top else low)*scale),3)))
+                            continue
+                        ys,xs=np.where(mask)
+                        self.assertGreater(len(xs),0)
+                        if top:
+                            self.assertEqual(int(ys.min())+round(low*scale),round(base*scale))
+                        else:
+                            self.assertEqual(int(ys.max())+round(low*scale),frame.shape[0]-1)
+                        self.assertAlmostEqual((int(ys.max())-int(ys.min())+1)/scale,5*factor,delta=.5)
+                        self.assertAlmostEqual((int(xs.max())-int(xs.min())+1)/scale,8*factor-.8/scale,delta=.5)
+                        self.assertAlmostEqual(len(xs)/(scale*scale),20*factor*factor,delta=1.)
+                        self.assertAlmostEqual(float(np.mean(xs+x0+.5)),center,delta=.15*scale)
+                    tick_focus=max(0.,min(1.,(zoom-24)/104))
+                    tick_focus=tick_focus*tick_focus*(3-2*tick_focus)
+                    if widths:
+                        expected_width=(1.1+.3*tick_focus if beat==1 else .9+.25*tick_focus) if zoom<=128 else (
+                            1.1+.9*contrast if beat==1 else .9*(1+width_focus))
+                        self.assertAlmostEqual(widths[0],expected_width,delta=.04)
+                    if zoom<=128:
+                        # Integrate the actual center-column alpha at both
+                        # edges. The accepted half-point smoothstep tip has
+                        # quarter-point equivalent ink loss from its endpoint.
+                        channel=int(np.argmax(np.abs(ink-background)))
+                        lengths=[]
+                        for lo,hi in ((49.,58.),(157.,166.)):
+                            pixels=frame[round(lo*scale):round(hi*scale),int(center),channel].astype(float)/255
+                            coverage=np.clip((linear(pixels)-linear(background[channel]/255))
+                                /(linear(ink[channel]/255)-linear(background[channel]/255)),0,1)
+                            lengths.append(float(coverage.sum()/scale))
+                        base_length=4. if beat==1 else 3.
+                        distance=(np.arange(round(9*scale))+.5)/scale
+                        tip=np.clip((distance-3*tick_focus-(base_length-.5))/.5,0,1)
+                        expected_coverage=1-tip*tip*(3-2*tip)
+                        expected_length=float(expected_coverage.sum()/scale)
+                        for length in lengths:self.assertAlmostEqual(length,expected_length,delta=.04)
+                        self.assertAlmostEqual(lengths[0],lengths[1],delta=.01)
+                        np.testing.assert_array_equal(frame[round(49*scale)-1,x0:x1,:3],
+                            np.broadcast_to([53,44,40],(x1-x0,3)))
+                        wide_widths[beat].append(widths[0])
+                        wide_lengths[beat].append(lengths[0])
+                    for point in (58, 65, 100, 145, 157):
+                        sample = frame[round(point*scale), x0:x1, :3]
+                        if zoom <= 128:
+                            np.testing.assert_array_equal(sample,
+                                np.broadcast_to(background, sample.shape))
+                        else:
+                            self.assertGreater(int(np.abs(sample.astype(int)-background).max()), 10)
+
+        for beat in (1,2):
+            self.assertTrue(all(a<=b+.01 for a,b in zip(wide_widths[beat],wide_widths[beat][1:])))
+            self.assertTrue(all(a<=b+.01 for a,b in zip(wide_lengths[beat],wide_lengths[beat][1:])))
+            self.assertGreater(wide_widths[beat][-1]-wide_widths[beat][0],.2)
+            self.assertAlmostEqual(wide_lengths[beat][-1]-wide_lengths[beat][0],3.,delta=.04)
+
+    def test_close_grid_casing_separates_both_guide_cores_from_bright_waveform(self):
+        import numpy as np
+
+        self.host.resize(800, 166)
+        self.app.processEvents()
+        self.assertTrue(self.deck.begin_track(707))
+        overview = dict(_overview_heights=bytes(6000),
+            _overview_rgb=bytes(18000), sample_rate=150.)
+        detail = dict(_blue_detail=bytes([31])*6000,
+            _rgb_detail=bytes.fromhex('ffff')*6000,
+            _detail_bands=bytes([60,45,30])*6000,
+            _audio_detail=dict(rate=1000.,base_count=40000,
+                mip_divisors=[1],mip_counts=[40000],
+                range_min_mips=[np.full(40000,-32767,dtype='<i2').tobytes()],
+                range_max_mips=[np.full(40000,32767,dtype='<i2').tobytes()],
+                encoding='song-anchored-extrema-i16le-v1'))
+        self.assertEqual(self.deck.set_complete_analysis(overview, detail, 707), (True, True))
+        self.deck.set_waveform_mode('RGB')
+        for beat in (2,1):
+            with self.subTest(beat=beat):
+                self.assertTrue(self.deck.set_grid([[beat,20000,120]],707))
+                frame, row = self._capture_zoom_guide_frame(1500,f'bright-{beat}')
+                scale = float(row['drawable_scale'])
+                center = frame.shape[1]/2 + 50.25*scale
+                y = round(95*scale)
+                # Prove this is a bright waveform intersection, rather than
+                # another dark-background line test that cannot expose it.
+                for side in (-1,1):
+                    outside = frame[y,round(center+side*5*scale),:3]
+                    self.assertGreater(int(outside.min()),220)
+                    inner_half = 1. if beat == 1 else .9
+                    bounds = (center+side*inner_half*scale,
+                              center+side*(inner_half+.5)*scale)
+                    # Include every pixel whose footprint meets the rim,
+                    # including fractional core/outer-boundary coverage.
+                    lo = math.floor(min(bounds)-.5)
+                    hi = math.ceil(max(bounds)+.5)
+                    casing = frame[y,lo:hi+1,:3]
+                    self.assertGreater(len(casing),0)
+                    self.assertLess(int(np.min(casing.max(axis=1))),220)
+                np.testing.assert_allclose(frame[y,int(center),:3],[255,255,255],atol=1,rtol=0)
+                pixels = frame[y,round(center-4*scale):round(center+4*scale),:3].astype(float)/255
+                linear = np.where(pixels <= .04045,pixels/12.92,((pixels+.055)/1.055)**2.4)
+                rim = np.array([8.,6.,5.])/255
+                rim_linear = np.where(rim <= .04045,rim/12.92,((rim+.055)/1.055)**2.4)
+                # On a white waveform a white core contributes no darkness;
+                # the integrated dark area is the two0.5pt casing strips.
+                rim_coverage = np.clip((1-linear)/(1-rim_linear),0,1).mean(axis=1)
+                self.assertAlmostEqual(float(rim_coverage.sum()/scale),1.,delta=.04)
+
+    def test_hot_cue_stems_widen_without_grid_ticks_or_changes_to_flags_and_mini(self):
+        import numpy as np
+
+        self.host.resize(800, 166)
+        self.app.processEvents()
+        self.assertTrue(self.deck.begin_track(706))
+        self.assertTrue(self.deck.set_analysis(dict(
+            _overview_heights=bytes(6000), _overview_rgb=bytes(18000),
+            sample_rate=150.), 706))
+        cues = [dict(kind='hot', slot=0, position_ms=20000),
+                dict(kind='hot', slot=1, position_ms=25000),
+                dict(kind='memory', slot=0, position_ms=19900)]
+        self.deck.set_cues(cues)
+        self.deck.set_session_cue(19800)
+        red = np.array([111, 55, 255])
+        background = np.array([18, 14, 13])
+        reference_flag = reference_mini = None
+        hot_cues=[cue for cue in cues if cue["kind"]=="hot"]
+
+        def linear(value):
+            return np.where(value <= .04045, value/12.92, ((value+.055)/1.055)**2.4)
+
+        def smooth(value):
+            value=max(0.,min(1.,value))
+            return value*value*(3-2*value)
+
+        def depth(zoom,beat):
+            if zoom<=128:
+                return (4. if beat==1 else 3.)+3*smooth((zoom-24.)/104.)
+            factor=(.55+.45*smooth((zoom-128.)/128.) if beat==1
+                    else .5+.5*smooth((zoom-64.)/320.))
+            return 5*factor
+
+        def bottom_priority(combined,grid,plain,zoom,beat,center,scale,*,aligned,marker_center):
+            top=math.floor((166-depth(zoom,beat)-1)*scale)
+            left,right=int(center-7*scale),int(center+7*scale)+1
+            original=grid[top:,left:right,:3]
+            if zoom<=128:
+                # Derive the positive analytic tick footprint independently
+                # of the trace's diagnostic Gray-code strip underneath it.
+                width=(1.1+.3*smooth((zoom-24.)/104.) if beat==1
+                       else .9+.25*smooth((zoom-24.)/104.))
+                xs=np.arange(left,right)+.5
+                ys=np.arange(top,combined.shape[0])+.5
+                covered=(np.abs(xs-marker_center)[None,:]<width*scale/2+.5) & (
+                    ((combined.shape[0]-ys)/scale)[:,None]<depth(zoom,beat))
+            else:
+                marker=np.array([87,56,255] if beat==1 else [148,132,125])
+                covered=np.max(np.abs(original.astype(int)-marker),axis=2)<=1
+            self.assertTrue(np.any(covered),'grid-only bottom marker footprint missing')
+            np.testing.assert_array_equal(combined[top:,left:right,:3][covered],original[covered])
+            untouched=~covered
+            if not aligned:
+                # A separate nearby guide retains its own white core/rim;
+                # only untouched background can equal a cue-only surface.
+                untouched &= np.all(original==background,axis=2)
+            self.assertTrue(np.any(untouched))
+            # Use the actual cue-only bottom surface: native frame traces
+            # include a diagnostic Gray-code strip beneath the cue layer.
+            expected=plain[top:,left:right,:3]
+            np.testing.assert_array_equal(combined[top:,left:right,:3][untouched],expected[untouched])
+
+        for zoom in (24, 32, 48, 64, 92, 128, 184, 256, 384, 576, 864, 1152, 1500):
+            for offset in (60., 60.25, 60.5, 60.75):
+                with self.subTest(zoom=zoom, offset=offset):
+                    self.deck.set_cues(cues)
+                    self.deck.set_session_cue(19800)
+                    self.assertTrue(self.deck.set_grid([], 706))
+                    frame, row = self._capture_zoom_guide_frame(
+                        zoom, f'cue-{zoom}-{offset}', offset=offset, crop_width=16384)
+                    scale = float(row['drawable_scale'])
+                    center = frame.shape[1]/2 + offset*scale
+                    x0, x1 = int(center-6*scale), int(center+6*scale)+1
+                    self.deck.set_cues(hot_cues)
+                    self.deck.set_session_cue(None)
+                    cue_plain,_row=self._capture_zoom_guide_frame(
+                        zoom,f'bottom-cue-only-{zoom}-{offset}',offset=offset,crop_width=16384)
+                    for beat in (1,2):
+                        self.deck.set_cues([])
+                        self.deck.set_session_cue(None)
+                        self.assertTrue(self.deck.set_grid([[beat,20000,120]],706))
+                        grid,_row=self._capture_zoom_guide_frame(
+                            zoom,f'bottom-grid-{beat}-{zoom}-{offset}',offset=offset,crop_width=16384)
+                        self.deck.set_cues(hot_cues)
+                        combined,_row=self._capture_zoom_guide_frame(
+                            zoom,f'overlap-{beat}-{zoom}-{offset}',offset=offset,crop_width=16384)
+                        # The middle still equals the cue alone, including
+                        # partial edge coverage. Bottom markers independently
+                        # retain priority over the newly shortened cue stem.
+                        np.testing.assert_array_equal(
+                            combined[round(70*scale):round(150*scale),x0:x1,:3],
+                            frame[round(70*scale):round(150*scale),x0:x1,:3])
+                        bottom_priority(combined,grid,cue_plain,zoom,beat,center,scale,aligned=True,marker_center=center)
+                    focus = max(0.,min(1.,(zoom-128.)/128.))
+                    focus = focus*focus*(3-2*focus)
+                    expected_width = 1.1+.9*focus
+                    for point in (70, 95, 120, 145):
+                        pixels = frame[round(point*scale),x0:x1,:3].astype(float)/255
+                        # Use the strongest cue/background channel so an
+                        # encoded dark-channel rounding error is not amplified.
+                        coverage = np.clip((linear(pixels[:,2])-linear(background[2]/255))
+                            /(linear(red[2]/255)-linear(background[2]/255)),0,1)
+                        total = float(coverage.sum())
+                        self.assertGreater(total,0,'hot cue acquired the grid tick-only policy')
+                        self.assertAlmostEqual(total/scale,expected_width,delta=.04)
+                        centroid = float(np.dot(np.arange(x0,x1)+.5,coverage)/total)
+                        self.assertAlmostEqual(centroid,center,delta=.08*scale)
+                        expected_linear = linear(background/255)+coverage[:,None]*(
+                            linear(red/255)-linear(background/255))
+                        expected_color = np.where(expected_linear<=.0031308,
+                            expected_linear*12.92,1.055*expected_linear**(1/2.4)-.055)*255
+                        self.assertLessEqual(float(np.abs(pixels*255-expected_color).max()),2)
+                    if offset == 60.:
+                        flag = frame[round(49*scale):round(66*scale),
+                            round(center-12*scale):round(center+12*scale),:3]
+                        mini = frame[:round(29*scale),round(489*scale):round(511*scale),:3]
+                        self.assertGreater(int(np.max(flag)),200)
+                        self.assertGreater(int(np.max(mini)),150)
+                        if reference_flag is None:
+                            reference_flag,reference_mini=flag.copy(),mini.copy()
+                        else:
+                            np.testing.assert_array_equal(flag,reference_flag)
+                            np.testing.assert_array_equal(mini,reference_mini)
+                    # Memory/session remain arrows only, never new stems.
+                    for delta in (.1,.2):
+                        arrow_x=round(center-delta*zoom*scale)
+                        np.testing.assert_array_equal(frame[round(95*scale),arrow_x,:3],background)
+            self.deck.set_cues(hot_cues)
+            self.deck.set_session_cue(None)
+            self.assertTrue(self.deck.set_grid([],706))
+            near_plain,_row=self._capture_zoom_guide_frame(
+                zoom,f'near-bottom-plain-{zoom}',offset=60.25,crop_width=16384)
+            for beat in (1,2):
+                with self.subTest(zoom=zoom,beat=beat,nearby=True):
+                    shift=max(1,round(750/zoom))
+                    self.deck.set_cues([])
+                    self.deck.set_session_cue(None)
+                    self.assertTrue(self.deck.set_grid([[beat,20000+shift,120]],706))
+                    grid,row=self._capture_zoom_guide_frame(
+                        zoom,f'near-bottom-grid-{beat}-{zoom}',offset=60.25,crop_width=16384)
+                    scale=float(row['drawable_scale'])
+                    center=grid.shape[1]/2+60.25*scale
+                    self.deck.set_cues(hot_cues)
+                    combined,_row=self._capture_zoom_guide_frame(
+                        zoom,f'near-bottom-cue-{beat}-{zoom}',offset=60.25,crop_width=16384)
+                    bottom_priority(combined,grid,near_plain,zoom,beat,center,scale,aligned=False,
+                                    marker_center=center+shift*zoom*scale/1000)
+                    if zoom==184 and beat==1 and scale==2:
+                        # The original GPU-quantized edge painted this pixel
+                        # red while its continuous cue mask left it pink.
+                        # Shared continuous ownership puts it outside the
+                        # canonical triangle, with the cue still unbroken.
+                        x=int(center)
+                        y=326
+                        self.assertGreater(int(np.max(np.abs(
+                            grid[y,x,:3].astype(int)-np.array([87,56,255])))),1)
+                        np.testing.assert_array_equal(combined[y,x,:3],near_plain[y,x,:3])
+        self.deck.set_cues(hot_cues)
+        self.deck.set_session_cue(None)
+        self.assertTrue(self.deck.set_grid([],706))
+        plain,row=self._capture_zoom_guide_frame(1500,'cue-neighbor-plain',offset=60.25,crop_width=16384)
+        scale=float(row['drawable_scale'])
+        center=plain.shape[1]/2+60.25*scale
+        np.testing.assert_allclose(plain[-1,int(center),:3],red,atol=1,rtol=0)
+        self.assertTrue(self.deck.set_grid([[1,21000,120]],706))
+        far,_row=self._capture_zoom_guide_frame(1500,'cue-far-guide',offset=60.25,crop_width=16384)
+        roi=(slice(round(70*scale),None),slice(int(center-6*scale),int(center+6*scale)+1))
+        np.testing.assert_array_equal(plain[roi],far[roi])
+        self.assertTrue(self.deck.set_grid([[1,20001,120]],706))
+        nearby,_row=self._capture_zoom_guide_frame(1500,'cue-neighbor-guide',offset=60.25,crop_width=16384)
+        middle=(slice(round(70*scale),round(150*scale)),roi[1])
+        self.assertTrue(np.any(plain[middle]!=nearby[middle]),'distinct1ms guide was suppressed')
+        self.deck.set_cues([])
+        self.assertTrue(self.deck.set_grid([[1,20000,120]],706))
+        restored,_row=self._capture_zoom_guide_frame(1500,'cue-removed-guide',offset=60.25,crop_width=16384)
+        np.testing.assert_array_equal(restored[round(100*scale),int(center),:3],[255,255,255])
+
     def test_grid_only_update_preserves_audio_wave_cues_and_native_partial_bar_numbering(self):
         self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
         self._wait_until(lambda: self.deck.duration() > 0)
@@ -1532,11 +1947,10 @@ class NativeDeckContract(unittest.TestCase):
         # The scrolling waveform uses this peak-preserving pyramid at every
         # zoom; PWV7 is now only a fallback while the additive cache is absent.
         self.assertEqual(self.deck.diagnostic_audio_detail_mip_count(), 6)
-        # Two ushort polarity peaks plus signed min/max per sample, including
-        # all mip levels. The old WaveSample pyramid consumed 16 bytes/sample
-        # and duplicated RGB.
-        self.assertLessEqual(
-            self.deck.diagnostic_audio_detail_buffer_bytes(), 128)
+        # Six finest cells produce 16 original 8-byte mip rows. The shared
+        # allocation appends two 8-byte nodes for its single range-index leaf.
+        self.assertEqual(
+            self.deck.diagnostic_audio_detail_buffer_bytes(), (16 + 2) * 8)
         for zoom in (
                 24.0, 32.0, 48.0, 64.0, 92.0, 128.0, 184.0,
                 256.0, 384.0, 576.0, 864.0, 1152.0, 1500.0):
@@ -1851,7 +2265,7 @@ class NativeDeckContract(unittest.TestCase):
             self.deck.diagnostic_audio_detail_mip_count(), len(divisors))
         self.assertEqual(
             self.deck.diagnostic_audio_detail_buffer_bytes(),
-            sum(counts) * 8)
+            (sum(counts) + 2) * 8)
 
     @unittest.skipUnless(shutil.which("lame"), "LAME encoder fixture unavailable")
     def test_mp3_header_and_native_decoder_use_the_same_origin(self):
@@ -2097,6 +2511,68 @@ class NativeDeckContract(unittest.TestCase):
         # clock must keep moving continuously between CoreAudio callbacks.
         self.assertGreater(len(set(frames)), 55)
 
+    def test_paused_surface_dirty_seek_and_resize_reach_actual_presentation_then_sleep(self):
+        import numpy as np
+
+        self.host.resize(800, 166)
+        self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
+        self._wait_until(lambda: self.deck.duration() > 0)
+        self.deck.begin_track(301)
+        self.deck.set_waveform_mode('RGB')
+        overview = {'_overview_heights': bytes([160]) * 300,
+                    '_overview_rgb': bytes([14, 0, 0]) * 300,
+                    'sample_rate': 150.0}
+        detail = {'_blue_detail': bytes([255]) * 300,
+                  '_rgb_detail': bytes.fromhex('e07c') * 300,
+                  '_detail_bands': bytes([60, 45, 30]) * 300,
+                  '_audio_detail': {'rate': 1000.0, 'base_count': 2000,
+                      'mip_divisors': [1], 'mip_counts': [2000],
+                      'range_min_mips': [struct.pack('<h', -8000) * 2000],
+                      'range_max_mips': [struct.pack('<h', 12000) * 2000],
+                      'encoding': 'song-anchored-extrema-i16le-v1'}}
+        self.assertEqual(self.deck.set_complete_analysis(overview, detail, 301),
+                         (True, True))
+        self.deck.set_cues([dict(kind='hot', slot=0, position_ms=500),
+                            dict(kind='memory', slot=0, position_ms=1500)])
+        self.assertNotEqual(self.deck.playbackState(), PlaybackState.PLAYING)
+        self.addCleanup(self.deck.diagnostic_cancel_frame_trace)
+        for name, action, expected_frame in (
+                ('dirty', self.deck.request_display, 0),
+                ('seek', lambda: self.deck.setPosition(1000), 44100),
+                ('resize', lambda: self.host.resize(901, 182), 44100)):
+            with self.subTest(action=name):
+                before = self.deck.diagnostic_display_stats()[0]
+                self.deck.diagnostic_begin_frame_trace(8, 64, include_overview=True)
+                action()
+                self._wait_until(lambda: self.deck.diagnostic_display_stats()[0] > before)
+                output = Path(self.temp.name) / f'paused-actual-{name}-{time.time_ns()}'
+                self.deck.diagnostic_finish_frame_trace(output)
+                manifest = json.loads((output / 'manifest.json').read_text())
+                with (output / 'frames.csv').open() as stream:
+                    records = list(csv.DictReader(stream))
+                pixels = np.frombuffer((output / 'frames.bgra').read_bytes(), dtype='u1').reshape(
+                    len(records), manifest['crop_height_pixels'], 64, 4)
+                accepted = [int(record['sequence']) for record in records
+                            if float(record['actual_presented_time']) > 0
+                            and int(record['generation']) == 301
+                            and int(record['source_frame']) == expected_frame]
+                self.assertTrue(accepted, records)
+                complete = False
+                for index in accepted:
+                    frame = pixels[index, :, :, :3].astype(int)
+                    colored = ((frame.max(2) - frame.min(2) > 24)
+                               & (frame.max(2) > 50))
+                    scale = float(records[index]['drawable_scale'])
+                    mini_bottom = round(28 * scale)
+                    main_top = round(49 * scale)
+                    complete |= bool(colored[:mini_bottom].any() and colored[main_top:].any())
+                self.assertTrue(complete, 'Actual presented frame lacks mini or main waveform')
+                self.assertEqual(self.deck.diagnostic_cue_marker_count(), 2)
+                QTest.qWait(150)  # retire the final acknowledged callback
+                settled = self.deck.diagnostic_display_stats()[0]
+                QTest.qWait(180)
+                self.assertEqual(self.deck.diagnostic_display_stats()[0], settled)
+
     def test_display_link_sleeps_while_the_deck_is_static(self):
         self.deck.request_display()
         QTest.qWait(100)
@@ -2332,10 +2808,235 @@ class NativeDeckContract(unittest.TestCase):
                 frame=np.frombuffer((output/'frames.bgra').read_bytes(),dtype='u1').reshape(manifest['crop_height_pixels'],64,4)
                 # Sample filled interiors at several heights; no ruler, cues,
                 # playhead, envelope boundaries or transparent fine gaps.
-                palette=frame[[len(frame)//2-8,len(frame)//2,len(frame)//2+8],20,:3].astype(int)
-                if reference is None:reference=palette
-                with self.subTest(mode=mode,zoom=zoom):
-                    self.assertLessEqual(int(np.abs(palette-reference).max()),2)
+                sample_rows=np.array([len(frame)//2-8,len(frame)//2,len(frame)//2+8],dtype=float)
+                palette=frame[sample_rows.astype(int),20,:3].astype(int)
+                if reference is None:
+                    reference=palette
+                with self.subTest(mode=mode,zoom=zoom,sample_rows=sample_rows.tolist()):
+                    self.assertLessEqual(float(np.abs(palette-reference).max()),2)
+
+    def test_blue_rgb_zoom48_keeps_isolated_signed_transient_height_between_neighbors(self):
+        import numpy as np
+
+        self.host.resize(800, 166)
+        self.app.processEvents()
+        generation = 618
+        self.assertTrue(self.deck.begin_track(generation))
+        sample_time = np.arange(40000, dtype=float) / 1000
+        amplitude = 1200 + sum(22000 * np.exp(-((sample_time - center) / width) ** 2)
+            for center, width in ((19.5, .020), (20., .004), (20.5, .060)))
+        minimum = np.asarray(-amplitude, dtype='<i2')
+        maximum = np.asarray(amplitude * .8, dtype='<i2')
+        divisors = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]
+        minima, maxima, counts = [], [], []
+        for divisor in divisors:
+            starts = np.arange(0, len(minimum), divisor)
+            minima.append(np.minimum.reduceat(minimum, starts).astype('<i2').tobytes())
+            maxima.append(np.maximum.reduceat(maximum, starts).astype('<i2').tobytes())
+            counts.append(len(starts))
+        overview = dict(_overview_heights=bytes([180]) * 6000,
+            _overview_rgb=bytes([14, 0, 0]) * 6000, sample_rate=150.)
+        detail = dict(_blue_detail=bytes([31]) * 6000,
+            _rgb_detail=bytes.fromhex('e07c') * 6000,
+            _detail_bands=bytes([60, 45, 30]) * 6000,
+            _audio_detail=dict(rate=1000., base_count=40000,
+                mip_divisors=divisors, mip_counts=counts,
+                range_min_mips=minima, range_max_mips=maxima,
+                encoding='song-anchored-extrema-i16le-v1'))
+        self.assertEqual(self.deck.set_complete_analysis(overview, detail, generation), (True, True))
+        for mode in ('BLUE', 'RGB'):
+            heights, palettes = {}, {}
+            for zoom in (32, 48, 64):
+                self.deck.set_waveform_mode(mode)
+                self.deck.set_zoom(zoom)
+                self.deck.set_visual_position(20000 - 60250 / zoom, True)
+                QTest.qWait(30)
+                self.deck.diagnostic_begin_frame_trace(4, 768, include_overview=True)
+                self.deck.request_display()
+                self._wait_until(lambda: self.deck.diagnostic_frame_trace_status()['gpu_completed_frames'] == 4)
+                self._wait_until(lambda: self.deck.diagnostic_frame_trace_status()['presentation_completed_frames'] == 4)
+                output = Path(self.temp.name) / f'isolated-signed-{mode}-{zoom}'
+                self.deck.diagnostic_finish_frame_trace(output)
+                metadata = json.loads((output / 'manifest.json').read_text())
+                with (output / 'frames.csv').open() as stream:
+                    rows = list(csv.DictReader(stream))
+                presented = [index for index, row in enumerate(rows) if float(row['actual_presented_time']) > 0]
+                self.assertTrue(presented)
+                frames = np.frombuffer((output / 'frames.bgra').read_bytes(), dtype='u1').reshape(
+                    len(rows), metadata['crop_height_pixels'], metadata['crop_width_pixels'], 4)
+                frame = frames[presented[-1]]
+                scale = float(rows[presented[-1]]['drawable_scale'])
+                event_x = frame.shape[1] / 2 + 60.25 * scale
+                half_width = zoom * scale * .08
+                # Exclude the overview, ruler and fixed controls. The narrow
+                # center transient shares its song time across all three stops.
+                first_y, last_y = round(65 * scale), round(150 * scale)
+                crop = frame[first_y:last_y, int(event_x - half_width):int(event_x + half_width) + 1, :3]
+                occupied = np.max(np.abs(crop.astype(int) - [18, 14, 13]), axis=2) > 20
+                vertical = np.flatnonzero(np.any(occupied, axis=1))
+                self.assertGreater(len(vertical), 0)
+                heights[zoom] = int(vertical[-1] - vertical[0] + 1)
+                center_y = round((49 + (166 - 49) * .5) * scale)
+                palettes[zoom] = frame[center_y, int(event_x), :3].astype(int)
+            with self.subTest(mode=mode, heights=heights):
+                # Nested source footprints preserve the transient without a
+                # one-stop height gain; one physical row covers quantization.
+                self.assertLessEqual(heights[48], heights[32] + 1)
+                self.assertGreaterEqual(heights[48] + 1, heights[64])
+                # Authored hue stays tied to the same song color field.
+                self.assertLessEqual(int(np.max(np.abs(palettes[48] - palettes[32]))), 8)
+                self.assertLessEqual(int(np.max(np.abs(palettes[48] - palettes[64]))), 8)
+
+    def _zoom_body_packet_frames(self, bounds, *, modes=('BLUE', 'RGB'), phase=0.,
+                                 zooms=(32, 48, 64, 92)):
+        """Actual presented synthetic signed packets, without audio/source IO."""
+        import numpy as np
+
+        self.host.resize(800, 205)
+        self.app.processEvents()
+        generation = getattr(self, '_zoom_body_generation', 690) + 1
+        self._zoom_body_generation = generation
+        self.assertTrue(self.deck.begin_track(generation))
+        divisors = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]
+        counts = [(40000 + divisor - 1)//divisor for divisor in divisors]
+        minimum = [np.full(count, bounds[0], dtype='<i2').tobytes() for count in counts]
+        maximum = [np.full(count, bounds[1], dtype='<i2').tobytes() for count in counts]
+        overview = dict(_overview_heights=bytes([180])*6000,
+            _overview_rgb=bytes([14, 0, 0])*6000, sample_rate=150.)
+        detail = dict(_blue_detail=bytes([31])*6000,
+            _rgb_detail=bytes.fromhex('e07c')*6000,
+            _detail_bands=bytes([60, 45, 30])*6000,
+            _audio_detail=dict(rate=1000., base_count=40000,
+                mip_divisors=divisors, mip_counts=counts,
+                range_min_mips=minimum, range_max_mips=maximum,
+                encoding='song-anchored-extrema-i16le-v1'))
+        self.assertEqual(self.deck.set_complete_analysis(overview, detail, generation), (True, True))
+        frames = {}
+        for mode in modes:
+            self.deck.set_waveform_mode(mode)
+            for zoom in zooms:
+                self.deck.set_zoom(zoom)
+                self.deck.set_visual_position(20000 + phase*1000/(zoom*2), True)
+                QTest.qWait(30)
+                self.deck.diagnostic_begin_frame_trace(8, 768, include_overview=True)
+                self.deck.request_display()
+                self._wait_until(lambda: self.deck.diagnostic_frame_trace_status()['gpu_completed_frames'] == 8)
+                self._wait_until(lambda: self.deck.diagnostic_frame_trace_status()['presentation_completed_frames'] == 8)
+                output = Path(self.temp.name)/f'{self._testMethodName}-{generation}-{mode}-{zoom}'
+                self.deck.diagnostic_finish_frame_trace(output)
+                metadata = json.loads((output/'manifest.json').read_text())
+                with (output/'frames.csv').open() as stream:
+                    rows = list(csv.DictReader(stream))
+                actual = [i for i, row in enumerate(rows) if float(row['actual_presented_time']) > 0]
+                self.assertTrue(actual, (mode, zoom))
+                pixels = np.frombuffer((output/'frames.bgra').read_bytes(), dtype='u1').reshape(
+                    len(rows), metadata['crop_height_pixels'], metadata['crop_width_pixels'], 4)
+                self.assertEqual(int(rows[actual[-1]]['generation']), generation)
+                frames[mode, zoom] = (pixels[actual[-1]].copy(), float(rows[actual[-1]]['drawable_scale']))
+        return frames
+
+    def _zoom_body_profile(self, capture):
+        import numpy as np
+
+        frame, scale = capture
+        y0, y1 = round(56*scale), frame.shape[0]-round(7*scale)
+        x = frame.shape[1]//2 + round(60*scale)
+        rgb = np.median(frame[y0:y1, x-2:x+3, 2::-1], axis=1)
+        occupied = np.max(np.abs(rgb-[13, 14, 18]), axis=1) > 24
+        indices = np.flatnonzero(occupied)
+        self.assertGreater(len(indices), 0)
+        value = rgb/255
+        linear = np.where(value <= .04045, value/12.92, ((value+.055)/1.055)**2.4)
+        luminance = linear @ np.array([.2126, .7152, .0722])
+        center = (indices[0]+indices[-1])/2
+        return dict(height=(indices[-1]-indices[0]+1)/scale,
+            center=(y0+center+.5)/scale, filled_body=np.count_nonzero(luminance >= .15)/scale,
+            top=(y0+indices[0])/scale, bottom=(y0+indices[-1]+1)/scale,
+            palette=rgb[round(center)].astype(int).tolist())
+
+    def test_blue_rgb_constant_signed_body_keeps_height_center_and_hue_at_every_zoom(self):
+        import numpy as np
+
+        zooms = (24, 32, 48, 64, 92, 128, 184, 256, 384, 576, 864, 1152, 1500)
+        captures = self._zoom_body_packet_frames((-10000, 18000), zooms=zooms)
+        for mode in ('BLUE', 'RGB'):
+            reference_frame, scale = captures[mode, 24]
+            reference = self._zoom_body_profile(captures[mode, 24])
+            lane = slice(round(56*scale), reference_frame.shape[0]-round(7*scale))
+            for zoom in zooms:
+                body = self._zoom_body_profile(captures[mode, zoom])
+                with self.subTest(mode=mode, zoom=zoom, body=body, reference=reference):
+                    # A constant source has no new detail to reveal. Zoom
+                    # must change neither its extent nor its physical palette.
+                    self.assertEqual(body['height'], reference['height'])
+                    self.assertEqual(body['filled_body'], reference['filled_body'])
+                    self.assertEqual(body['center'], reference['center'])
+                    np.testing.assert_array_equal(captures[mode, zoom][0][lane], reference_frame[lane])
+                    self.assertGreater(body['top'], 60)
+                    self.assertLess(body['bottom'], 194)
+
+    def test_zoom48_quiet_cross_zero_and_one_sided_packets_keep_exact_main_pixels(self):
+        import numpy as np
+
+        for bounds in ((-4, 8), (7000, 13000)):
+            captures = self._zoom_body_packet_frames(bounds)
+            for mode in ('BLUE', 'RGB'):
+                frame, scale = captures[mode, 48]
+                lane = slice(round(56*scale), frame.shape[0]-round(7*scale))
+                for zoom in (32, 64, 92):
+                    with self.subTest(bounds=bounds, mode=mode, zoom=zoom):
+                        self.assertTrue(np.array_equal(frame[lane], captures[mode, zoom][0][lane]))
+
+    def test_zoom48_broad_body_keeps_three_band_control_pixels_and_fractional_phase_stable(self):
+        import numpy as np
+
+        first = self._zoom_body_packet_frames((-10000, 18000), modes=('BLUE', 'RGB', '3BAND'), phase=.375)
+        second = self._zoom_body_packet_frames((-10000, 18000), modes=('BLUE', 'RGB', '3BAND'), phase=.875)
+        for mode in ('BLUE', 'RGB', '3BAND'):
+            for zoom in (32, 48, 64, 92):
+                frame, scale = first[mode, zoom]
+                lane = slice(round(56*scale), frame.shape[0]-round(7*scale))
+                with self.subTest(mode=mode, zoom=zoom):
+                    self.assertTrue(np.array_equal(frame[lane], second[mode, zoom][0][lane]))
+                    if mode == '3BAND':
+                        self.assertTrue(np.array_equal(frame[lane], first[mode, 48][0][lane]))
+
+    def test_zoom48_body_is_continuous_at_both_signed_zero_crossing_boundaries(self):
+        import numpy as np
+
+        def center_color(capture, profile):
+            frame, scale = capture
+            column = frame.shape[1]//2 + round(60*scale)
+            row = profile['center']*scale-.5
+            return np.array([np.interp(row, np.arange(len(frame)), frame[:,column,channel])
+                             for channel in range(3)])
+
+        for amplitude in (12000, 16000):
+            for reflected in (False, True):
+                captures = {}
+                for depth in (0, 1, 2):
+                    bounds = (-amplitude, depth) if reflected else (-depth, amplitude)
+                    captures[depth] = self._zoom_body_packet_frames(bounds)
+                for mode in ('BLUE', 'RGB'):
+                    profiles = {depth: {zoom: self._zoom_body_profile(captures[depth][mode,zoom])
+                                        for zoom in (32,48,64)} for depth in (0,1,2)}
+                    for depth in (1,2):
+                        prior = profiles[0][48]
+                        current = profiles[depth][48]
+                        with self.subTest(amplitude=amplitude, reflected=reflected, mode=mode, depth=depth,
+                                          prior=prior, current=current):
+                            # The source's own1–2LSB/LUT change already moves
+                            # an edge.48mustnot add a finite several-point step.
+                            self.assertLessEqual(abs(current['height']-prior['height']),1.5)
+                            for zoom in (32,64):
+                                before = profiles[0][zoom]
+                                after = profiles[depth][zoom]
+                                for edge in ('top','bottom','center'):
+                                    self.assertAlmostEqual(current[edge]-prior[edge],
+                                        after[edge]-before[edge],delta=.5)
+                                self.assertLessEqual(float(np.abs(
+                                    center_color(captures[depth][mode,48],current)
+                                    - center_color(captures[depth][mode,zoom],after)).max()),2)
 
     def test_rgb_palette_is_not_dimmed_by_zero_compact_height(self):
         import numpy as np

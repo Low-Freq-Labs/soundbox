@@ -140,6 +140,56 @@ int main() {
     envelope.begin();
     assert(envelope.completed() == direct);
     assert(envelope.sample() == 0);
+    // A released cue can be waiting on a seek/refill with no PCM to render.
+    // The silent callback clock must finish its fade out, so pause/return is
+    // not delayed until that decoder happens to produce another sample.
+    envelope.set(1);
+    envelope.begin();
+    auto released = envelope.ramp(0, 132);
+    envelope.begin();
+    envelope.silence_tail(64);
+    assert(envelope.completed() < released);
+    envelope.silence_tail(64);
+    assert(envelope.completed() < released);
+    envelope.silence_tail(4);
+    assert(envelope.completed() == released);
+    assert(envelope.sample() == 0);
+    // Silent partial/empty buffers cannot consume an incoming attack. The
+    // first real PCM sample must still start at zero after refill completes.
+    auto attack = envelope.ramp(1, 4);
+    envelope.begin();
+    envelope.silence_tail(4096);
+    assert(envelope.completed() < attack);
+    assert(envelope.sample() == 0);
+    assert(envelope.sample() == .25f);
+    assert(envelope.sample() == .5f);
+    assert(envelope.sample() == .75f);
+    envelope.finish();
+    assert(envelope.completed() == attack);
+    // A new attack superseding an unfinished silent release must not inherit
+    // the old tail's completion or be consumed by the remaining silent block.
+    auto abandoned_release = envelope.ramp(0, 132);
+    envelope.begin();
+    envelope.silence_tail(64);
+    auto retrigger = envelope.ramp(1, 4);
+    envelope.begin();
+    envelope.silence_tail(4096);
+    assert(envelope.completed() < abandoned_release);
+    assert(envelope.completed() < retrigger);
+    for (int i = 0; i < 4; ++i) envelope.sample();
+    envelope.finish();
+    assert(envelope.completed() == retrigger);
+    // Full PCM callbacks have no silent remainder. A zero-length tail must
+    // preserve the last gain sample exactly for a following command's start.
+    envelope.set(1);
+    envelope.begin();
+    envelope.ramp(0, 4);
+    envelope.begin();
+    assert(envelope.sample() == 1);
+    envelope.silence_tail(0);
+    envelope.ramp(1, 4);
+    envelope.begin();
+    assert(envelope.sample() == 1);
     // Concurrent publication never moves completion backwards or acknowledges
     // a command the sole consumer has not accepted.
     std::atomic<bool> done{false};

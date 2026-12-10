@@ -111,7 +111,7 @@ def measure_gesture(app, window, dispatch, capture=lambda: None):
     app.processEvents()
     painted = not window.grab().isNull()
     elapsed = (time.perf_counter() - before) * 1000
-    return dict(accepted=accepted, immediate=immediate, request_return_ms=returned,
+    return dict(accepted=accepted, immediate=immediate, started_at=before, request_return_ms=returned,
                 feedback_proxy_ms=elapsed, painted=painted, snapshot_ms=snapshot_ms)
 
 
@@ -332,6 +332,27 @@ def gui_component(args):
         events = []
         previews = []
         commits = []
+        admitted_preparations = []
+        prepared_results = {}
+        durable_preparations = {}
+        lane = w.prep_controller.state_lane
+        admit_preparation = lane.admit_preparation
+
+        def observed_preparation(*values, **options):
+            accepted = admit_preparation(*values, **options)
+            if accepted:
+                admitted_preparations.append(lane.queue[-1]['gesture'].operation_id)
+            return accepted
+
+        def prepared_feedback(identity, job):
+            selected = w.player_bar.current_track() == job['track_id']
+            painted = not w.grab().isNull() if selected else None
+            prepared_results[identity] = dict(job=job, prepared_at=time.perf_counter(),
+                selected=selected, painted=painted)
+
+        lane.gesture_prepared.connect(prepared_feedback)
+        lane.gesture_durable.connect(lambda identity: durable_preparations.update({identity: time.perf_counter()}))
+        case.enterContext(mock.patch.object(lane, 'admit_preparation', side_effect=observed_preparation))
         hold, entered, release, close_hold = timed_gate(args.hold_ms)
         holds.append(close_hold)
         repository = case.repository
@@ -393,6 +414,7 @@ def gui_component(args):
                 value = metadata_value(action['field'], action['round'], tid)
                 dispatch = lambda: metadata.enqueue(tid, {action['field']: value},
                     catalogs=w.lib.source_metadata_catalogs)
+            preparation_count = len(admitted_preparations)
             measured = measure_gesture(case.app, w, dispatch,
                 capture=lambda: (pb._live_cues, pb.wave._beats,
                     dict(metadata.display_fields(w.lib.tracks_by_id[tid])) if action['kind'] == 'metadata' else {}))
@@ -401,7 +423,11 @@ def gui_component(args):
             elapsed = measured['feedback_proxy_ms']
             painted = measured['painted']
             previews.append(measured['immediate'])
+            preparation_id = (admitted_preparations[-1]
+                              if len(admitted_preparations) != preparation_count else None)
             events.append(dict(index=index, **action, value=value, accepted=accepted is True,
+                               preparation_id=preparation_id, dispatched_at=measured['started_at'],
+                               feedback_mode='async-complete-preview' if preparation_id else 'immediate-preview',
                                visible_pending=None, painted=painted, request_return_ms=returned, snapshot_ms=measured['snapshot_ms'],
                                refusal_reason=(notices[-1] if len(notices) > notice_count else 'Control refused without a new status') if not accepted else '',
                                feedback_proxy_ms=elapsed, native_depth=len(w.prep_controller.pending),
@@ -419,6 +445,28 @@ def gui_component(args):
         heartbeat_result = heartbeat.stop()
         timed_duration_ms = (time.perf_counter() - started) * 1000
         oracle_started = time.perf_counter()
+        immediate_events = [dict(event) for event in events]
+        replay_gui_events(original, immediate_events, previews,
+                          w.lib.tracks_by_id, w.lib.source_metadata_catalogs)
+        for event, immediate in zip(events, immediate_events, strict=True):
+            event['immediate_preview_matches'] = immediate['visible_pending']
+        for index, event in enumerate(events):
+            identity = event.get('preparation_id')
+            if identity is None:
+                continue
+            prepared = prepared_results.get(identity)
+            durable = durable_preparations.get(identity)
+            if prepared is None or durable is None:
+                errors = {track: str(error) for track, error in w.prep_controller.errors.items()}
+                retained = [str(error) for _row, error in lane.failed]
+                raise RuntimeError('Accepted asynchronous prep lacks complete preview or canonical acknowledgement: '
+                                   + identity + '; errors=' + repr(errors) + '; retained=' + repr(retained))
+            job = prepared['job']
+            previews[index] = (job['cues'], job['grid'], previews[index][2])
+            event['prepared_feedback_ms'] = (prepared['prepared_at'] - event['dispatched_at']) * 1000
+            event['canonical_durable_ms'] = (durable - event['dispatched_at']) * 1000
+            event['prepared_selected_track'] = prepared['selected']
+            event['prepared_paint_proxy'] = prepared['painted']
         expected, expected_metadata = replay_gui_events(original, events, previews,
             w.lib.tracks_by_id, w.lib.source_metadata_catalogs)
         oracle_ms = (time.perf_counter() - oracle_started) * 1000
@@ -448,7 +496,15 @@ def gui_component(args):
             grid_rows=args.grid_rows, browser_tracks=args.browser_tracks,
             requested=len(events), accepted=sum(row['accepted'] for row in events),
             refused=[row for row in events if not row['accepted']],
-            missing_immediate_feedback=[row for row in events if row['accepted'] and not row['visible_pending']],
+            missing_immediate_feedback=[row for row in events
+                                        if row['accepted'] and not row['immediate_preview_matches']],
+            missing_complete_feedback=[row for row in events if row['accepted'] and not row['visible_pending']],
+            async_preparation_count=len(admitted_preparations),
+            feedback_endpoint='Immediate preview, or complete generation-bound async preview after worker preparation',
+            prepared_feedback_summary=(distribution([row['prepared_feedback_ms'] for row in events
+                if row.get('preparation_id')]) if admitted_preparations else None),
+            canonical_durability_summary=(distribution([row['canonical_durable_ms'] for row in events
+                if row.get('preparation_id')]) if admitted_preparations else None),
             exact_final_prep=actual_state == expected_state, exact_final_metadata=overlays_match,
             expected_metadata=expected_metadata, actual_metadata=current_metadata,
             metadata_pending=deepcopy(metadata.pending),
@@ -461,7 +517,8 @@ def gui_component(args):
             native_sql_performed=False,
             limits=['Dispatch and synchronous Qt paint proxies, not physical human-input-to-pixel latency.',
                     'Independent oracle replay follows the timed burst and worker drain; no heartbeat windows are subtracted.',
-                    'Preview rows/queues are retained at handler return; production replaces those values. Snapshot access overhead is separately recorded.',
+                    'Immediate rows are retained at handler return. Async long-grid rows are retained from the actual complete preparation publication; prepared_feedback_ms and canonical_durable_ms retain that queue latency separately.',
+                    'Async prepared paint proxies exist only while that gesture\'s track is still selected; other tracks retain complete model-preparation evidence without a display-latency claim.',
                     'Metadata feedback captures actual controller.display_fields(track) at handler return; observer cost is separately recorded, and Qt paint remains a proxy rather than screen OCR.',
                     'Native prep source is an inert sentinel; only local durable intentions are measured here.',
                     'The inert decoder skips waveform delivery; simulated loads install actual prep.grid_view, with installation/verification included in switch time.',
@@ -694,6 +751,15 @@ def validate_evidence(component, result):
             raise ValueError('Accepted GUI intentions differ from canonical final state')
         if not result.get('local_workers_drained') or result.get('admission_errors'):
             raise ValueError('GUI canonical writes failed or did not drain')
+        for event in accepted:
+            if not event.get('preparation_id'):
+                continue
+            if any(key not in event for key in ('prepared_feedback_ms', 'canonical_durable_ms')):
+                raise ValueError('Asynchronous preparation needs complete feedback and durability endpoints')
+            distribution([event['prepared_feedback_ms'], event['canonical_durable_ms']])
+            if (not event.get('visible_pending') or event.get('prepared_paint_proxy') is False
+                    or event['canonical_durable_ms'] < event['prepared_feedback_ms']):
+                raise ValueError('Asynchronous preparation lost its complete preview or ordered acknowledgement')
     else:
         if not result.get('exact_final') or not result.get('workers_drained'):
             raise ValueError('Native metadata final state or worker drain is incomplete')

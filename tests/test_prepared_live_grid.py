@@ -45,8 +45,10 @@ class PreparedLiveGrid(_PlayerFixture, unittest.TestCase):
 
     def assert_shared_surface(self, host, frozen, *, beat_grid_identity=True):
         self.assertIs(host._live_grid[0], frozen)
-        self.assertIsNot(host._analysis_parts['beats'], frozen)
-        self.assertIsNot(host.wave._beats, frozen)
+        self.assertIs(host._analysis_parts['beats'], frozen)
+        self.assertIs(host.wave._beats, frozen)
+        with self.assertRaises(TypeError):
+            host._analysis_parts['beats'].append([1, 999, 128.0])
         for expected, analysis, wave in zip(frozen, host._analysis_parts['beats'], host.wave._beats):
             self.assertIs(analysis, expected)
             self.assertIs(wave, expected)
@@ -258,6 +260,7 @@ class PreparedLiveGrid(_PlayerFixture, unittest.TestCase):
         pb.playback_error.connect(errors.append)
         worker = SimpleNamespace(path=pb._src_path, analysis_path=pb._analysis_path,
             generation=pb._analysis_generation, error='Generated section failure',
+            preparation_serial=pb._waveform_serial,
             isInterruptionRequested=lambda: False)
         pb._start_waveform.reset_mock()
         pb._wf_done(worker)

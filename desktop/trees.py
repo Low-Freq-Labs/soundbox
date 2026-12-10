@@ -16,7 +16,7 @@ from PySide6.QtCore import QEvent, QMimeData, QModelIndex, QPersistentModelIndex
 from PySide6.QtGui import QBrush, QColor, QDrag, QFontMetrics, QIcon, QPainter, QPainterPath, QPainterPathStroker, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QLineEdit, QStyledItemDelegate, QTableView,
-    QTreeWidget, QTreeWidgetItem, QStyle, QStyleOptionViewItem,
+    QTreeView, QTreeWidget, QTreeWidgetItem, QStyle, QStyleOptionViewItem,
 )
 
 from . import theme
@@ -345,11 +345,96 @@ class GraveyardTree(NoTypeAhead, QTreeWidget):
     """Read-only audition selection; native text entry must not claim held C."""
 
 
-class ArtistsTree(NoTypeAhead, QTreeWidget):
+class ArtistsTree(NoTypeAhead, QTreeView):
     """The Artists browser page (artist folders → song rows). Drag source: a
     track row carries its own id; an artist row carries ALL its tracks — drop
     either onto a SoundBox playlist to add them (same `trk` mime the track table
     uses, so the existing SoundBoxTree drop handling works unchanged)."""
+
+    itemChanged = Signal(object, int)
+    itemDoubleClicked = Signal(object, int)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from .artists_model import ArtistsModel
+        self._artists_model = ArtistsModel(self)
+        self.setModel(self._artists_model)
+        self.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._retained_current = None
+        self._artists_model.itemEdited.connect(self.itemChanged)
+        self.doubleClicked.connect(self._artist_double_clicked)
+
+    def _artist_double_clicked(self, index):
+        item = self.itemFromIndex(index)
+        if item is not None:
+            self.itemDoubleClicked.emit(item, index.column())
+
+    def setHeaderLabels(self, labels):
+        model = self._artists_model
+        model._labels = list(labels)
+        self.setColumnCount(len(labels))
+        model.headerDataChanged.emit(Qt.Horizontal, 0, len(labels) - 1)
+
+    def setColumnCount(self, count):
+        model = self._artists_model
+        if count != model._columns:
+            model.beginResetModel()
+            model._columns = count
+            model.endResetModel()
+
+    def columnCount(self):
+        return self._artists_model.columnCount()
+
+    def topLevelItemCount(self):
+        return len(self._artists_model.groups)
+
+    def topLevelItem(self, row):
+        names = self._artists_model._all_names
+        return self._artists_model.headers[names[row]] if 0 <= row < len(names) else None
+
+    def indexFromItem(self, item, column=0):
+        return self._artists_model.item_index(item, column)
+
+    def itemFromIndex(self, index):
+        return self._artists_model.item(index)
+
+    def itemAt(self, position):
+        return self.itemFromIndex(self.indexAt(position))
+
+    def visualItemRect(self, item):
+        return self.visualRect(self.indexFromItem(item))
+
+    def scrollToItem(self, item, hint=QAbstractItemView.EnsureVisible):
+        self.scrollTo(self.indexFromItem(item), hint)
+
+    def editItem(self, item, column=0):
+        return self.edit(self.indexFromItem(item, column))
+
+    def selectedItems(self):
+        return [self.itemFromIndex(index) for index in self.selectionModel().selectedRows()
+                if index.isValid()]
+
+    def currentItem(self):
+        return self.itemFromIndex(self.currentIndex()) or self._retained_current
+
+    def currentColumn(self):
+        return self.currentIndex().column()
+
+    def setCurrentItem(self, item, column=0, command=None):
+        from PySide6.QtCore import QItemSelectionModel
+        self._retained_current = item
+        if command is None:
+            command = QItemSelectionModel.ClearAndSelect
+        index = self.indexFromItem(item, column)
+        self.selectionModel().setCurrentIndex(index, command | QItemSelectionModel.Rows)
+
+    def currentChanged(self, current, previous):
+        if current.isValid():
+            self._retained_current = self.itemFromIndex(current)
+        super().currentChanged(current, previous)
+
+    def columnAt(self, position):
+        return self.header().logicalIndexAt(position)
 
     @staticmethod
     def _ids(items) -> list[str]:

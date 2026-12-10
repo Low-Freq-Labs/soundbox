@@ -678,6 +678,7 @@ def reset_manifest_probe() -> None:
 # Interactive stages always read fresh bytes and validate source identity. Only
 # their repeated JSON decoding is shared, bounded to the last exact header.
 _manifest_parse: ContextVar[list[tuple[bytes, dict]] | None] = ContextVar('manifest_parse', default=None)
+_selected_record: ContextVar[SelectedRecordRead | None] = ContextVar('selected_record', default=None)
 
 
 @contextmanager
@@ -699,8 +700,140 @@ def _parse_manifest(encoded: bytes) -> dict:
     return manifest
 
 
+class SelectedRecordChanged(RuntimeError):
+    """A selected load no longer owns the cache/audio bytes it opened."""
+
+
+class SelectedRecordCancelled(RuntimeError):
+    """Stop expensive selected-cache work between independently checked sections."""
+
+
+def _record_epoch(value):
+    return (value.st_dev, value.st_ino, value.st_mode, value.st_size,
+            value.st_mtime_ns, value.st_ctime_ns)
+
+
+def _header_from_handle(target: Path, handle, source_stat, track_id) -> tuple[Path, dict, int] | None:
+    header = handle.read(_HEADER.size)
+    if len(header) != _HEADER.size:
+        return None
+    magic, manifest_size = _HEADER.unpack(header)
+    if magic != _MAGIC or manifest_size <= 0:
+        return None
+    encoded = handle.read(manifest_size)
+    if len(encoded) != manifest_size:
+        return None
+    manifest = _parse_manifest(encoded)
+    if (manifest.get('schema') != SCHEMA
+            or manifest.get('track_id') != str(track_id)):
+        return None
+    if not _source_identity_matches(target, manifest, source_stat):
+        return None
+    return target, manifest, _HEADER.size + manifest_size
+
+
+class SelectedRecordRead:
+    """One lazy, descriptor-bound selected read; never a cross-load cache.
+
+    Standalone readers keep their ordinary fresh-header behavior. The selected
+    worker may share this one header/descriptor while validating source and
+    cache ownership at every group and publication boundary.
+    """
+    def __init__(self, cache_dir, track_id, audio_path, should_cancel):
+        self.key = (str(cache_dir), str(track_id), str(audio_path))
+        self.source = Path(audio_path)
+        self.target = cache_path(cache_dir, track_id) if cache_dir is not None else None
+        self.should_cancel = should_cancel
+        self._initialized = False
+        self._source_epoch = None
+        self._cache_epoch = None
+        self._handle = None
+        self._record: tuple[Path, dict, int] | None = None
+
+    def matches(self, cache_dir, track_id, audio_path):
+        return self.key == (str(cache_dir), str(track_id), str(audio_path))
+
+    def header(self) -> tuple[Path, dict, int] | None:
+        if not self._initialized:
+            self._initialized = True
+            if self.target is None:
+                return None
+            observed = self.source.stat()
+            self._source_epoch = _record_epoch(observed)
+            try:
+                self._handle = self.target.open('rb')
+                self._cache_epoch = _record_epoch(os.fstat(self._handle.fileno()))
+                self._record = _header_from_handle(self.target, self._handle, observed, self.key[1])
+            except (OSError, ValueError, KeyError, TypeError):
+                self._record = None
+        self.check_current()
+        return self._record
+
+    def check_cancelled(self):
+        if self._initialized and self.should_cancel():
+            raise SelectedRecordCancelled('Selected waveform preparation cancelled')
+
+    def check_current(self, *, cancellation=True):
+        if not self._initialized:
+            return
+        if cancellation:
+            self.check_cancelled()
+        try:
+            if self._source_epoch is not None and _record_epoch(self.source.stat()) != self._source_epoch:
+                raise SelectedRecordChanged('Audio changed during selected waveform preparation')
+            if self._cache_epoch is not None:
+                target = self.target
+                if target is None:
+                    raise SelectedRecordChanged('Selected waveform lost its cache target')
+                if _record_epoch(target.stat()) != self._cache_epoch:
+                    raise SelectedRecordChanged('Waveform cache changed during selected preparation')
+                if self._handle is not None and _record_epoch(os.fstat(self._handle.fileno())) != self._cache_epoch:
+                    raise SelectedRecordChanged('Opened waveform cache changed during selected preparation')
+        except OSError as error:
+            raise SelectedRecordChanged('Selected waveform bytes became unavailable') from error
+
+    def still_current(self):
+        try:
+            self.check_current(cancellation=False)
+            return True
+        except SelectedRecordChanged:
+            return False
+
+    def close(self):
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
+
+
+@contextmanager
+def selected_record_read(cache_dir, track_id, audio_path, *, should_cancel=lambda: False):
+    receipt = SelectedRecordRead(cache_dir, track_id, audio_path, should_cancel)
+    token = _selected_record.set(receipt)
+    try:
+        yield receipt
+        receipt.check_current(cancellation=False)
+    finally:
+        _selected_record.reset(token)
+        receipt.close()
+
+
+@contextmanager
+def _section_read_handle(target, cache_dir, track_id, audio_path):
+    receipt = _selected_record.get()
+    if (receipt is not None and receipt.matches(cache_dir, track_id, audio_path)
+            and receipt._handle is not None):
+        receipt.check_current()
+        yield receipt._handle
+    else:
+        with target.open('rb') as handle:
+            yield handle
+
+
 def _read_manifest_header(cache_dir: str | Path, track_id: str,
                           audio_path: str | Path) -> tuple[Path, dict, int] | None:
+    receipt = _selected_record.get()
+    if receipt is not None and receipt.matches(cache_dir, track_id, audio_path):
+        return receipt.header()
     memo = _manifest_probe.get()
     key = (str(cache_dir), str(track_id), str(audio_path))
     if memo is not None and key in memo:
@@ -719,23 +852,9 @@ def _read_manifest_header_uncached(
     stat = source.stat()
     target = cache_path(cache_dir, track_id)
     try:
-        with target.open("rb") as handle:
-            header = handle.read(_HEADER.size)
-            if len(header) != _HEADER.size:
-                return None
-            magic, manifest_size = _HEADER.unpack(header)
-            if magic != _MAGIC or manifest_size <= 0:
-                return None
-            encoded = handle.read(manifest_size)
-            if len(encoded) != manifest_size:
-                return None
-        manifest = _parse_manifest(encoded)
-        if (manifest.get("schema") != SCHEMA
-                or manifest.get("track_id") != str(track_id)
-                or not _source_identity_matches(
-                    target, manifest, stat)):
-            return None
-        return target, manifest, _HEADER.size + manifest_size
+        with target.open('rb') as handle:
+            record = _header_from_handle(target, handle, stat, track_id)
+        return record
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -807,9 +926,14 @@ def _load_sections(
         return None
     decoded: dict[str, bytes] = {}
     decoder = zstd.ZstdDecompressor()
-    with target.open("rb") as handle:
+    receipt = _selected_record.get()
+    if receipt is not None and not receipt.matches(cache_dir, track_id, audio_path):
+        receipt = None
+    with _section_read_handle(target, cache_dir, track_id, audio_path) as handle:
         file_size = target.stat().st_size
         for name in names:
+            if receipt is not None and receipt.target == target:
+                receipt.check_cancelled()
             row = rows.get(name)
             if not isinstance(row, dict):
                 return None
@@ -837,6 +961,8 @@ def _load_sections(
                     or hashlib.sha256(unpacked).hexdigest() != expected):
                 return None
             decoded[name] = unpacked
+        if receipt is not None and receipt.target == target:
+            receipt.check_current()
     return manifest, decoded
 
 

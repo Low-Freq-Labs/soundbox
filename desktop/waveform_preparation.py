@@ -5,6 +5,7 @@ optional decoding, fenced cache publication and generation-checked native upload
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 import threading
 
@@ -63,7 +64,10 @@ def _apply_loaded_grid_contract(
 class WaveformWorker(QThread):
     """Build or load one canonical SoundBox V5 analysis record."""
 
-    manifest_ready = Signal(str, int, dict)
+    # QVariantMap conversion copies nested lists and discards their immutable
+    # prepared identity. Copy mutable metadata once while retaining the exact
+    # immutable geometry; GUI presentation fields cannot enter the worker map.
+    manifest_ready = Signal(str, int, object)
     overview_ready = Signal(str, int, dict)
     detail_ready = Signal(str, int, dict)
 
@@ -81,6 +85,9 @@ class WaveformWorker(QThread):
         self.transient_analysis = False
         self.surface_ready = False
         self.error = ''
+        self._selected_read = None
+        self._loaded_manifest = None
+        self._loaded_manifest_receipt = None
         self._discard_requested = threading.Event()
         self.cache_writes = AnalysisWriteFence()
 
@@ -90,9 +97,28 @@ class WaveformWorker(QThread):
         self.requestInterruption()
 
     def _load_stages(self, cache_dir=None) -> tuple[bool, bool, bool]:
-        from soundbox.track_analysis import manifest_parse_session
-        with manifest_parse_session():
-            return self._read_stages(cache_dir)
+        from soundbox.track_analysis import (
+            SelectedRecordCancelled, manifest_parse_session, selected_record_read,
+        )
+        cache_dir = self.track_analysis_dir if cache_dir is None else cache_dir
+        self._loaded_manifest = None
+        self._loaded_manifest_receipt = None
+        try:
+            with manifest_parse_session(), selected_record_read(
+                    cache_dir, self.track_id, self.path,
+                    should_cancel=self.isInterruptionRequested) as receipt:
+                self._selected_read = receipt
+                result = self._read_stages(cache_dir)
+                self._loaded_manifest_receipt = receipt
+                return result
+        except SelectedRecordCancelled:
+            return False, False, False
+        finally:
+            self._selected_read = None
+
+    def _check_selected_read(self):
+        if self._selected_read is not None:
+            self._selected_read.check_current()
 
     def _read_stages(self, cache_dir) -> tuple[bool, bool, bool]:
         from soundbox.track_analysis import (
@@ -100,6 +126,11 @@ class WaveformWorker(QThread):
         )
 
         cache_dir = self.track_analysis_dir if cache_dir is None else cache_dir
+        from soundbox.analysis import identity
+        try:
+            observed_audio = identity(Path(self.path).stat()) if self.analysis_path else None
+        except OSError:
+            observed_audio = None
         manifest = load_manifest(cache_dir, self.track_id, self.path)
         if manifest is None:
             return False, False, False
@@ -111,7 +142,10 @@ class WaveformWorker(QThread):
             verification_cache=(SourceVerificationCache(Path(cache_dir))
                                 if self.detected_analysis and cache_dir else None),
             should_cancel=self.isInterruptionRequested)
-        self.manifest_ready.emit(self.path, self.generation, manifest)
+        manifest = self._prepare_prep_manifest(manifest, observed_audio)
+        self._loaded_manifest = manifest
+        self._check_selected_read()
+        self.manifest_ready.emit(self.path, self.generation, deepcopy(manifest))
         if self.isInterruptionRequested():
             return True, False, False
         overview = load_overview(
@@ -136,6 +170,7 @@ class WaveformWorker(QThread):
         detail['_three_band_preview'] = read_three_band_preview(self.analysis_path)
         if self.isInterruptionRequested():
             return True, True, True
+        self._check_selected_read()
         if self.native_backend is not None:
             combined = {**manifest, **overview}
             if (detail is not None
@@ -144,7 +179,7 @@ class WaveformWorker(QThread):
                 overview_ok, detail_ok = (
                     self.native_backend.set_complete_analysis(
                         combined, detail, self.generation))
-                if not (overview_ok and detail_ok):
+                if overview_ok is not True or detail_ok is not True:
                     # A valid cache is not a ready deck when its generation's
                     # complete native surface could not be accepted.
                     return True, True, True
@@ -152,32 +187,58 @@ class WaveformWorker(QThread):
                     overview["_native_uploaded"] = True
                 if detail_ok:
                     detail["_native_uploaded"] = True
-            elif self.native_backend.set_overview(
-                    combined, self.generation):
+            elif self.native_backend.set_overview(combined, self.generation) is True:
                 overview["_native_uploaded"] = True
+            else:
+                return True, True, True
+        self._check_selected_read()
+        if (self.native_backend is not None and not detail.get('_native_uploaded')):
+            accepted = self.native_backend.set_audio_detail(detail.get('_audio_detail'), self.generation)
+            if accepted is not True:
+                return True, True, True
+            detail['_native_uploaded'] = True
+        self._check_selected_read()
         if overview is not None:
             # The non-native fallback also receives its final contour before
             # its first repaint, rather than a compact-only intermediate model.
             self.overview_ready.emit(
                 self.path, self.generation, {**overview, **detail})
         if detail is not None:
-            if (self.native_backend is not None
-                    and not detail.get("_native_uploaded")):
-                self.native_backend.set_audio_detail(
-                    detail.get("_audio_detail"), self.generation)
-                detail["_native_uploaded"] = True
+            self._check_selected_read()
             self.surface_ready = True
             detail['_waveform_complete'] = True
             self.detail_ready.emit(self.path, self.generation, detail)
         return True, overview is not None, detail is not None
+
+    def _prepare_prep_manifest(self, manifest, observed_audio):
+        """Worker-only immutable long timeline bound to its loaded audio epoch."""
+        if self.analysis_path and len(manifest.get('beats') or ()) >= 2048 and observed_audio is not None:
+            from soundbox.mutation_domain import freeze_private_json
+            from soundbox.grid_presentation import prepare_grid_geometry
+            from soundbox.analysis import identity
+            frozen = freeze_private_json(manifest['beats'])
+            prepare_grid_geometry(frozen)
+            try:
+                unchanged = identity(Path(self.path).stat()) == observed_audio
+            except OSError:
+                unchanged = False
+            if unchanged:
+                manifest = {**manifest, 'beats': frozen, '_prep_audio_epoch': tuple(observed_audio)}
+        return manifest
 
     def run(self):
         if self.transient_analysis or not self.track_analysis_dir:
             # A blocked publication does not forbid reading a valid existing
             # waveform. In particular a compatible AAC registration must not
             # send an already-cached hours-long set through another decode.
-            if self.track_analysis_dir and all(self._load_stages(self.track_analysis_dir)):
-                return
+            if self.track_analysis_dir:
+                from soundbox.track_analysis import SelectedRecordChanged
+                try:
+                    if all(self._load_stages(self.track_analysis_dir)):
+                        return
+                except SelectedRecordChanged as error:
+                    self.error = str(error)
+                    return
             # Audition hidden songs through the same checked analysis codec,
             # without recreating their canonical record. Signals/GPU uploads
             # retain the loaded bytes after this private directory is removed.
@@ -201,7 +262,10 @@ class WaveformWorker(QThread):
             checkpoint = lambda: not self.isInterruptionRequested()
             if not checkpoint():
                 return
-            existing = load_manifest(cache_dir, self.track_id, self.path)
+            receipt = self._loaded_manifest_receipt
+            existing = (self._loaded_manifest if self._loaded_manifest is not None
+                        and receipt is not None and receipt.still_current()
+                        else load_manifest(cache_dir, self.track_id, self.path))
             # A valid old record plays immediately. Upgrade just the selected
             # local track; never turn launch into a full-library recook.
             if all(present) and (existing or {}).get("waveform_model") == DETAIL_MODEL:
@@ -235,8 +299,6 @@ class WaveformWorker(QThread):
                 # surface stable; the upgraded cache is ready for the next load.
         except Exception as exc:  # noqa: BLE001
             self.error = str(exc)
-            if not self.isInterruptionRequested():
-                self.manifest_ready.emit(self.path, self.generation, {})
         finally:
             if (self._discard_requested.is_set()
                     and cache_dir and self.track_id):

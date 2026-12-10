@@ -1,10 +1,11 @@
 """Approved removal checkpoints use real disposable canonical/cache workers."""
 from copy import deepcopy
+from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
-from threading import Event, get_ident
+from threading import Event, get_ident, local
 import tempfile
 import time
 import unittest
@@ -192,6 +193,114 @@ class RemovalCheckpoints(CheckpointFixture):
 
 
 class RemovalAcknowledgements(CheckpointFixture):
+    @contextmanager
+    def hold_selected_ack_capture(self):
+        """Pause the real selected read immediately before its second fence."""
+        from soundbox import state_records
+        repository = self.window._state_repository
+        entered, release = Event(), Event()
+        self.addCleanup(release.set)
+        scope = local()
+        held, retries = [], []
+        capture = repository.capture_selected_values
+        validate = state_records.validate_epochs
+        retry = self.checkpoint._retry
+        def selected(paths):
+            paths = tuple(paths)
+            scope.ack_capture = ('settings', KEY) in paths
+            try:
+                return capture(paths)
+            finally:
+                scope.ack_capture = False
+        def validated(*args, **options):
+            result = validate(*args, **options)
+            if getattr(scope, 'ack_capture', False) and not held:
+                held.append(get_ident())
+                entered.set()
+                if not release.wait(6):
+                    raise RuntimeError('Generated selected ACK capture hold expired')
+            return result
+        def retried(error, request, revision):
+            accepted = retry(error, request, revision)
+            retries.append((error, accepted))
+            return accepted
+        with mock.patch.object(repository, 'capture_selected_values', side_effect=selected), \
+                mock.patch.object(state_records, 'validate_epochs', side_effect=validated), \
+                mock.patch.object(self.checkpoint, '_retry', side_effect=retried), \
+                mock.patch.object(repository, 'load', side_effect=AssertionError('No blind canonical renewal')):
+            yield entered, release, held, retries
+
+    def test_selected_ack_capture_retries_known_local_publication_before_one_exact_receipt(self):
+        from soundbox.state_io import StateChangedError
+        self.seed_confirmed()
+        w = self.window
+        repository = w._state_repository
+        other_saved, other_failed = mock.Mock(), mock.Mock()
+        with self.hold_selected_ack_capture() as (entered, release, threads, retries):
+            self.assertTrue(self.submit_ack())
+            self.wait(entered.is_set)
+            revision = repository.capture_save_revision()
+            self.assertTrue(w._state_committer.submit(
+                {('title_overrides', 'other'): 'Durable during ACK capture'}, (), other_saved, other_failed))
+            self.wait(lambda: other_saved.called)
+            self.assertNotEqual(repository.capture_save_revision(), revision)
+            self.assertIn(KEY, read_state(repository.path)['settings'])
+            self.committed.assert_not_called()
+            release.set()
+            self.wait(lambda: not self.checkpoint.pending)
+        self.assertEqual(len(threads), 1)
+        self.assertNotEqual(threads[0], get_ident())
+        self.assertEqual(len(retries), 1)
+        self.assertIsInstance(retries[0][0], StateChangedError)
+        self.assertTrue(retries[0][1])
+        self.committed.assert_called_once_with()
+        self.failed.assert_not_called()
+        other_saved.assert_called_once_with()
+        other_failed.assert_not_called()
+        saved = read_state(repository.path)
+        self.assertEqual(saved['title_overrides']['other'], 'Durable during ACK capture')
+        self.assertNotIn(KEY, saved['settings'])
+        receipts = list(saved['settings'][graveyard.DISPOSAL_KEY].values())
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0]['operation_id'], self.result['operation_id'])
+        self.assertEqual(receipts[0]['plan_sha256'], self.intent['sha256'])
+        self.assertEqual(saved['settings'][REVIEW], [self.other_review])
+        self.assertEqual(w.tag_controller._source_ack_tokens, {self.source_token})
+        self.assertFalse((Path(self.intent['folder']) / 'plan.json').exists())
+
+    def test_selected_ack_capture_does_not_adopt_changed_source_after_local_publication(self):
+        self._selected_ack_capture_owner_change('source')
+
+    def test_selected_ack_capture_does_not_adopt_changed_area_after_local_publication(self):
+        self._selected_ack_capture_owner_change('area')
+
+    def _selected_ack_capture_owner_change(self, changed):
+        self.seed_confirmed()
+        w = self.window
+        repository = w._state_repository
+        saved_other, failed_other = mock.Mock(), mock.Mock()
+        with self.hold_selected_ack_capture() as (entered, release, _threads, retries):
+            self.assertTrue(self.submit_ack())
+            self.wait(entered.is_set)
+            self.assertTrue(w._state_committer.submit(
+                {('title_overrides', 'other'): 'Preserved unrelated value'}, (), saved_other, failed_other))
+            self.wait(lambda: saved_other.called)
+            durable = read_state(repository.path)
+            if changed == 'source':
+                w.lib = replace(w.lib, source_library_id='another-source')
+            else:
+                repository.area.generation += 1
+            release.set()
+            self.wait(lambda: not self.checkpoint.pending)
+        self.assertEqual([accepted for _error, accepted in retries], [False])
+        self.committed.assert_not_called()
+        self.failed.assert_called_once()
+        saved_other.assert_called_once_with()
+        failed_other.assert_not_called()
+        self.assertEqual(read_state(repository.path), durable)
+        self.assertIn(KEY, durable['settings'])
+        self.assertEqual(w.tag_controller._source_ack_tokens, {self.source_token})
+
     def seed_confirmed(self):
         w = self.window
         track = w.lib.tracks_by_id['chosen']

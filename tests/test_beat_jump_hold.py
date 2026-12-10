@@ -32,7 +32,9 @@ class BeatJumpHold(unittest.TestCase):
         self.fail('Held jump did not repeat')
 
     def test_oversized_jump_uses_remaining_audio_with_and_without_a_grid(self):
-        self.pb._jump_beats=128
+        self.pb.set_jump_mode('32 BARS', emit=False)
+        self.assertEqual(self.pb.beat_selector_btn.text(), '32 BARS')
+        self.assertEqual(self.pb._jump_beats, 128)
         for grid in ([],[i*500 for i in range(241)]):
             self.pb._beat_grid=grid;self.pb._pos=16000
             self.assertEqual(self.pb._beat_jump_target(-1),0)

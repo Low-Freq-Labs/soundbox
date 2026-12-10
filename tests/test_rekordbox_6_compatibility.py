@@ -36,7 +36,7 @@ from tests import test_rekordbox_tags as tag_fixture
 from tests import test_source_playlists as playlist_fixture
 
 
-VERSIONS = ('6.6.0', '6.8.8.0308', '6.8.9')
+VERSIONS = ('6.6.0', '6.8.6', '6.8.8.0308', '6.8.9')
 
 
 class Interrupted(BaseException):
@@ -63,7 +63,7 @@ class Rekordbox6Compatibility(unittest.TestCase):
             case.doCleanups()
 
     def test_family_grammar_accepts_numeric_six_versions_without_broad_prefix_matching(self):
-        for version in ('6.0.0', '6.6.0', '6.6.1.0000', '6.8.7.0303', '6.8.8.0308',
+        for version in ('6.0.0', '6.6.0', '6.6.1.0000', '6.8.6', '6.8.7.0303', '6.8.8.0308',
                         '6.8.9', '6.99.999.12345'):
             with self.subTest(version=version):
                 self.assertTrue(compatibility.is_rekordbox_6(version))

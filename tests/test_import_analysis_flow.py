@@ -279,7 +279,7 @@ class ImportAnalysisFlow(unittest.TestCase):
             record = self.win.settings['analysis_results'][key]; pb = self.load(first, record)
             with mock.patch.object(pb.player, 'set_grid'), mock.patch.object(pb, '_update_transport'):
                 self.assertTrue(self.win._edit_grid('shift', 1))
-            self.win._analyze_tracks([second.track_id, third.track_id])
+            self.win._analyze_tracks([second.track_id, third.track_id], automatic=True)
             self.assertEqual(len(self.win._analysis_queue), 1)
             release.set()
             self.wait(lambda: len(self.win.settings['analysis_results']) == 3 and self.win._analysis_owner.pending == 0)
@@ -336,7 +336,7 @@ class ImportAnalysisFlow(unittest.TestCase):
             return record
         with mock.patch('desktop.analysis.analysis.analyze',side_effect=detect), \
                 mock.patch.object(self.win,'_flash_status'):
-            self.win._analyze_tracks([first.track_id,second.track_id])
+            self.win._analyze_tracks([first.track_id,second.track_id], automatic=True)
             self.wait(lambda:self.win._analysis_owner.pending==0 and len(calls)==4)
         self.assertEqual(calls,[(first.track_id,True,False),(first.track_id,False,True),
                                 (second.track_id,True,False),(second.track_id,False,True)])
@@ -347,7 +347,13 @@ class ImportAnalysisFlow(unittest.TestCase):
         def key_only(_lib,track,prefs,**_kwargs):
             resumed.append(dict(prefs));return {**self.result(track),'bpm':None,'beats':[]}
         with mock.patch('desktop.analysis.analysis.analyze',side_effect=key_only):
-            self.win._analyze_tracks([first.track_id])
+            # Resume the serialized automatic intention, rather than issuing
+            # a new explicit Analyze request for all selected components.
+            self.win.settings[analysis_jobs.KEY] = analysis_jobs.admit(
+                self.win.settings[analysis_jobs.KEY], self.win.lib, [first],
+                failed['preferences'], automatic=True, retry_failed=True)
+            self.assertTrue(self.win._save_state())
+            self.win._resume_analysis_jobs()
             self.wait(lambda:not self.win.settings[analysis_jobs.KEY])
         self.assertEqual(len(resumed),1)
         self.assertFalse(resumed[0]['bpm']);self.assertTrue(resumed[0]['key'])
@@ -501,7 +507,7 @@ class ImportAnalysisFlow(unittest.TestCase):
         self.assertEqual(len(self.win.settings['analysis_results']), 2)
         self.assertIn('Unreadable audio', status.call_args.args[0])
 
-    def test_manual_analysis_rebuilds_only_finished_waveforms_and_allows_waveform_only_preferences(self):
+    def test_explicit_analysis_never_rebuilds_waveforms_and_requires_a_musical_component(self):
         first,bad=[self.track(n) for n in ('first','bad')]
         def detect(_lib,track,_preferences,**_kwargs):
             if track.track_id==bad.track_id:raise ValueError('Unreadable audio')
@@ -509,12 +515,12 @@ class ImportAnalysisFlow(unittest.TestCase):
         with mock.patch('desktop.analysis.analysis.analyze',side_effect=detect):
             self.win._analyze_tracks([first.track_id,bad.track_id])
             self.wait(lambda:self.win.settings[analysis_jobs.KEY][-1]['state']=='failed')
-        self.assertIn(first.track_id,self.win._waveform_force_pending)
+        self.assertNotIn(first.track_id,self.win._waveform_force_pending)
         self.assertNotIn(bad.track_id,self.win._waveform_force_pending)
         self.win.settings['analysis']=dict(bpm=False,key=False)
         with mock.patch.object(self.win,'_reanalyze_tracks') as waveform, \
                 mock.patch('desktop.analysis.analysis.analyze') as detector:
-            self.win._analyze_tracks([first.track_id]);waveform.assert_called_once_with([first.track_id])
+            self.win._analyze_tracks([first.track_id]);waveform.assert_not_called()
             detector.assert_not_called()
 
     def test_restart_resumes_only_unfinished_jobs_with_the_original_preferences(self):
@@ -726,7 +732,12 @@ class ImportAnalysisFlow(unittest.TestCase):
             first=self.track('earlier');second=self.track('keep')
             self.win._on_tracks_dropped('Set',[first.track_id,second.track_id])
             self.win._remove_from_custom('Set',[first.track_id])
+            lane = self.win._state_committer.local
+            self.wait(lambda: lane.error is not None or not lane.pending)
+            self.assertIsNone(lane.error)
             self.assertEqual(self.win.custom['Set'],[second.track_id])
+            saved = self.win._state_repository.load()
+            self.assertEqual(saved['custom']['Set'], [second.track_id])
             self.win.settings['import_dir']=str(self.root/'other-choice')
             self.assertTrue(self.win._save_state())
         self._held_local_folder_drop(edit,accepted=True)
@@ -1756,7 +1767,7 @@ class ImportAnalysisFlow(unittest.TestCase):
         with mock.patch('desktop.analysis.analysis.analyze',side_effect=detector), \
                 mock.patch.object(self.win.native_analysis_controller,'discover'), \
                 mock.patch.object(pb.player,'set_grid'),mock.patch.object(pb,'_update_transport'):
-            self.win._analyze_tracks([track.track_id]);self.wait(detecting.is_set)
+            self.win._analyze_tracks([track.track_id], automatic=True);self.wait(detecting.is_set)
             original_thread=self.win._analysis_worker
             self.assertTrue(self.win._edit_grid('shift',1))
             with mock.patch.object(self.win._state_repository,'commit_patch',side_effect=held):

@@ -200,7 +200,7 @@ class RemovalController(QObject):
         if grave is not None:self.window.graveyard_controller.selection_changed()
         self.refresh_feedback()
 
-    def schedule(self,*_args):
+    def schedule(self,*_args,prior_waiting=False):
         pending=self.window.settings.get(REVIEW,[])
         confirmed=self.window.settings.get(KEY)
         valid=isinstance(pending,list) and all(isinstance(j,dict) for j in pending)
@@ -215,7 +215,7 @@ class RemovalController(QObject):
             blocked=(self.preparing or self.tags.source_job_owned and not own_turn
                 or self.admission.pending or self.ack.pending
                 or turn is not None and (turn.get('checkpoint_active') or turn.get('failure_active')))
-            delay=400 if blocked else 0
+            delay=400 if blocked or prior_waiting else 0
             if not self.timer.isActive() or self.timer.remainingTime()>delay:self.timer.start(delay)
         self.refresh_feedback()
 
@@ -635,7 +635,7 @@ class RemovalController(QObject):
             else:self.status('A selected song has a save error — '+error)
             return
         if waiting:
-            self.schedule();return
+            self.schedule(prior_waiting=True);return
         if any(any(t['id'] in ids for t in j['tracks']) for j in w.settings.get('shared_import_jobs',[])):
             self.schedule();return
         entries=({entry['id']:deepcopy(entry) for entry in job['entries']} if native_only else

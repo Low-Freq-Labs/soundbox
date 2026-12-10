@@ -20,8 +20,13 @@ def validate(jobs):
     ids=set();tracks=set()
     for job in jobs:
         if not isinstance(job,dict) or not FIELDS<=set(job)<=FIELDS|{
-                'waveform','automatic','phase','component_sha256','waveform_sha256','waveform_epoch'} or job['format']!=FORMAT:
+                'waveform','automatic','phase','component_sha256','waveform_sha256','waveform_epoch','reanalysis'} or job['format']!=FORMAT:
             raise ValueError('Saved analysis intent is invalid')
+        if 'reanalysis' in job:
+            from .reanalysis import validate as validate_refresh
+            validate_refresh(job['reanalysis'])
+            if job.get('automatic') or job.get('waveform'):
+                raise ValueError('Explicit BPM/key refresh cannot rebuild waveforms')
         if type(job.get('waveform',False)) is not bool:raise ValueError('Invalid waveform rebuild intention')
         if type(job.get('automatic',False)) is not bool:raise ValueError('Invalid automatic analysis intention')
         try:valid_id=str(UUID(job['id']))==job['id'] and UUID(job['id']).version==4
@@ -111,7 +116,7 @@ def wave_ready(jobs,identity,sha256,epoch):
     return result
 
 
-def admit(jobs,library,tracks,preferences,*,retry_failed=True,rebuild_waveform=False,automatic=False):
+def admit(jobs,library,tracks,preferences,*,retry_failed=True,rebuild_waveform=False,automatic=False,reanalysis=None):
     validate(jobs);copied=deepcopy(jobs);prefs=options(preferences)
     by_track={(j['source'],j['library_id'],j['track_id']):j for j in copied}
     del copied
@@ -121,10 +126,10 @@ def admit(jobs,library,tracks,preferences,*,retry_failed=True,rebuild_waveform=F
             if not automatic_music_allowed(track.total_time):continue
         source=str(library.source or '');library_id=str(library.source_library_id or '')
         key=(source,library_id,track.track_id);prior=by_track.get(key)
-        if prior and matches(prior,library,track) and (prior['state']=='queued' or not retry_failed):
+        if prior and matches(prior,library,track) and (prior['state']=='queued' or not retry_failed) and reanalysis is None:
             if rebuild_waveform:prior['waveform']=True
             continue
-        resume=(prior and matches(prior,library,track) and prior.get('phase')=='key'
+        resume=(reanalysis is None and prior and matches(prior,library,track) and prior.get('phase')=='key'
                 and prior.get('component_sha256') and prior['preferences']==prefs)
         # Removing/reinserting keeps the original queue's retry append order
         # without a list scan or retaining replaced records through the batch.
@@ -139,6 +144,7 @@ def admit(jobs,library,tracks,preferences,*,retry_failed=True,rebuild_waveform=F
             for field in ('waveform_sha256','waveform_epoch'):
                 if field in prior:created[field]=deepcopy(prior[field])
         if automatic:created['automatic']=True
+        if reanalysis is not None:created['reanalysis']=deepcopy(reanalysis[track.track_id])
     result=list(by_track.values())
     validate(result);return result
 

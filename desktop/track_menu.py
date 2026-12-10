@@ -1,5 +1,6 @@
 """Deck options and source-bound browser actions independent of row positions."""
 from dataclasses import dataclass
+from bisect import bisect_left
 
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QActionGroup, QColor, QPainter, QPen
@@ -55,8 +56,13 @@ def _playlist_scope(window, name):
 
 def _view_scope(window):
     key = getattr(window, '_view_key', None)
-    if key and key.startswith('rb:') and getattr(window, '_active_native_playlist_id', None):
-        key = ('native', window._active_native_playlist_id)
+    model = getattr(window, 'model', None)
+    if window.stack.currentIndex() == 0:
+        key = getattr(model, 'view_key', None) or key
+    projection = getattr(model, '_projection', None)
+    native = getattr(projection, 'native_playlist_id', None) or getattr(window, '_active_native_playlist_id', None)
+    if key and key.startswith('rb:') and native:
+        key = ('native', native)
     return (key, window.stack.currentIndex(), window.body_stack.currentIndex())
 
 
@@ -66,6 +72,78 @@ def _visible_item(item):
             return False
         item = item.parent()
     return True
+
+
+def _prepared_identity_rows(model, identity):
+    """Read only one logical song's occurrences from its owned projection."""
+    projection = getattr(model, '_projection', None)
+    if projection is None or projection.rows is not model._all_rows:
+        return None
+    first = projection.positions.get(identity)
+    if first is None:
+        return []
+    offsets = projection.duplicate_positions.get(identity, (first,))
+    if any(not 0 <= offset < len(projection.rows) for offset in offsets):
+        return None
+    rows = [projection.rows[offset] for offset in offsets]
+    return rows if all(row.get('id') == identity for row in rows) else None
+
+
+def _identity_rows(model, identity):
+    prepared = _prepared_identity_rows(model, identity)
+    return prepared if prepared is not None else [
+        row for row in model._all_rows if row.get('id') == identity]
+
+
+def _visible_object_offsets(model, target, *, at=None):
+    if target is None:
+        return ()
+    projection = getattr(model, '_projection', None)
+    visible = model._rows
+    objects = None
+    if projection is not None and projection.rows is model._all_rows:
+        if visible is projection.rows:
+            objects = projection.objects
+        else:
+            from soundbox.browser_views import ProjectedRows
+            if isinstance(visible, ProjectedRows) and visible.baseline is projection.rows:
+                objects = visible.objects
+            else:
+                for key, rows in projection.filtered.items():
+                    if rows is visible:
+                        objects = projection.filtered_objects.get(key)
+                        break
+    if objects is not None:
+        positions = objects.get(id(target))
+        if positions is None:
+            return ()
+        offsets = positions if isinstance(positions, tuple) else (positions,)
+        if at is not None:
+            ordinal = bisect_left(offsets, at)
+            if ordinal < len(offsets) and offsets[ordinal] == at and visible[at] is target:
+                return offsets
+        if all(0 <= offset < len(visible) and visible[offset] is target for offset in offsets):
+            return offsets
+    return tuple(at for at, row in enumerate(visible) if row is target)
+
+
+def _prepared_occurrence_ordinal(model, identity, row, shared_ordinal):
+    projection = getattr(model, '_projection', None)
+    if projection is None or projection.rows is not model._all_rows:
+        return None
+    first = projection.positions.get(identity)
+    objects = projection.objects.get(id(row))
+    if first is None or objects is None:
+        return None
+    offsets = projection.duplicate_positions.get(identity, (first,))
+    objects = objects if isinstance(objects, tuple) else (objects,)
+    if shared_ordinal >= len(objects):
+        return None
+    offset = objects[shared_ordinal]
+    ordinal = bisect_left(offsets, offset)
+    if ordinal < len(offsets) and offsets[ordinal] == offset and projection.rows[offset] is row:
+        return ordinal, len(offsets)
+    return None
 
 
 class TrackMenuButton(QToolButton):
@@ -115,30 +193,43 @@ class TrackMenuMixin:
         scope = _view_scope(self)
         occurrence = self._native_row_identity(row)
         column = index.column()
-        rows = [value for value in self.model._all_rows if value.get('id') == identity]
-        shared_ordinal = sum(value is row for value in self.model._rows[:index.row()])
-        ordinal = [at for at, value in enumerate(rows) if value is row][shared_ordinal]
-        count = len(rows)
+        ordinal, count = 0, 0
+        if occurrence[0] != 'native-membership':
+            visible = _visible_object_offsets(self.model, row, at=index.row())
+            shared_ordinal = bisect_left(visible, index.row())
+            prepared = _prepared_occurrence_ordinal(self.model, identity, row, shared_ordinal)
+            if prepared is not None:
+                ordinal, count = prepared
+            else:
+                rows = _identity_rows(self.model, identity)
+                ordinal = [at for at, value in enumerate(rows) if value is row][shared_ordinal]
+                count = len(rows)
         # Local duplicates have no membership UUID. Only retain their ordinal
         # while their complete membership order remains unchanged.
-        order = tuple(value.get('id') for value in self.model._all_rows) if count > 1 else None
+        order = None
+        if count > 1:
+            projection = getattr(self.model, '_projection', None)
+            if projection is not None and projection.rows is self.model._all_rows:
+                order = getattr(projection, 'order_ids', None)
+            if order is None:
+                order = tuple(value.get('id') for value in self.model._all_rows)
 
         def edit():
             target = None
             shared_ordinal = 0
             if _view_scope(self) == scope:
                 if occurrence[0] == 'native-membership':
-                    matches = [value for value in self.model._all_rows
-                               if value.get('id') == identity and self._native_row_identity(value) == occurrence]
+                    matches = [value for value in _identity_rows(self.model, identity)
+                               if self._native_row_identity(value) == occurrence]
                     if len(matches) == 1:
                         target = matches[0]
                 else:
-                    current = [value for value in self.model._all_rows if value.get('id') == identity]
+                    current = _identity_rows(self.model, identity)
                     if (len(current) == count and (order is None
                             or tuple(value.get('id') for value in self.model._all_rows) == order)):
                         target = current[ordinal]
                         shared_ordinal = sum(value is target for value in current[:ordinal])
-            visible = [at for at, value in enumerate(self.model._rows) if value is target]
+            visible = _visible_object_offsets(self.model, target)
             if shared_ordinal >= len(visible):
                 self._flash_status('That song is no longer in this view; reopen its menu', 6)
                 return False

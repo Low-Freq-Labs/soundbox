@@ -601,6 +601,7 @@ class CompleteDeckLoading(_PlayerFixture, unittest.TestCase):
         pb,deck,ready=self.pending(True);errors=[];pb.playback_error.connect(errors.append)
         worker=SimpleNamespace(path=pb._src_path,analysis_path=pb._analysis_path,
             generation=pb._analysis_generation,error='synthetic section failure',
+            preparation_serial=pb._waveform_serial,
             isInterruptionRequested=lambda:False)
         pb._start_waveform.reset_mock();pb._wf_done(worker)
         self.assertEqual(len(errors),1);self.assertIn('Waveform preparation failed',errors[0])

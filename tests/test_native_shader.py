@@ -306,7 +306,7 @@ class NativeWaveformShader(unittest.TestCase):
             "device WaveAttribute *attributes [[buffer(5)]]", kernel)
         self.assertIn("detail_lod(", kernel)
         self.assertIn("sharp_wave_tap(", kernel)
-        self.assertIn("sharp_envelope_tap(", kernel)
+        self.assertIn("footprint_envelope_tap(", kernel)
         lod = self.shader.split(
             "inline uint detail_lod", 1
         )[1].split("\n}", 1)[0]
@@ -356,10 +356,10 @@ class NativeWaveformShader(unittest.TestCase):
             "        384.0, 576.0, u.pixelsPerSecond)", kernel)
         self.assertIn("sharp_wave_tap(", kernel)
         self.assertIn("const WaveTap smoothWave = wave_tap(", kernel)
-        self.assertIn("sharp_envelope_tap(", kernel)
+        self.assertIn("footprint_envelope_tap(", kernel)
         self.assertNotIn(
             "const EnvelopeTap smoothDetail = envelope_tap(", kernel)
-        self.assertIn("upperHeight = sharpDetail.maximum;", kernel)
+        self.assertIn("upperHeight = signedDetail.maximum;", kernel)
 
     def test_signed_range_geometry_never_scales_back_to_display_height(self):
         kernel = self.shader.split(
@@ -367,8 +367,8 @@ class NativeWaveformShader(unittest.TestCase):
         )[1].split(
             "constant uint kIntegrationTaps", 1
         )[0]
-        self.assertIn("upperHeight = sharpDetail.maximum;", kernel)
-        self.assertIn("lowerHeight = sharpDetail.minimum;", kernel)
+        self.assertIn("upperHeight = signedDetail.maximum;", kernel)
+        self.assertIn("lowerHeight = signedDetail.minimum;", kernel)
         self.assertIn(
             "height = max(abs(upperHeight), abs(lowerHeight));", kernel)
         self.assertNotIn("displayEnvelopeHeight", kernel)
@@ -545,35 +545,82 @@ class NativeWaveformShader(unittest.TestCase):
         self.assertIn("beats[index + 1] - beats[index]", native)
         self.assertIn("beats[index] - beats[index - 1]", native)
         self.assertIn("v[i].beatKind = downbeat ? 2u : 1u;", native)
+        vertex = self.shader.split("vertex Out grid_vertex", 1)[1].split(
+            "fragment float4 deck_fragment", 1)[0]
+        guide = vertex.split("if (gridLine) {", 1)[1].split("else if (p.beatKind == 3u)", 1)[0]
+        self.assertIn("p.beatKind == 1u || p.beatKind == 2u", vertex)
+        self.assertIn("smoothstep(64.0, 384.0, u.pixelsPerSecond)", guide)
+        self.assertIn("smoothstep(128.0, 256.0, u.pixelsPerSecond)", guide)
+        self.assertIn("p.lineHalfWidthPoints * zoomFocus", guide)
+        self.assertIn("0.45 * contrastFocus", guide)
+        self.assertIn("outlinePoints = 0.5 * contrastFocus", guide)
+        self.assertIn("extraHalfWidth + outlinePoints", guide)
+        self.assertIn("p.lineDistancePoints < 0.0 ? -expansion : expansion", guide)
+        self.assertIn("p.xOffsetPixels += edgeShift;", guide)
+        self.assertIn("p.lineDistancePoints += edgeShift;", guide)
+        self.assertIn("p.lineHalfWidthPoints += extraHalfWidth;", guide)
+        self.assertIn("gridInterior = u.pixelsPerSecond <= 128.0\n            ? 0.0", guide)
+        self.assertIn("mix(downbeat ? 0.92 : 0.88, 1.0, contrastFocus)", guide)
+        self.assertIn("p.r = 1.0; p.g = 1.0; p.b = 1.0;", guide)
+        beat_upload = native.split("static void addBeatGrid(", 1)[1].split(
+            "static void addGridRect(", 1)[0]
+        self.assertIn("0.0f, kZoomTop + 5.0f", beat_upload)
+        self.assertIn("-4.0f, kZoomTop, 4.0f, kZoomTop", beat_upload)
+        self.assertIn("-4.0f, -0.01f, 4.0f, -0.01f", beat_upload)
+        self.assertIn("0.0f, -5.0f", beat_upload)
+        self.assertIn("125.0f / 255.0f, 132.0f / 255.0f,", beat_upload)
+        self.assertIn("148.0f / 255.0f, 1.0f", beat_upload)
+        self.assertIn("float outlinePoints = 0.0;", vertex)
+        self.assertIn("float2(gridInterior, gridLine ? float(p.beatKind) : 0.0)", vertex)
+        cue_stem = vertex.split("else if (p.beatKind == 3u) {", 1)[1].split("}", 1)[0]
+        self.assertIn("smoothstep(128.0, 256.0, u.pixelsPerSecond)", cue_stem)
+        self.assertIn("p.lineHalfWidthPoints = cueHalfWidth;", cue_stem)
+        self.assertIn("hotCueMillis[firstCue] == p.songMillis", guide)
+        self.assertIn("p.a = 0.0;", guide)
+        self.assertNotIn("outlinePoints", cue_stem)
+        cue_upload = native.split("const size_t stemStart = markers.size();", 1)[1].split(
+            "addCueLetter(", 1)[0]
+        self.assertIn("markers[vertex].beatKind = 3u;", cue_upload)
+        self.assertIn("p.lineDistancePoints * max(1.0, u.drawableScale)", vertex)
+        self.assertIn("p.lineHalfWidthPoints * max(1.0, u.drawableScale)", vertex)
+        self.assertIn("outlinePoints * max(1.0, u.drawableScale)", vertex)
+        self.assertIn("const float fringe = analyticVertical ? 0.5f : 0.0f;", native)
         grid = self.shader.split("fragment float4 deck_fragment", 1)[1]
         self.assertIn("if (in.beatStyle.y > 0.0)", grid)
         self.assertIn("min(in.laneY, in.laneHeight - in.laneY)", grid)
-        self.assertIn("smoothstep(32.0, 80.0, in.beatStyle.x)", grid)
-        self.assertIn("downbeat ? 0.58 : 0.28, downbeat ? 0.75 : 0.45", grid)
+        self.assertIn("const float interior = in.beatStyle.x;", grid)
         self.assertIn("const float halfWidth = downbeat ? 0.55f : 0.45f;", native)
         self.assertIn("alpha *= max(tick, interior);", grid)
+        self.assertIn("downbeat ? 3.5 : 2.5, downbeat ? 4.0 : 3.0, edgeDistance", grid)
+        self.assertIn("in.lineHalfWidthPixels + 0.5 - abs(in.lineDistancePixels)", grid)
+        self.assertIn("in.lineHalfWidthPixels + in.lineOutlinePixels + 0.5", grid)
+        self.assertIn("float3(5.0, 6.0, 8.0) / 255.0", grid)
+        self.assertIn("rim * (coverage - coreCoverage)", grid)
 
-    def test_framing_reclaims_padding_with_more_headroom_at_close_zoom(self):
+
+    def test_blue_rgb_vertical_scale_is_constant_while_three_band_keeps_its_headroom(self):
         fragment = self.shader.split("fragment float4 wave_surface_fragment", 1)[1]
-        self.assertIn(
-            "2.0, 4.0, smoothstep(256.0, 384.0, u.pixelsPerSecond)", fragment)
+        self.assertIn("const float verticalPadding = u.waveformMode == 1 || u.waveformMode == 2", fragment)
+        self.assertIn("? 2.0 : mix(2.0, 4.0, smoothstep(256.0, 384.0, u.pixelsPerSecond))", fragment)
         self.assertIn("(u.heightPoints - 49.0) * 0.5 - verticalPadding", fragment)
 
-    def test_wide_detail_uses_conservative_pixel_footprint_not_new_cache_data(self):
+    def test_signed_detail_uses_one_physical_footprint_and_finest_source_curve(self):
         kernel = self.shader.split("inline WaveAttribute evaluate_wave_attribute", 1)[1]
-        self.assertIn(
-            "const uint physicalDetailLevel = audio_detail_lod(\n            detailFootprint,",
-            kernel)
-        # The accepted close family and 4x song-anchored resolve remain.
+        signed = kernel.split("const float detailFootprint =", 1)[1].split(
+            "// Thicken only the main PWV7", 1)[0]
+        self.assertIn("/ max(1.0, u.pixelsPerSecond * scale)", signed)
+        self.assertIn("footprint_envelope_tap(", signed)
+        self.assertIn("u.audioDetailMipOffsets[0]", signed)
+        self.assertIn("u.audioDetailMipCounts[0], u.audioDetailMipDivisors[0]", signed)
+        self.assertIn("u.audioDetailRangeOffset, u.audioDetailRangeLeafCount", signed)
+        # Zoom changes the footprint continuously; it never selects a new
+        # signed curve, gain or interpolation policy at a particular stop.
+        self.assertNotIn("audio_detail_lod(", signed)
+        self.assertNotIn("u.pixelsPerSecond ==", signed)
+        self.assertNotIn("u.pixelsPerSecond >=", signed)
+        self.assertNotIn("upperHeight +=", signed)
+        self.assertNotIn("lowerHeight -=", signed)
         self.assertNotIn("detailFootprint * 4.0", kernel)
-        divisors = (8, 13, 18, 25, 35, 50, 66, 99, 132, 192, 256)
-        for scale in (1, 2):
-            for zoom in (24, 32, 48):
-                footprint = 6300 / (zoom * scale)
-                divisor = next(d for d in divisors if d >= footprint * 0.94)
-                density = 6300 / divisor / (zoom * scale)
-                self.assertLessEqual(density, 1 / 0.94)
-                self.assertLess(density, 4)  # available attribute samples/pixel
 
     def test_scrolling_grid_lines_use_analytic_subpixel_coverage(self):
         native = native_deck_source()
@@ -585,7 +632,7 @@ class NativeWaveformShader(unittest.TestCase):
         self.assertIn("bool analyticVertical = false", helper)
         self.assertIn("const float fringe = analyticVertical ? 0.5f", helper)
         self.assertIn("lineX0, lineHalf", helper)
-        self.assertEqual(native.count("1.0f, false, true);"), 1)
+        self.assertEqual(native.count("1.0f, false, true);"), 2)
 
         grid = self.shader.split(
             "vertex Out grid_vertex", 1
@@ -597,8 +644,7 @@ class NativeWaveformShader(unittest.TestCase):
         self.assertIn(
             "p.lineHalfWidthPoints * max(1.0, u.drawableScale)", grid)
         self.assertIn(
-            "in.lineHalfWidthPixels + 0.5\n"
-            "            - abs(in.lineDistancePixels)", grid)
+            "in.lineHalfWidthPixels + 0.5 - abs(in.lineDistancePixels)", grid)
         self.assertIn("alpha *= coverage", grid)
         self.assertIn(
             "display_srgb_to_linear(in.color.rgb)", grid)
@@ -674,22 +720,18 @@ class NativeWaveformShader(unittest.TestCase):
             "if (audioGeometry && u.waveformMode != 3\n"
             "            && u.audioDetailSampleCount > 0\n"
             "            && u.audioDetailMipCount > 0)", kernel)
-        self.assertIn(
-            "EnvelopeTap sharpDetail = u.pixelsPerSecond >= 384.0",
-            kernel)
+        self.assertIn("const EnvelopeTap signedDetail = footprint_envelope_tap(", kernel)
         self.assertNotIn("detailFootprint * 0.5", kernel)
-        self.assertIn("held_envelope_tap(", kernel)
-        self.assertIn(
-            "u.audioDetailMipOffsets[detailLevel]", kernel)
-        self.assertIn(
-            "u.audioDetailMipCounts[detailLevel]", kernel)
-        self.assertIn("if (midrangeFilter > 0.0)", kernel)
-        self.assertIn("detailLocal - detailPixel", kernel)
-        self.assertIn("detailLocal + detailPixel", kernel)
+        self.assertNotIn("held_envelope_tap(", kernel)
+        self.assertIn("u.audioDetailMipOffsets[0]", kernel)
+        self.assertIn("u.audioDetailMipCounts[0], u.audioDetailMipDivisors[0]", kernel)
+        self.assertNotIn("logicalRGBDetail", kernel)
+        self.assertNotIn("detailLocal - detailPixel", kernel)
+        self.assertNotIn("detailLocal + detailPixel", kernel)
         self.assertNotIn("authoredPolarity", kernel)
         self.assertNotIn("quietDisplayRescue", kernel)
-        self.assertIn("upperHeight = sharpDetail.maximum;", kernel)
-        self.assertIn("lowerHeight = sharpDetail.minimum;", kernel)
+        self.assertIn("upperHeight = signedDetail.maximum;", kernel)
+        self.assertIn("lowerHeight = signedDetail.minimum;", kernel)
         self.assertNotIn("levelHeightGain", kernel)
         fragment = self.shader.split(
             "fragment float4 wave_surface_fragment", 1
@@ -813,12 +855,12 @@ class NativeWaveformShader(unittest.TestCase):
             "constant uint kIntegrationTaps", 1
         )[0]
         self.assertIn(
-            "u.audioDetailSamplesPerSecond\n"
+            "const float detailFootprint = u.audioDetailSamplesPerSecond\n"
             "            / max(1.0, u.pixelsPerSecond * scale)",
             kernel,
         )
-        self.assertIn("upperHeight = sharpDetail.maximum;", kernel)
-        self.assertIn("lowerHeight = sharpDetail.minimum;", kernel)
+        self.assertIn("upperHeight = signedDetail.maximum;", kernel)
+        self.assertIn("lowerHeight = signedDetail.minimum;", kernel)
         self.assertNotIn("displayEnvelopeHeight", kernel)
         self.assertNotIn("polarityHeight", kernel)
 

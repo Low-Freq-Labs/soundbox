@@ -109,6 +109,14 @@ has its own exact native form; other EXT/2EX/XML/audio stay intact. Nudges/downb
 do not rewrite DB musical fields. BPM and manual BPM have separate bookkeeping;
 manual saves also bind the primary contentFile hash/size/revision.
 
+A Double gesture with a constant grid's first timestamp beyond the qualified
+short-lead transform becomes a real manual-BPM operation at twice its tempo.
+The original first timestamp/bar phase remains exact; the manual capability and
+bookkeeping apply. The low-level native Double guard is unchanged. Deferred
+large-grid gestures resolve on the worker's actual preceding queue state, before
+persisting the resolved operation. A captured UI eligibility reason grants no
+source authority and never replaces the writer's fresh checks.
+
 An uncertain end boundary can use a bounded integral-millisecond PCM header proof
 on the source worker. It does not decode payloads or weaken unknown endpoint,
 redirect, source-change or unsupported-codec refusal.

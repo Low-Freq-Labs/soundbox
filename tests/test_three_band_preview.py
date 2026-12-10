@@ -145,10 +145,12 @@ class ThreeBandPreviewUpload(unittest.TestCase):
 
     def test_blue_then_full_pwV6_and_empty_next_track_are_grouped(self):
         host, events, packets = self.host()
-        self.assertEqual(NativeDeckBackend.set_complete_analysis(host, {}, {'_three_band_preview': ROWS}, 7), (True, True))
+        complete = blue_fixtures.BluePreviewUpload.complete_detail
+        self.assertEqual(NativeDeckBackend.set_complete_analysis(host, {},
+            {**complete(), '_three_band_preview': ROWS}, 7), (True, True))
         self.assertEqual(events, ['begin', 'overview', 'streams', 'audio', 'blue', 'three', 'end'])
         host._analysis_generation = 8
-        self.assertEqual(NativeDeckBackend.set_complete_analysis(host, {}, {}, 8), (True, True))
+        self.assertEqual(NativeDeckBackend.set_complete_analysis(host, {}, complete(), 8), (True, True))
         self.assertEqual(packets, [(7, ROWS, 1200), (8, b'', 0)])
 
     def test_stale_generation_or_native_rejection_blocks_ready(self):

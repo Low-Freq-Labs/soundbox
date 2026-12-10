@@ -17,7 +17,7 @@ def qt_detail_peaks(path: str, checkpoint=None, *, supplement=False) -> dict | N
     export.
     """
     from PySide6.QtCore import (
-        QCoreApplication, QElapsedTimer, QEventLoop, QTimer,
+        QCoreApplication, QElapsedTimer, QEvent, QEventLoop, QTimer,
     )
     from PySide6.QtMultimedia import QAudioDecoder, QAudioFormat
     import numpy as np
@@ -50,6 +50,8 @@ def qt_detail_peaks(path: str, checkpoint=None, *, supplement=False) -> dict | N
     pending: list = []
     pending_samples = [0]
     drain_scheduled = [False]
+    active = [True]
+    cancelled = [False]
     chunk_samples = 24_576
 
     def finish():
@@ -58,9 +60,14 @@ def qt_detail_peaks(path: str, checkpoint=None, *, supplement=False) -> dict | N
         loop.quit()
 
     def feed_pending(force: bool = False):
+        if QThread.currentThread().isInterruptionRequested():
+            cancelled[0] = True
+            finish()
+            return False
         if not pending or (not force and pending_samples[0] < chunk_samples):
             return True
         if checkpoint is not None and not checkpoint():
+            cancelled[0] = True
             finish()
             return False
         values = (
@@ -77,11 +84,15 @@ def qt_detail_peaks(path: str, checkpoint=None, *, supplement=False) -> dict | N
         return checkpoint is None or checkpoint()
 
     def drain():
+        if not active[0]:
+            return
         drain_scheduled[0] = False
         if QThread.currentThread().isInterruptionRequested():
+            cancelled[0] = True
             finish()
             return
         if checkpoint is not None and not checkpoint():
+            cancelled[0] = True
             finish()
             return
         # Consume at most one analysis chunk per event-loop turn. This bounds
@@ -126,33 +137,67 @@ def qt_detail_peaks(path: str, checkpoint=None, *, supplement=False) -> dict | N
             QTimer.singleShot(0, drain)
 
     def decoder_finished():
+        if not active[0]:
+            return
         drain()
         feed_pending(force=True)
         finish()
 
     dec.bufferReady.connect(drain)
     dec.finished.connect(decoder_finished)
-    dec.error.connect(lambda *_: (failed.append(dec.errorString()), finish()))
+    def decoder_error(*_args):
+        if active[0]:
+            failed.append(dec.errorString())
+            finish()
+
+    dec.error.connect(decoder_error)
     # Set rips can be hours long. Shutdown interruption and synchronous decoder
     # errors are the real cancellation paths; this is only a last-resort guard
     # against a backend that neither finishes nor errors.
     timeout = QTimer(dec)
     timeout.setSingleShot(True)
     timeout.timeout.connect(lambda: (failed.append("decode timeout"), finish()))
-    timeout.start(6 * 60 * 60 * 1000)
-    dec.start()
-    if not done and dec.error() == QAudioDecoder.Error.NoError:
-        loop.exec()
-    timeout.stop()
-    dec.stop()
-    elapsed = QElapsedTimer()
-    elapsed.start()
-    while dec.isDecoding() and elapsed.elapsed() < 2000:
-        QCoreApplication.processEvents()
-        QThread.msleep(5)
-    drain()
-    feed_pending(force=True)
-    if (failed or not analyzer or QThread.currentThread().isInterruptionRequested()
+    cancellation = QTimer(dec)
+    cancellation.setInterval(20)
+
+    def check_cancellation():
+        if (QThread.currentThread().isInterruptionRequested()
+                or checkpoint is not None and not checkpoint()):
+            cancelled[0] = True
+            finish()
+
+    cancellation.timeout.connect(check_cancellation)
+    try:
+        timeout.start(6 * 60 * 60 * 1000)
+        cancellation.start()
+        dec.start()
+        if not done and dec.error() == QAudioDecoder.Error.NoError:
+            loop.exec()
+    finally:
+        cancellation.stop()
+        timeout.stop()
+        try:
+            dec.stop()
+            elapsed = QElapsedTimer()
+            elapsed.start()
+            while dec.isDecoding() and elapsed.elapsed() < 2000:
+                QCoreApplication.processEvents()
+                QThread.msleep(5)
+            drain()
+            feed_pending(force=True)
+        finally:
+            active[0] = False
+            # Retire the QObject and its timers on the same worker that owns
+            # their event loop, rather than leaving signal cycles for later GC.
+            for signal, callback in ((dec.bufferReady, drain), (dec.finished, decoder_finished),
+                                     (dec.error, decoder_error)):
+                try:
+                    signal.disconnect(callback)
+                except (AttributeError, RuntimeError, TypeError):
+                    pass
+            dec.deleteLater()
+            QCoreApplication.sendPostedEvents(dec, QEvent.DeferredDelete)
+    if (cancelled[0] or failed or not analyzer or QThread.currentThread().isInterruptionRequested()
             or (checkpoint is not None and not checkpoint())):
         return None
     if supplement:

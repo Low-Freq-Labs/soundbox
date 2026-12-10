@@ -145,16 +145,23 @@ class PlaylistPresentation(unittest.TestCase):
 
     def test_retry_after_failed_admission_reprojects_the_complete_saved_order(self):
         w = self._prepare_track_move()
+        source = deepcopy(w.lib.source_playlist_catalog)
         capture = w._capture_track_reorder([w.model._rows[2]])
         anchor = deepcopy(w.model._rows[0]['_native_membership'])
         with mock.patch.object(w._state_repository, 'commit_patch', side_effect=OSError('Fixture disk full')):
             self.assertTrue(w._drop_track_reorder(capture, anchor)); self.failed_admission()
+        intention = deepcopy(self.controller.pending[0]['request'])
         w._reload_current_view()
         self.assertEqual([row['id'] for row in w.model._rows], ['t', 'u', 't', 'u'])
+        self.assertEqual([row['_native_membership']['ID'] for row in w.model._rows],
+                         ['entry-1', 'entry-2', 'entry-3', 'entry-4'])
+        self.assertEqual(w.lib.source_playlist_catalog, source)
         self.assertTrue(self.controller.retry())
+        self.assertEqual(self.controller.pending[0]['request'], intention)
         self.assertEqual([row['id'] for row in w.model._rows], ['t', 't', 'u', 'u'])
         self.durable()
         self.assertEqual([row['id'] for row in w.model._rows], ['t', 't', 'u', 'u'])
+        self.assertEqual(w.lib.source_playlist_catalog, source)
 
     def test_track_table_self_drag_reaches_atomic_membership_intention(self):
         from types import SimpleNamespace

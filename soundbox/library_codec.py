@@ -124,7 +124,10 @@ class LibraryReceiver:
                     identity, row = row
                 if not isinstance(row, tuple) or len(row) != len(names):
                     raise ProtocolError('Library worker record fields changed')
-                value: Any = constructor(**dict(zip(names, row)))
+                # The schema already fixes this exact field order. Positional
+                # construction avoids a disposable keyword dictionary per
+                # record while retaining fresh mutable native observations.
+                value: Any = constructor(*row)
                 if kind == 'tracks':
                     assert identity is not None
                     if identity in lib.tracks_by_id:

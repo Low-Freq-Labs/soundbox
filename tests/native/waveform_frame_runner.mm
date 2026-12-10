@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 #include "waveform_test_uniforms.h"
@@ -119,6 +120,30 @@ int main(int argc, const char **argv) {
             }
             shape.audioDetailMipCounts[level] = (detailCount+divisor-1)/divisor;
         }
+        // Exercise the runtime's indexed finest-curve path in every real
+        // frame, while retaining all existing source packets and mip data.
+        const auto merge = [](Envelope a, Envelope b) {
+            return Envelope{std::max(a.upper,b.upper),std::max(a.lower,b.lower),
+                std::min(a.minimum,b.minimum),std::max(a.maximum,b.maximum)};
+        };
+        shape.audioDetailRangeOffset = uint32_t(details.size());
+        shape.audioDetailRangeLeafCount = 1;
+        const uint32_t blocks = (detailCount+31)/32;
+        while (shape.audioDetailRangeLeafCount < blocks) {
+            shape.audioDetailRangeLeafCount *= 2;
+        }
+        const uint32_t leaves = shape.audioDetailRangeLeafCount;
+        const uint32_t tree = shape.audioDetailRangeOffset;
+        details.resize(details.size()+2*leaves,
+            Envelope{0,0,std::numeric_limits<int16_t>::max(),
+                std::numeric_limits<int16_t>::min()});
+        for (uint32_t i=0;i<detailCount;++i) {
+            Envelope &leaf = details[tree+leaves+i/32];
+            leaf = merge(leaf,base[i]);
+        }
+        for (uint32_t node=leaves-1;node>0;--node) {
+            details[tree+node] = merge(details[tree+node*2],details[tree+node*2+1]);
+        }
         id<MTLBuffer> waveBuffers[3] = {buffer(device,waves[0]),buffer(device,waves[1]),buffer(device,waves[2])};
         id<MTLBuffer> detailBuffer = buffer(device,details);
         NSMutableArray *cases = [NSMutableArray new];
@@ -198,6 +223,8 @@ int main(int argc, const char **argv) {
                     || ![values writeToFile:[directory stringByAppendingPathComponent:attributeName] atomically:YES]) return 9;
             [cases addObject:@{@"mode":@(mode),@"scale":@(scale),@"zoom":@(zoom),@"phase":@(phase),
                 @"detail":@(audioDetail),
+                @"range_offset":@(u.audioDetailRangeOffset),
+                @"range_leaf_count":@(u.audioDetailRangeLeafCount),
                 @"width":@(96*scale),@"height":@(166*scale),@"attributes":@(u.waveAttributeCount),
                 @"pixels":pixelName,@"values":attributeName}];
         }

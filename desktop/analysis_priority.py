@@ -93,6 +93,14 @@ class AnalysisPriorityMixin:
         scope = (str(self.lib.source), self.lib.source_library_id) if self.lib else None
         opportunity = (not self._shutting_down and not self._state_maintenance
                        and scope is not None and getattr(self, '_analysis_source_turn', None) == scope)
+        prep = getattr(self, 'prep_controller', None)
+        if getattr(self, '_analysis_worker', None) is None and prep is not None:
+            for job in getattr(self, 'settings', {}).get(analysis_jobs.KEY, []):
+                if ('reanalysis' in job and job.get('state') == 'queued'
+                        and job['reanalysis']['native'] and prep.job(job['track_id']) is not None):
+                    # Earlier accepted prep must reach its ACK before this new
+                    # explicit detector captures the resulting source version.
+                    return False
         return bool(self._analysis_priority_pending()
                     and (getattr(self, '_analysis_worker', None) is not None or not opportunity))
 
@@ -175,7 +183,21 @@ class AnalysisPriorityMixin:
                         'Audio preparation needs attention: '+pending['error'])
                     if not self._save_state():self.settings[analysis_jobs.KEY] = previous
                 return False
-        if job.get('waveform_sha256'):
+        if 'reanalysis' in job:
+            prep = getattr(self, 'prep_controller', None)
+            if prep is not None:
+                pending = prep.state_lane.job(track.track_id)
+                waiting_admission = any(row.get('tid') == track.track_id for row in prep.state_lane.queue)
+                waiting_native = job['reanalysis']['native'] and pending is not None and pending.get('native_ready')
+                if waiting_admission or waiting_native:
+                    if pending is not None and pending.get('error'):
+                        before = self.settings.get(analysis_jobs.KEY, [])
+                        self.settings[analysis_jobs.KEY] = analysis_jobs.failed(before, job['id'],
+                            'Earlier cue/grid edits need attention: ' + pending['error'])
+                        if not self._save_state():self.settings[analysis_jobs.KEY] = before
+                    prep.schedule()
+                    return False
+        if 'reanalysis' in job or job.get('waveform_sha256'):
             return True
         if self._analysis_worker is not None or self._analysis_source_busy():
             return False

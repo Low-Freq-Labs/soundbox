@@ -9,8 +9,11 @@ from copy import deepcopy
 from dataclasses import replace
 import hashlib
 from threading import Event
+import time
 import unittest
 from unittest import mock
+
+from PySide6.QtTest import QTest
 
 from soundbox import analysis, imports, local_cues, local_grid
 from soundbox import rekordbox_metadata_store as native_metadata
@@ -189,7 +192,21 @@ class RemovalEditConcurrency(unittest.TestCase):
             self.assertTrue(w.tag_controller.source_ack_pending)
             self.assertIn('chosen', self.c.pending_delete_ids)
             self.ui.store.apply.assert_called_once()
+            prep_commands = tuple(w.prep_controller.state_lane.queue)
+            metadata_gestures = tuple(w.metadata_controller.admission.staged)
             self.c.retry_admission()
+            # Retry starts while other-track edits are still pending. Observe
+            # each captured command's actual admission retirement separately
+            # from the final Delete ACK, retaining five seconds per phase.
+            for command in prep_commands:
+                self.wait(lambda command=command: not any(
+                    current is command for current in w.prep_controller.state_lane.queue))
+            for gesture in metadata_gestures:
+                self.wait(lambda gesture=gesture: not any(
+                    current is gesture for current in w.metadata_controller.admission.staged))
+            self.wait(lambda: not w.prep_controller.admission_pending)
+            self.wait(lambda: not w.metadata_controller.admission.pending)
+            self.wait(lambda: REMOVAL not in w.settings)
             self.wait(lambda: self.c._prepared_turn is None and not w._removal_checkpoint.pending)
             self.check_durable_edits()
             receipt = next(row for row in read_state(repository.path)['settings'][DONE].values()
@@ -245,14 +262,28 @@ class RemovalEditConcurrency(unittest.TestCase):
             self.ui.store.prepare.assert_not_called(); self.ui.store.apply.assert_not_called()
             self.assertIsNone(self.c._prepared_turn)
             self.edit_other_tracks()
-            local_release.set(); self.wait(native_entered.is_set)
+            local_release.set()
+            # Each durable phase has the fixture's unchanged five-second
+            # bound. Source apply follows the canonical captured request, not
+            # just RAM admission of the earlier metadata intention.
+            self.wait(lambda: not w.metadata_controller.admission.pending)
+            self.wait(lambda: any(row['local_id'] == 'chosen' and row['request'] is not None
+                                  for row in w.metadata_controller.pending))
+            self.wait(native_entered.is_set)
             self.assertTrue(any(row['local_id'] == 'chosen' for row in w.metadata_controller.pending))
             self.ui.store.prepare.assert_not_called(); self.ui.store.apply.assert_not_called()
             self.assertIsNone(self.c._prepared_turn)
             self.edit_other_tracks(later=True)
             native_release.set()
-            self.wait(lambda: self.ui.store.apply.call_count == 1 and self.c._prepared_turn is None
-                      and not w._removal_checkpoint.pending)
+            self.wait(lambda: not w.tag_controller.busy)
+            self.wait(lambda: not w.prep_controller.admission_pending)
+            self.wait(lambda: not w.metadata_controller.admission.pending)
+            self.wait(lambda: not any(row['local_id'] == 'chosen'
+                                     for row in w.metadata_controller.pending))
+            self.wait(lambda: self.ui.store.prepare.call_count == 1)
+            self.wait(lambda: self.ui.store.apply.call_count == 1)
+            self.wait(lambda: REMOVAL not in w.settings)
+            self.wait(lambda: self.c._prepared_turn is None and not w._removal_checkpoint.pending)
             # Native text may continue after Delete releases its source turn.
             # Its pending intention or its exact applied value must survive.
             self.wait(self.settled_edits)
@@ -271,3 +302,92 @@ class RemovalEditConcurrency(unittest.TestCase):
             self.assertEqual(receipt['plan_sha256'], self.ui.sha)
         self.ui.confirm.assert_called_once()
         self.ui.store.prepare.assert_called_once(); self.ui.store.apply.assert_called_once()
+
+    def test_selected_metadata_wait_is_bounded_and_lane_release_wakes_promptly(self):
+        w = self.w
+        self.assertTrue(w.metadata_controller.enqueue('chosen', {'title': 'Accepted before Delete'}))
+        self.wait(lambda: not w.metadata_controller.admission.pending)
+        self.assertTrue(any(row['local_id'] == 'chosen' for row in w.metadata_controller.pending))
+        # Keep the real accepted source intention pending without owning a
+        # worker: its scheduler is already blocked by this fixture.
+        self.assertFalse(w.tag_controller.busy)
+        calls = []
+        original = self.c._prepare_review
+        def observe(job):
+            calls.append(time.monotonic())
+            return original(job)
+        with mock.patch.object(self.c, '_prepare_review', side_effect=observe):
+            self.c.request()
+            self.wait(lambda: bool(calls))
+            before = len(calls)
+            QTest.qWait(100)
+            self.assertLessEqual(len(calls) - before, 1,
+                'A selected predecessor must not cause a zero-delay review loop')
+            self.assertGreater(self.c.timer.remainingTime(), 0)
+            # Lane notifications supersede the bounded contention poll. The
+            # next attempt still checks the actual selected metadata queue.
+            w.tag_controller.idle.emit()
+            self.assertEqual(self.c.timer.remainingTime(), 0)
+            self.wait(lambda: len(calls) > before)
+            self.assertTrue(any(row['local_id'] == 'chosen' for row in w.metadata_controller.pending))
+        self.ui.store.prepare.assert_not_called()
+        self.ui.store.apply.assert_not_called()
+
+    def test_known_canonical_writer_during_confirmation_amend_retries_before_exactly_one_delete(self):
+        from desktop.removal_checkpoint import prepare_cache_patch
+        from soundbox.state_io import StateChangedError
+        w = self.w
+        repository = w._state_repository
+        entered, release, obsolete, saved_other = Event(), Event(), Event(), Event()
+        self.addCleanup(release.set)
+        original = repository.amend_patch
+        held = []
+        def hold_confirmation_amend(patch, replacements):
+            changes, _removals = patch.edits()
+            if ('settings', REMOVAL) in changes and not held:
+                held.append(patch)
+                entered.set()
+                if not release.wait(8):
+                    raise RuntimeError('Generated confirmation amendment hold expired')
+                try:
+                    return original(patch, replacements)
+                except StateChangedError:
+                    obsolete.set()
+                    raise
+            return original(patch, replacements)
+        def cold_cache(*args, **options):
+            # Exercise the supported cold disposable-cache path, retaining its
+            # actual worker/IPC preparation and original canonical patch proof.
+            return prepare_cache_patch(*args, **{**options, 'retain': False})
+        other_failed = mock.Mock()
+        with mock.patch.object(repository, 'amend_patch', side_effect=hold_confirmation_amend), \
+                mock.patch('desktop.removal_checkpoint.prepare_cache_patch', side_effect=cold_cache), \
+                mock.patch.object(w, '_save_state', side_effect=AssertionError('No synchronous Delete save')), \
+                mock.patch.object(w, '_save_verified_state', side_effect=AssertionError('No joined Delete save')):
+            self.c.request()
+            self.wait(entered.is_set)
+            self.ui.store.prepare.assert_called_once()
+            self.ui.store.apply.assert_not_called()
+            revision = repository.capture_save_revision()
+            self.wait(lambda: not w._state_committer._active and not w._state_publication)
+            self.assertTrue(w._state_committer.submit(
+                {('settings', 'concurrent_checkpoint_witness'): 'durable unrelated value'}, (),
+                saved_other.set, other_failed))
+            self.wait(saved_other.is_set)
+            other_failed.assert_not_called()
+            self.assertNotEqual(repository.capture_save_revision(), revision)
+            release.set()
+            self.wait(lambda: self.ui.store.apply.call_count == 1 and self.c._prepared_turn is None
+                      and not w._removal_checkpoint.pending)
+        self.assertTrue(obsolete.is_set(), 'Known canonical writer did not exercise stale amendment refusal')
+        self.assertEqual(len(held), 1)
+        self.ui.confirm.assert_called_once()
+        self.ui.store.prepare.assert_called_once()
+        self.ui.store.apply.assert_called_once()
+        self.assertFalse(self.c.admission_error)
+        self.assertFalse(w.tag_controller.source_ack_pending)
+        saved = read_state(repository.path)
+        self.assertEqual(saved['settings']['concurrent_checkpoint_witness'], 'durable unrelated value')
+        self.assertNotIn(REMOVAL, saved['settings'])
+        receipt = next(row for row in saved['settings'][DONE].values() if row.get('local_id') == 'chosen')
+        self.assertEqual(receipt['plan_sha256'], self.ui.sha)

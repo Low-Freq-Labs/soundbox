@@ -53,16 +53,26 @@ struct Uniforms { float currentSeconds;
                   uint frameTraceSequence;
                   uint blueOverviewCount;
                   uint threeBandOverviewCount;
+                  uint audioDetailRangeOffset;
+                  uint audioDetailRangeLeafCount;
+                  uint hotCueCount;
+                  uint beatGridCount;
                   };
+constant uint kBeatGridVerticesPerBeat = 12u;
 constant uint kAttributeProfileCapacity = 7u;
 struct Out {
     float4 position [[position]];
     float4 color;
     float lineDistancePixels;
     float lineHalfWidthPixels;
+    float lineOutlinePixels [[flat]];
+    float tickGrowthPoints [[flat]];
     float laneY;
     float laneHeight [[flat]];
     float2 beatStyle [[flat]];
+    uint markerMillis [[flat]];
+    float cueBottomDepth [[flat]];
+    uint bottomMarkerKind [[flat]];
 };
 struct WaveTap {
     float height;
@@ -133,9 +143,14 @@ vertex Out wave_surface_vertex(uint id [[vertex_id]]) {
     o.color = float4(0.0);
     o.lineDistancePixels = 0.0;
     o.lineHalfWidthPixels = 0.0;
+    o.lineOutlinePixels = 0.0;
+    o.tickGrowthPoints = 0.0;
     o.laneY = 0.0;
     o.laneHeight = 0.0;
     o.beatStyle = float2(0.0);
+    o.markerMillis = 0u;
+    o.cueBottomDepth = 0.0;
+    o.bottomMarkerKind = 0u;
     return o;
 }
 
@@ -505,6 +520,101 @@ inline EnvelopeTap held_envelope_tap(
     return result;
 }
 
+// The finest signed cells define one song-space curve at every zoom. A
+// 32-cell range index accelerates only its integer knots; it never supplies
+// a second contour or changes the source/time footprint.
+inline float4 envelope_extrema(float4 value, AudioEnvelopeSample sample) {
+    return float4(max(value.xy, float2(sample.upper, sample.lower)),
+        min(value.z, float(sample.minimum)),
+        max(value.w, float(sample.maximum)));
+}
+
+inline float4 finest_envelope_range(
+        const device AudioEnvelopeSample *samples, uint levelOffset,
+        uint first, uint last, uint rangeOffset, uint rangeLeafCount) {
+    float4 value = float4(0.0, 0.0, 32767.0, -32768.0);
+    if (rangeLeafCount == 0) {
+        // Standalone render helpers may supply a finest stream without the
+        // runtime-owned index. Production uploads always prepare the index.
+        for (uint index = first; index <= last; ++index) {
+            value = envelope_extrema(value, samples[levelOffset + index]);
+        }
+        return value;
+    }
+    uint begin = first;
+    uint end = last + 1u;
+    while (begin < end && (begin % 32u) != 0u) {
+        value = envelope_extrema(value, samples[levelOffset + begin]);
+        ++begin;
+    }
+    while (begin < end && (end % 32u) != 0u) {
+        --end;
+        value = envelope_extrema(value, samples[levelOffset + end]);
+    }
+    uint left = rangeLeafCount + begin / 32u;
+    uint right = rangeLeafCount + end / 32u;
+    while (left < right) {
+        if ((left & 1u) != 0u) {
+            value = envelope_extrema(value, samples[rangeOffset + left]);
+            ++left;
+        }
+        if ((right & 1u) != 0u) {
+            --right;
+            value = envelope_extrema(value, samples[rangeOffset + right]);
+        }
+        left >>= 1u;
+        right >>= 1u;
+    }
+    return value;
+}
+
+inline EnvelopeTap footprint_envelope_tap(
+        const device AudioEnvelopeSample *samples,
+        uint levelOffset, uint levelCount, uint divisor,
+        uint baseAnchor, float baseLocal, float footprint,
+        uint rangeOffset, uint rangeLeafCount) {
+    EnvelopeTap result{0.0, 0.0, 0.0, 0.0, 0.0};
+    if (levelCount == 0 || divisor == 0) return result;
+    const float local = (float(baseAnchor % divisor) + baseLocal) / float(divisor);
+    const int whole = int(floor(local));
+    const int center = int(baseAnchor / divisor) + whole;
+    if (center < 0 || center >= int(levelCount)) return result;
+    const float phase = local - float(whole);
+    // A finest packet already covers one source cell. Expand only the
+    // excess physical-pixel footprint; final pixel coverage is integrated
+    // once by the existing song-lattice profile, including close carriers.
+    const float radius = max(0.0, footprint / float(divisor) - 1.0) * 0.5;
+    const float begin = max(-float(center), phase - radius);
+    const float end = min(float(levelCount - 1u - uint(center)), phase + radius);
+    float4 bounds[2];
+    for (uint side = 0; side < 2; ++side) {
+        const float offset = side == 0 ? begin : end;
+        const int step = int(floor(offset));
+        const int index = clamp(center + step, 0, int(levelCount) - 1);
+        const AudioEnvelopeSample left = samples[levelOffset + uint(index)];
+        const AudioEnvelopeSample right = samples[levelOffset
+            + uint(min(index + 1, int(levelCount) - 1))];
+        bounds[side] = mix(float4(left.upper, left.lower, left.minimum, left.maximum),
+            float4(right.upper, right.lower, right.minimum, right.maximum), offset - float(step));
+    }
+    float4 value = float4(max(bounds[0].xy, bounds[1].xy),
+        min(bounds[0].z, bounds[1].z), max(bounds[0].w, bounds[1].w));
+    const int first = max(0, center + int(ceil(begin)));
+    const int last = min(int(levelCount) - 1, center + int(floor(end)));
+    if (first <= last) {
+        const float4 interior = finest_envelope_range(
+            samples, levelOffset, uint(first), uint(last), rangeOffset, rangeLeafCount);
+        value = float4(max(value.xy, interior.xy),
+            min(value.z, interior.z), max(value.w, interior.w));
+    }
+    result.upper = value.x / 65535.0;
+    result.lower = value.y / 65535.0;
+    result.minimum = value.z / 32767.0;
+    result.maximum = value.w / 32767.0;
+    result.valid = 1.0;
+    return result;
+}
+
 inline WaveAttribute linear_attribute(
         const device WaveAttribute *attributes, uint count, float coordinate) {
     const float bounded = clamp(
@@ -856,132 +966,21 @@ inline WaveAttribute evaluate_wave_attribute(
         // resolution. Filling separate positive/negative envelopes back to
         // zero creates a false center seam and solid mirrored lobes; the
         // signed interval preserves the actual carrier crossing instead.
-        const float detailFootprint =
-            u.audioDetailSamplesPerSecond
+        const float detailFootprint = u.audioDetailSamplesPerSecond
             / max(1.0, u.pixelsPerSecond * scale);
-        const bool logicalRGBDetail = u.waveformMode == 2
-            && (u.pixelsPerSecond == 576.0 || u.pixelsPerSecond == 864.0);
-        const uint physicalDetailLevel = audio_detail_lod(
-            detailFootprint,
-            u.audioDetailMipDivisors, u.audioDetailMipCount);
-        // Match the native logical-pixel footprint at the two accepted stops.
-        // Keep the original level as the color-area reference, including 1x.
-        const uint detailLevel = logicalRGBDetail
-            ? audio_detail_lod(detailFootprint * scale,
-                u.audioDetailMipDivisors, u.audioDetailMipCount)
-            : physicalDetailLevel;
-        const uint detailDivisor =
-            u.audioDetailMipDivisors[detailLevel];
-        const float detailLocal =
-            clock.detailPhase
-                + secondOffset * u.audioDetailSamplesPerSecond;
-        // Held extrema retain their selected song cells. Compact RGB uses
-        // 2-ms detail at 384/576/864 on Retina; BLUE and all other stops retain
-        // their existing choices. Final coverage still spans one physical pixel.
-        EnvelopeTap sharpDetail = u.pixelsPerSecond >= 384.0
-            ? held_envelope_tap(
-                audioDetailSamples,
-                u.audioDetailMipOffsets[detailLevel],
-                u.audioDetailMipCounts[detailLevel],
-                clock.detailIndex,
-                detailLocal,
-                detailDivisor)
-            : (u.pixelsPerSecond >= 184.0
-            ? held_envelope_tap(
-                audioDetailSamples,
-                u.audioDetailMipOffsets[detailLevel],
-                u.audioDetailMipCounts[detailLevel],
-                clock.detailIndex,
-                detailLocal,
-                detailDivisor)
-            : sharp_envelope_tap(
-                audioDetailSamples,
-                u.audioDetailMipOffsets[detailLevel],
-                u.audioDetailMipCounts[detailLevel],
-                clock.detailIndex,
-                detailLocal,
-                detailDivisor));
-        // The signed interval owns BLUE/RGB geometry, so filtering only the
-        // PWV color stream cannot stabilize its boundary. At the measured
-        // problem stops, apply the same symmetric song-space [1 2 1]
-        // reconstruction to minimum and maximum before they enter the fixed
-        // song lattice. This removes undisplayable horizontal energy without
-        // filtering the final pixels or changing neighboring zoom levels.
-        if (midrangeFilter > 0.0) {
-            const float detailPixel =
-                detailFootprint * 1.5;
-            const EnvelopeTap leftDetail =
-                u.pixelsPerSecond >= 184.0
-                ? held_envelope_tap(
-                    audioDetailSamples,
-                    u.audioDetailMipOffsets[detailLevel],
-                    u.audioDetailMipCounts[detailLevel],
-                    clock.detailIndex,
-                    detailLocal - detailPixel,
-                    detailDivisor)
-                : sharp_envelope_tap(
-                    audioDetailSamples,
-                    u.audioDetailMipOffsets[detailLevel],
-                    u.audioDetailMipCounts[detailLevel],
-                    clock.detailIndex,
-                    detailLocal - detailPixel,
-                    detailDivisor);
-            const EnvelopeTap rightDetail =
-                u.pixelsPerSecond >= 184.0
-                ? held_envelope_tap(
-                    audioDetailSamples,
-                    u.audioDetailMipOffsets[detailLevel],
-                    u.audioDetailMipCounts[detailLevel],
-                    clock.detailIndex,
-                    detailLocal + detailPixel,
-                    detailDivisor)
-                : sharp_envelope_tap(
-                    audioDetailSamples,
-                    u.audioDetailMipOffsets[detailLevel],
-                    u.audioDetailMipCounts[detailLevel],
-                    clock.detailIndex,
-                    detailLocal + detailPixel,
-                    detailDivisor);
-            if (leftDetail.valid > 0.0 && rightDetail.valid > 0.0) {
-                const float4 filtered = (
-                    float4(
-                        leftDetail.upper, leftDetail.lower,
-                        leftDetail.minimum, leftDetail.maximum)
-                    + 2.0 * float4(
-                        sharpDetail.upper, sharpDetail.lower,
-                        sharpDetail.minimum, sharpDetail.maximum)
-                    + float4(
-                        rightDetail.upper, rightDetail.lower,
-                        rightDetail.minimum, rightDetail.maximum)) * 0.25;
-                sharpDetail.upper = mix(
-                    sharpDetail.upper, filtered.x, midrangeFilter);
-                sharpDetail.lower = mix(
-                    sharpDetail.lower, filtered.y, midrangeFilter);
-                // Middle RGB reconstruction must not average away the
-                // center tap's signed peaks. Retain its interval while
-                // keeping the existing song-space neighbor reconstruction.
-                const bool preserveSignedPeaks = u.waveformMode != 3
-                    && u.pixelsPerSecond >= 64.0
-                    && u.pixelsPerSecond <= 256.0;
-                sharpDetail.minimum = preserveSignedPeaks
-                    ? min(sharpDetail.minimum, filtered.z)
-                    : mix(sharpDetail.minimum, filtered.z, midrangeFilter);
-                sharpDetail.maximum = preserveSignedPeaks
-                    ? max(sharpDetail.maximum, filtered.w)
-                    : mix(sharpDetail.maximum, filtered.w, midrangeFilter);
-            }
-        }
-        if (sharpDetail.valid > 0.0) {
-            // A BLUE/RGB column is a signed min/max interval, not two
-            // envelopes filled back to zero. Quiet tonal bins therefore form
-            // a thin oscillating trace while dense/noisy bins naturally widen
-            // into the solid blocks visible in Rekordbox.
-            upperHeight = sharpDetail.maximum;
-            lowerHeight = sharpDetail.minimum;
+        const EnvelopeTap signedDetail = footprint_envelope_tap(
+            audioDetailSamples, u.audioDetailMipOffsets[0],
+            u.audioDetailMipCounts[0], u.audioDetailMipDivisors[0],
+            clock.detailIndex,
+            clock.detailPhase + secondOffset * u.audioDetailSamplesPerSecond,
+            detailFootprint, u.audioDetailRangeOffset, u.audioDetailRangeLeafCount);
+        if (signedDetail.valid > 0.0) {
+            upperHeight = signedDetail.maximum;
+            lowerHeight = signedDetail.minimum;
             height = max(abs(upperHeight), abs(lowerHeight));
-
         }
     }
+
     // Thicken only the main PWV7 display layers. Their relative heights,
     // reconstruction and independent contour remain native; caches stay intact.
     if (u.waveformMode == 3) {
@@ -1864,10 +1863,10 @@ fragment float4 wave_surface_fragment(
     }
     const float waveCenter = 49.0 + (u.heightPoints - 49.0) * 0.5;
     const float distance = abs(yPoints - waveCenter);
-    // Reclaim headroom at every zoom, with a little more breathing room close
-    // up. Cached heights, the amplitude curve and reconstruction stay unchanged.
-    const float verticalPadding = mix(
-        2.0, 4.0, smoothstep(256.0, 384.0, u.pixelsPerSecond));
+    // BLUE/RGB keep one vertical scale while zoom changes only time/detail.
+    // Preserve the independent PWV7 and legacy surfaces' existing headroom.
+    const float verticalPadding = u.waveformMode == 1 || u.waveformMode == 2
+        ? 2.0 : mix(2.0, 4.0, smoothstep(256.0, 384.0, u.pixelsPerSecond));
     const float heightScale =
         max(4.0, (u.heightPoints - 49.0) * 0.5 - verticalPadding);
     if (u.waveAttributeValid != 0 && u.waveAttributeCount >= 2) {
@@ -2070,10 +2069,228 @@ fragment float4 wave_surface_fragment(
         background, color,
         saturate(coverage)), 1.0);
 }
+inline float relative_beat_x_points(
+        GridVertex beat, GridVertex cue, constant Uniforms &u) {
+    const float wholeMillis = beat.songMillis >= cue.songMillis
+        ? float(beat.songMillis - cue.songMillis)
+        : -float(cue.songMillis - beat.songMillis);
+    return (wholeMillis + beat.songMillisPhase - cue.songMillisPhase)
+        * (u.pixelsPerSecond / 1000.0);
+}
+
+inline float projected_beat_center_x_points(
+        GridVertex beat, constant Uniforms &u) {
+    const float wholeMillis = beat.songMillis >= u.currentMillis
+        ? float(beat.songMillis - u.currentMillis)
+        : -float(u.currentMillis - beat.songMillis);
+    return u.widthPoints * 0.5
+        + (wholeMillis + beat.songMillisPhase - u.currentMillisPhase)
+            * (u.pixelsPerSecond / 1000.0);
+}
+
+inline float bottom_beat_marker_depth_points(
+        uint beatKind, float distancePoints, float cueHalfWidth,
+        constant Uniforms &u) {
+    const bool downbeat = beatKind == 2u;
+    float halfWidth;
+    float depth;
+    if (u.pixelsPerSecond <= 128.0) {
+        const float focus = smoothstep(24.0, 128.0, u.pixelsPerSecond);
+        halfWidth = downbeat ? 0.55 + 0.15 * focus : 0.45 + 0.125 * focus;
+        depth = (downbeat ? 4.0 : 3.0) + 3.0 * focus;
+    } else {
+        const float markerScale = downbeat
+            ? 0.55 + 0.45 * smoothstep(128.0, 256.0, u.pixelsPerSecond)
+            : 0.5 + 0.5 * smoothstep(64.0, 384.0, u.pixelsPerSecond);
+        halfWidth = 4.0 * markerScale;
+        depth = 5.0 * markerScale;
+    }
+    // Bound the bottom fragment strip, covering both horizontal AA fringes.
+    const float safety = 1.0 / max(1.0, u.drawableScale);
+    return distancePoints <= halfWidth + cueHalfWidth + safety
+        ? depth : 0.0;
+}
+
+inline uint first_beat_at_or_after(
+        uint cueMillis, const device GridVertex *beatGrid, uint count) {
+    uint first = 0u;
+    uint last = count;
+    while (first < last) {
+        const uint middle = first + (last - first) / 2u;
+        if (beatGrid[middle * kBeatGridVerticesPerBeat].songMillis < cueMillis) {
+            first = middle + 1u;
+        } else {
+            last = middle;
+        }
+    }
+    return first;
+}
+
+inline float cue_bottom_marker_depth_points(
+        GridVertex cue, float cueHalfWidth,
+        const device GridVertex *beatGrid, constant Uniforms &u) {
+    const uint first = first_beat_at_or_after(cue.songMillis, beatGrid, u.beatGridCount);
+    // Beat packets are sorted by rounded song time. Search only the small
+    // screen-space overlap window; no full-grid traversal or copied grid is needed.
+    const float radius = 4.0 + cueHalfWidth + 1.0 / max(1.0, u.drawableScale);
+    float maximumDepth = 0.0;
+    for (uint index = first; index < u.beatGridCount; ++index) {
+        const GridVertex beat = beatGrid[index * kBeatGridVerticesPerBeat];
+        const float distance = relative_beat_x_points(beat, cue, u);
+        if (distance > radius) break;
+        maximumDepth = max(maximumDepth, bottom_beat_marker_depth_points(
+            beat.beatKind, abs(distance), cueHalfWidth, u));
+    }
+    uint index = first;
+    while (index > 0u) {
+        --index;
+        const GridVertex beat = beatGrid[index * kBeatGridVerticesPerBeat];
+        const float distance = relative_beat_x_points(beat, cue, u);
+        if (distance < -radius) break;
+        maximumDepth = max(maximumDepth, bottom_beat_marker_depth_points(
+            beat.beatKind, abs(distance), cueHalfWidth, u));
+    }
+    return maximumDepth;
+}
+
+inline bool bottom_beat_marker_covers_point(
+        uint beatKind, float relativeX, float depthFromBottom,
+        constant Uniforms &u) {
+    const bool downbeat = beatKind == 2u;
+    const float scale = max(1.0, u.drawableScale);
+    if (u.pixelsPerSecond <= 128.0) {
+        const float focus = smoothstep(24.0, 128.0, u.pixelsPerSecond);
+        const float halfWidth = downbeat
+            ? 0.55 + 0.15 * focus : 0.45 + 0.125 * focus;
+        const float growth = 3.0 * focus;
+        const float tick = 1.0 - smoothstep(
+            downbeat ? 3.5 : 2.5, downbeat ? 4.0 : 3.0,
+            depthFromBottom - growth);
+        const float horizontal = saturate(
+            halfWidth * scale + 0.5 - abs(relativeX * scale));
+        return tick > 0.0 && horizontal > 0.0;
+    }
+    const float markerScale = downbeat
+        ? 0.55 + 0.45 * smoothstep(128.0, 256.0, u.pixelsPerSecond)
+        : 0.5 + 0.5 * smoothstep(64.0, 384.0, u.pixelsPerSecond);
+    const float depth = 5.0 * markerScale;
+    const float halfWidth = 4.0 * markerScale;
+    // Match the existing bottom triangle's -.01 base and inward apex.
+    return depthFromBottom >= 0.01 && depthFromBottom <= depth
+        && abs(relativeX) <= halfWidth * (depth - depthFromBottom) / (depth - 0.01);
+}
+
+inline bool cue_bottom_marker_covers_fragment(
+        uint cueMillis, float cueHalfWidth, float2 pixelPosition,
+        const device GridVertex *beatGrid, constant Uniforms &u) {
+    GridVertex cue{};
+    cue.songMillis = cueMillis;
+    const uint first = first_beat_at_or_after(cueMillis, beatGrid, u.beatGridCount);
+    const float scale = max(1.0, u.drawableScale);
+    const float fragmentX = pixelPosition.x / scale;
+    const float depthFromBottom = u.heightPoints - pixelPosition.y / scale;
+    const float radius = 4.0 + cueHalfWidth + 1.0 / scale;
+    for (uint index = first; index < u.beatGridCount; ++index) {
+        const GridVertex beat = beatGrid[index * kBeatGridVerticesPerBeat];
+        const float distance = relative_beat_x_points(beat, cue, u);
+        if (distance > radius) break;
+        if (bottom_beat_marker_covers_point(
+                beat.beatKind, fragmentX - projected_beat_center_x_points(beat, u),
+                depthFromBottom, u)) return true;
+    }
+    uint index = first;
+    while (index > 0u) {
+        --index;
+        const GridVertex beat = beatGrid[index * kBeatGridVerticesPerBeat];
+        const float distance = relative_beat_x_points(beat, cue, u);
+        if (distance < -radius) break;
+        if (bottom_beat_marker_covers_point(
+                beat.beatKind, fragmentX - projected_beat_center_x_points(beat, u),
+                depthFromBottom, u)) return true;
+    }
+    return false;
+}
+
 vertex Out grid_vertex(const device GridVertex *v [[buffer(0)]],
                        constant Uniforms &u [[buffer(1)]],
+                       const device uint *hotCueMillis [[buffer(2)]],
+                       const device GridVertex *beatGrid [[buffer(3)]],
                        uint id [[vertex_id]]) {
     GridVertex p = v[id];
+    float gridInterior = 0.0;
+    float outlinePoints = 0.0;
+    float tickGrowthPoints = 0.0;
+    float cueBottomDepth = 0.0;
+    uint bottomMarkerKind = 0u;
+    const bool gridLine = p.beatKind == 1u || p.beatKind == 2u;
+    if (gridLine) {
+        uint firstCue = 0u;
+        uint lastCue = u.hotCueCount;
+        while (firstCue < lastCue) {
+            const uint middle = firstCue + (lastCue - firstCue) / 2u;
+            if (hotCueMillis[middle] < p.songMillis) firstCue = middle + 1u;
+            else lastCue = middle;
+        }
+        if (firstCue < u.hotCueCount && hotCueMillis[firstCue] == p.songMillis
+                && u.pixelsPerSecond > 128.0) {
+            p.a = 0.0;
+        }
+        const bool downbeat = p.beatKind == 2u;
+        const float zoomFocus = smoothstep(64.0, 384.0, u.pixelsPerSecond);
+        const float contrastFocus = smoothstep(128.0, 256.0, u.pixelsPerSecond);
+        float extraHalfWidth = downbeat
+            ? 0.45 * contrastFocus : p.lineHalfWidthPoints * zoomFocus;
+        if (u.pixelsPerSecond <= 128.0) {
+            const float tickFocus = smoothstep(24.0, 128.0, u.pixelsPerSecond);
+            extraHalfWidth = (downbeat ? 0.15 : 0.125) * tickFocus;
+            tickGrowthPoints = 3.0 * tickFocus;
+        }
+        outlinePoints = 0.5 * contrastFocus;
+        const float expansion = extraHalfWidth + outlinePoints;
+        const float edgeShift = p.lineDistancePoints < 0.0 ? -expansion : expansion;
+        // Expand geometry and its analytic coordinate together, preserving
+        // the core's phase and the fixed antialiasing fringe outside its rim.
+        p.xOffsetPixels += edgeShift;
+        p.lineDistancePoints += edgeShift;
+        p.lineHalfWidthPoints += extraHalfWidth;
+        gridInterior = u.pixelsPerSecond <= 128.0
+            ? 0.0 : mix(downbeat ? 0.92 : 0.88, 1.0, contrastFocus);
+        // Colored triangles retain beat identity; the stem stays readable
+        // over every waveform palette with a white core and thin dark rim.
+        if (u.pixelsPerSecond <= 128.0) {
+            p.r = 1.0;
+            p.g = downbeat ? 55.0 / 255.0 : 1.0;
+            p.b = downbeat ? 88.0 / 255.0 : 1.0;
+        } else {
+            p.r = 1.0; p.g = 1.0; p.b = 1.0;
+        }
+    } else if (p.beatKind == 4u || p.beatKind == 5u) {
+        // Wide views retain only colored stem ticks. Inward views grow
+        // triangles with their guide cores, without moving either outer base.
+        if (u.pixelsPerSecond <= 128.0) {
+            p.a = 0.0;
+        } else {
+            if (p.yPixels < 0.0) bottomMarkerKind = p.beatKind == 5u ? 2u : 1u;
+            const float markerScale = p.beatKind == 5u
+                ? 0.55 + 0.45 * smoothstep(128.0, 256.0, u.pixelsPerSecond)
+                : 0.5 + 0.5 * smoothstep(64.0, 384.0, u.pixelsPerSecond);
+            p.xOffsetPixels *= markerScale;
+            if (p.yPixels > 49.0) p.yPixels = 49.0 + (p.yPixels - 49.0) * markerScale;
+            else if (p.yPixels < -0.01) p.yPixels *= markerScale;
+        }
+    } else if (p.beatKind == 3u) {
+        // Match the widest white guide core at every zoom, retaining the
+        // same analytic fringe and exact fractional timing center.
+        const float cueHalfWidth = 0.55 + 0.45
+            * smoothstep(128.0, 256.0, u.pixelsPerSecond);
+        const float expansion = cueHalfWidth - p.lineHalfWidthPoints;
+        const float edgeShift = p.lineDistancePoints < 0.0 ? -expansion : expansion;
+        p.xOffsetPixels += edgeShift;
+        p.lineDistancePoints += edgeShift;
+        p.lineHalfWidthPoints = cueHalfWidth;
+        cueBottomDepth = cue_bottom_marker_depth_points(
+            p, cueHalfWidth, beatGrid, u);
+    }
     const float deltaMillis =
         float(int(p.songMillis) - int(u.currentMillis))
         + p.songMillisPhase - u.currentMillisPhase;
@@ -2086,6 +2303,14 @@ vertex Out grid_vertex(const device GridVertex *v [[buffer(0)]],
     float y = p.yPixels < 0.0
         ? u.heightPoints + p.yPixels
         : min(p.yPixels, u.heightPoints);
+    if (bottomMarkerKind > 0u) {
+        // A conservative carrier contains the complete logical triangle.
+        // Shared fragment coverage, not GPU edge quantization, owns its pixels.
+        const float fringe = 1.0 / max(1.0, u.drawableScale);
+        if (p.xOffsetPixels < 0.0) x -= fringe;
+        else if (p.xOffsetPixels > 0.0) x += fringe;
+        y += p.xOffsetPixels == 0.0 ? -fringe : fringe;
+    }
     Out o;
     o.position = float4(x / u.widthPoints * 2.0 - 1.0,
                         1.0 - y / u.heightPoints * 2.0, 0, 1);
@@ -2094,34 +2319,65 @@ vertex Out grid_vertex(const device GridVertex *v [[buffer(0)]],
         p.lineDistancePoints * max(1.0, u.drawableScale);
     o.lineHalfWidthPixels =
         p.lineHalfWidthPoints * max(1.0, u.drawableScale);
+    o.lineOutlinePixels = outlinePoints * max(1.0, u.drawableScale);
+    o.tickGrowthPoints = tickGrowthPoints;
     o.laneY = y - 49.0;
     o.laneHeight = max(0.0, u.heightPoints - 49.0);
-    o.beatStyle = float2(
-        p.beatSpacingSeconds * u.pixelsPerSecond, float(p.beatKind));
+    // Cue stems and marker shapes never inherit the beat-grid tick mask.
+    o.beatStyle = float2(gridInterior, gridLine ? float(p.beatKind) : 0.0);
+    o.markerMillis = p.beatKind == 3u || bottomMarkerKind > 0u ? p.songMillis : 0u;
+    o.cueBottomDepth = cueBottomDepth;
+    o.bottomMarkerKind = bottomMarkerKind;
     return o;
 }
-fragment float4 deck_fragment(Out in [[stage_in]]) {
+fragment float4 deck_fragment(Out in [[stage_in]],
+                              constant Uniforms &u [[buffer(1)]],
+                              const device GridVertex *beatGrid [[buffer(9)]]) {
+    if (in.bottomMarkerKind > 0u) {
+        GridVertex marker{};
+        marker.songMillis = in.markerMillis;
+        const float scale = max(1.0, u.drawableScale);
+        if (!bottom_beat_marker_covers_point(in.bottomMarkerKind,
+                in.position.x / scale - projected_beat_center_x_points(marker, u),
+                u.heightPoints - in.position.y / scale, u)) {
+            discard_fragment();
+        }
+    }
+    if (in.cueBottomDepth > 0.0
+            && in.laneY >= in.laneHeight - in.cueBottomDepth
+            && cue_bottom_marker_covers_fragment(in.markerMillis,
+                in.lineHalfWidthPixels / max(1.0, u.drawableScale),
+                in.position.xy, beatGrid, u)) {
+        discard_fragment();
+    }
     float alpha = in.color.a;
+    float3 color = display_srgb_to_linear(in.color.rgb);
     if (in.beatStyle.y > 0.0) {
-        // Keep timing guides continuous at every zoom. Density changes their
-        // contrast, never their width or whether they cross the waveform.
+        // Both guide kinds use edge ticks in the six widest views. Close
+        // views retain their existing independent contrast and tick profiles.
         const bool downbeat = in.beatStyle.y > 1.5;
-        const float edgeDistance = min(in.laneY, in.laneHeight - in.laneY);
+        const float edgeDistance = min(in.laneY, in.laneHeight - in.laneY)
+            - in.tickGrowthPoints;
         const float tick = 1.0 - smoothstep(
             downbeat ? 3.5 : 2.5, downbeat ? 4.0 : 3.0, edgeDistance);
-        const float interior = mix(
-            downbeat ? 0.58 : 0.28, downbeat ? 0.75 : 0.45,
-            smoothstep(32.0, 80.0, in.beatStyle.x));
+        const float interior = in.beatStyle.x;
         alpha *= max(tick, interior);
         if (alpha <= 0.0) discard_fragment();
     }
     if (in.lineHalfWidthPixels > 0.0) {
+        const float coreCoverage = saturate(
+            in.lineHalfWidthPixels + 0.5 - abs(in.lineDistancePixels));
         const float coverage = saturate(
-            in.lineHalfWidthPixels + 0.5
+            in.lineHalfWidthPixels + in.lineOutlinePixels + 0.5
             - abs(in.lineDistancePixels));
+        if (in.lineOutlinePixels > 0.0) {
+            const float3 rim = display_srgb_to_linear(float3(5.0, 6.0, 8.0) / 255.0);
+            color = (color * coreCoverage + rim * (coverage - coreCoverage))
+                / max(coverage, 1e-6);
+        }
         alpha *= coverage;
     }
-    return float4(display_srgb_to_linear(in.color.rgb), alpha);
+    return float4(color, alpha);
 }
 )METAL";
 }

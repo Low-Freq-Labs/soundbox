@@ -8,7 +8,10 @@
         "test_libcache",
         "test_model",
         "test_imports",
-        "test_untracked"
+        "test_untracked",
+        "test_browser_views",
+        "test_browser_row_store",
+        "test_artists_model"
       ],
       "integration": [
         "test_browser_cache",
@@ -49,7 +52,15 @@
         "test_source_acquisition",
         "test_source_selection",
         "test_source_jobs",
-        "test_wave_conversion"
+        "test_wave_conversion",
+        "test_browser_preparation",
+        "test_browser_queries",
+        "test_browser_query_process",
+        "test_browser_observations",
+        "test_browser_refresh",
+        "test_browser_pending_view",
+        "test_browser_startup",
+        "test_search_clear_position"
       ],
       "recovery": [
         "test_locator_store",
@@ -134,7 +145,8 @@
         "test_source_playlists",
         "test_source_truth",
         "test_tag_assignment_intents",
-        "test_tag_creation_controller"
+        "test_tag_creation_controller",
+        "test_native_readback_reuse"
       ],
       "recovery": [
         "test_encrypted_backup",
@@ -340,7 +352,8 @@
         "test_smart_playlist_creation",
         "test_smart_playlist_move_ui",
         "test_smart_playlist_order",
-        "test_source_playlists"
+        "test_source_playlists",
+        "test_local_state_admission"
       ],
       "recovery": [
         "test_native_node_move",
@@ -369,6 +382,7 @@
         "test_prep_grid",
         "test_prep_request_state",
         "test_grid_edit_intents",
+        "test_grid_tempo_intents",
         "test_prep_grid_admission",
         "test_prep_snapshot_reuse",
         "test_prep_indexed_capture",
@@ -394,12 +408,15 @@
         "test_prepared_live_grid",
         "test_prep_edit_pressure",
         "test_prep_queue_publication_reuse",
-        "test_mixed_track_native_writes"
+        "test_mixed_track_native_writes",
+        "test_long_grid_responsiveness",
+        "test_mutation_domain_grid_reuse"
       ],
       "recovery": [
         "test_rekordbox_cue_store",
         "test_rekordbox_grid_proof",
         "test_rekordbox_grid_store",
+        "test_grid_tempo_roundtrip",
         "test_save_shutdown",
         "test_state_commit",
         "test_prepared_prep_commit"
@@ -410,6 +427,10 @@
       "quick": [
         "test_native_buffers",
         "test_native_presentation_stats",
+        "test_native_paused_presentation",
+        "test_native_signed_upload",
+        "test_grid_zoom_presentation",
+        "test_player_surface_admission",
         "test_mp3_timing",
         "test_keyboard",
         "test_native_deck.TerminalSnapshotOrdering",
@@ -421,6 +442,9 @@
         "test_autoplay_candidates",
         "test_beat_jump_hold",
         "test_decode_wake",
+        "test_audio_decode_cancellation",
+        "test_selected_waveform_read",
+        "test_waveform_refresh_ownership",
         "test_keyboard_capture_lifecycle",
         "test_keyboard_lookup",
         "test_keyboard_ui",
@@ -431,6 +455,14 @@
         "test_native_deck.NativeDeckContract.test_browser_replacement_does_not_latch_momentary_cue",
         "test_native_deck.NativeDeckContract.test_browser_replacement_keeps_playing_and_rapid_load_uses_latest_track",
         "test_native_deck.NativeDeckContract.test_browser_replacement_preserves_pending_play_and_exact_first_beat",
+        "test_native_deck.NativeDeckContract.test_blue_rgb_zoom48_keeps_isolated_signed_transient_height_between_neighbors",
+        "test_native_deck.NativeDeckContract.test_blue_rgb_constant_signed_body_keeps_height_center_and_hue_at_every_zoom",
+        "test_native_deck.NativeDeckContract.test_wide_grid_guides_keep_only_edge_ticks_and_restore_full_strokes_at_seventh_zoom",
+        "test_native_deck.NativeDeckContract.test_hot_cue_stems_widen_without_grid_ticks_or_changes_to_flags_and_mini",
+        "test_native_deck.NativeDeckContract.test_close_grid_casing_separates_both_guide_cores_from_bright_waveform",
+        "test_native_deck.NativeDeckContract.test_zoom48_quiet_cross_zero_and_one_sided_packets_keep_exact_main_pixels",
+        "test_native_deck.NativeDeckContract.test_zoom48_broad_body_keeps_three_band_control_pixels_and_fractional_phase_stable",
+        "test_native_deck.NativeDeckContract.test_zoom48_body_is_continuous_at_both_signed_zero_crossing_boundaries",
         "test_native_deck.NativeDeckContract.test_decoder_parks_unloaded_at_eof_and_resumes_commands_and_shutdown",
         "test_native_deck.NativeDeckContract.test_decoder_paused_full_ring_parks_then_play_and_replacement_resume",
         "test_native_deck.NativeDeckContract.test_eof_gain_envelopes_finish_and_latest_completion_keeps_ownership",
@@ -454,7 +486,10 @@
         "test_native_deck.NativeDeckContract.test_timeline_leadin_is_in_duration_seek_and_end_contract",
         "test_playback_navigation",
         "test_player_gesture_freshness",
-        "test_reviewplayer"
+        "test_reviewplayer",
+        "test_browser_navigation_index",
+        "test_playback_preparation",
+        "test_playback_admission"
       ],
       "recovery": [
         "test_native_deck",
@@ -517,6 +552,7 @@
         "test_waveform_allocation",
         "test_waveform_detail",
         "test_waveform_gpu_math",
+        "test_waveform_zoom_scale",
         "test_waveform_mode_geometry",
         "test_waveform_motion_phase",
         "test_waveform_preview",
@@ -534,7 +570,8 @@
         "test_analysis_jobs",
         "test_analysis_audit",
         "test_rekordbox_analysis",
-        "test_track_analysis"
+        "test_track_analysis",
+        "test_reanalysis_engine"
       ],
       "integration": [
         "test_analysis_priority",
@@ -547,7 +584,9 @@
         "test_native_analysis_controller",
         "test_native_analysis_readback",
         "test_preparation_inventory",
-        "test_worker_bpm_projection"
+        "test_worker_bpm_projection",
+        "test_explicit_reanalysis",
+        "test_reanalysis_controller"
       ],
       "recovery": [
         "test_analysis_store",
@@ -926,7 +965,8 @@
         "test_metadata_permission_controller",
         "test_onboarding_recovery",
         "test_inline_metadata_editing",
-        "test_track_info_layout"
+        "test_track_info_layout",
+        "test_track_info_preparation"
       ],
       "recovery": [
         "test_dialog_retirement",
@@ -966,8 +1006,12 @@
         "test_startup_benchmark",
         "test_startup",
         "test_track_load_benchmark",
+        "test_player_readiness_benchmark",
         "test_native_deck.TrackLoadBenchmark",
-        "test_edit_pipeline_pressure"
+        "test_edit_pipeline_pressure",
+        "test_responsiveness_probe",
+        "test_task_owner_start",
+        "test_prep_responsiveness_probe"
       ],
       "recovery": [
         "test_package_runtime_code",

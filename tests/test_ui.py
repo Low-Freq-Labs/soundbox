@@ -101,6 +101,38 @@ def _finish_metadata_admission():
     raise AssertionError('Shared UI metadata admission/presentation did not finish')
 
 
+def _finish_local_playlist_admission():
+    """Keep a temporary playlist's captured owner until its real joined ACK."""
+    from PySide6.QtTest import QTest
+    for _ in range(1000):
+        committer = _win._state_committer
+        if committer is None:
+            return
+        if committer.local.error is not None:
+            raise AssertionError(str(committer.local.error))
+        if not committer.local.pending and not committer.owner.pending:
+            return
+        QTest.qWait(5)
+    raise AssertionError('Shared UI local playlist durability/presentation did not finish')
+
+
+def _playlist_source_blockers():
+    """Observe real shared preference/source ownership before a fixture binds a deck."""
+    tags = _win.tag_controller
+    committer = _win._state_committer
+    timer = _win._settings_save_timer
+    facts = dict(settings_timer=timer.isActive(), settings_dirty=bool(_win._settings_dirty_keys),
+        preferences_pending=bool(committer and committer.preferences_pending),
+        canonical_workers=bool(committer and committer.owner.pending),
+        canonical_pending=bool(committer and committer.pending),
+        busy=tags.busy, checking=tags.checking, state_commit_owned=tags.state_commit_owned,
+        prep_priority=tags.prep_priority, cue_queue=bool(tags._cue_queue), grid_waiting=tags.grid_waiting,
+        admission_paused=tags.admission_paused, assignment_reserved=tags.assignment_reserved,
+        source_ack_pending=tags.source_ack_pending, analysis_admission=tags._analysis_blocks_source(),
+        stopping=tags.owner.stopping, closing=tags._closing)
+    return {key: value for key, value in facts.items() if value}
+
+
 class _FakeArt:
     def __init__(self, kinds):
         self.kinds = kinds
@@ -1352,6 +1384,7 @@ class StockIpodUI(unittest.TestCase):
             _win.setVisible(visible)
 
     def test_usb_native_rows_load_metadata_and_restore_expansion_selection_and_tab(self):
+        _finish_local_playlist_admission()
         from dataclasses import replace
         from types import SimpleNamespace
         from desktop.devices import DeviceFacts
@@ -4046,7 +4079,9 @@ class DeletedTracks(unittest.TestCase):
 
     def test_remove_from_custom_keeps_collection(self):
         _win.custom["MIX"] = ["1", "2"]
+        self.assertTrue(_win._save_state())
         _win._remove_from_custom("MIX", ["1"])
+        _finish_local_playlist_admission()
         self.assertEqual(_win.custom["MIX"], ["2"])
         # Collection unaffected — track 1 still everywhere else.
         self.assertIn("1", [t.track_id for t in _win._collection_tracks()])
@@ -5251,6 +5286,11 @@ class PlayerHardening(unittest.TestCase):
         import time
         from desktop.player import PlayerBar
         from PySide6.QtTest import QTest
+        deadline = time.monotonic() + 5
+        while blockers := _playlist_source_blockers():
+            self.assertLess(time.monotonic(), deadline,
+                            f'Shared playlist source did not become ready: {blockers}')
+            QTest.qWait(5)
         pb=PlayerBar();pb._track_id='1';pb._src_path=str(_win.lib.tracks_by_id['1'].path)
         pb._dur=60000;pb._playback_available=True;pb._native_error=''
         pb.cue_panel.set_loaded(True)
@@ -6777,9 +6817,11 @@ class PlayerHardening(unittest.TestCase):
         grid = source.split("def _paint_grid", 1)[1].split(
             "@staticmethod", 1)[0]
         self.assertIn("QColor(255, 55, 88)", grid)
-        self.assertIn("QColor(120, 135, 158)", grid)
+        self.assertIn("QColor(125, 132, 148)", grid)
+        self.assertIn("QColor(255, 255, 255)", grid)
         self.assertNotIn("QColor(255, 55, 88, 175)", grid)
-        self.assertNotIn("QColor(120, 135, 158, 85)", grid)
+        self.assertNotIn("QColor(82, 88, 103, 85)", grid)
+        self.assertNotIn("QColor(125, 132, 148, 85)", grid)
 
     def test_waveform_motion_keeps_subpixel_phase_at_120hz(self):
         from desktop.player import WaveformBar
@@ -8163,10 +8205,13 @@ class DuplicateAdds(unittest.TestCase):
     Anyway/Skip — duplicates happen on purpose or not at all."""
 
     def setUp(self):
+        _finish_local_playlist_admission()
         _win.custom["DupTest"] = ["1"]
+        self.assertTrue(_win._save_state())
         self._asked = []
 
     def tearDown(self):
+        _finish_local_playlist_admission()
         _win.custom.pop("DupTest", None)
         _win._refresh_custom()
         _win._save_state()
@@ -8181,18 +8226,21 @@ class DuplicateAdds(unittest.TestCase):
     def test_fresh_tracks_add_without_asking(self):
         self._stub(answer=False)
         _win._on_tracks_dropped("DupTest", ["2", "3"])
+        _finish_local_playlist_admission()
         self.assertEqual(_win.custom["DupTest"], ["1", "2", "3"])
         self.assertEqual(self._asked, [])          # no dialog for clean drops
 
     def test_skip_keeps_playlist_unchanged(self):
         self._stub(answer=False)
         _win._on_tracks_dropped("DupTest", ["1", "2"])
+        _finish_local_playlist_admission()
         self.assertEqual(_win.custom["DupTest"], ["1", "2"])  # dupe skipped
         self.assertEqual(self._asked, [("DupTest", ["1"])])
 
     def test_add_anyway_duplicates_on_purpose(self):
         self._stub(answer=True)
         _win._on_tracks_dropped("DupTest", ["1"])
+        _finish_local_playlist_admission()
         self.assertEqual(_win.custom["DupTest"], ["1", "1"])
 
     def test_track_label_uses_effective_title(self):
@@ -9624,12 +9672,15 @@ class ArtistsDrag(unittest.TestCase):
     def test_drop_onto_playlist_adds(self):
         from desktop.trees import ARTIST_IDS_ROLE
         _win.custom["ARTDROP"] = []
+        self.assertTrue(_win._save_state())
         try:
             top = _win.artists_view.topLevelItem(0)
             ids = list(top.data(0, ARTIST_IDS_ROLE))
             _win._on_tracks_dropped("ARTDROP", ids)
+            _finish_local_playlist_admission()
             self.assertEqual(_win.custom["ARTDROP"], ids)
         finally:
+            _finish_local_playlist_admission()
             _win.custom.pop("ARTDROP", None)
             _win._refresh_custom()
 
@@ -9726,6 +9777,7 @@ class RekordboxRefreshOrdering(unittest.TestCase):
     """Refresh clicks and results cannot silently land out of order."""
 
     def setUp(self):
+        _finish_local_playlist_admission()
         # Source selection has its own curation partition. Other UI cases share
         # this window; their edits must not become this test's source identity.
         names=('lib','titles','overrides','aliases','custom','removals','playlist_additions',

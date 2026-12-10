@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 from soundbox.mutation_domain import FrozenList
+from soundbox.grid_presentation import prepare_grid_geometry
 
 from .choices import ComboBox as QComboBox, Menu as QMenu
 from .task_owner import TaskOwner
@@ -58,6 +59,7 @@ _JUMP_MODES = {
     "4 BARS": 16,
     "8 BARS": 32,
     "16 BARS": 64,
+    "32 BARS": 128,
 }
 
 
@@ -104,6 +106,8 @@ class SessionCueState(str, Enum):
 class PlayerLayoutSelector(QComboBox):
     """A symmetric field with a popup bounded to the same width."""
     popup_matches_field = True
+    label_alignment = Qt.AlignHCenter
+    popup_text_insets = (6, 23)
 
     def showPopup(self):
         self.view().setMinimumWidth(0)
@@ -208,6 +212,8 @@ class PlayerBar(QWidget):
         # dropping the old Python ref mid-run GC's a running QThread → SIGABRT.
         self._wf_pending: list[WaveformWorker] = []
         self._waveform_tasks = TaskOwner(self)
+        self._waveform_serial = 0
+        self._waveform_waiting: WaveformWorker | None = None
 
         # Compact transport stack, modeled after a CDJ/rekordbox deck:
         # track navigation → selectable beat/bar jump → cue/play. MainWindow handles track
@@ -246,6 +252,10 @@ class PlayerBar(QWidget):
             "16 BEATS", "BeatSelectorBtn", "Choose beat/bar jump length")
         self.beat_selector_btn.setFixedHeight(17)
         self._jump_menu = QMenu(self.beat_selector_btn)
+        self._jump_menu.setProperty('compactChoice', True)
+        self._jump_menu.setStyleSheet('QMenu::item { padding: 5px 8px; }')
+        self._jump_menu.aboutToShow.connect(
+            lambda: self._jump_menu.setFixedWidth(self.beat_selector_btn.width()))
         for label in _JUMP_MODES:
             action = self._jump_menu.addAction(label)
             action.triggered.connect(
@@ -272,7 +282,9 @@ class PlayerBar(QWidget):
             self.layout_selector.setFixedHeight(28)
             self.layout_selector.setMinimumContentsLength(8)
             self.layout_selector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-            self.layout_selector.addItems(['1 Player', '2 Player', 'Simple', 'Browser'])
+            for label, layout in (('Single', '1 Player'), ('Dual', '2 Player'),
+                                  ('Simple', 'Simple'), ('Browser', 'Browser')):
+                self.layout_selector.addItem(label, layout)
             self.layout_selector.setToolTip('Player layout · additional layouts are not available yet')
             for index in range(1, self.layout_selector.count()):
                 self.layout_selector.model().item(index).setEnabled(False)
@@ -479,7 +491,9 @@ class PlayerBar(QWidget):
         if self._live_grid is None:
             return data
         rows, bpm = self._live_grid
-        return {**data, 'beats': list(rows), '_beat_times': sorted(int(r[1]) for r in rows),
+        times = (prepare_grid_geometry(rows).times if type(rows) is FrozenList
+                 else sorted(int(r[1]) for r in rows))
+        return {**data, 'beats': rows if type(rows) is FrozenList else list(rows), '_beat_times': times,
                 '_detected_bpm': bpm}
 
     def clear_live_grid(self):
@@ -1523,10 +1537,15 @@ class PlayerBar(QWidget):
     def _start_waveform(self, path: str, analysis_path: str = ""):
         if self._waveform_tasks.stopping:
             return
+        self._waveform_serial += 1
+        if self._waveform_waiting is not None:
+            self._waveform_waiting.deleteLater()
+        self._waveform_waiting = None
         # Interrupt the previous decode first: rapid track changes must not pile
         # up multi-second AAC/ALAC analysis threads.
-        if self._wf is not None and _thread_running(self._wf):
-            self._wf.requestInterruption()
+        for worker in self._wf_pending:
+            if _thread_running(worker):
+                worker.requestInterruption()
         w = WaveformWorker(
             path, analysis_path=analysis_path,
             track_id=self._track_id or "",
@@ -1536,22 +1555,40 @@ class PlayerBar(QWidget):
             native_backend=(
                 self.player if getattr(self.player, "is_native", False)
                 else None))
-        self._wf = w
+        w.preparation_serial = self._waveform_serial
         admission = getattr(self, 'analysis_cache_admitted', None)
         if admission is not None and not admission(self._track_id):
             w.transient_analysis = True
-        self._wf_pending.append(w)  # strong ref until finished (never GC mid-run)
         w.manifest_ready.connect(
-            lambda src, gen, data, ap=analysis_path:
-            self._on_analysis_manifest(src, ap, gen, data))
+            lambda src, gen, data:
+            self._receive_waveform(w, self._on_analysis_manifest, src, gen, data))
         w.overview_ready.connect(
-            lambda src, gen, data, ap=analysis_path:
-            self._on_analysis_overview(src, ap, gen, data))
+            lambda src, gen, data:
+            self._receive_waveform(w, self._on_analysis_overview, src, gen, data))
         w.detail_ready.connect(
-            lambda src, gen, data, ap=analysis_path:
-            self._on_analysis_detail(src, ap, gen, data))
-        self._waveform_tasks.adopt(w, self._wf_done)
-        w.start()
+            lambda src, gen, data:
+            self._receive_waveform(w, self._on_analysis_detail, src, gen, data))
+        if any(worker.generation == w.generation for worker in self._wf_pending):
+            # Same-source refreshes share the native generation. Wait for the
+            # old uploader's actual join, retaining the resident complete wave.
+            self._waveform_waiting = w
+            return
+        self._launch_waveform(w)
+
+    def _launch_waveform(self, worker):
+        admission = getattr(self, 'analysis_cache_admitted', None)
+        if admission is not None and not admission(worker.track_id):
+            worker.transient_analysis = True
+        self._wf = worker
+        self._wf_pending.append(worker)
+        self._waveform_tasks.start(worker, self._wf_done)
+
+    def _receive_waveform(self, worker, callback, path, generation, data):
+        if worker.preparation_serial != self._waveform_serial:
+            return
+        if not self._analysis_is_current(path, worker.analysis_path, generation):
+            return
+        callback(path, worker.analysis_path, generation, data)
 
     def _wf_done(self, w):
         if self._wf is w:
@@ -1560,20 +1597,44 @@ class PlayerBar(QWidget):
             self._wf_pending.remove(w)
         except ValueError:
             pass
-        if (not self._waveform_tasks.stopping and not w.isInterruptionRequested()
-                and self._analysis_is_current(w.path, w.analysis_path, w.generation)
-                and not self._waveform_ready):
-            self._waveform_error = ('Waveform preparation failed; press Play to retry'
-                                    + (': ' + w.error if w.error else ''))
-            self._on_error(None, self._waveform_error)
+        if (not self._waveform_tasks.stopping
+                and w.preparation_serial == self._waveform_serial
+                and not w.isInterruptionRequested()
+                and self._analysis_is_current(w.path, w.analysis_path, w.generation)):
+            if not self._waveform_ready:
+                self._waveform_error = ('Waveform preparation failed; press Play to retry'
+                                        + (': ' + str(w.error) if w.error else ''))
+                self._on_error(None, self._waveform_error)
+            elif w.error:
+                self.playback_error.emit('Waveform refresh failed: ' + str(w.error))
+        waiting = self._waveform_waiting
+        if waiting is None:
+            return
+        if not self._analysis_is_current(waiting.path, waiting.analysis_path, waiting.generation):
+            self._waveform_waiting = None
+            waiting.deleteLater()
+            return
+        if any(worker.generation == waiting.generation for worker in self._wf_pending):
+            return
+        self._waveform_waiting = None
+        self._launch_waveform(waiting)
 
     def shutdown_waveforms(self):
         """Close admission and drain interactive work before native teardown."""
+        self._waveform_serial += 1
+        if self._waveform_waiting is not None:
+            self._waveform_waiting.deleteLater()
+        self._waveform_waiting = None
         self._waveform_tasks.drain()
 
     def cancel_analysis_cache_writes(self, track_ids):
         """Cancel matching interactive cooks; their workers delete on exit."""
         ids = {str(value) for value in track_ids if str(value)}
+        waiting = self._waveform_waiting
+        if waiting is not None and str(waiting.track_id) in ids:
+            self._waveform_serial += 1
+            self._waveform_waiting = None
+            waiting.deleteLater()
         for worker in list(self._wf_pending):
             if str(getattr(worker, "track_id", "")) in ids:
                 worker.discard_cached_record()
@@ -1586,9 +1647,11 @@ class PlayerBar(QWidget):
         self.player.close()
 
     def _analysis_is_current(
-            self, path: str, analysis_path: str, generation: int) -> bool:
+            self, path: str, analysis_path: str, generation: int,
+            preparation_serial: int | None = None) -> bool:
         return (
             not self._waveform_tasks.stopping
+            and (preparation_serial is None or preparation_serial == self._waveform_serial)
             and generation == self._analysis_generation
             and path == self._src_path
             and analysis_path == self._analysis_path
@@ -1599,7 +1662,8 @@ class PlayerBar(QWidget):
             generation: int, data: dict):
         if not self._analysis_is_current(path, analysis_path, generation):
             return
-        prepared = self._with_live_grid(_apply_loaded_grid_contract(data, self._analysis_path))
+        serial = self._waveform_serial
+        prepared = self._with_live_grid(_apply_loaded_grid_contract(dict(data), self._analysis_path))
         if prepared.get('_detected_bpm'):
             self._bpm = float(prepared['_detected_bpm'])
         if self._live_cues is not None:
@@ -1614,13 +1678,19 @@ class PlayerBar(QWidget):
             self.player.set_cues(cues)
         self._beat_grid = self.wave._beat_times
         self._mark_load_phase("manifest-ready")
+        if not self._analysis_is_current(path, analysis_path, generation, serial):
+            return
         self._mark_load_phase("cues-grid-visible")
+        if not self._analysis_is_current(path, analysis_path, generation, serial):
+            return
         if self._pending_autoplay:
             if not self._pending_position_explicit:
                 self._pending_start_ms = self._beat_grid[0] if self._beat_grid else 0
                 if self._session_cue_state == SessionCueState.UNSET:
                     self._set_session_cue(self._pending_start_ms)
             self._try_pending_autoplay()
+        if not self._analysis_is_current(path, analysis_path, generation, serial):
+            return
         self._update_transport()
         self.grid_ready.emit()
 
@@ -1646,17 +1716,24 @@ class PlayerBar(QWidget):
             generation: int, data: dict):
         if not self._analysis_is_current(path, analysis_path, generation):
             return
+        serial = self._waveform_serial
         self._analysis_parts.update(data)
         detail = data.get("_audio_detail")
         self.wave.set_audio_detail(detail)
         if (hasattr(self.player, "set_audio_detail")
                 and not data.get("_native_uploaded")):
-            self.player.set_audio_detail(detail, generation)
+            accepted = self.player.set_audio_detail(detail, generation)
+            if getattr(self.player, 'is_native', False) and accepted is not True:
+                return
         self._mark_load_phase("ultra-detail-promoted")
+        if not self._analysis_is_current(path, analysis_path, generation, serial):
+            return
         if data.get('_waveform_complete'):
             self._waveform_ready = True
             self._waveform_error = ''
             self._mark_load_phase('complete-waveform-ready')
+            if not self._analysis_is_current(path, analysis_path, generation, serial):
+                return
             self._try_pending_autoplay()
 
     def _apply_analysis(self, data: dict):

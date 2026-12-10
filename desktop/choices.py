@@ -66,7 +66,9 @@ class Menu(BaseMenu):
             painter.setFont(option.font)
             color = (theme.ON_ACCENT if selected else theme.TEXT) if action.isEnabled() else theme.TEXT_DIM
             painter.setPen(QColor(color))
-            text_rect = QRectF(rect).adjusted(14, 0, -32, 0)
+            compact = (self.property('compactChoice') is True
+                       and not action.isCheckable() and action.menu() is None)
+            text_rect = QRectF(rect).adjusted(8, 0, -8, 0) if compact else QRectF(rect).adjusted(14, 0, -32, 0)
             if not action.icon().isNull():
                 action.icon().paint(painter, int(text_rect.left()), rect.center().y()-8, 16, 16)
                 text_rect.adjust(24, 0, 0, 0)
@@ -117,7 +119,8 @@ class _ChoiceDelegate(QStyledItemDelegate):
         enabled = bool(option.state & QStyle.State_Enabled)
         painter.setPen(QColor((theme.ON_ACCENT if selected else theme.TEXT) if enabled else theme.TEXT_DIM))
         painter.setFont(option.font)
-        rect = QRectF(option.rect).adjusted(10, 0, -30, 0)
+        left, right = self.combo.popup_text_insets
+        rect = QRectF(option.rect).adjusted(left, 0, -right, 0)
         if not option.icon.isNull():
             option.icon.paint(painter, int(rect.left()), option.rect.center().y()-8, 16, 16)
             rect.adjust(24, 0, 0, 0)
@@ -133,6 +136,8 @@ class _ChoiceDelegate(QStyledItemDelegate):
 
 class ComboBox(BaseComboBox):
     popup_matches_field = False
+    popup_text_insets = (10, 30)
+    label_alignment = Qt.AlignLeft
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -181,6 +186,6 @@ class ComboBox(BaseComboBox):
             self.itemIcon(self.currentIndex()).paint(painter, 11, self.height()//2-8, 16, 16)
             rect.adjust(24, 0, 0, 0)
         text = self.fontMetrics().elidedText(self.currentText(), Qt.ElideRight, max(0, int(rect.width())))
-        painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, text)
+        painter.drawText(rect, self.label_alignment | Qt.AlignVCenter, text)
         _mark(painter, self.width()-14, self.height()/2)
         painter.end()
