@@ -2844,9 +2844,39 @@ class NativeDeckContract(unittest.TestCase):
                 range_min_mips=minima, range_max_mips=maxima,
                 encoding='song-anchored-extrema-i16le-v1'))
         self.assertEqual(self.deck.set_complete_analysis(overview, detail, generation), (True, True))
+
+        # Independent finest signed curve: reproduce only the documented
+        # upload transfer and enumerate its linear endpoints/integer knots.
+        # This oracle never calls or copies the shader's red-reference helper.
+        raw_bounds = np.column_stack((minimum, maximum)).astype(float)
+        encoded = np.floor(np.minimum(1, np.abs(raw_bounds)/32767)*65535+.5)
+        linear = encoded/65535
+        displayed = .84*(linear+(1-linear)*(1-np.exp(-linear/(4/65535)))/64)
+        signed = np.copysign(np.floor(displayed*32767+.5), raw_bounds)/32767
+        source_knots = np.arange(len(signed))
+
+        def bounds_at(positions, footprint):
+            radius = max(0., footprint-1)/2
+            left, right = positions-radius, positions+radius
+            lower = np.minimum(np.interp(left, source_knots, signed[:, 0]),
+                               np.interp(right, source_knots, signed[:, 0]))
+            upper = np.maximum(np.interp(left, source_knots, signed[:, 1]),
+                               np.interp(right, source_knots, signed[:, 1]))
+            for knot in range(math.ceil(left.min()), math.floor(right.max())+1):
+                inside = (left<=knot) & (knot<=right)
+                lower = np.where(inside, np.minimum(lower, signed[knot, 0]), lower)
+                upper = np.where(inside, np.maximum(upper, signed[knot, 1]), upper)
+            return lower, upper
+
+        def decode(color):
+            return np.where(color<=.04045, color/12.92, ((color+.055)/1.055)**2.4)
+
+        def encode(color):
+            return np.where(color<=.0031308, color*12.92, 1.055*color**(1/2.4)-.055)
+
         for mode in ('BLUE', 'RGB'):
-            heights, palettes = {}, {}
-            for zoom in (32, 48, 64):
+            heights, palettes, evidence = {}, {}, {}
+            for zoom in ((32, 48, 64) if mode=='BLUE' else (128, 32, 48, 64)):
                 self.deck.set_waveform_mode(mode)
                 self.deck.set_zoom(zoom)
                 self.deck.set_visual_position(20000 - 60250 / zoom, True)
@@ -2878,14 +2908,81 @@ class NativeDeckContract(unittest.TestCase):
                 heights[zoom] = int(vertical[-1] - vertical[0] + 1)
                 center_y = round((49 + (166 - 49) * .5) * scale)
                 palettes[zoom] = frame[center_y, int(event_x), :3].astype(int)
+                # The trace offset includes the original held-preview phase
+                # at 64/128. Recover its canonical 128-attribute origin rather
+                # than pretending every sampled pixel is exactly at 20 s.
+                record = rows[presented[-1]]
+                exact_center = int(record['source_frame'])/self.deck._sample_rate*zoom*scale*4
+                offset = float(record['attribute_offset'])
+                attribute_center = offset+128*round((exact_center-offset)/128)
+                displacement = (int(record['crop_origin_x'])+int(event_x)+.5
+                                -int(record['texture_width'])/2)
+                pixel_time = (attribute_center/4+displacement)/(zoom*scale)
+                evidence[zoom] = (pixel_time, scale, frame[center_y, :, :3], int(event_x))
             with self.subTest(mode=mode, heights=heights):
                 # Nested source footprints preserve the transient without a
                 # one-stop height gain; one physical row covers quantization.
                 self.assertLessEqual(heights[48], heights[32] + 1)
                 self.assertGreaterEqual(heights[48] + 1, heights[64])
-                # Authored hue stays tied to the same song color field.
-                self.assertLessEqual(int(np.max(np.abs(palettes[48] - palettes[32]))), 8)
-                self.assertLessEqual(int(np.max(np.abs(palettes[48] - palettes[64]))), 8)
+                if mode=='BLUE':
+                    # BLUE does not participate in RGB brightness calibration.
+                    self.assertLessEqual(int(np.max(np.abs(palettes[48] - palettes[32]))), 8)
+                    self.assertLessEqual(int(np.max(np.abs(palettes[48] - palettes[64]))), 8)
+                    continue
+                reference_time, reference_scale, reference_row, reference_x = evidence[128]
+                rejected_uncalibrated = False
+                for zoom in (32, 48, 64):
+                    pixel_time, scale, _, _ = evidence[zoom]
+                    pixel_rate = zoom*scale
+                    left, right = (pixel_time-.5/pixel_rate, pixel_time+.5/pixel_rate)
+                    # The complete original quarter-pixel profile, including
+                    # its interpolated endpoints. Integration remains in the
+                    # original encoded compositor; gain acts in linear RGB.
+                    lattice = np.arange(math.floor(left*pixel_rate*4),
+                                        math.ceil(right*pixel_rate*4)+1)
+                    positions = lattice/(pixel_rate*4)*1000
+                    lo, hi = bounds_at(positions, 1000/pixel_rate)
+                    min_span = 1/(scale*((166-49)*.5-2))
+                    offsets = ((np.arange(8192)+.5)/8192-.5)*(1000/pixel_rate)
+                    means = []
+                    for position in positions:
+                        ref_lo, ref_hi = bounds_at(position+offsets, 1000/(128*scale))
+                        means.append(np.maximum(min_span, ref_hi-ref_lo).mean())
+                    gains = np.minimum(1, np.asarray(means)/np.maximum(min_span, hi-lo))
+                    # Use the measured, unattenuated +5 foreground range on
+                    # the SAME time footprint, expanded by one reference pixel
+                    # for its original lattice integration. No constant R cap
+                    # or assumed cross-zoom byte equality enters this oracle.
+                    ref_pixels = reference_x+(np.array([left, right])-reference_time)*128*reference_scale
+                    start, end = math.floor(ref_pixels[0])-1, math.ceil(ref_pixels[1])+2
+                    self.assertGreaterEqual(start, 0)
+                    self.assertLessEqual(end, len(reference_row))
+                    reference = reference_row[start:end].astype(float)
+                    low = decode(np.maximum(0, reference.min(axis=0)-.5)/255)
+                    high = decode(np.minimum(255, reference.max(axis=0)+.5)/255)
+                    knots = np.r_[left, lattice[(lattice>left*pixel_rate*4)
+                                               & (lattice<right*pixel_rate*4)]/(pixel_rate*4), right]
+                    weight = np.maximum(abs(lo), abs(hi))
+                    predicted = []
+                    for foreground, margin in ((low, -.004), (high, .004)):
+                        # .004 is the independently checked dense-vs-bounded
+                        # area-integration error, not a display-code tolerance.
+                        color = encode(foreground*np.clip(gains+margin, 0, 1)[:, None])
+                        profile = np.column_stack([
+                            np.interp(knots, lattice/(pixel_rate*4), color[:, c]*weight)
+                            for c in range(3)])
+                        profile /= np.interp(knots, lattice/(pixel_rate*4), weight)[:, None]
+                        predicted.append(np.trapezoid(profile, knots, axis=0)*pixel_rate*255)
+                    actual = palettes[zoom]
+                    # One final code plus the reference's half-code intervals;
+                    # intensity AND linear-RGB hue must fit the same gain ray.
+                    self.assertTrue(np.all(actual>=predicted[0]-1),
+                                    (zoom, actual, predicted, gains))
+                    self.assertTrue(np.all(actual<=predicted[1]+1),
+                                    (zoom, actual, predicted, gains))
+                    rejected_uncalibrated |= reference[:, 2].min()>predicted[1][2]+1
+                self.assertTrue(rejected_uncalibrated,
+                                'the independent intensity bounds must reject omitted calibration')
 
     def _zoom_body_packet_frames(self, bounds, *, modes=('BLUE', 'RGB'), phase=0.,
                                  zooms=(32, 48, 64, 92)):

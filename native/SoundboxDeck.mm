@@ -408,6 +408,8 @@ struct Uniforms {
     uint32_t hotCueCount;
     uint32_t beatGridCount;
 };
+static_assert(sizeof(Uniforms) == 780);
+#include "RGBRedOverviewState.h"
 
 struct AudioRing {
     std::vector<float> left = std::vector<float>(kRingFrames);
@@ -441,13 +443,15 @@ class SBDeck;
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.wantsLayer = YES;
         _deckLayer = [CAMetalLayer layer];
+        _deckLayer.opaque = YES;
         self.layer = _deckLayer;
+        self.wantsLayer = YES;
         self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     }
     return self;
 }
+- (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)point {
     (void)point;
     return nil;
@@ -2702,9 +2706,14 @@ public:
 
     void draw(CAMetalDisplayLinkUpdate *update) {
         const CFTimeInterval displayCallbackTime = CACurrentMediaTime();
-        const bool continuous =
-            playback_.requested()
-            || previewActive_.load(std::memory_order_acquire);
+        const auto playback = playback_.snapshot();
+        const bool previewActive = previewActive_.load(std::memory_order_acquire);
+        const bool moving = !previewActive && (playback & SBPlaybackState::Playing);
+        if (displayWasMoving_ && !moving) {
+            pausedPresentation_->request();
+        }
+        displayWasMoving_ = moving;
+        const bool continuous = (playback & SBPlaybackState::Requested) || previewActive;
         const auto pausedDecision = pausedPresentation_->beginDraw(
             continuous, displayCallbackTime);
         if (pausedDecision.action == SBPausedPresentation::Action::Pause) {
@@ -2733,8 +2742,6 @@ public:
         }
         id<MTLCommandBuffer> commands = [commandQueue_ commandBuffer];
 
-        const bool previewActive =
-            previewActive_.load(std::memory_order_acquire);
         const double exactFrame = previewActive
             ? static_cast<double>(
                 previewFrame_.load(std::memory_order_acquire))
@@ -2747,7 +2754,8 @@ public:
         const float drawableScale = static_cast<float>(
             update.drawable.texture.width / std::max(1.0, size.width));
         Uniforms uniforms{};
-        const double currentSeconds = exactFrame / rate;
+        double renderFrame = exactFrame;
+        double currentSeconds = exactFrame / rate;
         uniforms.pixelsPerSecond =
             zoomPixelsPerSecond_.load(std::memory_order_acquire);
         uniforms.widthPoints = static_cast<float>(size.width);
@@ -2844,6 +2852,11 @@ public:
             uniforms.threeBandActive = threeBandActive_ ? 1u : 0u;
             uniforms.waveformMode =
                 displayWaveformActive_ ? waveformMode_ : 0u;
+            if (moving && (uniforms.waveformMode == 1u || uniforms.waveformMode == 2u)) {
+                const double physicalRate = uniforms.pixelsPerSecond * drawableScale;
+                renderFrame = std::round(exactFrame / rate * physicalRate) / physicalRate * rate;
+                currentSeconds = renderFrame / rate;
+            }
             waveBuffer = waveBuffer_;
             if (displayWaveformActive_) {
                 geometryWaveform = displayWaveforms_[1];
@@ -2868,6 +2881,59 @@ public:
             cueVertexCount = cueVertexCount_;
             hasCurrentBeat = rulerPosition(currentSeconds, currentBeat);
         }
+        setUniformPosition(uniforms, renderFrame, rate);
+        NSUInteger overlayVertexCount = 0;
+        id<MTLBuffer> overlayBuffer = prepareOverlayBuffer(
+            uniforms, hasCurrentBeat ? &currentBeat : nullptr,
+            overlayVertexCount);
+        if (!overlayBuffer) {
+            setError(-43, "Metal overlay vertex allocation failed");
+            postponePausedDisplay(pausedDecision.ticket, displayCallbackTime);
+            return;
+        }
+        std::shared_ptr<RGBRedOverviewFrame> redOverview;
+        const bool redOverviewRequired = uniforms.waveformMode == 2u && waveBuffer && uniforms.sampleCount;
+        if (redOverviewRequired) {
+            RGBRedOverviewKey key;
+            key.generation = submittedGeneration;
+            key.wave = waveBuffer;
+            key.detail = audioDetailBuffer;
+            key.uniforms = rgbRedOverviewUniforms(uniforms);
+            if (rgbRedOverviewReusable(rgbRedOverview_, key)) {
+                redOverview = rgbRedOverview_;
+            } else {
+                // One immutable float per actual overview backing column. Never
+                // mutate an earlier buffer still referenced by queued frames.
+                auto prepared = std::make_shared<RGBRedOverviewFrame>();
+                prepared->key = key;
+                const uint32_t width = uniforms.drawableWidthPixels;
+                if (width && width <= 16384u) {
+                    prepared->gains = [device_ newBufferWithLength:width * sizeof(float)
+                        options:MTLResourceStorageModePrivate];
+                }
+                id<MTLComputeCommandEncoder> redCompute = prepared->gains && rgbRedOverviewPipeline_
+                    ? [commands computeCommandEncoder] : nil;
+                if (!redCompute || !rgbRedOverviewPipeline_) {
+                    setError(-49, "Metal RGB red overview preparation unavailable");
+                    postponePausedDisplay(pausedDecision.ticket, displayCallbackTime);
+                    return;
+                }
+                [redCompute setComputePipelineState:rgbRedOverviewPipeline_];
+                [redCompute setBuffer:waveBuffer offset:0 atIndex:0];
+                [redCompute setBytes:&key.uniforms length:sizeof(key.uniforms) atIndex:1];
+                [redCompute setBuffer:prepared->gains offset:0 atIndex:9];
+                const NSUInteger threads = std::min<NSUInteger>(256,
+                    rgbRedOverviewPipeline_.maxTotalThreadsPerThreadgroup);
+                [redCompute dispatchThreads:MTLSizeMake(width, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+                [redCompute endEncoding];
+                [commands addCompletedHandler:^(id<MTLCommandBuffer> command) {
+                    prepared->gpuStatus.store(command.status == MTLCommandBufferStatusCompleted
+                        ? 1 : -1, std::memory_order_release);
+                }];
+                redOverview = prepared;
+            }
+        }
         {
             std::lock_guard<std::mutex> lock(presentedFrames_->mutex);
             if (presentedFrames_->generation == submittedGeneration) {
@@ -2876,8 +2942,6 @@ public:
                 presentedFrames_->scheduledFrame = submittedFrame;
             }
         }
-        setUniformPosition(uniforms, exactFrame, rate);
-
         std::shared_ptr<FrameTraceState> frameTrace;
         uint32_t frameTraceIndex = std::numeric_limits<uint32_t>::max();
         if (frameTraceArmed_.load(std::memory_order_acquire)) {
@@ -2978,6 +3042,7 @@ public:
             && waveBuffer
             && uniforms.sampleCount
             && (waveAttributeRevision_ != waveformRevision
+                || !rgbRedMainHeightMatches(uniforms, waveAttributeRedHeight_)
                 || waveAttributeZoom_ != uniforms.pixelsPerSecond
                 || waveAttributeScale_ != drawableScale
                 || waveAttributeSamplesPerPixel_
@@ -3067,6 +3132,9 @@ public:
                     waveAttributeCount_, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             [compute endEncoding];
+            if (compute && rgbRedMainHeightRequired(uniforms)) {
+                waveAttributeRedHeight_ = uniforms.heightPoints;
+            }
             waveAttributeRevision_ = waveformRevision;
             waveAttributeZoom_ = uniforms.pixelsPerSecond;
             waveAttributeScale_ = drawableScale;
@@ -3081,11 +3149,17 @@ public:
                 uniforms.waveformMode, uniforms.pixelsPerSecond, drawableScale,
                 exactAttributeCenter, waveAttributeCenter_,
                 attributeSamplesPerPixel));
+        if (moving && (uniforms.waveformMode == 1u || uniforms.waveformMode == 2u)) {
+            uniforms.waveAttributeCurrentOffset = static_cast<float>(
+                std::round(exactAttributeCenter / attributeSamplesPerPixel)
+                    * attributeSamplesPerPixel - static_cast<double>(waveAttributeCenter_));
+        }
         uniforms.waveAttributeSamplesPerPixel =
             attributeSamplesPerPixel;
         uniforms.waveAttributeValid =
             waveAttributeBuffer_
             && waveAttributeRevision_ == waveformRevision
+            && rgbRedMainHeightMatches(uniforms, waveAttributeRedHeight_)
             && waveAttributeZoom_ == uniforms.pixelsPerSecond
             && waveAttributeScale_ == drawableScale
             && waveAttributeSamplesPerPixel_
@@ -3127,6 +3201,8 @@ public:
                 offset:(waveAttributeBuffer_ ? waveAttributeCount_ * sizeof(float) * 8 : 0) atIndex:7];
             [encoder setFragmentBuffer:(threeBandOverviewBuffer ? threeBandOverviewBuffer : waveBuffer)
                 offset:0 atIndex:8];
+            [encoder setFragmentBuffer:(redOverview ? redOverview->gains : waveBuffer)
+                offset:0 atIndex:9];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle
                         vertexStart:0 vertexCount:3];
         }
@@ -3179,8 +3255,7 @@ public:
         [encoder setVertexBytes:&uniforms
                          length:sizeof(uniforms)
                         atIndex:1];
-        drawPlayhead(
-            encoder, uniforms, hasCurrentBeat ? &currentBeat : nullptr);
+        drawPlayhead(encoder, overlayBuffer, overlayVertexCount);
         [encoder endEncoding];
 
         if (frameTraceIndex != std::numeric_limits<uint32_t>::max()) {
@@ -3260,6 +3335,10 @@ public:
         }];
         [commands presentDrawable:update.drawable];
         [commands commit];
+        if (redOverview && !redOverview->committed) {
+            redOverview->committed = true;
+            rgbRedOverview_ = redOverview;
+        }
         // A paused drawable must remain scheduled until its actual
         // presentation is acknowledged. The next display callback retires
         // the link after acknowledgement; dropped drawables retry boundedly.
@@ -3438,9 +3517,9 @@ private:
         }
     }
 
-    void drawPlayhead(
-        id<MTLRenderCommandEncoder> encoder, const Uniforms &uniforms,
-        const BeatPosition *beat) {
+    id<MTLBuffer> prepareOverlayBuffer(
+        const Uniforms &uniforms, const BeatPosition *beat,
+        NSUInteger &vertexCount) {
         const uint32_t tMillis = uniforms.currentMillis;
         const float tPhase = uniforms.currentMillisPhase;
         std::vector<GridVertex> &v = overlayScratch_;
@@ -3516,10 +3595,22 @@ private:
         };
         addButton(0.0f, false, uniforms.pixelsPerSecond > 24.1f);
         addButton(30.0f, true, uniforms.pixelsPerSecond < 1535.9f);
+        // Inline setVertexBytes is limited to 4 KB. Copy this complete packet
+        // into its own buffer; the command buffer retains it while in flight.
+        id<MTLBuffer> buffer = [device_ newBufferWithBytes:v.data()
+            length:v.size() * sizeof(GridVertex)
+            options:MTLResourceStorageModeShared];
+        vertexCount = buffer ? v.size() : 0;
+        return buffer;
+    }
+
+    void drawPlayhead(
+        id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> buffer,
+        NSUInteger vertexCount) {
         [encoder setRenderPipelineState:gridPipeline_];
-        [encoder setVertexBytes:v.data() length:v.size() * sizeof(GridVertex) atIndex:0];
+        [encoder setVertexBuffer:buffer offset:0 atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle
-                    vertexStart:0 vertexCount:v.size()];
+                    vertexStart:0 vertexCount:vertexCount];
     }
 
     double predictedFrame(CFTimeInterval presentationTime) const {
@@ -3711,6 +3802,10 @@ private:
         attributePipeline_ = [device_
             newComputePipelineStateWithFunction:attributeFunction
             error:&error];
+        id<MTLFunction> redOverviewFunction =
+            [library newFunctionWithName:@"rgb_red_overview_gain_kernel"];
+        rgbRedOverviewPipeline_ = [device_
+            newComputePipelineStateWithFunction:redOverviewFunction error:&error];
 
         MTLRenderPipelineDescriptor *grid = [wave copy];
         grid.vertexFunction = [library newFunctionWithName:@"grid_vertex"];
@@ -3721,7 +3816,7 @@ private:
         grid.colorAttachments[0].destinationRGBBlendFactor =
             MTLBlendFactorOneMinusSourceAlpha;
         gridPipeline_ = [device_ newRenderPipelineStateWithDescriptor:grid error:&error];
-        if (!pipeline_ || !attributePipeline_ || !gridPipeline_) {
+        if (!pipeline_ || !attributePipeline_ || !gridPipeline_ || !rgbRedOverviewPipeline_) {
             const char *message = error.localizedDescription.UTF8String;
             setError(-42, message ? message : "Metal pipeline failed");
         }
@@ -4263,6 +4358,8 @@ private:
     id<MTLCommandQueue> commandQueue_ = nil;
     id<MTLRenderPipelineState> pipeline_ = nil;
     id<MTLComputePipelineState> attributePipeline_ = nil;
+    id<MTLComputePipelineState> rgbRedOverviewPipeline_ = nil;
+    std::shared_ptr<RGBRedOverviewFrame> rgbRedOverview_;
     id<MTLRenderPipelineState> gridPipeline_ = nil;
     id<MTLBuffer> waveAttributeBuffer_ = nil;
     id<MTLBuffer> waveBuffer_ = nil;
@@ -4303,6 +4400,7 @@ private:
     float waveAttributeZoom_ = 0.0f;
     float waveAttributeScale_ = 0.0f;
     float waveAttributeSamplesPerPixel_ = 0.0f;
+    float waveAttributeRedHeight_ = 0.0f;
     bool threeBandActive_ = false;
     bool displayWaveformActive_ = false;
     uint32_t waveformMode_ = 3;
@@ -4319,6 +4417,7 @@ private:
     CAMetalDisplayLink *displayLink_ = nil;
     std::thread displayThread_;
     std::atomic<bool> displayStop_{false};
+    bool displayWasMoving_ = false;
     std::mutex displayRunLoopMutex_;
     CFRunLoopRef displayRunLoop_ = nullptr;
     // Presentation callbacks, unlike display-link submissions, identify

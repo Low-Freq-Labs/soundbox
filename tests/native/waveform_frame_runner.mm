@@ -36,12 +36,14 @@ int main(int argc, const char **argv) {
         if (!library) { fprintf(stderr, "%s\n", error.description.UTF8String); return 4; }
         id<MTLComputePipelineState> compute = [device newComputePipelineStateWithFunction:
             [library newFunctionWithName:@"wave_attribute_kernel"] error:&error];
+        id<MTLComputePipelineState> redOverviewCompute = [device newComputePipelineStateWithFunction:
+            [library newFunctionWithName:@"rgb_red_overview_gain_kernel"] error:&error];
         MTLRenderPipelineDescriptor *description = [MTLRenderPipelineDescriptor new];
         description.vertexFunction = [library newFunctionWithName:@"wave_surface_vertex"];
         description.fragmentFunction = [library newFunctionWithName:@"wave_surface_fragment"];
         description.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
         id<MTLRenderPipelineState> render = [device newRenderPipelineStateWithDescriptor:description error:&error];
-        if (!compute || !render) { fprintf(stderr, "%s\n", error.description.UTF8String); return 5; }
+        if (!compute || !redOverviewCompute || !render) { fprintf(stderr, "%s\n", error.description.UTF8String); return 5; }
         NSString *directory = @(argv[2]);
         if (![[NSFileManager defaultManager] createDirectoryAtPath:directory
                 withIntermediateDirectories:YES attributes:nil error:&error]) return 6;
@@ -178,8 +180,26 @@ int main(int argc, const char **argv) {
             textureInfo.usage = MTLTextureUsageRenderTarget;
             textureInfo.storageMode = MTLStorageModeShared;
             id<MTLTexture> texture = [device newTextureWithDescriptor:textureInfo];
-            if (!attributes || !blueInner || !blueOverview || !clockBuffer || !texture) return 7;
+            id<MTLBuffer> redOverviewGains = [device newBufferWithLength:u.drawableWidthPixels*sizeof(float)
+                options:MTLResourceStorageModePrivate];
+            if (!attributes || !blueInner || !blueOverview || !clockBuffer || !texture || !redOverviewGains) return 7;
             id<MTLCommandBuffer> commands = [queue commandBuffer];
+            if (mode == 2) {
+                // The miniature uses its own whole-track footprint and 128-point
+                // reference, independently of the main zoom or attribute pass.
+                Uniforms miniature = u;
+                miniature.pixelsPerSecond = 128;
+                miniature.heightPoints = 28;
+                id<MTLComputeCommandEncoder> mini = [commands computeCommandEncoder];
+                [mini setComputePipelineState:redOverviewCompute];
+                [mini setBuffer:waveBuffers[1] offset:0 atIndex:0];
+                [mini setBytes:&miniature length:sizeof(miniature) atIndex:1];
+                [mini setBuffer:redOverviewGains offset:0 atIndex:9];
+                [mini dispatchThreads:MTLSizeMake(u.drawableWidthPixels,1,1)
+                    threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(u.drawableWidthPixels,
+                        redOverviewCompute.maxTotalThreadsPerThreadgroup),1,1)];
+                [mini endEncoding];
+            }
             id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
             [encoder setComputePipelineState:compute];
             [encoder setBuffer:waveBuffers[mode-1] offset:0 atIndex:0];
@@ -207,6 +227,7 @@ int main(int argc, const char **argv) {
             [painter setFragmentBuffer:blueOverview offset:0 atIndex:6];
             [painter setFragmentBuffer:blueInner offset:0 atIndex:7];
             [painter setFragmentBuffer:blueOverview offset:0 atIndex:8];
+            [painter setFragmentBuffer:redOverviewGains offset:0 atIndex:9];
             [painter drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [painter endEncoding]; [commands commit]; [commands waitUntilCompleted];
             if (commands.status != MTLCommandBufferStatusCompleted) {

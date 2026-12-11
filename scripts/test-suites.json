@@ -555,7 +555,9 @@
         "test_waveform_zoom_scale",
         "test_waveform_mode_geometry",
         "test_waveform_motion_phase",
+        "test_waveform_overlay_upload",
         "test_waveform_preview",
+        "test_waveform_red_reference",
         "test_waveform_sections"
       ],
       "recovery": [

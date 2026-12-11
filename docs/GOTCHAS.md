@@ -20,6 +20,13 @@ Concrete traps in the current SoundBox runtime. Read the
 - Qt roles and enum wrappers are not plain integer/string contracts. Preserve
   typed roles, item identity and explicit selection masks instead of relying on
   accidental coercion or a stale `QTreeWidgetItem`.
+- An application-wide input filter sees top-level `QWindow` mouse events before
+  QWidget dispatch. Filtering by allowed QWidget ancestry at that stage can
+  block otherwise permitted waveform gestures and controls. Let owned-window
+  ingress reach widget dispatch, then enforce widget permissions. Calling a
+  button's `click()` does not test this path. QTest QWindow events also bypass
+  AppKit hit-testing on macOS; include native window delivery and real user
+  confirmation before claiming physical mouse controls work.
 - Device ownership lasts through joined finalization. Keep busy/attention state
   until the exact result and any real confirmation have retired.
 

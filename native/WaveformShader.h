@@ -832,6 +832,110 @@ inline float3 reference_wave_color(
         display_srgb_to_linear(color),mix(1.0,occupancy,0.25),background));
 }
 
+// Reference-area brightness for red-dominant RGB foreground only.
+// Geometry, coverage, clocks and authored source palettes remain unchanged.
+constant uint kRedReferenceMaxTaps = 128u;
+inline uint red_reference_tap_count(float footprint, float referenceFootprint) {
+    if (!isfinite(footprint) || !isfinite(referenceFootprint)
+            || footprint <= 0.0 || referenceFootprint <= 0.0) return 0u;
+    // Min/max of a finest piecewise-linear curve has corners at source knots.
+    // Reference-footprint spacing alone undersamples those corners. Bound the
+    // integration step to one quarter of a finest source cell as well.
+    const float spacing = min(referenceFootprint * 0.5, 0.25);
+    const float required = max(1.0, ceil(footprint / spacing));
+    return required <= float(kRedReferenceMaxTaps) ? uint(required) : 0u;
+}
+inline float red_reference_primary_weight(float3 unbiasedAuthoredRGB) {
+    const float competing = max(unbiasedAuthoredRGB.g, unbiasedAuthoredRGB.b);
+    if (!all(isfinite(unbiasedAuthoredRGB)) || unbiasedAuthoredRGB.r <= 0.0
+            || unbiasedAuthoredRGB.r <= competing) return 0.0;
+    return saturate((unbiasedAuthoredRGB.r - competing) / unbiasedAuthoredRGB.r);
+}
+inline float red_reference_scale_gain(float areaGain, float3 unbiasedAuthoredRGB) {
+    const float weight = red_reference_primary_weight(unbiasedAuthoredRGB);
+    return 1.0 - weight * (1.0 - saturate(areaGain));
+}
+inline float3 red_reference_scale_linear_foreground(
+        float3 encodedForeground, float3 unbiasedAuthoredRGB, float areaGain) {
+    // Preserve exact +5..12/nonred bytes: no transfer round-trip on identity.
+    const float gain = red_reference_scale_gain(areaGain, unbiasedAuthoredRGB);
+    if (gain >= 1.0) return encodedForeground;
+    return linear_to_display_srgb(display_srgb_to_linear(encodedForeground) * gain);
+}
+inline float red_reference_signed_area_gain(
+        const device AudioEnvelopeSample *detail, constant Uniforms &u,
+        uint anchor, float local, float footprint,
+        float currentMinimum, float currentMaximum, float minimumSpan) {
+    if (!isfinite(currentMinimum) || !isfinite(currentMaximum)
+            || !isfinite(minimumSpan) || minimumSpan <= 0.0
+            || u.audioDetailSampleCount == 0u || u.audioDetailMipCount == 0u
+            || u.audioDetailMipCounts[0] == 0u || u.audioDetailMipDivisors[0] == 0u) return 1.0;
+    const float referenceFootprint = u.audioDetailSamplesPerSecond
+        / (128.0 * max(1.0, u.drawableScale));
+    const uint count = red_reference_tap_count(footprint, referenceFootprint);
+    // A zero count is explicitly unsupported; preflight must expose this.
+    if (count == 0u) return 1.0;
+    float referenceSum = 0.0;
+    for (uint tap = 0u; tap < count; ++tap) {
+        const float offset = ((float(tap) + 0.5) / float(count) - 0.5) * footprint;
+        const EnvelopeTap sample = footprint_envelope_tap(detail,
+            u.audioDetailMipOffsets[0], u.audioDetailMipCounts[0],
+            u.audioDetailMipDivisors[0], anchor, local + offset,
+            referenceFootprint, u.audioDetailRangeOffset, u.audioDetailRangeLeafCount);
+        if (sample.valid <= 0.0) return 1.0;
+        referenceSum += max(minimumSpan, sample.maximum - sample.minimum);
+    }
+    const float currentSpan = max(minimumSpan, currentMaximum - currentMinimum);
+    return min(1.0, (referenceSum / float(count)) / currentSpan);
+}
+inline float red_reference_area_gain(
+        const device AudioEnvelopeSample *detail, constant Uniforms &u,
+        uint anchor, float local, float footprint,
+        float currentMinimum, float currentMaximum, float minimumSpan) {
+    // MAIN ONLY: exact reference/inward bypass, before any detail read.
+    if (u.waveformMode != 2u || u.pixelsPerSecond >= 128.0) return 1.0;
+    return red_reference_signed_area_gain(detail,u,anchor,local,footprint,
+        currentMinimum,currentMaximum,minimumSpan);
+}
+inline float red_reference_overview_height(
+        const device WaveSample *samples, constant Uniforms &u,
+        uint anchor, float local, float footprint, uint level) {
+    // Original eight midpoint samples / positive same-LOD reconstruction.
+    float height = 0.0;
+    for (uint tap = 0u; tap < 8u; ++tap) {
+        const float offset = ((float(tap) + 0.5) / 8.0 - 0.5) * footprint;
+        const WaveTap sample = wave_tap(samples,u.waveMipOffsets[level],
+            u.waveMipCounts[level],anchor,local+offset,level);
+        if (sample.valid <= 0.0) return -1.0;
+        height += sample.height;
+    }
+    return height / 8.0;
+}
+inline float red_reference_overview_area_gain(
+        const device WaveSample *samples, constant Uniforms &u,
+        uint anchor, float local, float footprint, float minimumSpan) {
+    // OVERVIEW ONLY: its own whole-track footprint, NEVER main pixelsPerSecond.
+    if (u.waveformMode != 2u || u.sampleCount == 0u || u.waveMipCount == 0u
+            || !isfinite(minimumSpan) || minimumSpan <= 0.0) return 1.0;
+    const float referenceFootprint = u.samplesPerSecond
+        / (128.0 * max(1.0, u.drawableScale));
+    const uint count = red_reference_tap_count(footprint, referenceFootprint);
+    if (count == 0u) return 1.0;
+    const uint currentLevel = detail_lod(footprint,u.waveMipCount);
+    const uint referenceLevel = detail_lod(referenceFootprint,u.waveMipCount);
+    const float currentHeight = red_reference_overview_height(samples,u,anchor,local,footprint,currentLevel);
+    if (currentHeight == -1.0) return 1.0;
+    float referenceSum = 0.0;
+    for (uint tap = 0u; tap < count; ++tap) {
+        const float offset = ((float(tap)+0.5)/float(count)-0.5)*footprint;
+        const float height = red_reference_overview_height(samples,u,anchor,local+offset,
+            referenceFootprint,referenceLevel);
+        if (height == -1.0) return 1.0;
+        referenceSum += max(minimumSpan,2.0*height);
+    }
+    return min(1.0,(referenceSum/float(count))/max(minimumSpan,2.0*currentHeight));
+}
+
 inline WaveAttribute evaluate_wave_attribute(
         const device WaveSample *samples, constant Uniforms &u,
         const device AudioEnvelopeSample *audioDetailSamples,
@@ -1022,6 +1126,34 @@ kernel void wave_attribute_kernel(
     WaveAttribute geometry = evaluate_wave_attribute(
         geometrySamples, geometryUniforms, audioDetailSamples, clock, id, true,
         u.waveformMode == 0 || u.waveformMode == 2);
+    if (u.waveformMode == 2u
+            && u.pixelsPerSecond < 128.0 && geometry.lowerAndColorWeight.y > 0.0
+            && u.audioDetailSampleCount > 0u && u.audioDetailMipCount > 0u) {
+        const float scale = max(1.0, u.drawableScale);
+        const float secondOffset = float(id % kWaveAttributeClockBlock)
+            / max(1.0, u.pixelsPerSecond * scale * max(1.0, u.waveAttributeSamplesPerPixel));
+        // Select the authored red family before the existing display occupancy
+        // bias. Scale every linear foreground channel together; bounds and the
+        // original color premultiplication weight remain byte-identical.
+        const float3 authored = reference_wave_color(geometrySamples,
+            audioDetailSamples, geometryUniforms, clock, secondOffset, scale, false);
+        if (red_reference_primary_weight(authored) > 0.0) {
+            const float footprint = u.audioDetailSamplesPerSecond
+                / max(1.0, u.pixelsPerSecond * scale);
+            const float local = clock.detailPhase
+                + secondOffset * u.audioDetailSamplesPerSecond;
+            const float halfHeight = max(4.0, (u.heightPoints - 49.0) * 0.5 - 2.0);
+            const float areaGain = red_reference_area_gain(audioDetailSamples, u,
+                clock.detailIndex, local, footprint, geometry.lowerAndColorWeight.x,
+                geometry.colorAndUpper.a, 1.0 / (scale * halfHeight));
+            if (red_reference_scale_gain(areaGain, authored) < 1.0) {
+                const float weight = geometry.lowerAndColorWeight.y;
+                const float3 foreground = geometry.colorAndUpper.rgb / weight;
+                geometry.colorAndUpper.rgb = red_reference_scale_linear_foreground(
+                    foreground, authored, areaGain) * weight;
+            }
+        }
+    }
     if (u.waveformMode == 1) {
         const float scale = max(1.0, u.drawableScale);
         const float secondOffset = float(id % kWaveAttributeClockBlock)
@@ -1037,6 +1169,30 @@ kernel void wave_attribute_kernel(
         blueInnerAttributes[id] = float4(palette.inner * weight, weight);
     }
     attributes[id] = geometry;
+}
+
+// Precompute the miniature's independent whole-track reference once per
+// immutable source/width/scale. Fragment work is one cached gain read per pixel.
+kernel void rgb_red_overview_gain_kernel(
+        const device WaveSample *samples [[buffer(0)]],
+        constant Uniforms &u [[buffer(1)]],
+        device float *gains [[buffer(9)]],
+        uint id [[thread_position_in_grid]]) {
+    if (id >= u.drawableWidthPixels) return;
+    if (u.waveformMode != 2u
+            || u.sampleCount == 0u || u.waveMipCount == 0u) {
+        gains[id] = 1.0;return;
+    }
+    const float xPoints = (float(id) + 0.5) / max(1.0, u.drawableScale);
+    const float position = clamp(xPoints / max(1.0, u.widthPoints),
+        0.0, 0.999999) * float(u.sampleCount);
+    const uint anchor = min(uint(floor(position)), u.sampleCount - 1u);
+    const float local = position - floor(position);
+    const float footprint = float(u.sampleCount) / max(1.0, float(u.drawableWidthPixels));
+    // A zero-height authored PWV5 fallback remains explicitly uncalibrated;
+    // the helper retains identity instead of guessing its signed-detail area.
+    gains[id] = red_reference_overview_area_gain(samples, u, anchor, local,
+        footprint, 1.0 / (11.0 * max(1.0, u.drawableScale)));
 }
 
 // Eight midpoint taps per physical pixel, at the footprint-matched LOD.
@@ -1744,7 +1900,8 @@ fragment float4 wave_surface_fragment(
         const device WaveAttribute *attributes [[buffer(5)]],
         const device BlueOverviewSample *blueOverview [[buffer(6)]],
         const device float4 *blueInnerAttributes [[buffer(7)]],
-        const device uchar4 *threeBandOverviewImage [[buffer(8)]]) {
+        const device uchar4 *threeBandOverviewImage [[buffer(8)]],
+        const device float *rgbRedOverviewGains [[buffer(9)]]) {
     const float scale = max(1.0, u.drawableScale);
     const float xPoints = in.position.x / scale;
     const float yPoints = in.position.y / scale;
@@ -1842,6 +1999,12 @@ fragment float4 wave_surface_fragment(
                 vivid_wave_coverage(surface.coverage))), 1.0);
         }
         if (u.waveformMode == 2) {
+            float3 rgbForeground = encodedColor;
+            if (u.drawableWidthPixels > 0u) {
+                const uint column = min(uint(floor(in.position.x)), u.drawableWidthPixels - 1u);
+                rgbForeground = red_reference_scale_linear_foreground(encodedColor,
+                    encodedColor, rgbRedOverviewGains[column]);
+            }
             // Match the main RGB lane: help only faint coverage and blend in
             // display space. The old full-range cubic + linear-light blend
             // brightened already-visible overview columns as well as tails.
@@ -1851,7 +2014,7 @@ fragment float4 wave_surface_fragment(
                 coverage *= 1.0 + 1.5 * fade * fade;
             }
             return float4(display_srgb_to_linear(
-                mix(encodedBackground, encodedColor, coverage)), 1.0);
+                mix(encodedBackground, rgbForeground, coverage)), 1.0);
         }
         const float3 color = display_srgb_to_linear(encodedColor);
         return float4(mix(

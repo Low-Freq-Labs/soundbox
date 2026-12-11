@@ -833,7 +833,7 @@ class NativeWaveformShader(unittest.TestCase):
             "constant uint kIntegrationTaps", 1
         )[0]
         self.assertIn("reference_wave_color(samples,audioDetailSamples,u,clock,secondOffset,scale)", kernel)
-        reference=self.shader.split('inline float3 reference_wave_color(',1)[1].split('inline WaveAttribute evaluate_wave_attribute',1)[0]
+        reference=self.shader.split('inline float3 reference_wave_color(',1)[1].split('\n}',1)[0]
         self.assertIn('linear_wave_color(',reference)
         self.assertIn('const float referencePixels = 92.0;',reference)
         self.assertNotIn('u.pixelsPerSecond',reference)

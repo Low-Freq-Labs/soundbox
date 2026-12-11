@@ -232,6 +232,17 @@ transport's source/load ownership; the overview never inherits detail zoom.
 
 - Persistent scales are 24, 32, 48, 64, 92, 128, 184, 256, 384, 576, 864, 1152 and
   1500 points/second. The native applied scale is authoritative for paint and seek.
+- Moving BLUE/RGB share one whole-backing-pixel pose at every zoom. The waveform,
+  cues, beat guides and ruler use that same pose; the audio clock, seeks and cached
+  song lattice remain exact. Paused/preview and 3BAND retain their existing phase.
+- RGB red-dominant foreground below 128 points/second uses the +5/128-point
+  occupied-area reference over the same source interval. Linear RGB scaling
+  preserves foreground hue; mixed red hues follow softly. Main +5–+12, BLUE and
+  3BAND bypass this brightness correction; geometry and coverage stay unchanged.
+- The RGB overview derives its own source/width/scale gains independently of
+  main zoom. Immutable gains publish on the tracked render queue with their
+  captured source; failed work cannot satisfy readiness. Its existing zero-height
+  authored-preview fallback retains its original colours.
 - BLUE shares RGB's geometric footprint and motion while retaining its own palette.
   3BAND uses its own PWV7 contours/detail and main-lane gain 1.35. Do not replace
   one mode's shapes with another mode's colors.
@@ -265,6 +276,11 @@ transport's source/load ownership; the overview never inherits detail zoom.
   force a high refresh rate onto a slower display.
 - Resize commits the actual AppKit point size and Retina drawable synchronously.
   Final geometry must not appear stretched from an earlier frame.
+- Divider, playhead, ruler-label and zoom-button vertices are copied together
+  into an immutable Metal buffer for each frame. The command buffer retains
+  this geometry through GPU completion. Allocation precedes frame-trace
+  reservation and encoding; failure leaves the complete frame owed without
+  presenting a partial scene. These packets exceed Metal's 4 KB inline limit.
 
 ## Native audio boundary
 

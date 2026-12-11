@@ -41,9 +41,12 @@ def audit_shader(source):
     wrapper = r'''
 inline float4 audit_overview(float3 weighted, float weight, float coverage, uint mode = 0u,
         float distance = 0.0, float antialias = 0.5,
-        const device BlueOverviewSample *blueOverview = nullptr, uint count = 0u) {
+        const device BlueOverviewSample *blueOverview = nullptr, uint count = 0u,
+        const device float *rgbRedOverviewGains = nullptr) {
     Uniforms u{}; u.waveformMode = mode; u.threeBandActive = mode == 3u;
     u.blueOverviewCount = count; u.widthPoints = 1.0;
+    u.drawableWidthPixels = rgbRedOverviewGains == nullptr ? 0u : 1u;
+    Out in{}; in.position.x = 0.5;
     const float xPoints = 0.5;
     WaveSurface surface{coverage, weighted, weight, 1.0};
     float3 encodedBackground = float3(13.0, 14.0, 18.0) / 255.0;
@@ -204,7 +207,8 @@ kernel void audit_math(device const float *inputs [[buffer(0)]],
         float4 pixel = audit_overview(v.weightedColor, v.colorWeight, v.coverage);
         out[0] = pixel.r; out[1] = pixel.g; out[2] = pixel.b;
     } else if (op == 7) {
-        float4 v = audit_overview(float3(a[1], a[2], a[3]), a[4], a[5], uint(a[6]));
+        float4 v = audit_overview(float3(a[1], a[2], a[3]), a[4], a[5], uint(a[6]),
+            0.0, 0.5, nullptr, 0u, a + 63);
         out[0] = v.r; out[1] = v.g; out[2] = v.b;
     } else if (op == 10) {
         device const WaveSample *samples = (device const WaveSample *)(a + 8);
@@ -441,6 +445,7 @@ class WaveformGPUMath(unittest.TestCase):
                 for color in palette:
                     row = np.zeros(64)
                     row[:6] = [7, *(color * weight), weight, coverage]
+                    row[63] = 1
                     rows.append(row)
                     vivid = 1 - (1 - coverage) ** 3
                     expected.append(background if weight == 0 else
@@ -460,6 +465,7 @@ class WaveformGPUMath(unittest.TestCase):
                 for coverage in coverages:
                     row = np.zeros(64)
                     row[:7] = [7, *(color * weight), weight, coverage, 2]
+                    row[63] = 1
                     rows.append(row)
                     lifted = coverage * (1 + 1.5 * (1-coverage/.18)**2) if coverage < .18 else coverage
                     contrast_coverages.append(lifted)
@@ -475,11 +481,30 @@ class WaveformGPUMath(unittest.TestCase):
         self.assertLess(float(np.max(lifted-coverages)), .041)
         old = self.source.replace(
             'return float4(display_srgb_to_linear(\n'
-            '                mix(encodedBackground, encodedColor, coverage)), 1.0);',
+            '                mix(encodedBackground, rgbForeground, coverage)), 1.0);',
             'return float4(mix(background, display_srgb_to_linear(encodedColor), '
             'vivid_wave_coverage(surface.coverage)), 1.0);')
         self.assertNotEqual(old, self.source)
         self.assertGreater(float(np.max(np.abs(self.execute(rows, old)[:, :3]-actual))), .2)
+
+    def test_rgb_overview_gain_scales_linear_foreground_before_original_faint_coverage(self):
+        background = np.array([13, 14, 18]) / 255
+        rows, expected = [], []
+        for color in np.array([[1,0,0],[1,2/7,3/7],[.8,.1,.5],[.2,.7,1],[0,1,1]]):
+            dominance = max(0, color[0]-max(color[1:]))/color[0] if color[0]>0 else 0
+            for gain in (0,.25,.75,1):
+                foreground = encoded_color(linear_color(color)*(1-dominance*(1-gain)))
+                for coverage in (0,.01,.17999,.18,.5,1):
+                    for weight in (0,1e-8,.1,1):
+                        row = np.zeros(64)
+                        row[:7] = [7,*(color*weight),weight,coverage,2]
+                        row[63] = gain
+                        rows.append(row)
+                        original_coverage = (coverage*(1+1.5*(1-coverage/.18)**2)
+                                             if coverage<.18 else coverage)
+                        expected.append(linear_color(background if weight==0 else
+                            background+(foreground-background)*original_coverage))
+        np.testing.assert_allclose(self.execute(rows)[:,:3],expected,atol=3e-6,rtol=0)
 
     def test_overview_uses_signed_audio_when_compact_height_rounds_to_zero(self):
         colors = [[1, 0, 0], [0, 1, 1], [.2, .7, 1]]
