@@ -92,14 +92,26 @@ class _CommitTask(QThread):
 
 class _SaveTask(_CommitTask):
     """Accepted full checkpoints keep their inputs through joined delivery."""
-    def __init__(self,repository,patch,changes,verified,ready):
+    def __init__(self,repository,patch,changes,verified,ready,*,preserve_prep=False):
         super().__init__(repository,patch,verified=verified,ready=ready);self.changes=changes;self.presentation=None
+        self.preserve_prep = preserve_prep
 
     def run(self):
         try:
             if self.ready is not None:self.ready.wait()
+            if self.preserve_prep:
+                # Explicit Quit may abandon an unpublished GUI predecessor.
+                # Keep the canonical leaf (including its exact absence), while
+                # the original save revision still fences this entire recipe.
+                path = ('settings', 'pending_prep_edits')
+                _proof, values = self.repository.capture_selected_values((path,))
+                if path in values:
+                    self.changes['settings'][path[1]] = values[path]
+                else:
+                    self.changes['settings'].pop(path[1], None)
             self.patch=self.repository.prepare_save_patch(self.changes,base=self.patch)
-            self.patch,self.library_cache=prepare_cache_patch(self.repository,self.patch,*self.verified,retain=True)
+            if self.verified is not None:
+                self.patch,self.library_cache=prepare_cache_patch(self.repository,self.patch,*self.verified,retain=True)
             from soundbox import graveyard
             self.presentation=self.repository.capture_patch_values(self.patch,[('settings',graveyard.PRESENTATION_KEY)]).get(
                 ('settings',graveyard.PRESENTATION_KEY))
@@ -576,8 +588,15 @@ class StateCommitter(QObject):
         if token is None or self.direct_active:return
         self._save_token=None;self.window.tag_controller.release_state_commit(token)
 
-    def save_verified(self,changes,library,service):
-        """Join one off-GUI paired checkpoint before its caller publishes a model.
+    def save_verified(self,changes,library,service,*,preserve_prep=False):
+        return self._save_checkpoint(changes, (library, service), preserve_prep=preserve_prep)
+
+    def save_preserving_prep(self, changes):
+        """Quit checkpoint saves unrelated curation without replacing prep."""
+        return self._save_checkpoint(changes, None, preserve_prep=True)
+
+    def _save_checkpoint(self, changes, verified, *, preserve_prep=False):
+        """Join a checkpoint and optional verified cache before model publication.
 
         A canonical continuation may borrow only its own explicitly identified
         source token. Waiting on the outer retiring owner would deadlock inside
@@ -601,7 +620,8 @@ class StateCommitter(QObject):
         worker=None
         try:
             patch=repository.capture_save_revision()
-            worker=_SaveTask(repository,patch,deepcopy(changes),(library,service),ready)
+            worker=_SaveTask(repository,patch,deepcopy(changes),verified,ready,
+                preserve_prep=preserve_prep)
             w._oneshots=getattr(w,'_oneshots',[]);w._oneshots.append(worker)
             owner.adopt(worker);worker.start()
             with self.synchronous_priority():owner.drain()

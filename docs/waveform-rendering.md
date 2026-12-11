@@ -1,0 +1,118 @@
+# Scrolling waveform implementation
+
+This maps the current player and the boundary of its colour/motion checks.
+The reported RGB/BLUE pumping affects every zoom to varying degrees, including
+broad coloured bodies as well as fine edges. It remains unresolved. A passing
+pixel or timing check is not visual acceptance of that defect.
+
+## Ownership and data flow
+
+| Entry point | Responsibility |
+| --- | --- |
+| `desktop/player.py` | Transport intentions, readiness and selected-track ownership; native position observations update controls |
+| `desktop/waveform_preparation.py` | Joined selected-track cache preparation and complete, generation-bound uploads |
+| `desktop/native_deck.py` | C ABI adapter, grouped surface upload, source/mode/zoom commands and diagnostics |
+| `desktop/waveform_view.py` | Pointer interaction and Qt fallback; native mode suppresses Qt waveform repainting |
+| `native/SoundboxDeck.mm` transport | Audio-owned clock and presentation-time prediction, independent of Python polling |
+| `native/SoundboxDeck.mm` draw | Captured surface ownership, presentation pose, attribute cache, overview gains, overlays and command submission |
+| `native/WaveformShader.h` | Source reconstruction, signed interval geometry, palettes, pixel-area integration and final encoded colour |
+
+There is one production CoreAudio/Metal deck. The Qt fallback is not another
+waveform painted over the native child. An inactive Python visual-position update
+does not supply the playing clock. Active drag preview deliberately takes visual
+ownership until the accepted seek/transport handoff.
+
+## Three coordinates with separate purposes
+
+`predictedFrame()` supplies the exact fractional source position for a target
+presentation time. It remains the audio/prediction observation and frame-trace
+source position. Presentation rounding does not seek or alter that clock.
+
+`waveformPresentationPose()` chooses the displayed frame and global attribute
+coordinate together. Playing RGB/BLUE round once to a whole backing pixel at all
+thirteen zooms. That result drives waveform translation, guide/cue uniforms and
+the ruler. Paused/preview RGB/BLUE preserve their accepted phase: physical-pixel
+steps at 64/128/184, logical-point steps at 576/864, continuous phase at the other
+stops. 3BAND retains continuous motion. Stopping requests a complete paused frame.
+
+The attribute cache follows the exact position, independently of that display
+choice. It stores four attributes per physical pixel, with a 4096-pixel margin;
+canonical 128-attribute clock blocks make overlapping rebuilds reproducible.
+Its key includes source revision, zoom, backing scale and main height at every
+RGB zoom: occupancy and wide red calibration depend on height. BLUE and 3BAND
+bypass those RGB calculations. The cache contains bounds, colour weights and palette
+attributes, not an already antialiased RGBA image.
+
+The earlier draw path separately rounded the guide clock and then overwrote the
+waveform's intermediate offset. At half-pixel ties, different multiplication
+orders could select adjacent pixels. The shared pose removes that disagreement.
+The numerical regression reproduces it at 1.5×/3× and retains the tested 1×/2×
+results. This narrow correction does not explain the all-zoom pumping report.
+
+## Geometry, colour and output
+
+BLUE/RGB share the finest signed min/max curve. Each attribute queries the
+physical pixel's source footprint using interpolated endpoints, interior knots
+and the upload-owned range index. Authored colour comes from the resident mode
+packets; BLUE maps the common colour field through its independent native palette.
+3BAND keeps separate PWV7 contours and bypasses the RGB audio geometry.
+
+The shader stores premultiplied encoded colour with its original colour weight.
+The fragment interpolates those attributes, recovers conditional colour using
+that weight, and integrates every attribute knot inside the physical pixel.
+It does not reconstruct colour weight from changing signed bounds. A faint-only
+coverage shoulder applies below 18% coverage. Neither the cache nor the fragment
+averages earlier frames.
+
+RGB below 128 points/second has the accepted red-family source-area calibration;
+the overview has independently cached gains. Main 128–1500, BLUE and 3BAND bypass
+that correction. Zoom changes the source footprint and some reconstruction rules,
+so differences between zooms must be distinguished from changes while translating
+one fixed zoom. No exposure adaptation or moving-only palette change appears in
+this path.
+
+The main fragment combines encoded background and premultiplied foreground once,
+then decodes the result for the BGRA8 sRGB-transfer attachment. Its output alpha
+is one and main-pipeline blending is disabled. Guides/cues use their separate
+blending pass on the same opaque Metal layer. The layer declares Display P3
+primaries; the attachment's transfer function does not declare its primaries.
+Changing these choices changes the accepted paused appearance.
+
+## What the checks establish
+
+`test_waveform_motion_phase.py` compiles the production pose and compares moving
+and paused results across modes, zooms, 1×/1.5×/2×/3× scales, three sample rates,
+six time origins through six hours and 65 phases. It also checks the draw path
+consumes that pose and detects removal of its moving policy. The older offset
+checks specifically cover paused behaviour.
+
+`test_native_deck.py` additionally captures actual playing RGB/BLUE drawables at
+every zoom, checks whole-pixel offsets and unchanged broad-body RGB across six
+or more positively presented frames per case. Every submitted frame's pose and
+colour are checked, including dropped drawables; a zero presentation timestamp
+cannot qualify the required visible motion. Palette replacement checks first
+observe a unique post-upload source pose, fencing an older draw's source snapshot
+before capturing its colour. These are muted, generated regression
+fixtures, not a demonstration that the real-music pumping is fixed. Existing
+native checks separately cover fractional preview, retile, palette switching,
+complete first frames, stopped-frame presentation, resize and cadence.
+The RGB resize regression warms attributes at 166 points, resizes to 205, and
+compares actual presented main colours against an identical source uploaded fresh
+at 205. All eight 128–1500 zooms must agree exactly; shape-only resize checks cannot
+catch a stale colour field.
+
+`test_waveform_gpu_math.py` and `test_waveform_mode_geometry.py` check actual Metal
+colour/coverage against independent numerical references and preserve each mode's
+geometry. `test_waveform_overlay_upload.py` covers immutable oversized overlays
+and allocation-failure repaint debt.
+
+Frame-trace `source_frame` records the exact source observation, whereas
+`attribute_offset` records the displayed offset relative to its tile. Comparing
+moving images requires the displayed pose and overlapping source regions. Merely
+interpolating screenshots by an assumed continuous audio displacement can add
+colour differences to a whole-pixel sequence. Preview sweeps alone do not test
+the playing branch. GPU pixels, positive presentation and window capture each
+bound a different stage; none directly measures physical emission or eye-tracked
+colour appearance.
+
+See [player contracts](PLAYER.md) and the installed [baseline](HANDOFF.md).

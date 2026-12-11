@@ -2692,6 +2692,70 @@ class NativeDeckContract(unittest.TestCase):
         self.assertIn("target_presentation_timestamp", rows[0])
         self.assertIn("actual_presented_time", rows[0])
 
+    def test_playing_rgb_blue_use_whole_pixels_and_keep_solid_color_at_every_zoom(self):
+        """Actual playing drawables; numerical coverage, not visual acceptance."""
+        import numpy as np
+
+        before = _sha256(self.audio)
+        self.host.resize(800, 166)
+        self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
+        self._wait_until(lambda: self.deck.duration() > 0)
+        self.deck.set_analysis({'heights': [.5]*300,
+                                'colors': [[255, 0, 0]]*300,
+                                'sample_rate': 150.0})
+        self.assertTrue(self.deck._set_waveform_streams({
+            '_blue_detail': bytes([255])*300,
+            '_rgb_detail': bytes.fromhex('e07c')*300,
+            '_detail_bands': bytes([60, 45, 30])*300}, 150.0))
+        self.assertTrue(self.deck.set_audio_detail({
+            'rate': 1000.0, 'base_count': 2000,
+            'mip_divisors': [1], 'mip_counts': [2000],
+            'range_min_mips': [struct.pack('<h', -16000)*2000],
+            'range_max_mips': [struct.pack('<h', 16000)*2000],
+            'encoding': 'song-anchored-extrema-i16le-v1'}))
+        self.addCleanup(self.deck.diagnostic_cancel_frame_trace)
+        for mode in ('RGB', 'BLUE'):
+            self.deck.set_waveform_mode(mode)
+            for zoom in (24, 32, 48, 64, 92, 128, 184, 256, 384, 576, 864, 1152, 1500):
+                with self.subTest(mode=mode, zoom=zoom):
+                    self.deck.set_zoom(zoom)
+                    self.deck.setPosition(1000)
+                    self.deck.play()
+                    self._wait_until(lambda: self.deck.playbackState() == PlaybackState.PLAYING)
+                    self.deck.diagnostic_begin_frame_trace(12, 64)
+                    self._wait_until(lambda: self.deck.diagnostic_frame_trace_status()[
+                        'presentation_completed_frames'] == 12)
+                    self.deck.pause()
+                    output = Path(self.temp.name)/f'moving-pose-{mode}-{zoom}'
+                    self.deck.diagnostic_finish_frame_trace(output)
+                    info = json.loads((output/'manifest.json').read_text())
+                    with (output/'frames.csv').open() as stream:
+                        records = list(csv.DictReader(stream))
+                    self.assertEqual(info['gpu_completed_frames'], 12)
+                    self.assertEqual(len(records), 12)
+                    # A completed presentation callback may report a dropped
+                    # drawable (time0). Require at least six actually shown
+                    # frames per case; every submitted pixel/pose still gets
+                    # checked below, including any dropped drawables.
+                    actual = [i for i, record in enumerate(records)
+                              if float(record['actual_presented_time']) > 0]
+                    self.assertGreaterEqual(len(actual), 6)
+                    for record in records:
+                        self.assertEqual(float(record['pixels_per_second']), zoom)
+                        pixel_offset = float(record['attribute_offset'])/4
+                        self.assertEqual(pixel_offset, round(pixel_offset))
+                    offsets = [float(record['attribute_offset']) for record in records]
+                    self.assertGreater(offsets[actual[-1]], offsets[actual[0]],
+                                       'actually presented frames must move')
+                    pixels = np.frombuffer((output/'frames.bgra').read_bytes(), dtype='u1').reshape(
+                        12, info['crop_height_pixels'], 64, 4)
+                    center = pixels.shape[1]//2
+                    body = pixels[:, center-3:center+3, 20:28, :3]
+                    self.assertGreater(int(body[0].max()), 50, 'blank frames cannot qualify colour')
+                    for frame in body[1:]:
+                        np.testing.assert_array_equal(frame, body[0])
+        self.assertEqual(_sha256(self.audio), before)
+
     def test_thin_signed_carrier_does_not_gain_a_retina_point_stroke(self):
         import numpy as np
 
@@ -3051,6 +3115,49 @@ class NativeDeckContract(unittest.TestCase):
             top=(y0+indices[0])/scale, bottom=(y0+indices[-1]+1)/scale,
             palette=rgb[round(center)].astype(int).tolist())
 
+    def test_rgb_resize_matches_fresh_colors_at_every_close_zoom(self):
+        """Height-dependent RGB occupancy cannot survive a main-lane resize."""
+        import numpy as np
+
+        generation = 739
+        self.assertTrue(self.deck.begin_track(generation))
+        self.deck.set_waveform_mode('RGB')
+        minimum = np.zeros(40000, dtype='<i2')
+        maximum = np.zeros(40000, dtype='<i2')
+        minimum[::4], maximum[::4] = -4000, 8000
+        divisors = [1, 2, 4, 8, 16, 32, 64]
+        lows = [minimum.reshape(-1, d).min(axis=1).astype('<i2').tobytes()
+                for d in divisors]
+        highs = [maximum.reshape(-1, d).max(axis=1).astype('<i2').tobytes()
+                 for d in divisors]
+        overview = dict(_overview_heights=bytes([180])*6000,
+            _overview_rgb=bytes([14, 0, 0])*6000, sample_rate=150.)
+        detail = dict(_blue_detail=bytes([31])*6000,
+            _rgb_detail=struct.pack('>H', (7 << 13) | (31 << 2))*6000,
+            _detail_bands=bytes([60, 45, 30])*6000,
+            _audio_detail=dict(rate=1000., base_count=40000,
+                mip_divisors=divisors, mip_counts=[40000//d for d in divisors],
+                range_min_mips=lows, range_max_mips=highs,
+                encoding='song-anchored-extrema-i16le-v1'))
+        for zoom in (128, 184, 256, 384, 576, 864, 1152, 1500):
+            with self.subTest(zoom=zoom):
+                self.host.resize(800, 166)
+                self.app.processEvents()
+                self.assertEqual(self.deck.set_complete_analysis(overview, detail, generation),
+                                 (True, True))
+                self._capture_zoom_guide_frame(zoom, f'warm-{zoom}')
+                self.host.resize(800, 205)
+                self.app.processEvents()
+                resized, row = self._capture_zoom_guide_frame(zoom, f'resized-{zoom}')
+                # Re-upload the identical source at the final height, forcing
+                # fresh attributes independently of resize invalidation.
+                self.assertEqual(self.deck.set_complete_analysis(overview, detail, generation),
+                                 (True, True))
+                fresh, fresh_row = self._capture_zoom_guide_frame(zoom, f'fresh-{zoom}')
+                self.assertEqual(row['attribute_offset'], fresh_row['attribute_offset'])
+                lane = slice(round(60*float(row['drawable_scale'])), -14)
+                np.testing.assert_array_equal(resized[lane], fresh[lane])
+
     def test_blue_rgb_constant_signed_body_keeps_height_center_and_hue_at_every_zoom(self):
         import numpy as np
 
@@ -3155,6 +3262,7 @@ class NativeDeckContract(unittest.TestCase):
         self.deck.set_visual_position(500, True)
         palettes = ((7, 0, 0), (0, 7, 0), (0, 0, 7), (7, 7, 0),
                     (7, 0, 7), (0, 7, 7), (7, 7, 7), (0, 6, 2))
+        publication = 0
         for zoom in (32, 128):
             self.deck.set_zoom(zoom)
             for red, green, blue in palettes:
@@ -3166,6 +3274,15 @@ class NativeDeckContract(unittest.TestCase):
                         "_rgb_detail": code.to_bytes(2, "big") * 300,
                         "_detail_bands": bytes([30, 40, 50]) * 300,
                     }, 150.0))
+                    # Capture can arm after an older draw has already taken
+                    # its source snapshot. First observe a unique pose set
+                    # after this upload: draw reads its pose before taking the
+                    # source snapshot, so that shown frame fences this palette.
+                    publication += 1
+                    target_ms = 500 + publication
+                    self.deck.set_visual_position(target_ms, True)
+                    expected = round(target_ms*self.deck._sample_rate/1000)
+                    self._wait_until(lambda: self.deck.diagnostic_presented_frame() == expected)
                     self.deck.diagnostic_begin_frame_trace(1, 64)
                     self._wait_until(lambda: self.deck.diagnostic_frame_trace_status()[
                         "presentation_completed_frames"] == 1)

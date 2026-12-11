@@ -206,6 +206,9 @@ the dedicated grid/BPM actions. These controllers never grant arbitrary source S
 - Mixed cue/grid/tempo gestures use their captured song and value in input order;
   they update pending presentation without synchronously draining a writer. Local
   drafts and their queue persist together. Pending RAM is not a durability ACK.
+- A gesture arriving across a save inherits the pending selection's verified
+  acknowledgement chain and latest component base. Retiring the last earlier
+  native operation does not reset that chain or restore an old grid/cue preview.
 - A supported native gesture requires prepared version/source readiness. Its
   canonical intention and exact request precede native publication.
 - First-use permission binding occurs only for that existing durable intention;
@@ -223,18 +226,31 @@ the dedicated grid/BPM actions. These controllers never grant arbitrary source S
   Unstarted/captured intentions survive normal restart with their own formats.
 - Shutdown drains admitted work while Qt callbacks remain alive. No timeout or
   source switch can authorize destruction of an owned writer.
+- Explicit Quit stops starting native prep transactions and finishes active
+  workers/acknowledgements. Healthy RAM admissions finish; failed RAM gestures and
+  their blocked successors may be abandoned once idle. The last durable grid,
+  intentions and source recovery records stay intact for normal restart. A prep
+  error or pending native queue alone cannot hold Quit open. Another gesture
+  cancels that pending prep Quit and resumes ordinary admission.
+  A deferred full curation checkpoint keeps the exact canonical prep leaf or its
+  absence on the worker under its original save revision; a failed GUI ACK cannot
+  replace a completed durable grid with the older screen state.
 
 ## Waveform surfaces and rendering
 
 The deck contains an unzoomed whole-track overview, a bar/beat ruler and a scrolling
 main waveform beneath a fixed playhead. Overview seek and detail drag share the
 transport's source/load ownership; the overview never inherits detail zoom.
+The [rendering map](waveform-rendering.md) traces ownership, the final presentation
+pose, colour reconstruction and the limits of motion diagnostics.
 
 - Persistent scales are 24, 32, 48, 64, 92, 128, 184, 256, 384, 576, 864, 1152 and
   1500 points/second. The native applied scale is authoritative for paint and seek.
 - Moving BLUE/RGB share one whole-backing-pixel pose at every zoom. The waveform,
   cues, beat guides and ruler use that same pose; the audio clock, seeks and cached
   song lattice remain exact. Paused/preview and 3BAND retain their existing phase.
+  `waveformPresentationPose` chooses the displayed frame and attribute coordinate
+  together, avoiding independent half-pixel rounding decisions.
 - RGB red-dominant foreground below 128 points/second uses the +5/128-point
   occupied-area reference over the same source interval. Linear RGB scaling
   preserves foreground hue; mixed red hues follow softly. Main +5–+12, BLUE and
@@ -276,6 +292,8 @@ transport's source/load ownership; the overview never inherits detail zoom.
   force a high refresh rate onto a slower display.
 - Resize commits the actual AppKit point size and Retina drawable synchronously.
   Final geometry must not appear stretched from an earlier frame.
+  RGB attributes also refresh at every zoom when main height changes: their
+  occupancy calculation depends on height even above the wide red calibration.
 - Divider, playhead, ruler-label and zoom-button vertices are copied together
   into an immutable Metal buffer for each frame. The command buffer retains
   this geometry through GPU completion. Allocation precedes frame-trace

@@ -160,7 +160,11 @@ admission blocks revocation before admission closes. It grants no native SQL.
 
 Cue/grid intentions retain their exact source/song/UUID/path and original order.
 Immediate previews are pending presentation, not native success. A newer gesture
-survives an older save. Normal shutdown drains admitted durable work.
+survives an older save. Explicit Quit finishes active prep writers and admissions
+without starting another native prep transaction. Failed idle RAM gestures may
+be abandoned; durable intentions and recovery remain for normal restart.
+Deferred full checkpoints during prep Quit preserve the canonical prep leaf or
+absence under the checkpoint's original revision, while saving unrelated curation.
 
 - Cue and Grid writers require their own permissions. DB-only cues do not acquire
   grid/analysis authority and need no unrelated ANLZ rewrite.

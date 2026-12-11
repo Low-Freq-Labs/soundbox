@@ -45,6 +45,7 @@ class PrepEditController(QObject):
         super().__init__(window)
         self.window=window; self.tags=window.tag_controller
         self.busy=False; self.closing=False; self.errors={}
+        self.quit_requested = False
         self._native_owner_not_before=0.0
         self._cue_stores=OrderedDict()
         try:
@@ -216,6 +217,22 @@ class PrepEditController(QObject):
     def admission_error(self):return str(self.state_lane.failed[0][1]) if self.state_lane.failed else ''
 
     def drain_admissions(self):return self.state_lane.drain()
+
+    def prepare_quit(self):
+        """Finish admitted work; leave durable source recovery for next launch.
+
+        Quit does not require another native transaction. Failed RAM gestures
+        may be abandoned once their workers and callbacks have retired. This
+        grants no permission to publish, replay or remove a saved intention.
+        """
+        self.quit_requested = True
+        lane = self.state_lane
+        if self.busy or lane.active or lane._bulk_owner.pending:
+            return
+        if lane.failed:
+            lane.discard_for_quit()
+        else:
+            lane.schedule()
 
     def requested_cues(self, tid):return self.state_lane.cues(tid)
 
@@ -414,6 +431,10 @@ class PrepEditController(QObject):
         return result
 
     def _request(self, tid, kind, operation, value=0, **cue):
+        self.quit_requested = False
+        quit_saves = getattr(self.window, '_quit_saves', None)
+        if quit_saves is not None:
+            quit_saves.requested = False
         reason=self.reason(tid,grid=kind=='grid')
         if reason:self.window._flash_status(reason,10);return False
         lane = getattr(self, 'state_lane', None)
@@ -736,7 +757,7 @@ class PrepEditController(QObject):
         w=self.window
         if self.state_lane.pending:
             self.state_lane.pump();return
-        if self.closing or w._shutting_down or self.busy:return
+        if self.closing or self.quit_requested or w._shutting_down or self.busy:return
         try:
             if self._owned_queue_capture() is None:
                 edits.validate(self.pending)

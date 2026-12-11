@@ -90,6 +90,28 @@ class QtStateCommits(unittest.TestCase):
         commit.assert_not_called();saved.assert_not_called();failed.assert_called_once()
         self.assertFalse(self.committer.pending);self.assertEqual(self.window.settings['queue'],[{'id':'original'}])
 
+    def test_quit_checkpoint_canonical_prep_read_cannot_renew_a_competing_save_revision(self):
+        repository = self.window._state_repository
+        main = threading.get_ident()
+        original = repository.capture_selected_values
+        threads = []
+
+        def competing(paths):
+            threads.append(threading.get_ident())
+            captured = original(paths)
+            repository.save({'title_overrides': {'song': 'Competing durable title'}})
+            return captured
+
+        with mock.patch.object(repository, 'capture_selected_values', side_effect=competing), \
+                self.assertRaises(StateChangedError):
+            self.committer.save_preserving_prep({'settings': deepcopy(self.window.settings),
+                'title_overrides': {'song': 'Stale GUI title'}})
+        self.assertTrue(threads)
+        self.assertTrue(all(thread != main for thread in threads))
+        saved = read_state(repository.path)
+        self.assertEqual(saved['title_overrides']['song'], 'Competing durable title')
+        self.assertNotIn('pending_prep_edits', saved['settings'])
+
     def test_domain_guard_drift_after_durability_reports_saved_and_preserves_newer_ram(self):
         saved=mock.Mock();failed=mock.Mock();main=threading.get_ident();calls=[]
         valid=True

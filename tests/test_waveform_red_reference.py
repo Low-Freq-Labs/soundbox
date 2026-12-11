@@ -169,7 +169,7 @@ int main(int argc,const char**argv) { @autoreleasepool {
         changed.waveAttributeCurrentOffset=91;changed.frameTraceMarkerActive=1;
         auto other=key;other.uniforms=rgbRedOverviewUniforms(changed);
         assert(key.matches(other));
-        assert(rgbRedMainHeightMatches(changed,u.heightPoints)==!(mode==2&&z<128));
+        assert(rgbRedMainHeightMatches(changed,u.heightPoints)==(mode!=2));
         assert(rgbRedMainHeightMatches(changed,255));
     }
     for(unsigned field=0;field<10;++field) {

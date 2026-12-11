@@ -8,7 +8,7 @@ there is no roadmap, archive or inherited work queue.
 - [Contributing](../CONTRIBUTING.md) · [Naming and structure](code-style.md) · [Player performance](player-performance.md)
 - [Current beta/developer assessment](beta-readiness.md)
 - [Runtime contracts](runtime-contracts.md) · [Gotchas](GOTCHAS.md)
-- [Player](PLAYER.md) · [Keyboard](KEYBOARD.md)
+- [Player](PLAYER.md) · [Waveform rendering](waveform-rendering.md) · [Keyboard](KEYBOARD.md)
 - [Browser responsiveness](browser-responsiveness.md)
 - [Devices](DEVICES.md) · [CDJ USB export](cdj-usb-export.md) · [Media compatibility](cdj-media-compatibility.md)
 - [Native library editing](rekordbox-prep.md) · [Playlist ordering](native-playlist-order.md)

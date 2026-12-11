@@ -187,6 +187,29 @@ static double waveformAttributeOffset(
         - static_cast<double>(tileCenter);
 }
 
+struct WaveformPresentationPose {
+    double frame;
+    double attributeCenter;
+};
+
+static WaveformPresentationPose waveformPresentationPose(
+        uint32_t mode, bool moving, float zoom, float drawableScale,
+        double exactFrame, double rate, float samplesPerPixel) {
+    const double exactAttributeCenter = exactFrame / rate
+        * static_cast<double>(zoom) * static_cast<double>(drawableScale)
+        * static_cast<double>(samplesPerPixel);
+    if (moving && (mode == 1u || mode == 2u)) {
+        // One presentation pixel owns waveform, guides, cues and ruler.
+        // Audio and the attribute cache continue to use the exact source clock.
+        const double physicalRate = zoom * drawableScale;
+        const double pixel = std::round(exactFrame / rate * physicalRate);
+        return {pixel / physicalRate * rate, pixel * samplesPerPixel};
+    }
+    // Preserve the accepted paused/preview phase and independent PWV7 motion.
+    return {exactFrame, waveformAttributeOffset(mode, zoom, drawableScale,
+        exactAttributeCenter, 0, samplesPerPixel)};
+}
+
 struct DisplayWaveform {
     id<MTLBuffer> buffer = nil;
     NSUInteger sampleCount = 0;
@@ -2754,8 +2777,7 @@ public:
         const float drawableScale = static_cast<float>(
             update.drawable.texture.width / std::max(1.0, size.width));
         Uniforms uniforms{};
-        double renderFrame = exactFrame;
-        double currentSeconds = exactFrame / rate;
+        WaveformPresentationPose presentation{exactFrame, 0.0};
         uniforms.pixelsPerSecond =
             zoomPixelsPerSecond_.load(std::memory_order_acquire);
         uniforms.widthPoints = static_cast<float>(size.width);
@@ -2852,11 +2874,9 @@ public:
             uniforms.threeBandActive = threeBandActive_ ? 1u : 0u;
             uniforms.waveformMode =
                 displayWaveformActive_ ? waveformMode_ : 0u;
-            if (moving && (uniforms.waveformMode == 1u || uniforms.waveformMode == 2u)) {
-                const double physicalRate = uniforms.pixelsPerSecond * drawableScale;
-                renderFrame = std::round(exactFrame / rate * physicalRate) / physicalRate * rate;
-                currentSeconds = renderFrame / rate;
-            }
+            presentation = waveformPresentationPose(uniforms.waveformMode, moving,
+                uniforms.pixelsPerSecond, drawableScale, exactFrame, rate,
+                kWaveAttributeSmoothSamplesPerPixel);
             waveBuffer = waveBuffer_;
             if (displayWaveformActive_) {
                 geometryWaveform = displayWaveforms_[1];
@@ -2879,9 +2899,9 @@ public:
                 gridVertexCount / kBeatGridVerticesPerBeat);
             sessionCueVertexCount = sessionCueVertexCount_;
             cueVertexCount = cueVertexCount_;
-            hasCurrentBeat = rulerPosition(currentSeconds, currentBeat);
+            hasCurrentBeat = rulerPosition(presentation.frame / rate, currentBeat);
         }
-        setUniformPosition(uniforms, renderFrame, rate);
+        setUniformPosition(uniforms, presentation.frame, rate);
         NSUInteger overlayVertexCount = 0;
         id<MTLBuffer> overlayBuffer = prepareOverlayBuffer(
             uniforms, hasCurrentBeat ? &currentBeat : nullptr,
@@ -2992,18 +3012,11 @@ public:
             }
         }
 
-        // Decide the high-detail silhouette and hue once on a fixed global
-        // song lattice, then translate those attributes smoothly. The old
-        // direct path re-integrated a different screen-pixel window every
-        // frame; song-locking the supplied recording measured about three
-        // physical pixels of contour change after its motion was removed.
-        // Four song-space attributes per physical pixel preserve continuous
-        // subpixel travel at every zoom. A one-attribute close mode retained
-        // the exact same raster after integer motion alignment, but dense
-        // real-track spikes visibly strobed as that raster advanced in 25/26
-        // pixel steps at maximum zoom. Oversampling height/hue (never alpha)
-        // keeps the same footprint-safe detail while allowing the final
-        // drawable to reconstruct its continuously moving contour.
+        // Cache signed bounds and premultiplied palette attributes on a fixed
+        // song lattice with four samples per physical pixel. The fragment
+        // integrates their complete pixel footprint, never cached RGBA/alpha.
+        // Presentation chooses the moving or paused pose separately; cache
+        // ownership and canonical clock blocks always follow the exact clock.
         const float attributeSamplesPerPixel =
             kWaveAttributeSmoothSamplesPerPixel;
         const NSUInteger visibleAttributeSamples =
@@ -3145,15 +3158,7 @@ public:
                 waveAttributeCount_,
                 std::numeric_limits<uint32_t>::max()));
         uniforms.waveAttributeCurrentOffset = static_cast<float>(
-            waveformAttributeOffset(
-                uniforms.waveformMode, uniforms.pixelsPerSecond, drawableScale,
-                exactAttributeCenter, waveAttributeCenter_,
-                attributeSamplesPerPixel));
-        if (moving && (uniforms.waveformMode == 1u || uniforms.waveformMode == 2u)) {
-            uniforms.waveAttributeCurrentOffset = static_cast<float>(
-                std::round(exactAttributeCenter / attributeSamplesPerPixel)
-                    * attributeSamplesPerPixel - static_cast<double>(waveAttributeCenter_));
-        }
+            presentation.attributeCenter - static_cast<double>(waveAttributeCenter_));
         uniforms.waveAttributeSamplesPerPixel =
             attributeSamplesPerPixel;
         uniforms.waveAttributeValid =

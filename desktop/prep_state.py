@@ -131,6 +131,36 @@ class PrepStateLane(QObject):
             if row['kind'] == 'fast' and row['tid'] == selection.owner.track_id
             and type(row['request']) in (grid_admission.ShiftRequest, grid_admission.GridRequest, grid_admission.CueRequest)))
 
+    def _request_lineage(self, selection):
+        """Keep a pending selection's verified route to the current queue.
+
+        A native ACK can retire the selected job before its queued successor
+        becomes durable. New gestures then reuse that successor's original
+        selection, whose witness alone no longer owns the current queue.
+        """
+        capture = self.controller._owned_queue_capture()
+        if capture is None:
+            raise grid_admission.PrepCaptureIneligible('Prep queue is not ready for another gesture')
+        if grid_admission._same_capture(selection.capture, capture):
+            return ()
+        for row in reversed(self.queue):
+            request = row.get('request')
+            if (row['kind'] == 'fast' and self._bound(row)
+                    and type(request) in (grid_admission.ShiftRequest,
+                        grid_admission.GridRequest, grid_admission.CueRequest)
+                    and request.selection is selection
+                    and grid_admission._same_capture(request.capture, capture)):
+                return request.lineage
+        raise grid_admission.PrepCaptureIneligible(
+            'Pending prep gesture has no verified current queue continuation')
+
+    @staticmethod
+    def _selection_base(selection, lineage):
+        for edge in reversed(lineage):
+            if edge.job_owner.job_id == selection.job_owner.job_id:
+                return edge.after_job if edge.after_job is not None else edge.before_job
+        return selection.frozen_job
+
     def _fast_row(self, request):
         owner = request.job_owner
         return dict(kind='fast', tid=owner.track_id, request=request,
@@ -556,8 +586,10 @@ class PrepStateLane(QObject):
 
     def admit_grid(self, selection, operation_id, operation, value):
         tid = selection.owner.track_id
+        lineage = self._request_lineage(selection)
+        base = self._selection_base(selection, lineage)
         view = self.grid(tid)
-        before = view[0] if view is not None else selection.rows
+        before = view[0] if view is not None else base['grid']
         after = edits.grid_edit(before, operation, value, selection.frozen_job['duration'], native=True)
         if after == before:
             return True
@@ -567,9 +599,11 @@ class PrepStateLane(QObject):
         if (operation == 'shift' and grid_admission.shift_gate(selection, value, self.pending_shifts(tid)) == 'shift'
                 and all(type(row.get('request')) is not grid_admission.GridRequest
                         for row in self.queue if row['tid'] == tid)):
-            request = grid_admission.ShiftRequest(selection, operation_id, value, prefix)
+            request = grid_admission.ShiftRequest(selection, operation_id, value, prefix,
+                lineage=lineage)
         else:
-            request = grid_admission.GridRequest(selection, operation_id, value, prefix, operation=operation)
+            request = grid_admission.GridRequest(selection, operation_id, value, prefix,
+                lineage=lineage, operation=operation)
         row = self._fast_row(request)
         row['grid_values'] = after
         self.queue.append(row)
@@ -585,18 +619,20 @@ class PrepStateLane(QObject):
         if selection is None:
             self.window._flash_status('Confirming the original grid intention; cue position retained on retry', 10)
             return False
-        current = self.controller.job(tid)
-        before = self.cues(tid)
-        if before is None:
-            before = edits.cues(current['cues'] if current else selection.frozen_job['cues'])
         try:
+            lineage = self._request_lineage(selection)
+            base = self._selection_base(selection, lineage)
+            before = self.cues(tid)
+            if before is None:
+                before = edits.cues(base['cues'])
             after = edits.cue_edit(before, page, slot, operation, position)
             if after == before:
                 return True
             if operation == 'add' and (position is None or position > selection.frozen_job['duration'] * 1000):
                 raise ValueError('Cue is outside the loaded audio')
             request = grid_admission.CueRequest(selection, operation_id, page, slot, operation, position,
-                self.logical_prefix(selection), grid_admission._frozen(before), grid_admission._frozen(after))
+                self.logical_prefix(selection), grid_admission._frozen(before), grid_admission._frozen(after),
+                lineage=lineage)
         except ValueError as error:
             self.window._flash_status(str(error), 10)
             return False
@@ -819,6 +855,20 @@ class PrepStateLane(QObject):
             self.controller.errors.pop(row['tid'],None)
         if retry:self.schedule()
         return bool(retry)
+
+    def discard_for_quit(self):
+        """Abandon only idle RAM work; canonical intentions/journals stay put."""
+        if (not self.controller.quit_requested or self.controller.busy
+                or self.active or self._bulk_owner.pending):
+            return False
+        self.timer.stop()
+        self.queue.clear()
+        self.failed.clear()
+        self.staged.clear()
+        self.retired.clear()
+        self.overlays.clear()
+        self._native_seeds.clear()
+        return True
 
     def _retire(self, row):
         if self.queue and self.queue[0] is row:self.queue.popleft()

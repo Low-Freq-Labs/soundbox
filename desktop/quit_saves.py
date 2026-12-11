@@ -76,6 +76,10 @@ class QuitSaves(QObject):
             from .source_jobs import ownership,retained_intentions,KEYS
             source_scope=ownership(getattr(w,'lib',None))
             values = failed_intentions(w.settings)
+            if getattr(getattr(w, 'prep_controller', None), 'quit_requested', False):
+                # Explicit Quit keeps the last durable prep state. An unsaved
+                # error badge must not become a required canonical checkpoint.
+                values.pop('pending_prep_edits', None)
             for key in KEYS:
                 values.pop(key,None)
             values.update(deepcopy(retained_intentions(w)))

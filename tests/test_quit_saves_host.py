@@ -1,6 +1,7 @@
 """Quit's callback boundary works without importing the application class."""
 import builtins
 from copy import deepcopy
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -116,3 +117,15 @@ class QuitHostBoundary(unittest.TestCase):
         self.assertFalse(guard.timer.isActive())
         waiting.assert_not_called()
         self.host.close.assert_not_called()
+
+    def test_explicit_prep_quit_does_not_checkpoint_an_unsaved_error_badge(self):
+        self.host.settings = {
+            'pending_prep_edits': [{'error': 'Unsaved prep failure'}],
+            'rekordbox_playlist_edits': [{'error': 'Saved playlist conflict'}],
+        }
+        self.host.prep_controller = SimpleNamespace(quit_requested=True)
+        guard, pending, _waiting = self.guard(reason='Another save remains pending')
+        guard.defer(requested=True)
+        pending.assert_called_once_with(retained={
+            'rekordbox_playlist_edits': self.host.settings['rekordbox_playlist_edits']})
+        self.assertEqual(self.host.settings['pending_prep_edits'], [{'error': 'Unsaved prep failure'}])

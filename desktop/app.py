@@ -1072,12 +1072,19 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 verified_library=current_library
             paired=(renew_presentation and verified_library is not None
                     and bool(self.settings.get(graveyard.DISPOSAL_KEY)))
-            if paired:
+            preserve_prep = bool(getattr(getattr(self, 'prep_controller', None), 'quit_requested', False))
+            if paired or preserve_prep:
                 from .state_commit import StateCommitter
                 if committer is None:self._state_committer=committer=StateCommitter(self)
                 preference_revision=committer.preference_revision
                 dirty_before={key:deepcopy(self.settings.get(key)) for key in getattr(self,'_settings_dirty_keys',())}
-                committer.save_verified(changes,verified_library,getattr(self,'_cache_process',None))
+                if paired and preserve_prep:
+                    committer.save_verified(changes,verified_library,getattr(self,'_cache_process',None),
+                        preserve_prep=True)
+                elif paired:
+                    committer.save_verified(changes,verified_library,getattr(self,'_cache_process',None))
+                else:
+                    committer.save_preserving_prep(changes)
                 dirty=getattr(self,'_settings_dirty_keys',set())
                 for key in tuple(dirty):
                     if key in dirty_before and self.settings.get(key)==dirty_before[key]:dirty.discard(key)
@@ -11607,9 +11614,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return 'My Tag save needs attention — ' + tag_lane.error
         if tag_lane is not None and tag_lane.pending:
             return 'Finishing My Tag saves — SoundBox remains open'
-        prep_error=getattr(getattr(self,'prep_controller',None),'admission_error','')
-        if prep_error:return 'Cue/grid save needs attention — '+prep_error
-        if getattr(getattr(self,'prep_controller',None),'admission_pending',False):
+        prep = getattr(self, 'prep_controller', None)
+        quitting_prep = bool(getattr(prep, 'quit_requested', False))
+        prep_error = getattr(prep, 'admission_error', '')
+        if prep_error and not quitting_prep:return 'Cue/grid save needs attention — '+prep_error
+        if getattr(prep, 'admission_pending', False) or quitting_prep and prep.busy:
             return 'Finishing cue/grid saves — SoundBox remains open'
         local = getattr(getattr(self, '_state_committer', None), 'local', None)
         if local is not None and local.error:
@@ -11662,6 +11671,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     'pending_prep_edits', 'rekordbox_playlist_edits', 'pending_tag_definitions',
                     'pending_tag_assignments', 'pending_metadata_edits'):
             if key in retained:continue
+            if key == 'pending_prep_edits' and quitting_prep:continue
             if key=='pending_metadata_edits' and unadmitted_metadata:continue
             queue = settings.get(key, [])
             if key in scoped_keys:
@@ -11699,6 +11709,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
 
     def _defer_quit_for_saves(self, *, auto_close=False):
         if getattr(self,'_shutting_down',False):return False
+        prep = getattr(self, 'prep_controller', None)
+        if prep is not None and (auto_close or getattr(prep, 'quit_requested', False)):
+            prep.prepare_quit()
         usb_pages=vars(self).get('usb_device_pages')
         if usb_pages is not None:usb_pages.flush_auto_settings()
         if not MainWindow._flush_settings_preferences(self):return True

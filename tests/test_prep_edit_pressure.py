@@ -4,15 +4,143 @@ from dataclasses import replace
 import random
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 from uuid import uuid4
+
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import QApplication
+
+from desktop.prep_state import PrepStateLane
 
 from soundbox import analysis, prep_edits, prep_grid_admission as admission
 from soundbox.state_repository import read_state
 from soundbox.state_io import StateChangedError
 from tests import test_prep_grid_admission as domain_fixture
 from tests import test_prep_grid_fast_path as window_fixture
+from tests.test_prep_indexed_capture import _IndexedFixture
+
+
+class _LaneTags(QObject):
+    idle = Signal()
+    changed = Signal()
+
+
+class _LaneController(QObject):
+    def __init__(self, case):
+        super().__init__()
+        self.case = case
+        self.tags = _LaneTags(self)
+        self.errors = {}
+        self.window = SimpleNamespace(settings={prep_edits.KEY: case.owned.queue},
+            _state_repository=case.repository, _flash_status=mock.Mock())
+
+    def _source_job_current(self, owner):
+        return (owner.repository is self.case.repository
+                and owner.source_session is self.case.source_session)
+
+    def current_grid_owner(self, tid):return self.case.owner
+    def _owned_queue_capture(self):return self.case.capture
+    def job(self, tid):return next((job for job in self.case.owned.queue if job['track_id'] == tid), None)
+    def prepared_grid_selection(self, tid):return None
+    def refresh(self, *args, **kwargs):pass
+    def publish_cues(self, tid):pass
+    def schedule(self):pass
+
+
+class PacedPrepContinuations(_IndexedFixture, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        super().setUp()
+        base = {**self.jobs[0], 'grid': [[index % 4 + 1, index * 500, 120]
+                for index in range(64)], 'operations': []}
+        self.jobs[0] = prep_edits.operation(base, 'grid', 'shift', 1)
+        self.repository.save({'settings': {prep_edits.KEY: self.jobs, 'theme_accent': '#1234ab'}})
+        self.owned = admission.prepare_owned_queue(deepcopy(self.jobs), self.repository)
+        self.capture = admission.capture_queue(self.owned)
+        self.selection = admission.capture_selection(self.capture, self.owner)
+        self.controller = _LaneController(self)
+        self.lane = PrepStateLane(self.controller)
+        self.addCleanup(self.lane.timer.stop)
+
+    def publish_request(self, request):
+        proof, prepared = self.factory(request)
+        _commit, ack = self.publish(proof, prepared)
+        self.controller.window.settings[prep_edits.KEY] = self.owned.queue
+        self.lane._advance_issued_requests(ack)
+        self.assertFalse(self.lane.failed)
+
+    def retire_native_head(self):
+        job = self.controller.job('selected')
+        head = job['operations'][0]['id']
+        descriptor = self.descriptor(job)
+        if job['operations'][0]['kind'] == 'cue':
+            operation = job['operations'][0]
+            descriptor = admission._frozen(dict(operation_id=head, kind='cue', request=dict(
+                track_id=job['native_id'], track_uuid=job['source_uuid'], revision='a' * 64,
+                page=operation['page'], slot=operation['slot'], operation=operation['operation'],
+                position_ms=operation['position'], cue_id='', cue_uuid='')))
+        owner = self.lane.queue[0]['request'].job_owner
+        for kind, before, after in (('prepared', None, descriptor), ('completed', descriptor, None)):
+            request = admission.SourceAckRequest(self.capture, owner, head, kind, before, after,
+                tuple(operation['id'] for operation in job['operations']))
+            self.publish_request(request)
+        return head
+
+    def test_new_gestures_inherit_verified_edges_across_retirement_and_paced_mixed_edits(self):
+        lane = self.lane
+        expected = deepcopy(self.jobs[0])
+        ids = [expected['operations'][0]['id']]
+        retired = []
+        commands = [('shift', 1), ('shift', -1), ('double', 0), ('halve', 0),
+                    ('bpm', 12750), ('downbeat', 400)] * 6
+        lane.admit_shift(self.selection, str(uuid4()), 1)
+        expected = prep_edits.operation(expected, 'grid', 'shift', 1)
+        ids.append(lane.queue[-1]['request'].operation_id)
+        for index, (operation, value) in enumerate(commands):
+            if index % 3 == 0:
+                retired.append(self.retire_native_head())
+            selection = lane.pending_selection('selected')
+            self.assertIsNotNone(selection)
+            queued = len(lane.queue)
+            self.assertTrue(lane.admit_grid(selection, str(uuid4()), operation, value))
+            expected = prep_edits.operation(expected, 'grid', operation, value)
+            if len(lane.queue) > queued:
+                ids.append(lane.queue[-1]['request'].operation_id)
+            if index % 4 == 0:
+                page = 'hot' if index % 8 == 0 else 'memory'
+                action = 'delete' if any(cue['kind'] == page for cue in expected['cues']) else 'add'
+                position = None if action == 'delete' else 1000 + index
+                self.assertTrue(lane.admit_overlap_cue('selected', str(uuid4()), page, 0, action, position))
+                expected = prep_edits.operation(expected, 'cue', action, page=page, slot=0, position=position)
+                ids.append(lane.queue[-1]['request'].operation_id)
+            while len(lane.queue) > 1:
+                self.publish_request(lane.queue.popleft()['request'])
+        self.publish_request(lane.queue.popleft()['request'])
+        saved = self.canonical()
+        selected = next(job for job in saved if job['track_id'] == 'selected')
+        self.assertEqual(selected['grid'], expected['grid'])
+        self.assertEqual(selected['cues'], expected['cues'])
+        self.assertEqual([operation['id'] for operation in selected['operations']],
+                         [operation_id for operation_id in ids if operation_id not in retired])
+        self.assertEqual([job for job in saved if job['track_id'] != 'selected'], self.jobs[1:])
+        self.assertEqual(read_state(self.repository.path)['settings']['theme_accent'], '#1234ab')
+
+    def test_pending_selection_cannot_borrow_lineage_from_an_unrelated_queue_owner(self):
+        self.lane.admit_shift(self.selection, str(uuid4()), 1)
+        self.retire_native_head()
+        self.capture = admission.capture_queue(admission.prepare_owned_queue(
+            deepcopy(self.owned.queue), self.repository))
+        before = self.repository.path.read_bytes()
+        with self.assertRaises(admission.PrepCaptureIneligible):
+            self.lane.admit_shift(self.selection, str(uuid4()), -1)
+        self.assertEqual(self.repository.path.read_bytes(), before)
+        self.assertEqual(len(self.lane.queue), 1)
 
 
 class OrderedGridCommands(unittest.TestCase):
@@ -102,6 +230,225 @@ class MixedPrepWhileSaving(unittest.TestCase):
         self.case = window_fixture.PrepGridFastPath()
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
+
+    def test_quit_after_failed_ram_grid_admission_preserves_durable_grid_and_closes(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        before = read_state(case.repository.path)['settings'][prep_edits.KEY]
+        with mock.patch.object(case.repository, 'commit_prep_record_update',
+                               side_effect=OSError('Generated storage exhaustion')):
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            case.wait(lambda: bool(w.prep_controller.admission_error)
+                      and not w.prep_controller.admission_pending)
+            event = QCloseEvent()
+            w.closeEvent(event)
+        self.assertTrue(event.isAccepted())
+        self.assertTrue(w._shutdown_complete)
+        self.assertEqual(read_state(case.repository.path)['settings'][prep_edits.KEY], before)
+        self.assertFalse(case.native.attempted)
+
+    def test_quit_deferred_checkpoint_keeps_committed_grid_after_gui_ack_failure_and_unrelated_curation(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        entered, release = case.hold_next_commit()
+        with mock.patch.object(admission, 'publish_prep_ack',
+                               side_effect=StateChangedError('Generated GUI publication failure')):
+            try:
+                self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+                case.wait(entered.is_set)
+                w.titles['7'] = 'Retain this unrelated title'
+                self.assertFalse(w._save_state())
+                self.assertTrue(w._state_committer.deferred_save)
+            finally:
+                release.set()
+            case.wait(lambda: bool(w.prep_controller.admission_error)
+                      and not w.prep_controller.admission_pending)
+        committed = read_state(case.repository.path)['settings'][prep_edits.KEY]
+        self.assertNotEqual(committed[0]['grid'], w.settings[prep_edits.KEY][0]['grid'])
+        event = QCloseEvent()
+        w.closeEvent(event)
+        self.assertTrue(event.isAccepted())
+        saved = read_state(case.repository.path)
+        self.assertEqual(saved['settings'][prep_edits.KEY], committed)
+        self.assertEqual(saved['title_overrides']['7'], 'Retain this unrelated title')
+        self.assertFalse(w._state_committer.deferred_save)
+        self.assertFalse(case.native.attempted)
+
+    def test_quit_deferred_checkpoint_does_not_recreate_an_absent_canonical_prep_namespace(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        patch = case.repository.prepare_patch({}, (('settings', prep_edits.KEY),))
+        case.repository.commit_patch(patch)
+        w.titles['7'] = 'Retain title alongside absent prep'
+        from desktop.state_commit import StateCommitter
+        if w._state_committer is None:w._state_committer = StateCommitter(w)
+        w._state_committer.defer_save()
+        self.assertIn(prep_edits.KEY, w.settings)
+        event = QCloseEvent()
+        w.closeEvent(event)
+        self.assertTrue(event.isAccepted())
+        saved = read_state(case.repository.path)
+        self.assertNotIn(prep_edits.KEY, saved['settings'])
+        self.assertEqual(saved['title_overrides']['7'], 'Retain title alongside absent prep')
+        self.assertFalse(case.native.attempted)
+
+    def test_quit_deferred_checkpoint_cannot_resurrect_a_durably_retired_native_operation(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        entered, release = case.hold_next_commit(when=lambda stage: stage is None)
+        publish = admission.publish_prep_ack
+
+        def fail_retirement(ack, capture):
+            if ack.retired_ids:
+                raise StateChangedError('Generated completed ACK GUI failure')
+            return publish(ack, capture)
+
+        with mock.patch.object(admission, 'publish_prep_ack', side_effect=fail_retirement):
+            try:
+                case.wait(entered.is_set, pump=True)
+                w.titles['7'] = 'Retain title after native retirement'
+                self.assertFalse(w._save_state())
+                self.assertTrue(w._state_committer.deferred_save)
+            finally:
+                release.set()
+            case.wait(lambda: bool(w.prep_controller.admission_error) and not w.prep_controller.busy)
+        self.assertEqual(read_state(case.repository.path)['settings'][prep_edits.KEY], [case.jobs[1]])
+        self.assertIsNotNone(w.prep_controller.job('7'))
+        event = QCloseEvent()
+        w.closeEvent(event)
+        self.assertTrue(event.isAccepted())
+        saved = read_state(case.repository.path)
+        self.assertEqual(saved['settings'][prep_edits.KEY], [case.jobs[1]])
+        self.assertEqual(saved['title_overrides']['7'], 'Retain title after native retirement')
+        self.assertEqual(case.native.applied, [case.jobs[0]['operations'][0]['id']])
+
+    def test_quit_joins_active_native_write_and_ack_without_starting_another_operation(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        entered, release = threading.Event(), threading.Event()
+        apply = case.native.apply
+
+        def held(request):
+            entered.set()
+            if not release.wait(5):raise RuntimeError('Generated native hold expired')
+            return apply(request)
+
+        with mock.patch.object(case.native, 'apply', side_effect=held):
+            try:
+                case.wait(entered.is_set, pump=True)
+                event = QCloseEvent()
+                w.closeEvent(event)
+                self.assertFalse(event.isAccepted())
+                self.assertFalse(w._shutting_down)
+                self.assertTrue(w.prep_controller.quit_requested)
+            finally:
+                release.set()
+            case.wait(lambda: getattr(w, '_shutdown_complete', False))
+        self.assertEqual(case.native.applied, [case.jobs[0]['operations'][0]['id']])
+        self.assertEqual(read_state(case.repository.path)['settings'][prep_edits.KEY], [case.jobs[1]])
+
+    def test_new_grid_gesture_cancels_pending_quit_and_preserves_both_admissions(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        entered, release = case.hold_next_commit()
+        try:
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            case.wait(entered.is_set)
+            event = QCloseEvent()
+            w.closeEvent(event)
+            self.assertFalse(event.isAccepted())
+            self.assertTrue(w.prep_controller.quit_requested)
+            self.assertTrue(w._edit_grid('shift', -1, track_id='7'))
+            self.assertFalse(w.prep_controller.quit_requested)
+            self.assertFalse(w._quit_saves.requested)
+        finally:
+            release.set()
+        case.wait(lambda: not w.prep_controller.admission_pending)
+        self.assertFalse(w._shutting_down)
+        self.assertFalse(w.prep_controller.admission_error)
+        saved = read_state(case.repository.path)['settings'][prep_edits.KEY]
+        self.assertEqual(saved[0]['grid'], case.jobs[0]['grid'])
+        self.assertEqual([operation['value'] for operation in saved[0]['operations']], [1, 1, -1])
+
+    def test_quit_with_lineage_failure_and_blocked_suffix_does_not_hold_grid_or_rewrite_state(self):
+        case = self.case
+        selection = case.ready_selection()
+        w = case.window
+        lane = w.prep_controller.state_lane
+        row = lane._fast_row(admission.ShiftRequest(selection, str(uuid4()), 1, selection.predecessor_ids))
+        lane.failed.append((row, StateChangedError('Pending prep command has unknown publication lineage')))
+        lane.queue.append(dict(kind='admit', tid='7'))
+        self.assertTrue(lane.blocked_on_failed_capture)
+        before = read_state(case.repository.path)
+        event = QCloseEvent()
+        w.closeEvent(event)
+        self.assertTrue(event.isAccepted())
+        self.assertTrue(w._shutdown_complete)
+        self.assertEqual(read_state(case.repository.path)['settings'][prep_edits.KEY],
+                         before['settings'][prep_edits.KEY])
+        self.assertFalse(case.native.attempted)
+
+    def test_quit_waits_for_active_admission_and_saves_it_without_starting_native_write(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        entered, release = case.hold_next_commit()
+        try:
+            self.assertTrue(w._edit_grid('shift', -1, track_id='7'))
+            case.wait(entered.is_set)
+            event = QCloseEvent()
+            w.closeEvent(event)
+            self.assertFalse(event.isAccepted())
+            self.assertFalse(w._shutting_down)
+            self.assertTrue(w.prep_controller.quit_requested)
+            release.set()
+            case.wait(lambda: getattr(w, '_shutdown_complete', False))
+        finally:
+            release.set()
+        saved = read_state(case.repository.path)['settings'][prep_edits.KEY]
+        self.assertEqual(saved[0]['grid'], prep_edits.grid_edit(case.jobs[0]['grid'],
+                         'shift', -1, case.jobs[0]['duration'], native=True))
+        self.assertEqual(saved[1], case.jobs[1])
+        self.assertFalse(case.native.attempted)
+
+    def test_failed_completed_native_ack_can_quit_then_recover_without_reapplying(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        native = case.native
+        head = case.jobs[0]['operations'][0]['id']
+        commit = case.repository.commit_prep_record_update
+
+        def fail_completed(update):
+            if native.applied == [head]:
+                raise OSError('Generated completed ACK storage failure')
+            return commit(update)
+
+        with mock.patch.object(case.repository, 'commit_prep_record_update', side_effect=fail_completed):
+            case.wait(lambda: bool(w.prep_controller.admission_error)
+                      and not w.prep_controller.busy, pump=True)
+            before = read_state(case.repository.path)['settings'][prep_edits.KEY]
+            self.assertIsNotNone(before[0]['prepared'])
+            receipt = w.tag_controller._write_root(case.library) / 'grid-completed.json'
+            self.assertTrue(receipt.exists())
+            event = QCloseEvent()
+            w.closeEvent(event)
+        self.assertTrue(event.isAccepted())
+        self.assertEqual(read_state(case.repository.path)['settings'][prep_edits.KEY], before)
+        self.assertTrue(receipt.exists())
+        self.assertEqual(native.applied, [head])
+        case.make_window()
+        case.native = native
+        case.window.grid_controller._factory = lambda *_: native
+        case.finish_selected()
+        self.assertEqual(native.applied, [head], 'Cold recovery repeated a committed native edit')
+        self.assertEqual(read_state(case.repository.path)['settings'][prep_edits.KEY], [case.jobs[1]])
 
     def test_all_grid_actions_and_both_cue_pages_return_before_held_commit(self):
         case = self.case

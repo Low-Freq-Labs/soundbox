@@ -1,11 +1,11 @@
 #pragma once
 // Include after native Uniforms. Owned by the existing display thread only.
 inline bool rgbRedMainHeightRequired(const Uniforms& u) {
-    return u.waveformMode == 2u && u.pixelsPerSecond < 128.0f;
+    return u.waveformMode == 2u;
 }
 inline bool rgbRedMainHeightMatches(const Uniforms& u, float preparedHeight) {
-    // The reference's minimum visible span depends on main height. Keep this
-    // RGB key out of BLUE/3BAND/inward cache decisions.
+    // RGB occupancy uses a height-dependent minimum span at every zoom;
+    // wide red calibration also depends on height. BLUE/3BAND bypass both.
     return !rgbRedMainHeightRequired(u) || u.heightPoints == preparedHeight;
 }
 struct RGBRedOverviewKey {
