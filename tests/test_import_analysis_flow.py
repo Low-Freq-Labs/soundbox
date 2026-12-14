@@ -976,7 +976,8 @@ class ImportAnalysisFlow(unittest.TestCase):
             loader.assert_not_called();self.assertEqual(w.lib.source,'synthetic')
             with mock.patch.object(worker,'wait',wraps=worker.wait) as joined:
                 release.set();self.wait(lambda:w._import_tasks.pending==0)
-                joined.assert_called_once_with()
+                self.assertTrue(joined.call_args_list)
+                self.assertTrue(all(call == mock.call(0) for call in joined.call_args_list))
         tid,=w.imported
         self.assertEqual(w.custom['Queued'],[tid]);self.assertEqual(w.lib.tracks_by_id[tid].path,path)
         committed=StateRepository(w._data_file).load()

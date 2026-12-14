@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from tests.support.native_source import native_deck_source
+from tests.support.native_source import native_deck_source, native_deck_method
 
 import numpy as np
 
@@ -55,8 +55,8 @@ class WaveformMotionPhase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         source = native_deck_source()
-        cls.function = 'static double waveformAttributeOffset(' + source.split(
-            'static double waveformAttributeOffset(', 1)[1].split('\n}', 1)[0] + '\n}'
+        cls.function = 'static inline double waveformAttributeOffset(' + source.split(
+            'static inline double waveformAttributeOffset(', 1)[1].split('\n}', 1)[0] + '\n}'
         cls.values = offsets(cls.function)
 
     def test_paused_rgb_stops_hold_then_advance_one_physical_pixel(self):
@@ -177,9 +177,9 @@ int main() {
 class WaveformPresentationPose(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        source = (ROOT/'native/SoundboxDeck.mm').read_text()
-        start = source.index('static double waveformAttributeOffset(')
-        cls.functions = source[start:source.index('struct DisplayWaveform {', start)]
+        source = (ROOT/'native/deck/WaveformPresentation.h').read_text()
+        start = source.index('static inline double waveformAttributeOffset(')
+        cls.functions = source[start:]
         cls.result = presentation_errors(cls.functions)
 
     def test_build211_poses_are_preserved_except_disagreeing_half_pixel_ties(self):
@@ -207,11 +207,13 @@ class WaveformPresentationPose(unittest.TestCase):
         self.assertGreater(result['attribute_changes'], 1000)
 
     def test_draw_consumes_the_pose_for_waveform_guides_cues_and_ruler(self):
-        source = (ROOT/'native/SoundboxDeck.mm').read_text()
-        draw = source.split('    void draw(CAMetalDisplayLinkUpdate *update)', 1)[1]
-        draw = draw.split('\n    void ', 1)[0]
-        self.assertEqual(draw.count('waveformPresentationPose('), 1)
-        self.assertIn('setUniformPosition(uniforms, presentation.frame, rate);', draw)
-        self.assertIn('rulerPosition(presentation.frame / rate, currentBeat)', draw)
-        self.assertEqual(draw.count('uniforms.waveAttributeCurrentOffset ='), 1)
-        self.assertIn('presentation.attributeCenter - static_cast<double>(waveAttributeCenter_)', draw)
+        capture = native_deck_method('captureWaveformFrame')
+        attributes = native_deck_method('prepareWaveformAttributes')
+        draw = native_deck_method('draw')
+        self.assertEqual(capture.count('waveformPresentationPose('), 1)
+        self.assertIn('setUniformPosition(uniforms, frame.presentation.frame, frame.rate);', capture)
+        self.assertIn('rulerPosition(frame.presentation.frame / frame.rate, frame.currentBeat)', capture)
+        self.assertEqual(attributes.count('uniforms.waveAttributeCurrentOffset ='), 1)
+        self.assertIn('frame.presentation.attributeCenter - static_cast<double>(waveAttributeCenter_)', attributes)
+        self.assertIn('captureWaveformFrame(update, size, previewActive, moving, frame)', draw)
+        self.assertIn('prepareWaveformAttributes(commands, update.drawable.texture.width, frame)', draw)

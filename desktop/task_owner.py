@@ -46,6 +46,8 @@ class TaskOwner(QObject):
         super().__init__(parent)
         self.stopping = False
         self._workers: dict[QThread, Callable[[QThread], None] | None] = {}
+        self._join_pending: set[QThread] = set()
+        self._retiring: set[QThread] = set()
 
     @property
     def pending(self) -> int:
@@ -61,7 +63,8 @@ class TaskOwner(QObject):
         worker.finished.connect(self._retire, Qt.QueuedConnection)
 
     def start(self, worker: QThread,
-              retired: Callable[[QThread], None] | None = None) -> bool:
+              retired: Callable[[QThread], None] | None = None, *,
+              priority: QThread.Priority | None = None) -> bool:
         """Adopt before launch; failed fresh launches still retire on the GUI.
 
         A start exception cannot strand a never-started worker or release an
@@ -70,7 +73,10 @@ class TaskOwner(QObject):
         """
         self.adopt(worker, retired)
         try:
-            worker.start()
+            if priority is None:
+                worker.start()
+            else:
+                worker.start(priority)
         except Exception as error:
             if worker.isRunning() or worker.isFinished():
                 return True
@@ -87,20 +93,31 @@ class TaskOwner(QObject):
         self._retire_worker(worker)
 
     def _retire_worker(self, worker) -> None:
-        if worker not in self._workers:
+        if worker not in self._workers or worker in self._retiring:
             return
         # finished is emitted before thread-local cleanup; join that too before
-        # releasing resources that the worker may still reference.
-        worker.wait()
+        # releasing resources. Cleanup must never wait on the GUI thread.
+        if not worker.wait(0):
+            if worker not in self._join_pending:
+                self._join_pending.add(worker)
+                QTimer.singleShot(1, self, lambda: self._retry_join(worker))
+            return
+        self._join_pending.discard(worker)
+        self._retiring.add(worker)
         callback = self._workers[worker]
         try:
             if callback is not None:
                 callback(worker)
         finally:
+            self._retiring.discard(worker)
             del self._workers[worker]
             worker.deleteLater()
             if not self._workers:
                 self.drained.emit()
+
+    def _retry_join(self, worker) -> None:
+        self._join_pending.discard(worker)
+        self._retire_worker(worker)
 
     def stop(self) -> None:
         self.stopping = True

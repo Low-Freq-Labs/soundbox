@@ -20,6 +20,10 @@ ROOT = Path(__file__).parents[1]
 
 def audit_shader(source):
     shader = waveform_shader(source)
+    # Compute wrappers use thread-local test uniforms and the generic selectors.
+    # Specialized final-fragment output is checked separately against this path.
+    shader = shader.replace('surface_waveform_mode(u)', 'u.waveformMode')
+    shader = shader.replace('surface_three_band_active(u)', 'u.threeBandActive')
     start = shader.index('        float tilePositions[kAttributeProfileCapacity];')
     block = shader[start:shader.index('        float heights[kAttributeProfileCapacity];', start)]
     expression = re.search(r'intervalEncodedColors\[i\]\s*=\s*(.*?);', shader, re.S)[1]
@@ -972,9 +976,9 @@ class ThreeBandPreviewRaster(unittest.TestCase):
     def setUpClass(cls):
         cls.temp=tempfile.TemporaryDirectory(prefix='sb-threeband-preview-cpu-')
         cls.addClassCleanup(cls.temp.cleanup);cls.directory=Path(cls.temp.name)
-        source=(ROOT/'native/SoundboxDeck.mm').read_text()
-        start=source.index('static std::vector<uint8_t> threeBandOverviewPixels(')
-        end=source.index('static double waveformAttributeOffset',start)
+        source=(ROOT/'native/deck/WaveformPreparation.h').read_text()
+        start=source.index('static inline std::vector<uint8_t> threeBandOverviewPixels(')
+        end=source.index('static inline bool audioDetailRangeLayout(',start)
         body=source[start:end]
         code=r'''
 #include <algorithm>

@@ -93,12 +93,32 @@ class TagAssignmentIntents:
         self._tag_ack_inflight = False
         self._tag_ack_conflict = False
         self.order_error = ''
+        self.quit_requested = False
         self._tag_timer = QTimer(self)
         self._tag_timer.setSingleShot(True)
         self._tag_timer.timeout.connect(self._pump_tag_intent)
         self.idle.connect(self._schedule_tag_intent)
         from .tag_state import TagStateLane
         self.tag_state_lane = TagStateLane(self)
+
+    def prepare_quit(self):
+        """Save accepted RAM gestures; leave unstarted native requests durable."""
+        self.quit_requested = True
+        self._tag_timer.stop()
+        self.tag_state_lane.schedule()
+
+    def cancel_quit(self):
+        self.quit_requested = False
+        guard = getattr(self._tag_intent_owner, '_quit_saves', None)
+        if guard is not None:
+            guard.requested = False
+        self._schedule_tag_intent()
+
+    def quit_retained_intentions(self):
+        if (not self.quit_requested or self.busy or self.checking or self.tag_ack_pending
+                or self.tag_state_lane.pending or self.tag_state_lane.failed or self.queue_error()):
+            return {}
+        return {KEY: self.pending} if self.pending else {}
 
     @property
     def pending(self):
@@ -134,7 +154,7 @@ class TagAssignmentIntents:
 
     @property
     def assignment_owned(self):
-        if (self._closing or getattr(self._tag_intent_owner,'_state_maintenance',False)
+        if (self._closing or self.quit_requested or getattr(self._tag_intent_owner,'_state_maintenance',False)
                 or getattr(self._tag_intent_owner,'_shutting_down',False)):
             return False
         return bool(self.lib and self.verified and not self.queue_error() and self.pending
@@ -211,6 +231,8 @@ class TagAssignmentIntents:
         from .tag_controller import device_blocks_library_work
         if self._tag_ack is not None:
             self._try_tag_ack()
+            return
+        if self.quit_requested:
             return
         if self.tag_state_lane.pending and not self._closing:
             self.tag_state_lane.schedule()
@@ -402,6 +424,7 @@ class TagAssignmentIntents:
             if not self._closing:self._tag_timer.start(500)
 
     def retry(self):
+        self.cancel_quit()
         if self.tag_state_lane.failed:
             return self.tag_state_lane.retry()
         if self._closing or self.busy or self.checking or self.tag_ack_pending or not self.pending or self.queue_error():

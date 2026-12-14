@@ -519,6 +519,9 @@ class BrowserPlaybackNavigation(unittest.TestCase):
         item.parent().setExpanded(True)
         self.w.artists_view.setCurrentItem(item, 0, QItemSelectionModel.ClearAndSelect)
         self.w._dispatch_keyboard_action('browser.load')
+        deadline = time.monotonic() + 3
+        while len(self.loads) < 2 and time.monotonic() < deadline:
+            QTest.qWait(2)
         self.assertEqual(self.loads[-1][0], 'a')
         self.w.artists_view.setCurrentItem(item.parent())
         self.w._dispatch_keyboard_action('browser.load')
@@ -536,6 +539,10 @@ class BrowserPlaybackNavigation(unittest.TestCase):
             self.w._open_track_info()
             info.assert_not_called()
         self.w._load_track(self.w.lib.tracks_by_id['b'])
+        deadline = time.monotonic() + 3
+        while self.w._loaded_info_track() is None and time.monotonic() < deadline:
+            QTest.qWait(2)
+        self.assertIs(self.w._loaded_info_track(), self.w.lib.tracks_by_id['b'])
         self.w.artists_view.setCurrentItem(item)
         self.assertIsNone(self.w._selected_track())
         opened = []

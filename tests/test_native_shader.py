@@ -1,9 +1,13 @@
 """Source-level contracts for the runtime-compiled Metal waveform shader."""
 
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
-from tests.support.native_source import native_deck_source, waveform_shader
+from tests.support.native_source import (
+    native_deck_source, native_deck_method, native_render_path, waveform_shader,
+)
 
 
 class NativeWaveformShader(unittest.TestCase):
@@ -12,6 +16,26 @@ class NativeWaveformShader(unittest.TestCase):
         source = native_deck_source()
         cls.source = source
         cls.shader = waveform_shader(source)
+
+    def test_compiled_embedded_program_matches_the_oracle_source_bytes(self):
+        # Exercise the real Objective-C++ include/adjacent-literal boundary,
+        # rather than assuming our source loader sees the compiled NSString.
+        root = Path(__file__).parents[1]
+        with tempfile.TemporaryDirectory(prefix='soundbox-embedded-metal-') as area:
+            unit = Path(area) / 'embedded.mm'
+            binary = unit.with_suffix('')
+            unit.write_text('''#include "WaveformShader.h"
+#include <cstdio>
+int main() { @autoreleasepool {
+    NSData *bytes = [soundboxWaveformShaderSource() dataUsingEncoding:NSUTF8StringEncoding];
+    return std::fwrite(bytes.bytes, 1, bytes.length, stdout) == bytes.length ? 0 : 1;
+}}
+''')
+            subprocess.run(['clang++', '-std=c++20', '-fobjc-arc', '-framework', 'Foundation',
+                            '-I', str(root / 'native'), str(unit), '-o', str(binary)],
+                           check=True, capture_output=True, text=True)
+            actual = subprocess.check_output([str(binary)])
+        self.assertEqual(actual, self.shader.encode())
 
     def test_every_zoom_uses_one_waveform_fragment_path(self):
         self.assertIn("inline WaveSurface filtered_wave_surface", self.shader)
@@ -65,9 +89,9 @@ class NativeWaveformShader(unittest.TestCase):
         self.assertIn(
             "constexpr float kWaveformVisibilityKnee = 4.0f / 65535.0f;",
             self.source)
-        visibility = self.source.split(
-            "static float displayWaveformHeight", 1
-        )[1].split("struct WaveSample", 1)[0]
+        visibility = (Path(__file__).parents[1] / 'native/deck/WaveformPreparation.h').read_text().split(
+            'static inline float displayWaveformHeight', 1)[1].split(
+                'static inline const std::array', 1)[0]
         self.assertIn("if (encodedHeight == 0)", visibility)
         self.assertIn("return 0.0f;", visibility)
         self.assertIn("1.0f - std::exp(", visibility)
@@ -335,11 +359,7 @@ class NativeWaveformShader(unittest.TestCase):
         self.assertNotIn("log2(", lod)
 
     def test_audio_detail_mips_preserve_signed_peak_extrema(self):
-        builder = self.source.split(
-            "bool installAudioDetail", 1
-        )[1].split(
-            "static void setUniformPosition", 1
-        )[0]
+        builder = native_deck_method('installAudioDetail')
         self.assertIn("peak.minimum = std::min(", builder)
         self.assertIn("peak.maximum = std::max(", builder)
         self.assertIn("peak.upper = std::max(", builder)
@@ -430,7 +450,7 @@ class NativeWaveformShader(unittest.TestCase):
         native = self.source
         self.assertIn(
             "attributeSamplesPerPixel =\n"
-            "            kWaveAttributeSmoothSamplesPerPixel;", native)
+            "        kWaveAttributeSmoothSamplesPerPixel;", native)
         self.assertNotIn("kWaveAttributeStableZoom", native)
         fragment = self.shader.split(
             "if (u.waveAttributeValid != 0", 1
@@ -562,8 +582,7 @@ class NativeWaveformShader(unittest.TestCase):
         self.assertIn("gridInterior = u.pixelsPerSecond <= 128.0\n            ? 0.0", guide)
         self.assertIn("mix(downbeat ? 0.92 : 0.88, 1.0, contrastFocus)", guide)
         self.assertIn("p.r = 1.0; p.g = 1.0; p.b = 1.0;", guide)
-        beat_upload = native.split("static void addBeatGrid(", 1)[1].split(
-            "static void addGridRect(", 1)[0]
+        beat_upload = native_deck_method('addBeatGrid')
         self.assertIn("0.0f, kZoomTop + 5.0f", beat_upload)
         self.assertIn("-4.0f, kZoomTop, 4.0f, kZoomTop", beat_upload)
         self.assertIn("-4.0f, -0.01f, 4.0f, -0.01f", beat_upload)
@@ -600,7 +619,7 @@ class NativeWaveformShader(unittest.TestCase):
 
     def test_blue_rgb_vertical_scale_is_constant_while_three_band_keeps_its_headroom(self):
         fragment = self.shader.split("fragment float4 wave_surface_fragment", 1)[1]
-        self.assertIn("const float verticalPadding = u.waveformMode == 1 || u.waveformMode == 2", fragment)
+        self.assertIn("const float verticalPadding = surface_waveform_mode(u) == 1 || surface_waveform_mode(u) == 2", fragment)
         self.assertIn("? 2.0 : mix(2.0, 4.0, smoothstep(256.0, 384.0, u.pixelsPerSecond))", fragment)
         self.assertIn("(u.heightPoints - 49.0) * 0.5 - verticalPadding", fragment)
 
@@ -624,11 +643,7 @@ class NativeWaveformShader(unittest.TestCase):
 
     def test_scrolling_grid_lines_use_analytic_subpixel_coverage(self):
         native = native_deck_source()
-        helper = native.split(
-            "static void addGridRect", 1
-        )[1].split(
-            "static void addGridTriangle", 1
-        )[0]
+        helper = native_deck_method('addGridRect', as_member=True)
         self.assertIn("bool analyticVertical = false", helper)
         self.assertIn("const float fringe = analyticVertical ? 0.5f", helper)
         self.assertIn("lineX0, lineHalf", helper)
@@ -661,7 +676,7 @@ class NativeWaveformShader(unittest.TestCase):
         self.assertIn("metalLayer_.colorspace = displayP3", native)
         self.assertIn(
             "pass.colorAttachments[0].clearColor = MTLClearColorMake(\n"
-            "            0.004024717, 0.004391442, 0.006048833, 1.0)",
+            "        0.004024717, 0.004391442, 0.006048833, 1.0)",
             native,
         )
         self.assertIn("inline float3 display_srgb_to_linear", self.shader)
@@ -688,8 +703,7 @@ class NativeWaveformShader(unittest.TestCase):
         self.assertIn('int(floor(local))', interpolated)
         self.assertIn('leftSample.height, rightSample.height, phase', interpolated)
         self.assertIn('result.weightedColor = mix(', interpolated)
-        three_band = self.source.split('static WaveSample threeBandWaveSample', 1)[1].split(
-            'bool activateWaveformModeLocked', 1)[0]
+        three_band = native_deck_method('threeBandWaveSample')
         self.assertIn('* 0.40f / 64.0f', three_band)
         self.assertIn('* 0.43f / 64.0f', three_band)
         self.assertGreaterEqual(three_band.count('* 0.40f / 64.0f'), 2)
@@ -739,7 +753,7 @@ class NativeWaveformShader(unittest.TestCase):
             "vertex Out grid_vertex", 1
         )[0]
         self.assertIn(
-            "if (u.waveformMode == 1 || u.waveformMode == 2)", fragment)
+            "if (surface_waveform_mode(u) == 1 || surface_waveform_mode(u) == 2)", fragment)
         self.assertEqual(fragment.count("resolve_interval_surface("), 1)
         self.assertIn(
             "IntervalSurface interval = resolve_interval_surface(", fragment)
@@ -749,7 +763,7 @@ class NativeWaveformShader(unittest.TestCase):
             fragment,
         )
         self.assertIn(
-            "u.waveformMode == 1,\n                blueInnerColors, blueRadii);",
+            "surface_waveform_mode(u) == 1,\n                blueInnerColors, blueRadii);",
             fragment)
         self.assertNotIn("acceptedCoverage", fragment)
         self.assertNotIn("centerSum", fragment)
@@ -817,11 +831,7 @@ class NativeWaveformShader(unittest.TestCase):
 
     def test_rgb_uses_crisp_pwv5_cells_not_three_band_layers(self):
         native = self.source
-        rgb = native.split(
-            "static WaveSample rgbWaveSample", 1
-        )[1].split(
-            "static WaveSample threeBandWaveSample", 1
-        )[0]
+        rgb = native_deck_method('rgbWaveSample')
         self.assertIn("raw[0] / 14.0f", rgb)
         self.assertIn("raw[1] / 7.0f", rgb)
         self.assertIn("raw[2] / 7.0f", rgb)
@@ -865,12 +875,7 @@ class NativeWaveformShader(unittest.TestCase):
         self.assertNotIn("polarityHeight", kernel)
 
     def test_color_pyramid_is_amplitude_weighted(self):
-        native = native_deck_source()
-        pyramid = native.split(
-            "static std::vector<WaveSample> buildWavePyramid", 1
-        )[1].split(
-            "static WaveSample packedWaveSample", 1
-        )[0]
+        pyramid = native_deck_method('buildWavePyramid')
         self.assertIn("a.r * aEnergy + b.r * bEnergy", pyramid)
         self.assertIn("nextEnergy.push_back(energy)", pyramid)
         self.assertIn("std::max(a.height, b.height)", pyramid)
@@ -880,9 +885,7 @@ class NativeWaveformShader(unittest.TestCase):
         self.assertIn("p.overview != 0", grid)
         self.assertIn("u.durationSeconds * 1000.0", grid)
         self.assertIn("p.yPixels < 0.0", grid)
-        native = native_deck_source()
-        cues = native.split("bool setCues", 1)[1].split(
-            "bool setDetailAnalysis", 1)[0]
+        cues = native_deck_method('setCues')
         self.assertIn("addCueLetter(", cues)
         self.assertIn("0.204f", cues)
         self.assertIn("addGridTriangle(", cues)
@@ -892,8 +895,7 @@ class NativeWaveformShader(unittest.TestCase):
 
     def test_session_cue_has_arrow_only_in_overview_and_detail(self):
         native = native_deck_source()
-        session = native.split("bool setSessionCue", 1)[1].split(
-            "bool setCues", 1)[0]
+        session = native_deck_method('setSessionCue')
         self.assertIn("0.941f", session)
         self.assertIn("0.541f", session)
         self.assertNotIn("addGridRect(", session)
@@ -905,11 +907,7 @@ class NativeWaveformShader(unittest.TestCase):
 
     def test_native_does_not_remix_the_persisted_band_master(self):
         native = native_deck_source()
-        spectral = native.split(
-            "bool setSpectralAnalysis", 1
-        )[1].split(
-            "bool setAudioDetail", 1
-        )[0]
+        spectral = native_deck_method('setSpectralAnalysis')
         self.assertIn("return false;", spectral)
         self.assertNotIn("newBufferWithBytes", spectral)
         self.assertNotIn("soundboxSpectralColor", native)
@@ -953,10 +951,9 @@ class NativeWaveformShader(unittest.TestCase):
         self.assertNotIn("texture2d<", fragment)
         self.assertNotIn(".sample(", fragment)
         native = native_deck_source()
-        draw = native.split("void draw(CAMetalDisplayLinkUpdate", 1)[1].split(
-            "private:", 1)[0]
+        draw = native_render_path()
         self.assertIn(
-            "[encoder setRenderPipelineState:pipeline_]", draw)
+            "[encoder setRenderPipelineState:surfacePipeline]", draw)
         self.assertIn(
             "[compute setComputePipelineState:attributePipeline_]", draw)
         self.assertIn(
@@ -972,7 +969,7 @@ class NativeWaveformShader(unittest.TestCase):
         # render/composite path or resample that texture back onscreen.
         self.assertEqual(draw.count("blitCommandEncoder"), 1)
         self.assertIn(
-            "copyFromTexture:update.drawable.texture", draw)
+            "copyFromTexture:drawable.texture", draw)
         self.assertIn(
             "frameTraceIndex != std::numeric_limits<uint32_t>::max()",
             draw)
@@ -983,8 +980,7 @@ class NativeWaveformShader(unittest.TestCase):
 
     def test_exact_drawable_trace_is_bounded_and_has_no_frame_path_io(self):
         native = native_deck_source()
-        draw = native.split("void draw(CAMetalDisplayLinkUpdate", 1)[1].split(
-            "private:", 1)[0]
+        draw = native_render_path()
         self.assertIn(
             "constexpr uint64_t kMaxFrameTraceBytes = "
             "512ull * 1024ull * 1024ull;",
@@ -1051,12 +1047,7 @@ class NativeWaveformShader(unittest.TestCase):
             "p.songSeconds - u.currentSeconds", grid)
 
     def test_audio_clock_corrections_change_velocity_not_position(self):
-        native = native_deck_source()
-        clock = native.split(
-            "void updateVisualClock", 1
-        )[1].split(
-            "void createMetalView", 1
-        )[0]
+        clock = native_deck_method('updateVisualClock')
         self.assertIn("visualEffectiveRate_", clock)
         self.assertIn(
             "visualAnchorFrame_.store(expected", clock)
@@ -1069,20 +1060,14 @@ class NativeWaveformShader(unittest.TestCase):
 
     def test_mouse_hold_uses_the_drawable_already_presented(self):
         native = native_deck_source()
-        hold = native.split("uint64_t beginPreviewHold()", 1)[1].split(
-            "void beginWaveformUpdate", 1
-        )[0]
+        hold = native_deck_method('beginPreviewHold')
         self.assertIn("presentedFrames_->latestTime <= now", hold)
         self.assertIn("kFreshPresentationWindow", hold)
         self.assertIn("frame = presentedFrames_->latestFrame", hold)
         self.assertIn(
             "presentedFrames_->scheduledFrame", hold)
         self.assertIn("frame = visualFrameNow()", hold)
-        draw = native.split(
-            "void draw(CAMetalDisplayLinkUpdate", 1
-        )[1].split(
-            "private:", 1
-        )[0]
+        draw = native_render_path()
         self.assertIn("addPresentedHandler", draw)
         self.assertIn("drawable.presentedTime", draw)
         self.assertIn("presented->recordPresentation(submittedGeneration, submittedFrame,", draw)

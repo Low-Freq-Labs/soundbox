@@ -74,6 +74,7 @@ class _Window(QFrame):
         self._artists_rows = rows
         self._artists_browser = mock.Mock()
         self._browser_refresh = None
+        self.art_cache = object()
         self._playback_preparation = mock.Mock()
         self._browser_queries = mock.Mock()
         self._browser_queries.request.return_value = True

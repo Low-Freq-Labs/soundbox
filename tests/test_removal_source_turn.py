@@ -50,7 +50,10 @@ class RemovalSourceTurn(unittest.TestCase):
         host._analysis_blocks_source=lambda:True
         host._source_admitted=lambda:started.append('admitted')
         host.changed=SimpleNamespace(emit=lambda:None)
-        host._adopt_source_task=lambda worker,done:started.append('adopted')
+        def start(worker,done,*,priority):
+            started.append('adopted')
+            worker.start(priority)
+        host._start_source_task=start
         class Task:
             def __init__(self,*args,**kwargs):pass
             def start(self,*args):started.append('started')

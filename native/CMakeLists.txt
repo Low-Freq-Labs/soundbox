@@ -30,6 +30,15 @@ set_target_properties(soundbox_process_guard PROPERTIES
 
 add_library(soundbox_deck SHARED
     SoundboxDeck.mm
+    deck/Transport.mm
+    deck/Audio.mm
+    deck/Decoder.mm
+    deck/Overlays.mm
+    deck/Renderer.mm
+    deck/WaveformFrame.mm
+    deck/AudioDetailUpload.mm
+    deck/WaveformUpload.mm
+    deck/Diagnostics.mm
 )
 
 target_include_directories(soundbox_deck PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

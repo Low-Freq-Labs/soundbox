@@ -7096,20 +7096,27 @@ class PlayerHardening(unittest.TestCase):
             pb.shutdown_waveforms()
 
     def test_track_arrows_follow_visible_row_order(self):
+        from tests.test_playback_preparation import wait_until
         _win.sb_tree.setCurrentItem(_win.sb_tree.topLevelItem(0))  # Collection
         _win.model.set_filter("")
         _app.processEvents()
         self.assertEqual(_win._player_order(), ["2", "1", "3"])
         played = []
-        real = _win._load_track
-        _win._load_track = lambda t, **_options: played.append(t.track_id)
+        navigation = _win._navigation()
+        previous = (navigation.committed, navigation.requested, _win.player_bar._track_id)
+        def load(track_id, _path, **_options):
+            played.append(track_id)
         try:
-            _win.player_bar._track_id = "1"
-            _win._play_relative(-1)
-            _win._play_relative(1)
+            with mock.patch.object(_win.player_bar, 'play_track', side_effect=load), \
+                    mock.patch.object(Path, 'is_file', return_value=True):
+                for count, direction in enumerate((-1, 1), 1):
+                    navigation.committed = navigation.requested = None
+                    _win.player_bar._track_id = "1"
+                    _win._play_relative(direction)
+                    wait_until(lambda: len(played) == count)
         finally:
-            _win._load_track = real
-            _win.player_bar._track_id = None
+            _win._playback_preparation.cancel()
+            navigation.committed, navigation.requested, _win.player_bar._track_id = previous
         self.assertEqual(played, ["2", "3"])
 
     def test_grid_nudges_scale_by_zoom_and_keep_closest_views_precise(self):
@@ -8085,20 +8092,36 @@ class DoubleClickSemantics(unittest.TestCase):
         _win._play_track = lambda t: self._played.append(t.track_id)
         _win.sb_tree.setCurrentItem(_win.sb_tree.topLevelItem(0))  # Collection
         _app.processEvents()
+        navigation = _win._navigation()
+        self._navigation_before = navigation.committed, navigation.requested
+        self.enterContext(mock.patch.object(Path, 'is_file', return_value=True))
+        self.enterContext(mock.patch.object(_win.player_bar, 'play_track',
+            side_effect=lambda track_id, _path, **_options: self._loaded.append(track_id)))
 
     def tearDown(self):
+        _win._playback_preparation.cancel()
+        navigation = _win._navigation()
+        navigation.committed, navigation.requested = self._navigation_before
         _win._load_track, _win._play_track = self._orig_load, self._orig_play
 
     def test_browser_load_passes_preserve_intent_policy(self):
         from desktop.app import MainWindow
+        from tests.test_playback_preparation import wait_until
         with mock.patch.object(_win, "_open_track") as load:
             MainWindow._load_track(_win, _win.lib.tracks_by_id["2"])
-        load.assert_called_once_with(_win.lib.tracks_by_id["2"],
-                                     autoplay=None, capture_autoplay=True)
+            wait_until(lambda: load.called)
+        load.assert_called_once()
+        self.assertIs(load.call_args.args[0], _win.lib.tracks_by_id["2"])
+        self.assertIsNone(load.call_args.kwargs['autoplay'])
+        self.assertTrue(load.call_args.kwargs['capture_autoplay'])
+        prepared = load.call_args.kwargs['prepared_media']
+        self.assertTrue(prepared.current(_win.lib, _win.player_bar, _win._navigation()))
 
     def test_table_double_click_routes_to_browser_load(self):
+        from tests.test_playback_preparation import wait_until
         row = next(i for i, r in enumerate(_win.model._rows) if r["id"] == "2")
         _win._play_row(_win.model.index(row, 0))
+        wait_until(lambda: bool(self._loaded))
         self.assertEqual(self._loaded, ["2"])
         self.assertEqual(self._played, [])
 

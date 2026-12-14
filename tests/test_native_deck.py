@@ -2222,7 +2222,7 @@ class NativeDeckContract(unittest.TestCase):
         # no diagnostic export or duplicate implementation enters the dylib.
         source = native_deck_source()
         start = source.index('constexpr float kWaveformDisplayExponent')
-        end = source.index('\nstruct WaveSample', start)
+        end = source.index('static inline std::vector<uint8_t> threeBandOverviewPixels', start)
         unit = Path(self.temp.name) / 'signed-display-table.cpp'
         executable = unit.with_suffix('')
         unit.write_text('#include <algorithm>\n#include <array>\n#include <cmath>\n'

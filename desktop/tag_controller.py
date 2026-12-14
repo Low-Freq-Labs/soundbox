@@ -57,7 +57,7 @@ class _TagTask(QThread):
             try:
                 self.result = self.callback()
             except Exception as exc:  # noqa: BLE001 - report on the GUI thread
-                self.error = str(exc)
+                self.error = str(exc) or type(exc).__name__
 
 
 class TagEditController(TagAssignmentIntents, QObject):
@@ -389,8 +389,7 @@ class TagEditController(TagAssignmentIntents, QObject):
             if not accepted:
                 QTimer.singleShot(0, self, self._prepare_native_version)
 
-        self._adopt_source_task(worker, finished)
-        worker.start()
+        self._start_source_task(worker, finished)
 
     def retry_native_support_after_refresh(self):
         """An explicit source refresh can retry an earlier failed observation."""
@@ -460,8 +459,13 @@ class TagEditController(TagAssignmentIntents, QObject):
         key = hashlib.sha256((str(lib.source) + '\0' + lib.source_library_id).encode()).hexdigest()[:24]
         return self.data_root / 'rekordbox_recovery' / 'tag-writes' / key
 
-    def _adopt_source_task(self,worker,finished):
-        self.owner.adopt(worker,lambda captured:captured.timing.acknowledge(finished,captured))
+    def _start_source_task(self, worker, finished, *, priority=None):
+        def completed(captured):
+            if isinstance(captured.error, Exception):
+                error = captured.error
+                captured.error = str(error) or type(error).__name__
+            captured.timing.acknowledge(finished, captured)
+        self.owner.start(worker, completed, priority=priority)
 
     def _make_store(self, lib):
         authority = load_authority(self.data_root / 'rekordbox-tag-authority.json',
@@ -822,8 +826,7 @@ class TagEditController(TagAssignmentIntents, QObject):
 
         self.changed.emit()
         worker = _TagTask(check)
-        self._adopt_source_task(worker, finished)
-        worker.start()
+        self._start_source_task(worker, finished)
 
     def selected_tags(self, ids):
         lib = self.lib
@@ -849,6 +852,7 @@ class TagEditController(TagAssignmentIntents, QObject):
         return result
 
     def request(self, selected_ids, tag_id: str, present: bool) -> bool:
+        self.cancel_quit()
         if type(present) is not bool:return False
         ids = tuple(selected_ids)
         if self.reason(ids):
@@ -931,8 +935,7 @@ class TagEditController(TagAssignmentIntents, QObject):
         # monotonic enqueue time is unknown and must not be invented.
         worker = _TagTask(save, operation='tags',admitted_at=admitted_at,
                           enqueued_at=admitted_at if self._tag_intent_owner is None else None)
-        self._adopt_source_task(worker, finished)
-        worker.start()
+        self._start_source_task(worker, finished)
         return True
 
     def cue_reason(self, track_id) -> str:
@@ -1049,16 +1052,18 @@ class TagEditController(TagAssignmentIntents, QObject):
         def completed(worker):
             self.busy = False
             self._busy_kind = ''
-            finished(worker)
-            if self._cue_queue and not self.busy and not self.state_commit_owned and not self.prep_priority:
-                self._start_next_cue()
-            self.changed.emit()
-            if not self.busy and not self.state_commit_owned:
-                self.idle.emit()
+            try:
+                finished(worker)
+            finally:
+                if self._cue_queue and not self.busy and not self.state_commit_owned and not self.prep_priority:
+                    self._start_next_cue()
+                self.changed.emit()
+                if not self.busy and not self.state_commit_owned:
+                    self.idle.emit()
 
         worker = _TagTask(callback, operation=kind,admitted_at=admitted_at)
-        self._adopt_source_task(worker, completed)
-        worker.start(QThread.LowPriority if kind in ('playlists','analysis','registration','media') else QThread.InheritPriority)
+        priority = QThread.LowPriority if kind in ('playlists','analysis','registration','media') else QThread.InheritPriority
+        self._start_source_task(worker, completed, priority=priority)
         return True
 
     def _start_next_cue(self):
@@ -1106,8 +1111,7 @@ class TagEditController(TagAssignmentIntents, QObject):
             return rekordbox_db.cue_snapshot_fields(snapshot)
 
         worker = _TagTask(save, operation='cues')
-        self._adopt_source_task(worker, self._finish_cue)
-        worker.start()
+        self._start_source_task(worker, self._finish_cue)
 
     def _analysis_blocks_source(self):
         gate = getattr(self, 'analysis_admission', None)

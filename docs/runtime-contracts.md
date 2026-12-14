@@ -205,7 +205,12 @@ absence under the checkpoint's original revision, while saving unrelated curatio
 ## Worker and presentation lifecycle
 
 Adopt a worker before start. `TaskOwner` retains it through queued `finished`
-delivery and actual join; timeout never permits destruction or force-kill.
+delivery and actual join. Retirement uses a zero-timeout join and a queued retry
+while thread cleanup remains unfinished, keeping ordinary input dispatch alive.
+Timeout never permits destruction or force-kill. Shared source-lane and
+StateCommitter launches use owned failure delivery; a failed launch cannot strand
+a busy reservation.
+Exceptions without text still report an explicit failure, never a success.
 Close admission before shutdown/restore and keep Qt dispatching while draining.
 Callbacks retire their captured instance, not whichever worker now occupies a field.
 

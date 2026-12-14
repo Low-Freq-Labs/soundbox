@@ -201,6 +201,21 @@ class PreparedBrowserRefresh(unittest.TestCase):
         self.assertEqual({call.args[0].track_id for call in rows.call_args_list},set(w.lib.tracks_by_id))
         self.assertEqual(next(row for row in w.model._rows if row['id']=='2')['artist'],'New trusted artist')
 
+    def test_tag_sidebar_refresh_keeps_complete_projection_and_only_recomputes_the_changed_row(self):
+        w=self.window
+        fresh=replace(w.lib,tracks_by_id={**w.lib.tracks_by_id,
+            '2':replace(w.lib.tracks_by_id['2'],source_tag_ids=['42'])},
+            source_tags=[LibraryTag('42','Fresh tag')])
+        before=w.model._rows
+        with mock.patch.object(w,'_rows_for',wraps=w._rows_for) as rows:
+            w._tag_saved(fresh)
+        self.assertIsNotNone(w._browser_views)
+        self.assertIs(w._browser_views_owner,w.lib)
+        self.assertEqual(w._browser_views.generation,w._cache_gen)
+        self.assertEqual({track.track_id for call in rows.call_args_list for track in call.args[0]},{'2'})
+        self.assertIs(w.model._rows,before)
+        self.assertEqual(next(row for row in w.model._rows if row['id']=='2')['myTags'],'Fresh tag')
+
     def test_unpainted_local_invalidation_does_not_reuse_collection_rows(self):
         w=self.window
         w.titles['1']='A newer local title'

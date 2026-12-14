@@ -113,6 +113,31 @@ class BrowserNavigationIndexes(unittest.TestCase):
         navigation.requested = indexed.capture(self.library).order.cursor(2)
         self.assertEqual(self.position(indexed, navigation, current='b').index, 2)
 
+    def test_loaded_row_matches_captured_occurrences_without_recapturing_an_order(self):
+        for rows in (self.projection.rows,
+                     ProjectedRows(self.projection,array('I',[0,2])),
+                     ProjectedRows(self.projection,array('I',[2,0,3,1]),sorted_rows=True)):
+            indexed=self.indexed(rows)
+            legacy=BrowserPlaybackRows(self.view,rows,row_identity,table=True)
+            captured=legacy.capture(self.library)
+            cursors=[None,*(captured.order.cursor(i) for i in range(len(captured.order.entries)))]
+            for cursor in cursors:
+                for identity in ('a','b','c','missing'):
+                    for row in (None,0,1,2,3):
+                        expected=captured.loaded_cursor(self.library,cursor,identity,row=row)
+                        expected=None if expected is None else captured.table_rows[expected.index]
+                        with self.subTest(identity=identity,row=row,cursor=cursor), \
+                                mock.patch.object(BrowserPlaybackRows,'capture',side_effect=AssertionError('full capture')):
+                            self.assertEqual(indexed.loaded_row(self.library,cursor,identity,row=row),expected)
+                            self.assertEqual(legacy.loaded_row(self.library,cursor,identity,row=row),expected)
+
+    def test_loaded_row_fallback_retains_physical_rows_around_missing_tracks_and_rejects_drift(self):
+        browser=BrowserPlaybackRows(self.view,[self.a,{'id':'missing'},self.a,self.b],row_identity,table=True)
+        cursor=browser.capture(self.library).order.cursor(1)
+        self.assertEqual(browser.loaded_row(self.library,cursor,'a'),2)
+        self.library.tracks_by_id['a'].source_uuid='replacement'
+        self.assertIsNone(browser.loaded_row(self.library,cursor,'a'))
+
     def test_missing_maps_unknown_rows_changed_owner_and_changed_inventory_use_legacy(self):
         rows = [self.a, {'id': 'missing'}, self.a, self.b]
         projection = ViewProjection(rows)
@@ -162,6 +187,10 @@ class BrowserNavigationIndexes(unittest.TestCase):
             result = browser.navigation_position(library, navigation, '99999')
         self.assertEqual((result.index, result.total), (99_999, 100_000))
         self.assertLessEqual(len(rows.reads), 3)
+        before=len(rows.reads)
+        with mock.patch('desktop.browser_playback.occurrence_tokens',side_effect=AssertionError('full loaded-row walk')):
+            self.assertEqual(browser.loaded_row(library,navigation.committed,'99999'),99_999)
+        self.assertLessEqual(len(rows.reads)-before,3)
         with mock.patch('desktop.browser_playback.occurrence_tokens', side_effect=AssertionError('full stamp walk')):
             stamp = table_selection_stamp(library, view, rows, row_identity, '', 99_999, (99_999,), prepared=prepared)
         self.assertEqual(stamp[3], ('track', '99999', 0))

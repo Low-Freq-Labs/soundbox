@@ -19,6 +19,8 @@ from tests.test_playback_preparation import wait_until
 
 
 class ActualPlaybackAdmission(unittest.TestCase):
+    inventory_count = 10_000
+
     @classmethod
     def setUpClass(cls):
         window_fixtures.LibraryBrowserReadiness.setUpClass()
@@ -33,7 +35,7 @@ class ActualPlaybackAdmission(unittest.TestCase):
         self.media = root/'generated.wav'
         self.media.write_bytes(b'Generated playback sentinel; physical decoder stays inert')
         tracks = {str(index): Track(str(index), 'Song '+str(index), 'Artist', self.media.as_uri(),
-            bpm='140', added_ts=1, source_uuid='song-'+str(index)) for index in range(10_000)}
+            bpm='140', added_ts=1, source_uuid='song-'+str(index)) for index in range(self.inventory_count)}
         self.window.lib = Library(tracks, [], root/'source.xml', source_kind='rekordbox-xml')
         self.window.custom = {'Generated': [*tracks, '0']}
         self.enterContext(mock.patch.object(self.window, '_analysis_result', return_value=None))
@@ -50,7 +52,7 @@ class ActualPlaybackAdmission(unittest.TestCase):
         self.assertTrue(browser.prepared.current(self.window.lib, browser.view, browser.rows))
         self.loads = []
         self.enterContext(mock.patch.object(self.window.player_bar, 'play_track', side_effect=self.play))
-        self.window.table.setCurrentIndex(self.window.model.index(5000, 0))
+        self.window.table.setCurrentIndex(self.window.model.index(min(5000, self.inventory_count - 1), 0))
         # This test qualifies deck admission, with artwork/editor preparation
         # independently covered by their owners' focused tests.
         self.window._track_info_preparation.close()
@@ -220,6 +222,48 @@ class OlderUnboundPlaybackFixtures(unittest.TestCase):
         host._load_track.assert_called_once_with(track, occurrence=cursor)
         self.assertTrue(MainWindow._load_track(host, track))
         host._open_track.assert_called_once_with(track, autoplay=None, capture_autoplay=True)
+
+
+class OrdinaryPlaybackAdmission(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):ActualPlaybackAdmission.setUpClass()
+
+    def test_one_and_3283_row_browsers_load_while_source_write_is_held(self):
+        for count in (1,3283):
+            with self.subTest(rows=count):
+                case=ActualPlaybackAdmission();case.inventory_count=count
+                self.addCleanup(case.doCleanups);case.setUp()
+                w=case.window;tags=w.tag_controller
+                row=len(w.model._rows)//2
+                selected=w.model._rows[row]['id']
+                w.table.setCurrentIndex(w.model.index(row,0))
+                entered,release=threading.Event(),threading.Event()
+                self.addCleanup(release.set)
+                def work():
+                    entered.set()
+                    if not release.wait(8):raise RuntimeError('Generated tag hold expired')
+                self.assertTrue(tags._run_source_job('tags',work,lambda _:None))
+                wait_until(entered.is_set)
+                main=threading.get_ident();observed=[];real_stat=Path.is_file
+                def stat(path):
+                    if path==case.media:
+                        self.assertNotEqual(threading.get_ident(),main,'Playback stat occupied the GUI')
+                        observed.append(path)
+                    return real_stat(path)
+                errors=[]
+                self.enterContext(mock.patch('sys.excepthook',side_effect=lambda _kind,error,_trace:errors.append(error)))
+                with mock.patch.object(BrowserPlaybackRows,'capture',side_effect=AssertionError('GUI order capture')), \
+                        mock.patch.object(Path,'is_file',stat):
+                    w._play_row(w.model.index(row,0))
+                    self.assertEqual(case.loads,[])
+                    wait_until(lambda:len(case.loads)==1)
+                self.assertEqual(errors,[])
+                self.assertTrue(tags.busy)
+                self.assertIsNone(case.loads[0][2]['autoplay'])
+                self.assertEqual(observed,[case.media])
+                self.assertEqual(case.loads[0][0],selected)
+                self.assertEqual(len(w._navigation().committed.order.entries),count+1)
+                release.set();wait_until(lambda:not tags.busy)
 
 
 if __name__ == '__main__':

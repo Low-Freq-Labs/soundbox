@@ -307,7 +307,9 @@
         "test_rekordbox_tag_deletion",
         "test_save_shutdown",
         "test_state_commit",
-        "test_tag_deletion_recovery"
+        "test_tag_deletion_recovery",
+        "test_source_worker_failures",
+        "test_tag_quit"
       ]
     },
     "playlists": {
@@ -489,7 +491,8 @@
         "test_reviewplayer",
         "test_browser_navigation_index",
         "test_playback_preparation",
-        "test_playback_admission"
+        "test_playback_admission",
+        "test_native_write_controls"
       ],
       "recovery": [
         "test_native_deck",
@@ -924,7 +927,11 @@
         "test_state_patch_grouping",
         "test_state_prep_patch",
         "test_prepared_prep_commit",
-        "test_prep_grid_fast_path"
+        "test_prep_grid_fast_path",
+        "test_task_owner_retirement",
+        "test_task_owner_start",
+        "test_source_worker_failures",
+        "test_tag_quit"
       ]
     },
     "ui": {

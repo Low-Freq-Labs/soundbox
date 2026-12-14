@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.support.native_source import native_deck_source, native_deck_method
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -155,11 +157,10 @@ int main(int argc,const char **argv) { @autoreleasepool {
 def program(source):
     declarations = '\n'.join(authored_block(source, 'struct '+name+' {')+';'
                              for name in ('GridVertex','Uniforms','BeatPosition'))
-    functions = '\n'.join(authored_block(source, signature) for signature in (
-        '    static void addGridRect(', '    static void addGridText(',
-        '    id<MTLBuffer> prepareOverlayBuffer(', '    void drawPlayhead(',
-        '    void postponePausedDisplay('))
-    branch = authored_block(source, '        if (!overlayBuffer)')
+    functions = '\n'.join(native_deck_method(name, as_member=True) for name in (
+        'addGridRect', 'addGridText', 'prepareOverlayBuffer', 'drawPlayhead',
+        'postponePausedDisplay'))
+    branch = authored_block(source, '    if (!overlayBuffer)')
     harness = r'''
 class OverlayHarness {
 public:
@@ -189,7 +190,7 @@ class WaveformOverlayUpload(unittest.TestCase):
         cls.area=tempfile.TemporaryDirectory(prefix='soundbox-overlay-cpu-')
         cls.addClassCleanup(cls.area.cleanup)
         unit=Path(cls.area.name)/'overlay.mm';cls.binary=unit.with_suffix('')
-        unit.write_text(program((ROOT/'native/SoundboxDeck.mm').read_text()))
+        unit.write_text(program(native_deck_source()))
         subprocess.run(['clang++','-std=c++20','-O2','-fobjc-arc','-framework','Foundation',
                         '-I',str(ROOT/'native'),str(unit),'-o',str(cls.binary)],
                        check=True,capture_output=True,text=True)

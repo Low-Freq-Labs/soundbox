@@ -1,0 +1,39 @@
+# Controls and background writes
+
+Deck commands and native source transactions have different owners. A tag save
+must not reserve Play/Pause, Session CUE, existing Hot/Memory cues, seeking or the
+next load. Pending edits remain attached to their captured source/song and input
+order while physical writes serialize. RAM feedback never means durable success.
+
+| Boundary | Current ownership and failure behavior |
+| --- | --- |
+| Browser load | Every complete prepared browser reserves the gesture immediately. A joined worker captures the supplying occurrences and checks selected media. Same-source readback cannot retarget the request; source/Restore/path drift refuses stale publication. |
+| Loaded highlight | Prepared positions or selected-song scalar checks locate the exact occurrence without a second full playback-order capture. Duplicate identity, filtering and raw native paths remain guarded. |
+| Tag readback publication | Pending sidebar projection invalidation precedes replacement preparation. Collection uses its own visible-pool context for sparse row updates; native playlist revisions and artwork owners still fence reused projections. |
+| Shared source worker | Tags, cues, grids, prep, playlists, metadata, registration, analysis, conversion, removal and tag definitions retain one serialized source lane. Failed launches deliver owned failure callbacks and release busy state. Empty exception messages remain explicit failures. |
+| Canonical publication | StateCommitter checkpoints and saves retain the exact worker/result through launch failure, actual join and durable continuation. A failed readback or local ACK retains its captured request or committed receipt; retry does not invent a new operation. |
+| Worker retirement | TaskOwner polls the actual zero-timeout join after `finished`. Cleanup retains ownership while ordinary Qt input continues; no timeout destroys a worker. Reentrant retirement cannot publish twice. |
+| Tag Quit | Explicit Quit finishes active work and healthy RAM admission, then freshly verifies the retained durable tag queue on an ordered checkpoint. It starts no further tag assignment transaction. New tag/prep gestures cancel that tag Quit. Unsaved RAM failures remain attention. |
+| Devices and other domains | Their existing separate leases, guarded publication, safe cancellation and recovery remain in force. Desktop transport does not acquire device ownership or native write permission. |
+
+The isolated Cocoa regression holds tag admission, source mutation, readback and
+canonical ACK separately. At every boundary it loads another generated song,
+operates existing cues, Session CUE and Play/Pause by pointer and keyboard, seeks
+through the waveform, loads with both track arrows, and accepts another cue.
+Separate generated tests cover ordinary 1-track/3,283-track browsers,
+100,000-row occurrence lookup, source-worker launch failures, post-commit failure
+with receipt retry, thread cleanup, and durable tag retention on Quit.
+
+These checks use private state, synthetic source writers and generated audio.
+They do not establish a live native-source or physical-device qualification, or
+a universal latency guarantee. Complete waveform/decoder readiness and actual
+media availability still gate audible starts; newer transport intentions remain
+owned while preparation runs. Storage/permission/conflict failures must remain
+visible and recoverable instead of being acknowledged as successful writes.
+
+The original intermittent player-only stall has not been independently reproduced
+in these controlled holds. Source improvements and isolated checks do not replace
+testing the newly packaged app with Sonny's actual curation.
+
+See [player behavior](PLAYER.md), [browser responsiveness](browser-responsiveness.md)
+and [runtime contracts](runtime-contracts.md).

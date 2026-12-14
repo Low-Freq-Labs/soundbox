@@ -13,14 +13,31 @@ pixel or timing check is not visual acceptance of that defect.
 | `desktop/waveform_preparation.py` | Joined selected-track cache preparation and complete, generation-bound uploads |
 | `desktop/native_deck.py` | C ABI adapter, grouped surface upload, source/mode/zoom commands and diagnostics |
 | `desktop/waveform_view.py` | Pointer interaction and Qt fallback; native mode suppresses Qt waveform repainting |
-| `native/SoundboxDeck.mm` transport | Audio-owned clock and presentation-time prediction, independent of Python polling |
-| `native/SoundboxDeck.mm` draw | Captured surface ownership, presentation pose, attribute cache, overview gains, overlays and command submission |
-| `native/WaveformShader.h` | Source reconstruction, signed interval geometry, palettes, pixel-area integration and final encoded colour |
+| `native/deck/Audio.mm` | Audio-owned clock and presentation-time prediction, independent of Python polling |
+| `native/deck/Renderer.mm` + `WaveformFrame.mm` | Captured surface ownership, presentation pose, attribute cache, overview gains, overlays and command submission |
+| `native/WaveformShader.h` + `native/shaders/` | Embedded source reconstruction, signed interval geometry, palettes, pixel-area integration and final encoded colour |
+
+`SoundboxDeck.mm` retains lifecycle and the C ABI. The private `Deck.h` remains
+the shared lifecycle/thread owner; helpers are private and compiled by domain.
+`draw()` admits a frame, captures complete surfaces, prepares overlays and overview
+gains, reserves bounded diagnostics, prepares attributes, encodes and submits.
+`WaveformFrame` retains matching buffers, revision, counts, mode and pose after
+`renderMutex_` is released. Grouped uploads are checked again inside capture.
+`Diagnostics.mm` keeps trace file output outside the frame path; completion and
+presentation callbacks retain shared state without a deck reference. See the
+[deck guide](../native/deck/README.md) and [shader guide](../native/shaders/README.md).
 
 There is one production CoreAudio/Metal deck. The Qt fallback is not another
 waveform painted over the native child. An inactive Python visual-position update
 does not supply the playing clock. Active drag preview deliberately takes visual
 ownership until the accepted seek/transport handoff.
+
+Legacy (with/without band data) and independent 3BAND draws use eager function-
+constant specializations of the same fragment. BLUE/RGB retain the uniform-driven
+generic pipeline. This removes unrelated branches without changing palette,
+coverage, source clocks, attachment semantics or latency-one presentation.
+Headless checks compare all output bytes against the generic path at every zoom,
+1×/2×, three phases and with/without audio detail, including varying band layers.
 
 ## Three coordinates with separate purposes
 

@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from desktop.prep_controller import PrepEditController
 from soundbox import analysis, prep_edits as edits
@@ -47,6 +48,7 @@ class PrepRequestState(unittest.TestCase):
         self.opaque={'nested':{'values':[1,2,3]}}
         self.settings={'analysis_results':self.results,'future':self.opaque,'alias':self.opaque}
         self.host=_RequestHost();self.host.events=[]
+        self.host.tags=SimpleNamespace(cancel_quit=mock.Mock())
         self.host.state_lane=SimpleNamespace(enabled=False,grid=lambda _tid:None)
         self.host.window=SimpleNamespace(
             settings=self.settings,lib=Library({'fixture':self.track},[],'synthetic'),

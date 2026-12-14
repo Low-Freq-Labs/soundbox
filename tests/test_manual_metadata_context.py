@@ -173,7 +173,10 @@ class ManualMetadataConsumers(unittest.TestCase):
         self.assertEqual(window._track_label('1'),MANUAL)
         track=window.lib.tracks_by_id['1']
         with mock.patch.object(window.player_bar,'play_track') as load,mock.patch.object(window,'_sync_cue_editing'):
-            window._open_track(track,autoplay=False)
+            from tests.test_playback_preparation import wait_until
+            self.assertTrue(window._open_track(track,autoplay=False))
+            wait_until(lambda:load.called)
+            load.assert_called_once()
         self.assertEqual(load.call_args.kwargs['title'],'YAMI — '+MANUAL)
         old_key=window._browser_cache_key
         raw=replace(window.lib,tracks_by_id=deepcopy(window.lib.tracks_by_id),metadata_context=None)

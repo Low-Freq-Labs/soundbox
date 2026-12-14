@@ -246,6 +246,35 @@ class BrowserPlaybackRows:
         return BrowserPlaybackCapture(
             order, len(self.rows), row_indices if self.table else None)
 
+    def loaded_row(self, library, committed, track_id, *, row=None):
+        """Find the exact loaded occurrence without capturing the whole order."""
+        cursor = committed if committed is not None and committed.entry.song[0] == track_id else None
+        if cursor is not None and not cursor.order.valid(library, cursor.index):
+            return None
+        target = library.tracks_by_id.get(track_id)
+        if target is None:
+            return None
+        if self.prepared is not None:
+            position = self.prepared.position(library, self.view, self.rows, self.identity,
+                track_id, cursor, target, row=row if self.table else None)
+            if position is not None:
+                return position.index
+        first = None
+        for index, (candidate, token) in enumerate(zip(self.rows, occurrence_tokens(self.rows, self.identity))):
+            track = library.tracks_by_id.get(candidate.get('id'))
+            if track is None or track.track_id != track_id:
+                continue
+            if cursor is not None:
+                if song_pin(track) != cursor.entry.song:
+                    continue
+                if cursor.order.view == self.view and token != cursor.entry.token:
+                    continue
+            if first is None:
+                first = index
+            if cursor is None and self.table and index == row:
+                return index
+        return first
+
     def navigation_position(
             self, library: Library | None, navigation: Navigation,
             current_track_id: str, *, row: int | None = None) -> NavigationPosition:

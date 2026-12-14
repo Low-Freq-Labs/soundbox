@@ -1,4 +1,4 @@
-"""Joined preparation of large supplying orders before accepted deck submission.
+"""Joined preparation of supplying orders before accepted deck submission.
 
 Metadata pins are disposable presentation facts, not media freshness or native
 write authority. The host supplies source/Restore ownership and final UI callbacks;
@@ -22,7 +22,7 @@ from .playback_navigation import Cursor, Entry, Order, occurrence_tokens, song_p
 from .task_owner import TaskOwner
 from .workers import OneShotTask
 
-ASYNC_ORDER_ROWS = 10_000
+ASYNC_ORDER_ROWS = 1
 BATCH_ROWS = 256
 LOG = logging.getLogger('soundbox')
 
@@ -187,7 +187,7 @@ class PlaybackPreparation(QObject):
         self._pump()
 
     def _new_gesture(self, library, owner):
-        """Supersede first, including gestures taking the ordinary small route."""
+        """Supersede first, including gestures without a prepared browser."""
         self.cancel()
         if self.library is not library or self.source_owner is not owner:
             self._apply_configuration(library, owner, notify=False)
@@ -201,7 +201,7 @@ class PlaybackPreparation(QObject):
 
     def submit(self, library, owner, browser, track_id, *, row=None, current,
                ready, failed, changed=lambda: None):
-        """Return False for the unchanged small/unprepared synchronous route."""
+        """Return False only when no complete prepared browser is available."""
         if self.closed:
             return False
         self._new_gesture(library, owner)

@@ -40,7 +40,8 @@ int main(int argc, const char **argv) {
             [library newFunctionWithName:@"rgb_red_overview_gain_kernel"] error:&error];
         MTLRenderPipelineDescriptor *description = [MTLRenderPipelineDescriptor new];
         description.vertexFunction = [library newFunctionWithName:@"wave_surface_vertex"];
-        description.fragmentFunction = [library newFunctionWithName:@"wave_surface_fragment"];
+        description.fragmentFunction = [library newFunctionWithName:@"wave_surface_fragment"
+            constantValues:[MTLFunctionConstantValues new] error:&error];
         description.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
         id<MTLRenderPipelineState> render = [device newRenderPipelineStateWithDescriptor:description error:&error];
         if (!compute || !redOverviewCompute || !render) { fprintf(stderr, "%s\n", error.description.UTF8String); return 5; }
@@ -48,7 +49,22 @@ int main(int argc, const char **argv) {
         if (![[NSFileManager defaultManager] createDirectoryAtPath:directory
                 withIntermediateDirectories:YES attributes:nil error:&error]) return 6;
         const bool rgbOnly = std::string(argv[3]) == "rgb";
-        const bool variedBands = std::string(argv[3]) == "all-variable-bands";
+        const bool verifySpecialization = std::string(argv[3]) == "specialized";
+        const bool variedBands = verifySpecialization || std::string(argv[3]) == "all-variable-bands";
+        id<MTLRenderPipelineState> specialized[3] = {nil,nil,nil};
+        if (verifySpecialization) {
+            const uint32_t modes[] = {0u,0u,3u}, bands[] = {0u,1u,1u};
+            for (size_t index=0;index<3;++index) {
+                MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+                [values setConstantValue:&modes[index] type:MTLDataTypeUInt atIndex:0];
+                [values setConstantValue:&bands[index] type:MTLDataTypeUInt atIndex:1];
+                description.fragmentFunction = [library newFunctionWithName:@"wave_surface_fragment"
+                    constantValues:values error:&error];
+                if (!description.fragmentFunction) return 11;
+                specialized[index] = [device newRenderPipelineStateWithDescriptor:description error:&error];
+                if (!specialized[index]) return 11;
+            }
+        }
         id<MTLCommandQueue> queue = [device newCommandQueue];
         constexpr uint32_t waveCount = 14400, detailCount = 96000;
         Uniforms shape{};
@@ -150,12 +166,17 @@ int main(int argc, const char **argv) {
         id<MTLBuffer> detailBuffer = buffer(device,details);
         NSMutableArray *cases = [NSMutableArray new];
         for (bool audioDetail : {false,true}) for (uint32_t scale : {1u,2u}) for (float zoom : {24.f,32.f,48.f,64.f,92.f,128.f,184.f,256.f,384.f,576.f,864.f,1152.f,1500.f})
-        for (float phase : {0.f,.375f,.875f}) for (uint32_t mode : {1u,2u,3u}) {
+        for (float phase : {0.f,.375f,.875f}) for (uint32_t mode : {0u,1u,2u,3u,4u}) {
+            if (verifySpecialization) {
+                if (mode == 1 || mode == 2) continue;
+            } else if (mode == 0 || mode == 4) continue;
             if (rgbOnly && mode != 2) continue;
+            // Test kind 4 exercises legacy transport with active band data.
+            const uint32_t stream = mode == 0 ? 1 : mode == 4 ? 2 : mode-1;
             Uniforms u = shape;
             u.widthPoints = 96; u.heightPoints = 166; u.durationSeconds = 96;
             u.drawableScale = scale; u.drawableWidthPixels = 96*scale;
-            u.pixelsPerSecond = zoom; u.waveformMode = mode; u.threeBandActive = mode == 3;
+            u.pixelsPerSecond = zoom; u.waveformMode = mode == 4 ? 0 : mode; u.threeBandActive = mode == 3 || mode == 4;
             if (!audioDetail) { u.audioDetailSampleCount = 0; u.audioDetailMipCount = 0; }
             u.waveAttributeCount = u.drawableWidthPixels*4+512;
             u.waveAttributeSamplesPerPixel = 4; u.waveAttributeCurrentOffset = phase; u.waveAttributeValid = 1;
@@ -202,7 +223,7 @@ int main(int argc, const char **argv) {
             }
             id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
             [encoder setComputePipelineState:compute];
-            [encoder setBuffer:waveBuffers[mode-1] offset:0 atIndex:0];
+            [encoder setBuffer:waveBuffers[stream] offset:0 atIndex:0];
             [encoder setBytes:&u length:sizeof(u) atIndex:1];
             [encoder setBuffer:detailBuffer offset:0 atIndex:4];
             [encoder setBuffer:attributes offset:0 atIndex:5];
@@ -213,41 +234,57 @@ int main(int argc, const char **argv) {
             [encoder dispatchThreads:MTLSizeMake(u.waveAttributeCount,1,1)
                 threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(u.waveAttributeCount,compute.maxTotalThreadsPerThreadgroup),1,1)];
             [encoder endEncoding];
-            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-            pass.colorAttachments[0].texture = texture;
-            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-            pass.colorAttachments[0].clearColor = MTLClearColorMake(linear(13./255),linear(14./255),linear(18./255),1);
-            id<MTLRenderCommandEncoder> painter = [commands renderCommandEncoderWithDescriptor:pass];
-            [painter setRenderPipelineState:render];
-            [painter setFragmentBuffer:waveBuffers[mode-1] offset:0 atIndex:0];
-            [painter setFragmentBytes:&u length:sizeof(u) atIndex:1];
-            [painter setFragmentBuffer:detailBuffer offset:0 atIndex:4];
-            [painter setFragmentBuffer:attributes offset:0 atIndex:5];
-            [painter setFragmentBuffer:blueOverview offset:0 atIndex:6];
-            [painter setFragmentBuffer:blueInner offset:0 atIndex:7];
-            [painter setFragmentBuffer:blueOverview offset:0 atIndex:8];
-            [painter setFragmentBuffer:redOverviewGains offset:0 atIndex:9];
-            [painter drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [painter endEncoding]; [commands commit]; [commands waitUntilCompleted];
-            if (commands.status != MTLCommandBufferStatusCompleted) {
-                fprintf(stderr,"%s\n",commands.error.description.UTF8String);return 8;
+            if (verifySpecialization) {
+                [commands commit]; [commands waitUntilCompleted];
+                if (commands.status != MTLCommandBufferStatusCompleted) return 8;
             }
-            NSString *name = [NSString stringWithFormat:@"%u-%.0f-%u-%.3f-%u",scale,zoom,mode,phase,audioDetail];
-            NSMutableData *pixels = [NSMutableData dataWithLength:96*scale*166*scale*4];
-            [texture getBytes:pixels.mutableBytes bytesPerRow:96*scale*4
-                fromRegion:MTLRegionMake2D(0,0,96*scale,166*scale) mipmapLevel:0];
-            NSData *values = [NSData dataWithBytes:attributes.contents length:attributes.length];
-            NSString *pixelName = [name stringByAppendingString:@".bgra"];
-            NSString *attributeName = [name stringByAppendingString:@".attributes"];
-            if (![pixels writeToFile:[directory stringByAppendingPathComponent:pixelName] atomically:YES]
-                    || ![values writeToFile:[directory stringByAppendingPathComponent:attributeName] atomically:YES]) return 9;
-            [cases addObject:@{@"mode":@(mode),@"scale":@(scale),@"zoom":@(zoom),@"phase":@(phase),
-                @"detail":@(audioDetail),
-                @"range_offset":@(u.audioDetailRangeOffset),
-                @"range_leaf_count":@(u.audioDetailRangeLeafCount),
-                @"width":@(96*scale),@"height":@(166*scale),@"attributes":@(u.waveAttributeCount),
-                @"pixels":pixelName,@"values":attributeName}];
+            NSData *genericPixels = nil;
+            for (int variant=0;variant<(verifySpecialization ? 2 : 1);++variant) {
+                if (verifySpecialization) commands = [queue commandBuffer];
+                MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                pass.colorAttachments[0].texture = texture;
+                pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+                pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                pass.colorAttachments[0].clearColor = MTLClearColorMake(linear(13./255),linear(14./255),linear(18./255),1);
+                id<MTLRenderCommandEncoder> painter = [commands renderCommandEncoderWithDescriptor:pass];
+                const size_t specializedIndex = mode == 0 ? 0 : mode == 4 ? 1 : 2;
+                [painter setRenderPipelineState:variant ? specialized[specializedIndex] : render];
+                [painter setFragmentBuffer:waveBuffers[stream] offset:0 atIndex:0];
+                [painter setFragmentBytes:&u length:sizeof(u) atIndex:1];
+                [painter setFragmentBuffer:detailBuffer offset:0 atIndex:4];
+                [painter setFragmentBuffer:attributes offset:0 atIndex:5];
+                [painter setFragmentBuffer:blueOverview offset:0 atIndex:6];
+                [painter setFragmentBuffer:blueInner offset:0 atIndex:7];
+                [painter setFragmentBuffer:blueOverview offset:0 atIndex:8];
+                [painter setFragmentBuffer:redOverviewGains offset:0 atIndex:9];
+                [painter drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [painter endEncoding]; [commands commit]; [commands waitUntilCompleted];
+                if (commands.status != MTLCommandBufferStatusCompleted) {
+                    fprintf(stderr,"%s\n",commands.error.description.UTF8String);return 8;
+                }
+                NSString *name = [NSString stringWithFormat:@"%u-%.0f-%u-%.3f-%u",scale,zoom,mode,phase,audioDetail];
+                NSMutableData *pixels = [NSMutableData dataWithLength:96*scale*166*scale*4];
+                [texture getBytes:pixels.mutableBytes bytesPerRow:96*scale*4
+                    fromRegion:MTLRegionMake2D(0,0,96*scale,166*scale) mipmapLevel:0];
+                if (verifySpecialization && variant == 0) {
+                    genericPixels = [pixels copy];
+                    continue;
+                }
+                NSData *values = [NSData dataWithBytes:attributes.contents length:attributes.length];
+                NSString *pixelName = [name stringByAppendingString:@".bgra"];
+                NSString *attributeName = [name stringByAppendingString:@".attributes"];
+                if (![pixels writeToFile:[directory stringByAppendingPathComponent:pixelName] atomically:YES]
+                        || ![values writeToFile:[directory stringByAppendingPathComponent:attributeName] atomically:YES]) return 9;
+                NSString *genericName = [name stringByAppendingString:@".generic.bgra"];
+                if (verifySpecialization && ![genericPixels writeToFile:
+                        [directory stringByAppendingPathComponent:genericName] atomically:YES]) return 9;
+                [cases addObject:@{@"mode":@(mode),@"scale":@(scale),@"zoom":@(zoom),@"phase":@(phase),
+                    @"detail":@(audioDetail),
+                    @"range_offset":@(u.audioDetailRangeOffset),
+                    @"range_leaf_count":@(u.audioDetailRangeLeafCount),
+                    @"width":@(96*scale),@"height":@(166*scale),@"attributes":@(u.waveAttributeCount),
+                    @"pixels":pixelName,@"values":attributeName,@"generic_pixels":genericName}];
+            }
         }
         NSData *manifest = [NSJSONSerialization dataWithJSONObject:cases options:NSJSONWritingPrettyPrinted error:&error];
         return [manifest writeToFile:[directory stringByAppendingPathComponent:@"cases.json"] atomically:YES] ? 0 : 10;

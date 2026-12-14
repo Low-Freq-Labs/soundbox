@@ -557,8 +557,7 @@ class StateCommitter(QObject):
                 owner = TaskOwner(self)
                 w._oneshots = getattr(w, '_oneshots', [])
                 w._oneshots.append(worker)
-                owner.adopt(worker, complete)
-                worker.start()
+                owner.start(worker, complete)
                 try:
                     owner.drain()
                 finally:
@@ -623,7 +622,7 @@ class StateCommitter(QObject):
             worker=_SaveTask(repository,patch,deepcopy(changes),verified,ready,
                 preserve_prep=preserve_prep)
             w._oneshots=getattr(w,'_oneshots',[]);w._oneshots.append(worker)
-            owner.adopt(worker);worker.start()
+            owner.start(worker)
             with self.synchronous_priority():owner.drain()
             result=worker.result
             if isinstance(result,(OSError,ValueError)):raise result
@@ -724,7 +723,7 @@ class StateCommitter(QObject):
                 finally:
                     if self._checkpoints and self._checkpoints[0] is row:self._checkpoints.popleft()
                     self.token=None;tags.release_state_commit(token);self._schedule_preferences()
-            self.owner.adopt(worker,complete);worker.start();return True
+            self.owner.start(worker,complete);return True
         except Exception as exc:
             reject(exc);return False
 
@@ -841,7 +840,7 @@ class StateCommitter(QObject):
                                                         verified=verified,ready=ready,
                                                         prepare_prep=prepare_prep,prep_capture=prep_capture)
                 w._oneshots=getattr(w,'_oneshots',[]);w._oneshots.append(worker)
-                owner.adopt(worker,lambda task:complete(task.result,task.publication,task.publication_error));worker.start()
+                owner.start(worker,lambda task:complete(task.result,task.publication,task.publication_error))
                 try:owner.drain()
                 finally:
                     if worker in w._oneshots:w._oneshots.remove(worker)

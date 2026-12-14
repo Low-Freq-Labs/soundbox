@@ -17,7 +17,7 @@ PHASES = (0, .375, .875)
 
 def compile_frame_runner(directory):
     """Use the actual CPU uniform ABI instead of maintaining a second layout."""
-    deck = (ROOT / 'native/SoundboxDeck.mm').read_text()
+    deck = (ROOT / 'native/deck/WaveformTypes.h').read_text()
     start = deck.index('struct Uniforms {')
     end = deck.index('\n};', start) + 3
     (directory / 'waveform_test_uniforms.h').write_text(
@@ -30,12 +30,12 @@ def compile_frame_runner(directory):
     return binary
 
 
-def render_mode_frames(binary, source, directory, *, rgb_only=False, varied_bands=False):
+def render_mode_frames(binary, source, directory, *, rgb_only=False, varied_bands=False, verify_specialization=False):
     """Drive unchanged production kernel/vertex/fragment entrypoints headlessly."""
     directory.mkdir()
     shader = directory / 'source.metal'
     shader.write_text(waveform_shader(source))
-    kind='rgb' if rgb_only else 'all-variable-bands' if varied_bands else 'all'
+    kind='specialized' if verify_specialization else 'rgb' if rgb_only else 'all-variable-bands' if varied_bands else 'all'
     result = subprocess.run([str(binary), str(shader), str(directory), kind],
                             capture_output=True, text=True, timeout=120)
     if result.returncode:
@@ -58,6 +58,18 @@ class WaveformModeGeometry(unittest.TestCase):
         cls.variable_frames=cls.directory/'variable-bands'
         variable=render_mode_frames(binary,native_deck_source(),cls.variable_frames,varied_bands=True)
         cls.variable_cases={(row['scale'],row['zoom'],row['phase'],row['mode'],bool(row['detail'])):row for row in variable}
+
+    def test_specialized_legacy_and_three_band_fragments_match_generic_pixels(self):
+        directory = self.directory / 'specialized'
+        cases = render_mode_frames(self.directory / 'frame-runner', native_deck_source(),
+                                   directory, verify_specialization=True)
+        self.assertEqual(len(cases), len(ZOOMS)*2*len(PHASES)*3*2)
+        self.assertEqual({row['mode'] for row in cases}, {0, 3, 4})
+        for row in cases:
+            with self.subTest(scale=row['scale'], zoom=row['zoom'], phase=row['phase'],
+                              mode=row['mode'], detail=row['detail']):
+                self.assertEqual((directory / row['pixels']).read_bytes(),
+                                 (directory / row['generic_pixels']).read_bytes())
 
     def attributes(self, case, directory=None):
         values = np.frombuffer(((self.frames if directory is None else directory) / case['values']).read_bytes(), dtype=np.float32)

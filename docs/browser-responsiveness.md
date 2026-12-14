@@ -23,11 +23,16 @@ Clearing search anchors the highlighted occurrence at its current screen row
 within normal scroll bounds; surrounding tracks follow the active playlist or
 header-sort order. Deferred query publication preserves the latest selection.
 
-Large playback gestures reserve their transport/navigation intent immediately.
+Prepared playback gestures at every library size reserve their transport/navigation intent immediately.
 `PlaybackPreparation` freezes the complete supplying order and checks selected
 media on a joined worker before guarded deck submission. Browsing or metadata ACKs
 cannot retarget that captured gesture. Backup/Restore suspends and joins these
 owners; shutdown closes admission and drains them before player teardown.
+Loaded highlighting resolves one exact occurrence without recapturing every song.
+Sidebar refresh invalidates its previous projections before building replacements;
+it retains the complete replacement through browser publication. Collection sparse
+refresh uses its visible-pool context independently of native tag/playlist layout.
+Native playlist activation still rejects a changed source catalog revision.
 
 Local playlist changes enter an ordered RAM lane and show pending feedback before
 background canonical publication. RAM acceptance does not mean durability. Failed

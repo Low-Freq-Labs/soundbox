@@ -25,8 +25,10 @@ is currently enabled. `desktop.native_deck` adapts the native C ABI. One CoreAud
 deck owns playback and the scrolling waveform; there is no alternate playback
 engine with different timing or visuals.
 
-- `native/SoundboxDeck.h` defines ABI 9; `SoundboxDeck.mm` owns decode, transport,
-  audio and rendering. `WaveformShader.h` supplies the production Metal source.
+- `native/SoundboxDeck.h` defines ABI 9; `SoundboxDeck.mm` owns lifecycle/ABI
+  forwarding. [Deck internals](../native/deck/README.md) separate transport, audio,
+  decoding, uploads, overlays, frame preparation and presentation.
+  `WaveformShader.h` embeds the [production shader](../native/shaders/README.md).
 - Decoder preparation overlaps waveform preparation. Complete selected overview
   and detail surfaces gate audible Play/autoplay and `track_ready`.
 - Every required native detail/palette upload must acknowledge acceptance; a
@@ -54,7 +56,12 @@ engine with different timing or visuals.
 `browser_playback` owns per-call occurrence/selection/autoplay policy over captured
 rows and scalars. Navigation arrows validate their one bound song and scan visible
 occurrence tokens; they do not pin every visible audio path. Deliberate loads keep
-the complete supplying order. Large prepared browsers reserve a gesture immediately and freeze the complete supplying order on a joined worker. Selected media availability is checked on that worker; guarded submission still validates the current selected song and source. Pin snapshots are disposable preparation inputs, never source authority.
+the complete supplying order. Every complete prepared browser reserves a gesture
+immediately and freezes its supplying order on a joined worker, including small
+libraries. Selected media availability is checked on that worker; guarded
+submission still validates the current song and source. Highlighting the loaded
+occurrence uses prepared positions or selected-song scalar checks without another
+full order capture. Pin snapshots are disposable inputs, never source authority.
 `playback_loading.PlaybackLoadController` stages a desktop occurrence, reserves the
 PlayerBar load token, captures typed preparation inputs and commits/cancels only
 its navigation sequence. Its start result carries the committed cursor (including
@@ -226,6 +233,11 @@ the dedicated grid/BPM actions. These controllers never grant arbitrary source S
   Unstarted/captured intentions survive normal restart with their own formats.
 - Shutdown drains admitted work while Qt callbacks remain alive. No timeout or
   source switch can authorize destruction of an owned writer.
+- Explicit Quit also parks unstarted native My Tag assignments. Healthy RAM
+  clicks first become durable; active writes and their ACKs finish. An ordered
+  worker checkpoint must freshly prove the exact retained queue before closing.
+  A new tag or prep gesture cancels this tag Quit. Unsaved RAM/storage failures
+  remain attention; this path never discards their accepted values.
 - Explicit Quit stops starting native prep transactions and finishes active
   workers/acknowledgements. Healthy RAM admissions finish; failed RAM gestures and
   their blocked successors may be abandoned once idle. The last durable grid,
@@ -289,7 +301,9 @@ pose, colour reconstruction and the limits of motion diagnostics.
   neither the cache format nor public deck ABI, and adds no audio-callback work.
 - Paused/static rendering draws a dirty frame then pauses the display link.
   Moving/interactive rendering uses the display's negotiated cadence; it does not
-  force a high refresh rate onto a slower display.
+  force a high refresh rate onto a slower display. Legacy and independent 3BAND
+  fragments use eagerly compiled mode specializations; BLUE/RGB use the generic
+  pipeline. They share the same palette/coverage math and latency-one policy.
 - Resize commits the actual AppKit point size and Retina drawable synchronously.
   Final geometry must not appear stretched from an earlier frame.
   RGB attributes also refresh at every zoom when main height changes: their

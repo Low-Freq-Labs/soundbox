@@ -432,6 +432,9 @@ class PrepEditController(QObject):
 
     def _request(self, tid, kind, operation, value=0, **cue):
         self.quit_requested = False
+        cancel_tag_quit = getattr(self.tags, 'cancel_quit', None)
+        if callable(cancel_tag_quit):
+            cancel_tag_quit()
         quit_saves = getattr(self.window, '_quit_saves', None)
         if quit_saves is not None:
             quit_saves.requested = False

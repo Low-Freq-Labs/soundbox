@@ -36,8 +36,10 @@ class OptimisticCueOverlay(unittest.TestCase):
             pb._track_id=identity;pb._src_path=str(path);pb._pending_autoplay=False
             pb._live_cues=None;pb.cue_panel.set_cues([])
             pb.refresh_live_cues(identity,path,kwargs['cues'])
-        with mock.patch.object(pb,'play_track',side_effect=load):
+        with mock.patch.object(pb,'play_track',side_effect=load) as submitted:
             self.assertTrue(self.window._open_track(self.window.lib.tracks_by_id[tid],False))
+            self.wait(lambda:submitted.called)
+            self.assertEqual(pb.current_track(),tid)
 
     def add_track(self):
         w=self.window

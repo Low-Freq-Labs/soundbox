@@ -2474,15 +2474,14 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         """Loading a track ALWAYS highlights it in the visible browser — a
         playing track with no visible cursor is disorienting. No-op when the
         track isn't in the current view (e.g. a different playlist)."""
-        captured = self._browser_playback_capture()
-        if captured is None:
+        if self.lib is None:
             return False
-        cursor = captured.loaded_cursor(
+        rows = self._browser_playback_rows()
+        loaded_row = rows.loaded_row(
             self.lib, self._navigation().committed, tid,
-            row=self.table.currentIndex().row() if captured.table_rows is not None else None)
-        if cursor is None:
+            row=self.table.currentIndex().row() if rows.table else None)
+        if loaded_row is None:
             return False
-        occurrence = cursor.index
         if self.stack.currentWidget() is self.artists_view:
             selected = self._selected_track()
             if selected is not None and selected.track_id == tid:
@@ -2503,7 +2502,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return False
         if self.stack.currentIndex() != 0:
             return False  # device browser etc. — nothing to highlight
-        i = captured.table_rows[occurrence]
+        i = loaded_row
         cur = self.table.currentIndex()
         if not (cur.isValid() and cur.row() == i):
             col = cur.column() if cur.isValid() else 0
@@ -3987,7 +3986,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             # still rebuilds every changed row and preserves fresh source data.
             self._artists_library=self.lib
         collection_refresh=(
-            (tuple(affected),previous_browser_generation,current_browser_context)
+            (tuple(affected),previous_browser_generation,current_artists_context)
             if prepared_only and same_registry else None)
         if (prepared_only and same_registry
                 and getattr(self,'_tree_browser_context',None)==current_browser_context):
@@ -4153,6 +4152,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         from .trees import NATIVE_BINDING_ROLE
         native_library=presentation or self.lib
         native_rows={row['ID']:row for row in (getattr(native_library,'source_playlist_catalog',None) or {}).get('nodes',[])}
+        # Retire the previous pending projection before preparing the complete
+        # replacement. Invalidating afterward discards those freshly built rows.
+        self._native_pending_changed(presentation=presentation)
         cur = self.tree.currentItem()
         identity_role=Qt.UserRole+82
         current_id=cur.data(0,identity_role) if cur else None
@@ -4229,7 +4231,6 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             visible = collect = reconcile = None
             self.tree.blockSignals(blocked)
             self.tree.setUpdatesEnabled(updates)
-        self._native_pending_changed(presentation=presentation)
         from .prepared_browser import context as browser_context
         self._tree_browser_context=browser_context(self)
 
@@ -5694,13 +5695,16 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._browser_views = views
         self._browser_sort_inputs = inputs
         self._browser_views_owner = self.lib
+        self._browser_views_artwork_owner = self.art_cache
         self._browser_views_retained = views
         self._browser_prepared_structure_revision = self._browser_structure_revision
-        from .prepared_browser import context
+        from .prepared_browser import context, artists_context
         self._browser_views_context = context(self)
+        self._browser_collection_context = artists_context(self)
+        self._browser_views_source_revision = (self.lib.source_playlist_catalog or {}).get('revision')
         self._browser_collection_sort_keys = collection_sort_keys
         rows = views.rows_by_id
-        if len(self.lib.tracks_by_id) >= 10_000 and self._playback_preparation is None:
+        if self._playback_preparation is None:
             from .playback_preparation import PlaybackPreparation
             self._playback_preparation = PlaybackPreparation(self.player_bar, self._navigation(), self)
         if self._playback_preparation is not None:
@@ -5718,9 +5722,13 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
     def _activate_prepared_view(self, key, *, path=None, custom=None):
         views = self._browser_views
         if (views is None or self._browser_views_owner is not self.lib
-                or views.generation != self._cache_gen):
+                or views.generation != self._cache_gen
+                or getattr(self, '_browser_views_artwork_owner', None) is not self.art_cache):
             return False
         if path is not None:
+            if ((self.lib.source_playlist_catalog or {}).get('revision')
+                    != getattr(self, '_browser_views_source_revision', object())):
+                return False
             projection = views.playlist(path, getattr(self, '_active_native_playlist_id', None))
         elif custom is not None:
             projection = views.custom.get(custom)
@@ -5733,7 +5741,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return False
         self.model.set_projection(projection, reset_sort=key != getattr(self, '_view_key', None), view_key=key)
         if key == 'sb:Collection' and self.model._projection is projection:
-            self._collection_prepared = (self._browser_views_context, self._cache_gen,
+            self._collection_prepared = (self._browser_collection_context, self._cache_gen,
                                          self.model._all_rows, self._browser_collection_sort_keys)
         self.stack.setCurrentIndex(0)
         return True
@@ -5801,7 +5809,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         refresh = vars(self).get('_browser_refresh')
         if refresh is not None and refresh.pending and self._activate_prepared_view('sb:Collection'):
             return
-        from .prepared_browser import clean_row, context as browser_context
+        from .prepared_browser import clean_row, artists_context
         prepared=getattr(self,'_prepared_collection_refresh',None)
         baseline=getattr(self,'_collection_prepared',None)
         if (prepared is not None and baseline is not None
@@ -5846,7 +5854,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         positions={identity:index for index,identity in enumerate(self.lib.tracks_by_id)} if self.lib else {}
         sort_keys={track.track_id:(-self._landed_time(track),track.name.casefold(),track.name.lower(),
                                   positions[track.track_id]) for track in tracks}
-        self._collection_prepared=(browser_context(self),self._cache_gen,self.model._all_rows,sort_keys)
+        self._collection_prepared=(artists_context(self),self._cache_gen,self.model._all_rows,sort_keys)
         self.stack.setCurrentIndex(0)
 
     def _show_custom(self, name: str):
@@ -11712,6 +11720,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         prep = getattr(self, 'prep_controller', None)
         if prep is not None and (auto_close or getattr(prep, 'quit_requested', False)):
             prep.prepare_quit()
+        tags = getattr(self, 'tag_controller', None)
+        prepare_tags = getattr(tags, 'prepare_quit', None)
+        if callable(prepare_tags) and (auto_close or getattr(tags, 'quit_requested', False)):
+            prepare_tags()
         usb_pages=vars(self).get('usb_device_pages')
         if usb_pages is not None:usb_pages.flush_auto_settings()
         if not MainWindow._flush_settings_preferences(self):return True

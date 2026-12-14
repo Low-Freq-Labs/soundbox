@@ -36,9 +36,9 @@ class WaveformPreview(unittest.TestCase):
         source = native_deck_source()
         constants = '\n'.join(re.findall(
             r'constexpr float kWaveform(?:Display|Visibility)\w+ = [^;]+;', source))
-        helper = 'static float displayWaveformHeight(uint16_t' + source.split(
-            'static float displayWaveformHeight(uint16_t', 1)[1].split(
-            'static float displayWaveformHeight(float', 1)[0]
+        helper = 'static inline float displayWaveformHeight(uint16_t' + source.split(
+            'static inline float displayWaveformHeight(uint16_t', 1)[1].split(
+            'static inline float displayWaveformHeight(float', 1)[0]
         program = '\n'.join((
             '#include <algorithm>', '#include <cmath>', '#include <cstdint>',
             '#include <cstdio>', constants, helper,

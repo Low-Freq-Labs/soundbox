@@ -2,8 +2,8 @@
 
 Apple Silicon/macOS 14+ audio, rendering and process guards.
 
-- `SoundboxDeck.h`: public C ABI; `SoundboxDeck.mm`: lifecycle, decode, audio and rendering.
-- `WaveformShader.h`: exact Metal source, compiled during the existing deck initialization.
+- `SoundboxDeck.h`: public C ABI; `SoundboxDeck.mm`: lifecycle/ABI forwarding; [deck](deck/README.md) owns transport, audio, decoding, uploads and frame stages.
+- `WaveformShader.h`: embeds [shader fragments](shaders/README.md) as one Metal program, eagerly compiled during deck initialization.
 - `PresentedFrameState.h`: coherent presentation/statistics/reset; `PausedPresentation.h` retains dirty epochs until actual presentation, with bounded dropped/hidden-frame retries. Their pure C++ regressions need no AppKit.
 - `PlaybackState.h` fences terminal/start transitions; `GainEnvelope.h` gives the callback sole envelope progress ownership and nonblocking command reads.
 - Main BLUE uses native LUT/encoded gradients over a resident raw PWV5 spectral proxy; exact native pixel parity is unclaimed.

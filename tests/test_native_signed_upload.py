@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from tests.support.native_source import native_deck_source
+from tests.support.native_source import native_deck_source, native_deck_method
 
 HEADERS = r"""#import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -198,16 +198,18 @@ class NativeSignedUpload(unittest.TestCase):
         cls.directory = tempfile.TemporaryDirectory(prefix='soundbox-signed-upload-test-')
         cls.addClassCleanup(cls.directory.cleanup)
         source = native_deck_source()
-        helper_start = source.index('constexpr float kWaveformDisplayExponent')
-        helper_end = source.index('\nstruct WaveSample', helper_start)
-        helpers = source[helper_start:helper_end]
+        preparation = (Path(__file__).parents[1] / 'native/deck/WaveformPreparation.h').read_text()
+        helper_start = preparation.index('constexpr float kWaveformDisplayExponent')
+        helper_end = preparation.index('static inline std::vector<uint8_t> threeBandOverviewPixels')
+        helpers = preparation[helper_start:helper_end]
         divisors_start = source.index('constexpr std::array<uint32_t, 18> kAudioDetailMipDivisors')
         divisors_end = source.index('\n};', divisors_start) + 3
         helpers += source[divisors_start:divisors_end]
-        sample_start = source.index('struct AudioEnvelopeSample {', helper_end)
+        sample_start = source.index('struct AudioEnvelopeSample {')
         sample = source[sample_start:source.index('\nstruct GridVertex {', sample_start)]
-        start = source.index('    bool setAudioDetailRangeMips16(')
-        method = source[start:source.index('\n    void setUniformPosition(', start)]
+        sample += preparation[preparation.index('static inline bool audioDetailRangeLayout('):]
+        method = '\n'.join(native_deck_method(name, as_member=True)
+                           for name in ('setAudioDetailRangeMips16', 'installAudioDetail'))
         unit = Path(cls.directory.name) / 'upload.mm'
         observed, harness = WRAPPER.split('class UploadHarness {', 1)
         # Instrument the same generation reads in the extracted production
