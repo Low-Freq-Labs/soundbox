@@ -1,0 +1,103 @@
+"""Deliberately break production guards in a disposable checkout; require detection."""
+from __future__ import annotations
+
+import ast
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# These are specific fault models, not a mutation-score or a coverage percentage.
+FAULTS = (
+    dict(name='stale canonical save admitted', path='soundbox/state_repository.py',
+         method='StateRepository._check_revision',
+         selector='test_state_patch.StatePatches.test_competing_successful_save_even_noop_invalidates_patch'),
+    dict(name='corrupt waveform section accepted', path='soundbox/waveform_sections.py',
+         before='hashlib.sha256(unpacked).hexdigest() != row["sha256"]', after='False',
+         selector='test_waveform_sections.WaveformSections.test_damaged_or_mismatched_section_never_returns_partial_streams'),
+    dict(name='wrong source audio accepted', path='soundbox/source_acquisition.py',
+         before='value != contract.sha256', after='False',
+         selector='test_source_acquisition.AcquisitionTests.test_expected_digest_never_pairs_old_bytes_with_a_replacement_or_rewrite_epoch'),
+    dict(name='duplicate playlist occurrences lost', path='soundbox/library.py',
+         before='for key in playlist.effective_keys:', after='for key in dict.fromkeys(playlist.effective_keys):',
+         selector='test_export_snapshot.ExportSnapshotTests.test_selected_data_detaches_before_dispatch_and_each_materialization_is_independent'),
+    dict(name='replaced native source accepted', path='soundbox/native_source_ownership.py',
+         method='NativeSourceOwnership.verify',
+         selector='test_native_source_ownership.PhysicalSourceOwnership.test_equal_byte_source_replacement_refuses_owner_and_preserves_both_entities'),
+    dict(name='disabled native write permission admitted', path='soundbox/rekordbox_metadata_store.py',
+         method='SourceMetadataStore._accepted',
+         selector='test_rekordbox_metadata_store.NativeMetadataStore.test_old_other_domain_or_default_off_authority_never_admits_source_connection'),
+    dict(name='older ACK consumes a newer draft', path='soundbox/metadata_save.py',
+         before="tokens[local].get(editor) == proof['token']", after='True',
+         selector='test_metadata_save.CompleteMetadataSave.test_newer_equal_text_gesture_and_unrelated_drafts_survive_older_native_ack'),
+)
+
+
+def mutated_source(source, fault):
+    if 'method' in fault:
+        owner, name = fault['method'].split('.')
+        tree = ast.parse(source)
+        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner)
+        method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == name)
+        lines = source.splitlines(keepends=True)
+        indent = ' ' * method.body[0].col_offset
+        return ''.join(lines[:method.body[0].lineno-1]) + indent + 'return None\n' + ''.join(lines[method.end_lineno:])
+    if source.count(fault['before']) != 1:
+        raise ValueError('Fault no longer matches exactly once: ' + fault['name'])
+    return source.replace(fault['before'], fault['after'])
+
+
+def check_detection(report, selector, exit_code):
+    """A crash/import error is broken test infrastructure, not a detected regression."""
+    return (exit_code == 1 and report.get('scope') == 'focused'
+            and report.get('selected') == [selector] and report.get('executed') == [selector]
+            and report.get('ran') == 1 and report.get('passed') is False
+            and not report.get('skipped') and not report.get('expected_failures')
+            and not report.get('errors') and not report.get('unhandled_errors')
+            and selector in report.get('failures', []))
+
+
+def run_faults(directory, *, root=ROOT, baseline_ids):
+    """Reuse the complete gate's unmodified controls; never mutate the working tree."""
+    rows = []
+    directory.mkdir(parents=True, exist_ok=True)
+    for fault in FAULTS:
+        if fault['selector'] not in baseline_ids:
+            raise ValueError('Missing passing fault control: ' + fault['selector'])
+    with tempfile.TemporaryDirectory(prefix='soundbox-test-sensitivity-') as area:
+        clone = Path(area)
+        for name in ('soundbox', 'soundbox_personal', 'desktop', 'tests', 'scripts', 'research', 'profiles'):
+            shutil.copytree(root / name, clone / name,
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        for index, fault in enumerate(FAULTS):
+            path = clone / fault['path']
+            original = path.read_text()
+            path.write_text(mutated_source(original, fault))
+            report = clone / 'fault.json'
+            log = directory / f'fault-{index+1}.log'
+            started = time.monotonic()
+            try:
+                with log.open('w') as output:
+                    completed = subprocess.run(
+                        [sys.executable, str(clone / 'scripts/check_tests.py'), '--focus', fault['selector'],
+                         '--workers', '1', '--report', str(report)], cwd=clone,
+                        env={**os.environ, 'PYTHONDONTWRITEBYTECODE':'1', 'QT_QPA_PLATFORM':'offscreen',
+                             'PYTHONPATH':str(clone)}, stdout=output, stderr=subprocess.STDOUT,
+                        timeout=60)
+                value = json.loads(report.read_text()) if report.exists() else {}
+                detected = check_detection(value, fault['selector'], completed.returncode)
+                rows.append(dict(name=fault['name'], selector=fault['selector'], detected=detected,
+                                 exit_code=completed.returncode, seconds=time.monotonic()-started,
+                                 log=str(log), report=value))
+            finally:
+                path.write_text(original)
+            print('Fault check: ' + fault['name'] + (' — caught' if detected else ' — FAILED'), flush=True)
+            if not detected:
+                raise ValueError('Test did not detect the intended regression: ' + fault['name'] + '; see ' + str(log))
+    return rows

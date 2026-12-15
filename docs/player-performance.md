@@ -251,9 +251,10 @@ or authorize tests against a live source.
 
 The preparation/view/accepted-load extraction used the same native library,
 probe, protected fixture and 20 warm forced loads per mode before and after.
-Every sample remains in `build/source-review/cleanup-load-before.json`,
-`cleanup-load-after.json` and `cleanup-load-confirmation.json`. First loads are
-reported separately in those receipts; these are local observations, not budgets.
+The table records the completed comparison; intermediate after/confirmation
+artifacts have been retired. The compact before receipt remains at
+`build/source-review/cleanup-load-before.json`. These are local observations,
+not budgets or inputs required by the current release checks.
 
 | Mode | Before complete waveform median / p95 (ms) | After median / p95 (ms) | Confirmation median / p95 (ms) |
 | --- | --- | --- | --- |
@@ -332,11 +333,10 @@ commit, cloud hydration, fresh native source query or recipient hardware is test
 [benchmark_edit_pipeline.py](../scripts/benchmark_edit_pipeline.py) compares frozen
 source `859af2e…` with measured source `a439c7c…` using the same probe `848c10f…`, all
 60 pinned dependencies and private Python 3.14.10 runtime. The summary receipt is
-`build/source-review/edit-pipeline/release-source-comparison.json`. Independently
-verified `release-measurement-samples.json` in that directory retains every raw
-sample, refusal, source/runtime/artifact hash, median, nearest-rank p95/p99 and
-maximum from its six normal before/after reports. Full generated state/grid
-payloads are represented by hashes. No profiler, OS sampler, live-frame access
+`build/source-review/edit-pipeline/release-source-comparison.json`. The separate
+raw sample archive and generated state/grid payloads have been retired after
+the completed comparison. The summary records the measured outcomes; it is not
+a current release-check input. No profiler, OS sampler, live-frame access
 or GC configuration change was used in these comparison runs.
 
 Those edit-pressure timings qualify source `a439c7c…`, before the separately

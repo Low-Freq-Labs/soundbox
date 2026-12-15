@@ -118,6 +118,7 @@ class PreparedPublication(unittest.TestCase):
         root=Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.window=MainWindow(providers=Providers('public'),isolated_dir=root)
         self.addCleanup(self.window.deleteLater)
+        self.addCleanup(self.window.close)
         self.addCleanup(self.window.shutdown)
         self.window.lib=Library({str(i):Track(str(i),'Song '+str(i),'Artist',f'file:///missing/{i}.wav',
             bpm='140',source_uuid=f'00000000-0000-4000-8000-{i:012d}',source_tag_ids=[])

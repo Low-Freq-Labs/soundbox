@@ -13,6 +13,7 @@ required private fixtures. Ignored paths are not automatically disposable.
 | [soundbox_personal](../soundbox_personal/README.md) | Explicitly admitted optional providers |
 | [tests](../tests/README.md) | Generated fixtures, isolated regression cases and pinned fixture manifests |
 | [scripts](../scripts/README.md) | Build, package, validation and maintenance tooling |
+| [.github](../.github/README.md) | Explicitly dispatched offline macOS release validation |
 | [assets](../assets/README.md), [profiles](../profiles/README.md) | Bundled visuals and package composition |
 | [research](../research/README.md) | Offline prototypes; excluded from production imports/packages |
 | [docs](README.md) | Current behavior and technical operating guides |
@@ -42,6 +43,14 @@ capture identity. Preserve required bytes regardless of that naming.
 required inputs. Environment overrides select preserved offline copies; live
 mounts and aliases into device roots remain forbidden. Missing or changed inputs
 fail preflight, rather than being silently regenerated or rebaselined.
+
+The current default test inputs are the iPod `offline-lifecycle/20260926-163945`,
+CDJ `offline-integration-20261028` and waveform `20261001` captures, plus the
+Rust `toolchain-1.99` needed to build the helper. Older device captures, copied
+exports and completed experiment data are not release-check prerequisites.
+Retain compact summaries referenced by current documentation and the current
+interactive player's dependencies; do not retain an experiment's full outputs
+merely because its regression test remains active.
 
 ## User state
 

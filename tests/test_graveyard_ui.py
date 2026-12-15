@@ -25,6 +25,29 @@ class GraveyardStartupPresentation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
 
+    def test_delayed_background_preparation_refuses_a_destroyed_window(self):
+        from PySide6.QtCore import QCoreApplication,QEvent,QTimer
+        from desktop.app import MainWindow
+        from soundbox.providers import Providers
+        with tempfile.TemporaryDirectory() as area, \
+                mock.patch.object(MainWindow,'_refresh_devices'), \
+                mock.patch('soundbox.rekordbox_db.db_available',return_value=False):
+            window=MainWindow(providers=Providers('public'),isolated_dir=Path(area))
+            window.lib=Library({},[],'retired-fixture')
+            callback=window._maybe_fill_waveforms
+            self.assertIsNot(window.shutdown(),False)
+            self.assertTrue(window._shutdown_complete)
+            window.close();window.deleteLater()
+            QCoreApplication.sendPostedEvents(None,QEvent.DeferredDelete)
+            errors=[]
+            with mock.patch.object(window,'_analysis_priority_pending',side_effect=AssertionError('Retired preparation reached services')), \
+                    mock.patch('desktop.app.WaveformFillWorker') as worker, \
+                    mock.patch('sys.excepthook',side_effect=lambda _kind,error,_trace:errors.append(error)):
+                QTimer.singleShot(0,callback)
+                self.app.processEvents()
+            self.assertEqual(errors,[])
+            worker.assert_not_called()
+
     def test_helper_preparation_and_paired_commit_preserve_first_frame_after_identity_changes(self):
         from desktop.app import MainWindow
         from desktop.settings_page import _GRAVE_ROLE
@@ -169,7 +192,11 @@ class GraveyardUI(unittest.TestCase):
         self.enterContext(mock.patch.object(w,'_flash_status'))
         w._grave.selectAll()
 
-    def close(self):self.w.shutdown();self.w.close();self.w.deleteLater();self.app.processEvents()
+    def close(self):
+        result=self.w.shutdown()
+        self.assertIsNot(result,False,'Fixture shutdown refused: '+self.w.status_label.text())
+        self.assertTrue(self.w._shutdown_complete,'Fixture workers did not finish before window deletion')
+        self.w.close();self.w.deleteLater();self.app.processEvents()
     def wait(self,predicate):
         until=time.monotonic()+5
         while not predicate() and time.monotonic()<until:QTest.qWait(5)
@@ -932,12 +959,19 @@ class GraveyardUI(unittest.TestCase):
         with mock.patch.object(w.tag_controller,'run_removal_job',side_effect=capture):
             w.removal_controller.pump()
         self.assertEqual(len(callbacks),1)
+        turn=w.removal_controller._prepared_turn
+        self.assertIsNotNone(turn)
+        # This fixture captured a callback without starting a physical task.
+        # Retire its logical turn only after testing stale-result custody.
+        self.addCleanup(w.removal_controller._release_turn)
         replacement={**job,'folder':str(self.root/'different-plan'),'ids':['untouched']}
         w.settings[KEY]=deepcopy(replacement)
         with mock.patch.object(w,'_save_state') as save, mock.patch.object(w,'_resume_analysis_jobs') as resume:
             callbacks[0](SimpleNamespace(error='late original worker failure'))
         self.assertEqual(w.settings[KEY],replacement)
         save.assert_not_called();resume.assert_not_called()
+        self.assertIs(w.removal_controller._prepared_turn,turn)
+        self.assertFalse(w.removal_controller.flush_admission())
 
     def test_global_search_matches_graveyard_metadata_and_clears_invisible_selection(self):
         w=self.w;w.overrides['chosen']='Custom Artist';self.entries['chosen']['display']['bpm']='140.00'

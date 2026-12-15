@@ -1,109 +1,142 @@
-# Validation and release gate
+# Testing and release evidence
 
-The gate validates the current source tree. It does not certify a real rekordbox
-session, a recipient account, physical player behavior or an installed app's identity.
-Current artifact and installation facts belong in [HANDOFF](HANDOFF.md).
+`./check.sh` is the shared local/CI entry point. A passing count establishes the
+modeled behaviors that executed. It does not establish musical accuracy,
+perceptual waveform quality, physical-player compatibility or an installed app's
+identity. [HANDOFF](HANDOFF.md) records the installed baseline independently.
 
-## Environment
-
-Use the project `.venv` with Python 3.14 and pinned `requirements.txt`. Native
-checks require Apple Silicon macOS 14 or later, Apple's build tools, CMake and
-the pinned Rust kit. Fixture encoders require the configured FFmpeg/LAME tools.
-Build the native audio and CDJ helpers through the repository scripts; do not
-substitute a globally installed helper or silently omit an unavailable backend.
-
-Tests use owned temporary roots and isolated settings. Qt test mode alone does
-not suppress source, account or device discovery: each harness must also install
-the relevant discovery and credential guards before constructing its services.
-Never point generated writer fixtures at live AppData, a real native library,
-Keychain, a physical device or another application's session.
-
-## Choose focused coverage
+## Development
 
 ```sh
 ./check.sh --list-suites
 ./check.sh --suite tags playlists --level integration --plan
 ./check.sh --suite tags playlists --level integration
 ./check.sh --focus tests/test_sidebar_layout.py
+./check.sh --focus test_real_media_native --cocoa
 ```
 
-Named suites combine without duplicating tests. Levels are cumulative:
-`quick`, `integration`, then `recovery`. `--plan` lists the selected coverage
-without importing the tests. Focus selectors accept a test file or dotted
-module/class/method; use the runner's selectors rather than pytest syntax.
+Select the changed responsibility and its callers. Levels are cumulative: quick,
+integration, recovery. SQL/permission/journal/receipt/ACK changes require affected
+recovery cases. Worker/state changes need lifecycle, cancellation, Restore and
+shutdown checks. Native appearance/input need Cocoa checks. Planning imports no
+Qt or tests. Focused results remain focused evidence; never promote their union
+to a full release. Repeat passing checks only for changed inputs or an unresolved
+failure/performance concern.
 
-Choose coverage by the changed responsibility and its callers. Native SQL,
-authority, journal, receipt and canonical ACK changes require the affected
-recovery cases, including process loss and refusal before mutation. Combine the
-shared native infrastructure with the affected domain. Worker/state changes also
-need lifecycle, cancellation, Restore and shutdown coverage. UI appearance or
-macOS input changes need the relevant Cocoa/render checks.
-
-Focused evidence is recorded as focused evidence. It does not become a full-gate
-pass because several modules passed separately. Repeat a passing focused check
-only when its inputs changed or an unresolved concern requires it.
-
-## Complete gate
-
-Run the complete gate on the intended final tree before commit, push or wrap-up:
+## Complete source release gate
 
 ```sh
 ./check.sh --render
+./check.sh --verify
 ```
 
-Run this command directly. A wrapper, selected subset, skip, substituted fixture
-or weakened assertion is not an equivalent release gate. The gate includes
-layout/dependency/lint/type checks, native builds, protected fixture validation,
-and the complete discovered test inventory. Offscreen/UI/GPU work is partitioned
-across isolated Qt processes while keeping a module's fixtures together. Native
-Cocoa checks run serially with fresh process ownership.
+Bare `./check.sh` and `--release` run the same complete gate, including rendering.
+`scripts/validation.py` concurrently prepares installed dependency pins and
+requirements, lint, layout, types, native/CDJ builds/Rust tests and protected
+fixtures. Tests start after preparation joins. Up to six isolated offscreen
+processes keep module fixtures together; available cores/RAM bound concurrency.
+Cocoa follows serially. `--workers N` selects one through six offscreen processes.
+Measured module costs balance work; every discovered case remains eligible.
 
-Every discovered test must run exactly once. Missing or duplicated tests,
-failures, errors, skips and expected-failure substitutions prevent acceptance.
-The final verifier compares inventory and selected/executed reports across the
-phases; process exit status alone is insufficient. Timing weights affect
-scheduling only, never eligibility. The timing updater accepts complete passing
-reports rather than learning from partial or failed runs.
+Every discovered case must execute exactly once in the unmodified inventory
+across offscreen/Cocoa. The gate reconciles actual test-start identities, selection
+and durations, with zero failures, errors, skips or expected failures. Every
+worker carries the current run identity. Unhandled Qt/Python callbacks, thread
+exceptions and destructor errors fail independently of unittest's assertion
+count. Missing reports, changed inventories, process exits and earlier green
+results cannot grant a pass. JUnit retains these failures too.
 
-Reports under `build/check` identify selection, platform, outcomes and timing.
-Keep compact current result receipts. Completed copied databases, state captures,
-package scratch and other diagnostic payloads follow the cleanup rules in
-[PROJECT_LAYOUT](PROJECT_LAYOUT.md); unfinished recovery is preserved.
+[Release coverage](../scripts/release-coverage.json) declares required workflow
+evidence and its limits, from durable state and permissions through prep, playback,
+media, drafts, artwork, removal, devices, providers and package boundaries. Every
+declared selector must execute. These are scenarios, not a coverage percentage
+or a claim that every possible regression has an oracle.
+
+The final stage deliberately breaks seven production behaviors in a disposable
+copy: stale-save refusal, waveform integrity, source-audio integrity, duplicate
+playlist occurrences, physical source identity, disabled write permission and
+newer-draft preservation during ACK. The corresponding behavioral tests must
+catch each fault with assertions. Survivors, import errors, crashes, exceptions,
+skips and timeouts get no detection credit. The full gate supplies unmodified
+controls; fault runs are separate experiments.
+
+One exclusive gate owns `build/check`. Its current `release.json` binds exact
+tracked/new/deleted inputs, environment, native binaries, protected fixtures,
+stage timings, workflow evidence and fault outcomes. `junit.xml` supports CI;
+phase/worker logs retain failures. New runs invalidate earlier success before work.
+
+`--verify` runs no tests. It checks that complete passing evidence still matches
+software, environment, native binaries, protected fixtures and actual execution
+reports. Prose-only changes under `docs/`, folder READMEs or CONTRIBUTING receive
+a fresh layout/link check and update the current documentation receipt, retaining
+the unchanged software's test evidence. Executable Markdown, symlinks, agent
+instructions, tests, policies, workflow configuration and all other software
+inputs require a complete fresh gate. This avoids repeating thousands of runtime
+checks after writing handoff notes without hiding a changed test/program input.
+
+## Oracles and fixtures
+
+Assert observable values and failures at the responsible boundary. Generated
+records, malformed packets, exact PCM signals and disposable databases are useful
+for boundary/recovery tests. They do not prove real music sounds right or a
+waveform looks right. Helper names, source substrings and preferred implementation
+choices are not behavioral oracles. Architectural dependencies, byte formats and
+compiler/source parity have explicit static/integrity purposes.
+
+Real-media journeys use the pinned supplied recording and temporary 16/24-bit
+WAV, 24-bit AIFF, FLAC, MP3 and AAC derivatives. FFmpeg independently checks samples
+and channel order where libsndfile supports the codec; ffprobe checks container
+and packet clocks, including encoder delay/padding. Production analysis, complete
+cache readback/corruption, retagged export and muted native load/switch/play/pause/
+seek/end run against real music. Actual Metal presentation checks overview/detail
+in BLUE/RGB/3BAND at wide, middle and close zooms. This is one recording, not a
+representative music-quality corpus or a colour-pumping/listening verdict.
+
+Compiled numerical tests retain independent oracles and mutation controls where
+present. Frozen palette checks describe their reference pixels. Neither can
+overrule an observed visual defect. Sonny's interactive review controls visual
+acceptance; do not encode an unresolved appearance as approved.
+
+Tests own temporary AppData/settings and suppress discovery, credentials and
+network at the relevant boundary; test mode alone is insufficient. Encrypted
+fixtures prove transaction/refusal/recovery behavior, without granting new native
+compatibility. Preserve pinned native evidence, originals and unfinished recovery.
+Never point tests at real AppData, Keychain, a native library, another app or a
+physical device. FAT32/exFAT cases use private disposable images; detach only the
+captured owned session without force, and retain images on failed detach. No
+APFS fallback or skip replaces required filesystem evidence.
 
 ## Protected offline inputs
 
-`scripts/check_fixtures.py` validates the required reference roots and their pinned
-manifests. These inputs live outside the documentation tree and remain protected
-when documentation is replaced. The supported overrides are:
+Use `.venv`, Python 3.14 and pinned `requirements.txt`. Package metadata verifies
+installed pins/dependencies; pip need not be installed. Native checks need Apple
+Silicon macOS 14+, Apple build tools, CMake, pinned Rust 1.99, FFmpeg/ffprobe and
+configured fixture encoders. Cocoa needs a logged-in GUI session. Unavailable
+backends/private inputs fail setup, never skip.
 
-- `SOUNDBOX_IPOD_CAPTURE` for the offline iPod lifecycle capture.
-- `SOUNDBOX_WAVEFORM_REFERENCE` for native waveform references.
-- `SOUNDBOX_CDJ_REFERENCE` for the CDJ integration reference.
+`scripts/check_fixtures.py` validates protected offline inputs. Overrides:
 
-The waveform and CDJ manifests in `tests/fixtures` pin the required bytes.
-Unavailable private fixtures are a setup failure, not permission to regenerate,
-rebaseline or replace them with weaker samples. Live `/Volumes` and `/dev` inputs,
-including aliases and symlink escapes into those locations, are rejected by the
-offline reference path checks.
+- `SOUNDBOX_IPOD_CAPTURE`: preserved offline iPod lifecycle capture.
+- `SOUNDBOX_WAVEFORM_REFERENCE`: immutable source/cache/native reference frames.
+- `SOUNDBOX_CDJ_REFERENCE`: immutable CDJ integration capture.
+- `SOUNDBOX_RUST_KIT`: pinned Rust kit root.
 
-Filesystem cases use disposable FAT32/exFAT images with temporary non-browsable
-mounts. They do not enumerate or erase physical devices. Detach only the captured
-owned session without force; retain its backing image if detach fails. A mount or
-filesystem failure stays a failure rather than becoming an APFS fallback or skip.
+Tracked manifests pin waveform/CDJ bytes. The release receipt also fingerprints
+every consumed iPod iTunes/artwork/device file and directory membership, refusing
+redirects or changes during hashing. Never regenerate/rebaseline inputs for green. Live device roots and redirects remain forbidden.
 
-## Evidence boundaries
+## Continuous validation
 
-Meaningful native writer checks use encrypted temporary databases, real source
-observations, typed CAS, shared ownership, journals, readback and canonical ACK.
-An injected store can test orchestration but cannot stand in for production
-admission. Positive synthetic schema bindings must be identified as synthetic;
-they do not establish new native Main/reopen acceptance.
+The [GitHub workflow](../.github/README.md) is explicitly dispatched to a
+`self-hosted, macOS, ARM64, soundbox-offline` runner. It runs the identical complete
+command. Keep fixture/toolchain roots and pinned `SOUNDBOX_CI_VENV` outside its
+disposable checkout; the workflow links `.venv`. Reports stay on the runner;
+private payloads are not uploaded. Workflow files do not register or activate a
+runner. Routing follows [GitHub's labels contract](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/use-in-a-workflow).
 
-Package checks compare the actual built runtime and profile composition with the
-validated source. They do not restamp an older binary or install it. A runtime
-handoff follows the guarded install/relaunch procedure in
-[runtime contracts](runtime-contracts.md). Building or testing grants no automated
-control of real applications, live-source writes, account access or device work.
-
-See [getting started](getting-started.md), [developer map](developer-map.md),
-[installer](macos-installer.md) and [device boundaries](DEVICES.md).
+Package qualification and actual installation remain separate from source tests.
+A release handoff still needs a fresh package, composition/signing checks and
+[guarded installation](runtime-contracts.md). Tests grant no live-source writes,
+automated real-app input or physical-device work. Follow [retention](PROJECT_LAYOUT.md)
+for completed scratch. No runtime or test-count target justifies reducing
+meaningful coverage.

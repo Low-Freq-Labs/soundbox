@@ -2,7 +2,8 @@
 
 Maintained build checks, fixture validation, isolated probes and explicit research entry points.
 
-- `check_tests.py` / `verify_test_reports.py`: isolated selected/area checks and exact full gates.
+- `validation.py` / `validation_inputs.py` / `validation_sensitivity.py`: shared local/CI gate, exact input receipts and deliberate fault detection.
+- `check_tests.py` / `verify_test_reports.py`: isolated execution and inventory reconciliation.
 - `test_suites.py` / `test-suites.json`: static named areas, cumulative levels and platform plans.
 - `update_test_costs.py`: scheduling hints from complete passing timing reports.
 - `check_fixtures.py` / `check_cdj_vendor.py`: immutable private fixtures and pinned vendor integrity.
@@ -17,9 +18,8 @@ Maintained build checks, fixture validation, isolated probes and explicit resear
 - `benchmark_edit_pipeline.py`: retained-history mixed-edit/SQL/readback/ACK stress; `benchmark_prep_responsiveness.py`: bounded full-value evidence for paced long-grid edits and rapid bursts, with independent replay; see [browser responsiveness](../docs/browser-responsiveness.md).
 - `prove_*`: scoped research tools; historical receipts do not authorize source publication.
 
-Run from the root with `PYTHONPATH=. ./.venv/bin/python scripts/NAME.py`.
 Use `./check.sh --list-suites`, then `--suite AREA... --level LEVEL`; `--plan` previews without Qt.
 Exact `--focus SELECTOR... [--cocoa]` remains available; run relevant static checks too.
-Before commit/push run `./check.sh --render`; never filter away its exit status.
+Before publication run `./check.sh --render`; `--verify` checks complete evidence for identical inputs.
 Tools must isolate AppData, disable discovery and avoid live Keychain/source/device access by default.
 See [release gate](../docs/test-release-gate.md) and [layout/retention](../docs/PROJECT_LAYOUT.md).

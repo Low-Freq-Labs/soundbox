@@ -1,85 +1,60 @@
-# Installed SoundBox 215
+# Installed SoundBox 216
 
-Personal build 215 is installed at `/Applications/Soundbox.app`, normally opened
-and visually verified Ready. Build 191 remains the accepted ground-zero reference.
-Sonny chose the [color pumping investigation](NEXT_SESSION.md) for the next session.
-
-## Installed identity
-
-- Python 3.14.10 and pinned requirements; fresh personal local build 215.
-- Exact application fingerprint, executable/native hashes, signed section manifest,
-  frozen inputs and installation/runtime results are in the compact current receipts
-  under `build/source-review/control-writes-current`.
-
-The package records its actual Git revision
-`898f524225132fc7e348a3f4b6aa1f0ac79304dd`, Git build 196, dirty-source flag and
-explicit local build 215. It was built freshly before the wrap-up commit; those
-provenance fields remain truthful. Strict signing, source/profile/PYZ composition,
-isolated native/process/SQLCipher/AES runtime and a packaged 10,000-row browser
-helper pass. All 25 file-backed native sections match the compiled renderer.
-The preserved custom Finder icon remains outside signed Contents.
+Personal build 216 is installed at `/Applications/Soundbox.app`, normally opened
+and visually verified Ready. Build 191 remains the accepted ground-zero baseline.
+The [testing rebuild](test-release-gate.md) is complete before the
+[color pumping investigation](NEXT_SESSION.md).
 
 ## Current behavior
 
-Every complete prepared browser loads through background order/media preparation,
-including ordinary small libraries. Loaded highlighting resolves its exact
-occurrence without another complete order capture. Tag readback avoids a duplicate
-browser rebuild while retaining fresh rows, selection, drafts and source fences.
+Delayed waveform preparation refuses shutdown before reading library state or
+accessing services/widgets. Its regression delivers the retained callback after
+C++ window deletion. The existing complete-readiness, controls, background-write,
+source permission, durable-save and recovery behavior remains; see
+[runtime contracts](runtime-contracts.md) and [controls/writes](control-write-reliability.md).
 
-Shared source-worker launch exceptions release busy ownership and retain explicit
-failure, including exceptions with empty messages. StateCommitter continuations
-keep durable-save ownership through failed launches. TaskOwner waits for actual
-thread cleanup through zero-timeout join polls while Qt input continues.
+The Metal cleanup and ABI 9 remain intact. BLUE/RGB pumping is unresolved across
+all zooms. This build contains no color remedy or visual acceptance of one.
+The [rendering map](waveform-rendering.md) records current ownership and invariants.
 
-Explicit Quit completes active tag work/ACKs and healthy RAM admission, then freshly
-verifies and retains unstarted durable tag assignments. A new tag/prep gesture
-cancels pending tag Quit. Unsaved RAM failures remain visible attention. Existing
-prep FIFO, exact acknowledgement lineage, native permission/CAS/journal guards and
-recovery remain. See [controls and writes](control-write-reliability.md).
+## Qualification
 
-The Metal cleanup separates deck responsibilities under `native/deck/` and the
-embedded program under `native/shaders/`. `WaveformFrame` carries one coherent
-surface snapshot through frame stages. Legacy and 3BAND use eager mode-specialized
-fragments to reduce GPU work. All palette/coverage math remains shared; output
-matches the generic pipeline byte for byte across 468 generated frames. BLUE/RGB
-retain the generic pipeline. ABI 9, accepted paused appearance and independent
-modes remain intact. The RGB/BLUE color pumping
-is unresolved at all zooms; this release makes no claim to fix it. The
-[rendering map](waveform-rendering.md) identifies current entry points and limits.
+The complete `./check.sh --render` passes 8,127 cases exactly once: 8,007
+offscreen and 120 Cocoa, with zero skips, expected failures or uncaught errors.
+Dependency pins, lint, layout, types, native/CDJ builds and Rust tests, protected
+fixtures, rendering and exact execution inventory pass. Seven deliberate faults
+are caught by behavioral assertions in disposable copies. Evidence lives in
+`build/check/release.json`; unchanged software retains it through `--verify`,
+with fresh layout/link checks for prose-only documentation.
 
-## Qualification and handoff
+The fresh personal package uses Python 3.14.10 and pinned requirements. Its signed
+metadata truthfully records Git revision `3cd7fa3091af0973e7c8d20c5b0f47f0582763ca`,
+Git build 197, dirty source and explicit local build 216. It was built before the
+wrap-up commit; it has not been restamped. Strict signature, profile/privacy/
+notices, actual packaged Python code and all file-backed native sections match
+the qualified inputs. Isolated native/process/SQLCipher/AES runtime and complete
+10,000-row packaged browser readiness pass. This is local package qualification,
+not physical-device or perceptual color acceptance.
 
-The complete bare `./check.sh --render` passes all 8,153 discovered tests exactly
-once: 8,035 offscreen and 118 Cocoa, zero skips or expected failures. Lint, layout,
-types, native/CDJ builds, required immutable fixtures, rendering and inventory
-verification pass. The final wrap-up gate includes these current handoff notes;
-the complete frozen source matches the qualified package inputs. The cadence
-assertions retain their original presentation-count, FPS and maximum-gap limits.
-A bounded 16-test cadence run supplements the complete gate; timing checks do not
-establish a hard deadline guarantee under arbitrary system scheduling.
+## Installation and runtime
 
-Isolated native tests hold tag admission, source write, readback and local ACK
-separately while loading songs and operating Play/Pause, Hot/Memory cues, Session
-CUE, seeking, track arrows and a new cue. Failure/recovery checks preserve captured
-requests, receipts and durable queues. The original intermittent player-only
-stall was not independently reproduced; these checks do not establish a universal
-latency or live-source qualification.
+Guarded replacement held the actual AppData lock, refused state recovery,
+captured canonical bytes with every referenced record, permissions, preferences
+and the full Finder icon/resource fork, and verified them before normal launch.
+Exclusive no-replace moves retained one previous app through runtime verification.
+The native process check retained all refusals, with an independently reviewed
+exact-boot/process/code-identity observation for an inaccessible Apple system
+process. No elevation, real-app input/termination, source replay or restoration
+was used.
 
-Guarded replacement held the actual AppData lock, captured canonical bytes and
-referenced records, permissions, preferences and icon, and verified them before
-normal launch. Native process preflight and the actual AppData lock guard replacement.
-No elevation, app termination, automated app input or manual replay was used.
+The launched executable/native/Python mappings match build 216. Canonical state,
+referenced records, curation, permissions, logical preferences and custom icon
+matched the capture at handoff. Subsequent live zoom/autoplay changes were
+preserved. The normal browser showed Ready; playback behavior was qualified in
+isolated tests, without automating input in the real app.
 
-The running executable/native/Python mappings match the installed package.
-Actual curation roots and all captured referenced records were preserved.
-Settings, permission files, logical preferences and the icon matched the capture;
-any user changes made during runtime remain owned by the user. The browser showed
-Ready with its saved window geometry and no selected track. Loaded-track waveform,
-cue and transport behavior was exercised in isolated Cocoa tests; no live app
-input or source-write replay was automated.
-
-The one previous app and completed installation capture, duplicate package,
-packaging scratch and runtime image were retired after verified handoff. Compact
-current receipts remain under `build/source-review/control-writes-current`.
-Live curation, originals, unfinished recovery, required fixtures and useful color
-controls remain protected.
+The previous app, installation capture, duplicate package, compiler/test scratch
+and completed experiment outputs were retired after verified handoff. Compact
+current package/install/runtime/retirement receipts remain under
+`build/source-review/testing-current`. Live curation, originals, unfinished
+recovery, required fixtures and current interactive player dependencies remain.

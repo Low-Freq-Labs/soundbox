@@ -61,6 +61,12 @@ full-library projections and image decoding in a gesture or row renderer.
 
 ## Timers and shared test windows
 
+Unscoped single-shot callbacks can outlive window shutdown and C++ widget
+deletion. Background preparation checks `_shutting_down` before library/service
+access; stopping a periodic timer alone does not cancel an earlier single shot.
+Test fixture teardown must complete shutdown, close visible editors/windows and
+then delete them. Unhandled callback/thread/destructor exceptions fail the gate.
+
 A single-shot timer need not be active while its work is already owned.
 Waveform preparation stops the periodic timer during a pass and rearms it, or
 queues the required rescan, from the joined completion callback.

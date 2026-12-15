@@ -212,6 +212,8 @@ StateCommitter launches use owned failure delivery; a failed launch cannot stran
 a busy reservation.
 Exceptions without text still report an explicit failure, never a success.
 Close admission before shutdown/restore and keep Qt dispatching while draining.
+Delayed waveform-preparation callbacks refuse shutdown before reading library
+state or touching preparation services, including callbacks retained past widget deletion.
 Callbacks retire their captured instance, not whichever worker now occupies a field.
 
 Retained menus, dialogs, editors and results bind source/song, occurrence, load,
@@ -258,8 +260,14 @@ for concrete implementation and test traps.
 
 Use Python 3.14 and `.venv`. Choose affected named suites/depth or exact selectors;
 writer/SQL/journal/ACK changes require recovery coverage. The complete
-`./check.sh --render` runs every discovered test exactly once, without skips,
-weakened oracles or substituted fixtures. Focused checks are not a full-gate pass.
+`./check.sh --render` runs every discovered test exactly once in its unmodified
+inventory, without skips, weakened oracles or substituted fixtures. Separate
+disposable fault runs require assertions to detect intentionally broken guards.
+The gate binds exact inputs and actual execution; `--verify` retains an existing
+complete result only while its software/environment/native/fixture inputs match;
+prose-only documentation gets a fresh layout/link check. Focused checks are not
+a full-gate pass. Real music, numerical behavior and visual judgment have distinct
+evidence boundaries in [release checks](test-release-gate.md).
 
 Personal/public packages use `Soundbox.spec` and `build_composition`. Verify signing,
 actual packaged code, startup hook order, source fingerprint, profile, native

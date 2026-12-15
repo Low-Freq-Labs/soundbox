@@ -3,6 +3,7 @@
 Pure reusable builders and source readers, separate from discovered test modules.
 
 - `audio.py`: generated bare PCM input for native registration fixtures.
+- `real_media.py`: disposable codec derivatives and independent FFmpeg facts from the pinned real recording.
 - `library.py`: deterministic XML builders for library/export fixtures.
 - `native_library.py`: synthetic encrypted DB fixtures; never source authority.
 - `native_source.py`: canonical native/shader source loading used by independent oracles.

@@ -10530,6 +10530,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
 
     def _maybe_fill_waveforms(self):
         """Prepare and continuously revalidate canonical V5 records."""
+        if getattr(self, "_shutting_down", False):
+            return
         if getattr(self, "_state_maintenance", False):
             return
         if self.lib is None:

@@ -1,7 +1,20 @@
-# Color pumping investigation
+# Testing qualified before color pumping
 
-Sonny chose a deep dive into the color pumping issue for the next session.
-[HANDOFF](HANDOFF.md) records installed build 215 and its actual runtime handoff.
+Sonny requested a testing-system rebuild before the color pumping investigation:
+trustworthy regression/release coverage with wasted work removed, without a
+numerical runtime target. [Release checks](test-release-gate.md) describe the
+shared local/CI gate, exact evidence and real-media/fault-detection boundaries.
+Installed build 216 passes all 8,127 cases with zero skips or uncaught exceptions,
+plus seven deliberate-fault checks. The final gate measured 17m01s including a five-minute rebuild of deleted Rust
+compiler caches; this is a measured result, not a time target. Current evidence is `build/check/release.json`.
+Unchanged inputs verify in about half a second; prose-only updates get fresh
+layout/link validation while retaining the unchanged software's test evidence.
+The source also refuses delayed waveform preparation after window shutdown;
+its regression delivers the captured callback after C++ window deletion.
+Fresh build 216 is installed and verified running with the existing curated
+state preserved. All issues found during testing and independent review are
+resolved; retained regression tests are current coverage, not unfinished work.
+[HANDOFF](HANDOFF.md) records its actual runtime handoff. No color remedy is accepted.
 Preserve the completed Metal cleanup and controls/background-write fixes.
 
 The RGB/BLUE darkening/pulsating report remains unresolved across all zooms.

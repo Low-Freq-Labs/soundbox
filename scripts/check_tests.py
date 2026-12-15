@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor,as_completed
 from unittest import mock
@@ -21,6 +24,39 @@ from scripts.test_suites import LEVELS, NATIVE_MODULES, load_catalog, normalize_
 _COCOA_TEST_ARGUMENTS = ('-ApplePersistenceIgnoreState','YES',
                          '-NSIgnorePersistentState','YES',
                          '-NSQuitAlwaysKeepsWindows','NO')
+_UNHANDLED_ERRORS = []
+_ERROR_STATE = dict(context='discovery or module fixtures', published=False)
+
+
+def _unhandled(kind, error_type, error, trace, *, state=_ERROR_STATE, errors=_UNHANDLED_ERRORS,
+               format_error=traceback.format_exception, stream=sys.__stderr__, exit_process=os._exit):
+    # Captured defaults remain valid during interpreter teardown. A late error
+    # cannot turn a previously written passing child report into release proof:
+    # the parent also requires a zero process exit. 70 distinguishes this from
+    # an assertion failure expected by the deliberate-fault experiments.
+    try:
+        detail = ''.join(format_error(error_type, error, trace))
+        errors.append(dict(kind=kind, context=state['context'], traceback=detail))
+        print(f'Unhandled {kind} during {state["context"]}:\n{detail}', file=stream, flush=True)
+    finally:
+        if state['published']:
+            exit_process(70)
+
+
+def _install_error_hooks():
+    # Qt invokes sys.excepthook for failed Python slots/overrides instead of
+    # raising into unittest. A traceback must never leave a passing receipt.
+    sys.excepthook = lambda kind, error, trace, record=_unhandled: record('callback', kind, error, trace)
+    sys.unraisablehook = lambda args, record=_unhandled: record('unraisable', args.exc_type, args.exc_value, args.exc_traceback)
+    threading.excepthook = lambda args, record=_unhandled: record('thread', args.exc_type, args.exc_value, args.exc_traceback)
+
+
+def _summarize_unhandled(errors):
+    if not errors:return
+    print(f'Unhandled asynchronous errors: {len(errors)}',file=sys.stderr)
+    for (context,message),count in Counter(
+            (error['context'],error['traceback'].splitlines()[-1]) for error in errors).items():
+        print(f'  {count}x {context}: {message[-400:]}',file=sys.stderr)
 
 
 def qt_test_python_command(code,*arguments,platform=None):
@@ -65,6 +101,15 @@ class TimedResult(unittest.TextTestResult):
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
         self.case_timings=[]
+        self.executed=[]
+
+    def wasSuccessful(self):
+        return super().wasSuccessful() and not _UNHANDLED_ERRORS
+
+    def startTest(self,test):
+        _ERROR_STATE['context'] = test.id()
+        self.executed.append(test.id())
+        super().startTest(test)
 
     def stopTest(self,test):
         super().stopTest(test)
@@ -154,13 +199,19 @@ def parallel(args,inventory,ids,discovery_seconds):
             if not value['passed'] or value['exit_code']:
                 print(log.read_text()[-18000:],file=sys.stderr)
     result=dict(scope='full',phase=args.phase,inventory=inventory,selected=ids,
+        platform='offscreen' if args.phase=='offscreen' else 'cocoa',
         ran=sum(w['ran'] for w in workers),skipped=sum(w['skipped'] for w in workers),
-        expected_failures=sum(w['expected_failures'] for w in workers),passed=True,
+        expected_failures=sum(w['expected_failures'] for w in workers),passed=not _UNHANDLED_ERRORS,
         discovery_seconds=discovery_seconds,elapsed_seconds=time.monotonic()-started,
-        case_timings=[case for w in workers for case in w.get('case_timings',[])],workers=workers)
+        case_timings=[case for w in workers for case in w.get('case_timings',[])],
+        executed=[identity for w in workers for identity in w.get('executed',[])],
+        unhandled_errors=[error for w in workers for error in w.get('unhandled_errors',[])]+_UNHANDLED_ERRORS,
+        run_id=os.environ.get('SOUNDBOX_VALIDATION_RUN'),workers=workers)
     try:verify_workers(result)
     except ValueError as exc:result['passed']=False;print(str(exc),file=sys.stderr)
+    _summarize_unhandled(result['unhandled_errors'])
     args.report.write_text(json.dumps(result,indent=2)+'\n')
+    _ERROR_STATE['published'] = True
     return 0 if result['passed'] else 1
 
 
@@ -269,7 +320,7 @@ def main():
     expected_platform = 'cocoa' if args.phase == 'native' else 'offscreen'
     if os.environ.get('QT_QPA_PLATFORM') != expected_platform:
         parser.error(f'{args.phase} requires QT_QPA_PLATFORM={expected_platform}')
-    if args.workers<1 or args.workers>3:parser.error('Use one to three isolated workers')
+    if args.workers<1 or args.workers>6:parser.error('Use one to six isolated workers')
     # A failed discovery/process must never leave an older green aggregate at
     # this run's report path. Worker reports have the same rule below.
     args.report.unlink(missing_ok=True)
@@ -306,18 +357,27 @@ def main():
     # case objects so its ordinary per-case release can retire Qt resources.
     del cases, selected
     result = unittest.TextTestRunner(verbosity=1, buffer=True, durations=15,resultclass=TimedResult).run(suite)
+    _summarize_unhandled(_UNHANDLED_ERRORS)
     elapsed=time.monotonic()-started
-    ok = (result.wasSuccessful() and not result.skipped and not result.expectedFailures
+    ok = (result.wasSuccessful() and not result.skipped and not result.expectedFailures and not _UNHANDLED_ERRORS
           and result.testsRun == len(ids))
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps({'scope':'focused' if args.focus else 'full',
         'selectors':args.focus, 'platform':expected_platform, 'phase': args.phase, 'inventory': all_ids,
         'selected': ids, 'ran': result.testsRun, 'skipped': len(result.skipped),
         'expected_failures': len(result.expectedFailures), 'passed': ok,
+        'executed': result.executed, 'run_id':os.environ.get('SOUNDBOX_VALIDATION_RUN'),
+        'failures':[getattr(case,'test_case',case).id() for case,_ in result.failures],
+        'errors':[getattr(case,'test_case',case).id() for case,_ in result.errors],
+        'unhandled_errors':_UNHANDLED_ERRORS,
+        'skipped_cases':[dict(id=case.id(),reason=reason) for case,reason in result.skipped],
+        'expected_failure_cases':[case.id() for case,_ in result.expectedFailures],
+        'unexpected_success_cases':[case.id() for case in result.unexpectedSuccesses],
         'discovery_seconds':discovery_seconds,'elapsed_seconds':elapsed,
         # Individual case durations already include setUp/tearDown/cleanups.
         'outside_case_seconds':max(0,elapsed-sum(t['seconds'] for t in result.case_timings)),
         'case_timings':result.case_timings}, indent=2)+'\n')
+    _ERROR_STATE['published'] = True
     if not ok:
         print(('FOCUSED CHECK FAILED' if args.focus else 'RELEASE TEST GATE FAILED')+
               ': every selected test must run and pass.', file=sys.stderr)
@@ -328,6 +388,7 @@ def main():
 
 if __name__ == '__main__':
     _bootstrap_cocoa_test_process()
+    _install_error_hooks()
     if any(option in sys.argv for option in ('--suite','--list-suites','--plan','--help','-h')):
         raise SystemExit(main())
     # Each process owns separate disposable Qt state, including modules which

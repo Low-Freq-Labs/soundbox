@@ -145,6 +145,10 @@ class StockSyncObserverUi(unittest.TestCase):
         profile.stock_preview=True;profile.cdj_export=False
         profile.stock_format=self.snapshot.stock_format
         w.lib=self.f.library;w.custom={}
+        # Complete this fixture's ordinary browser preparation before applying
+        # the observer-only guard against resolving playlist songs.
+        w._apply_loaded_library()
+        self.app.processEvents(QEventLoop.ExcludeUserInputEvents)
         w._device_profiles={self.dev:profile}
         w._device_mount_tokens={self.dev:self.token}
         w._device_coordinator=DeviceOperationCoordinator()

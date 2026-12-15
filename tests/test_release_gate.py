@@ -231,7 +231,7 @@ class ReleaseGate(unittest.TestCase):
 
     def test_scheduling_weights_never_split_modules_or_omit_new_tests(self):
         ids=['a.One.first','a.One.second','b.T.first','c.T.first','d.T.new']
-        for workers in (1,2,3):
+        for workers in (1,2,3,6):
             groups=partition(ids,workers,{'a':100,'b':50})
             self.assertCountEqual([identity for group in groups for identity in group],ids)
             self.assertTrue(any(group[:2]==ids[:2] for group in groups))
@@ -310,6 +310,44 @@ class Check(unittest.TestCase):
         return subprocess.run([sys.executable,str(self.root/'scripts/check_tests.py'),
             '--focus',*selectors,'--report',str(self.report),*extra],
             cwd=self.root,capture_output=True,text=True,timeout=20)
+
+    def test_unhandled_qt_thread_and_destructor_exceptions_cannot_return_green(self):
+        import json
+        self.chosen.write_text('''import atexit,threading,unittest
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+def broken():raise RuntimeError('deliberate escaped error')
+class Check(unittest.TestCase):
+    def test_callback(self):
+        app=QApplication.instance() or QApplication([])
+        QTimer.singleShot(0,broken)
+        QTimer.singleShot(5,app.quit)
+        app.exec()
+        self.assertTrue(app is not None)
+    def test_thread(self):
+        thread=threading.Thread(target=broken)
+        thread.start();thread.join()
+    def test_destructor(self):
+        class Broken:
+            def __del__(self):broken()
+        value=Broken();del value
+    def test_exit(self):
+        atexit.register(broken)
+''')
+        for method,kind in (('callback','callback'),('thread','thread'),('destructor','unraisable')):
+            with self.subTest(kind=kind):
+                result=self.run_check('test_chosen.Check.test_'+method)
+                self.assertEqual(result.returncode,1,result.stdout+result.stderr)
+                report=json.loads(self.report.read_text())
+                self.assertFalse(report['passed'])
+                self.assertNotIn('\nOK\n',result.stderr)
+                self.assertIn('Unhandled asynchronous errors:',result.stderr)
+                self.assertEqual(report['ran'],1)
+                self.assertEqual(report['unhandled_errors'][0]['kind'],kind)
+                self.assertIn('deliberate escaped error',report['unhandled_errors'][0]['traceback'])
+        result=self.run_check('test_chosen.Check.test_exit')
+        self.assertEqual(result.returncode,70,result.stdout+result.stderr)
+        self.assertIn('deliberate escaped error',result.stderr)
 
     def test_only_requested_modules_import_and_overlapping_selectors_run_once(self):
         import json

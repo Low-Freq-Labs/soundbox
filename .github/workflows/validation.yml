@@ -1,0 +1,36 @@
+name: SoundBox release validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soundbox-offline-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: [self-hosted, macOS, ARM64, soundbox-offline]
+    steps:
+      - name: Checkout disposable CI workspace
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Admit provisioned offline environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${SOUNDBOX_CI_VENV:?Provide the pinned Python 3.14 environment outside the checkout}"
+          : "${SOUNDBOX_IPOD_CAPTURE:?Provide the protected offline iPod capture}"
+          : "${SOUNDBOX_WAVEFORM_REFERENCE:?Provide the protected waveform reference}"
+          : "${SOUNDBOX_CDJ_REFERENCE:?Provide the protected CDJ reference}"
+          : "${SOUNDBOX_RUST_KIT:?Provide the pinned Rust kit}"
+          test -x "$SOUNDBOX_CI_VENV/bin/python"
+          test ! -e .venv
+          ln -s "$SOUNDBOX_CI_VENV" .venv
+      - name: Complete release check
+        run: ./check.sh --render
+      - name: Verify exact final inputs
+        run: ./check.sh --verify

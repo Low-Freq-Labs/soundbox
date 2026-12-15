@@ -35,7 +35,8 @@ class Window(MainWindow):
         self._state_maintenance=False;self._state_publication=False;self._shutting_down=False
         self._rekordbox_source_verified=False;self._last_xml=''
         self.tag_controller=SimpleNamespace(owned=False,busy=False,checking=False,admission_paused=False,
-            recover_before_read=lambda *_:None,update_status_text='')
+            recover_before_read=lambda *_:None,update_status_text='',
+            retry_native_support_after_refresh=mock.Mock())
         self.metadata_controller=None;self.native_reader=object()
         self.providers=SimpleNamespace(allows=lambda _:False)
         self.unification_controller=SimpleNamespace(schedule=lambda:None)
@@ -116,6 +117,7 @@ class ArtistCatalogOwnership(unittest.TestCase):
         reader=self.admit_refresh(replace(self.a,tracks_by_id={'1':replace(self.a.tracks_by_id['1'])}))
         def action(dialog):
             reader.finished.emit();self.assertIsNot(self.w.lib,self.a)
+            self.w.tag_controller.retry_native_support_after_refresh.assert_called_once_with()
             dialog._delete()
             self.assertEqual(self.w.art_cache.status_kind('1'),'blocked')
             self.assertEqual(dialog.list.topLevelItemCount(),0)
@@ -152,6 +154,7 @@ class ArtistCatalogOwnership(unittest.TestCase):
         first=self.admit_refresh(self.b);before=self.w.art_cache.cover_snapshot('1')
         def action(dialog):
             first.finished.emit();second=self.admit_refresh(self.a);second.finished.emit()
+            self.assertEqual(self.w.tag_controller.retry_native_support_after_refresh.call_count,2)
             self.assertEqual(self.w.lib.source,self.a.source)
             dialog._delete()
             self.assertEqual(self.w.art_cache.cover_snapshot('1'),before)

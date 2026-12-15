@@ -492,7 +492,9 @@
         "test_browser_navigation_index",
         "test_playback_preparation",
         "test_playback_admission",
-        "test_native_write_controls"
+        "test_native_write_controls",
+        "test_real_media_native",
+        "test_real_media_pipeline"
       ],
       "recovery": [
         "test_native_deck",
@@ -561,7 +563,8 @@
         "test_waveform_overlay_upload",
         "test_waveform_preview",
         "test_waveform_red_reference",
-        "test_waveform_sections"
+        "test_waveform_sections",
+        "test_real_media_native.RealMediaNative.test_real_analysis_reaches_complete_presented_frames_in_three_modes_and_zoom_extremes"
       ],
       "recovery": [
         "test_fixture_analysis",
@@ -1020,7 +1023,8 @@
         "test_edit_pipeline_pressure",
         "test_responsiveness_probe",
         "test_task_owner_start",
-        "test_prep_responsiveness_probe"
+        "test_prep_responsiveness_probe",
+        "test_validation"
       ],
       "recovery": [
         "test_package_runtime_code",

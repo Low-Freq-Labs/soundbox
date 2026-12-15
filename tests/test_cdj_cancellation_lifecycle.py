@@ -68,6 +68,7 @@ class CdjCancellationLifecycle(unittest.TestCase):
             _usb_view_requests=set(), _current_device_path=str(f.target),
             cancel_btn=mock.Mock(), progress=mock.Mock(),
             _stop_pulse=mock.Mock(), _start_pulse=mock.Mock(), _set_device_progress=mock.Mock(),
+            _set_status_count=mock.Mock(), _set_status_rate=mock.Mock(), status_label=mock.Mock(),
             _sync_cue_editing=mock.Mock(), _flash_status=mock.Mock(),
             _update_device_action_state=mock.Mock(), _export_target_result=mock.Mock(),
             _maybe_finish_export_target=mock.Mock(), _restore_edit_status=mock.Mock(),
@@ -189,6 +190,8 @@ class CdjCancellationLifecycle(unittest.TestCase):
             worker.cancel();self.host._cancelling = True;release.set()
             self.finished()
         self.assertEqual(reads, [1024 * 1024])
+        self.host._set_status_count.assert_called()
+        self.host.status_label.setToolTip.assert_called()
         self.assert_quiet_cancel()
         self.assertEqual(source.read_bytes(), raw)
         self.fixture.assert_old_generation()
@@ -225,6 +228,9 @@ class CdjCancellationLifecycle(unittest.TestCase):
             worker.cancel();release.set()
             self.finished()
         self.assertEqual(reads, [1024 * 1024])
+        self.host._set_status_count.assert_called()
+        self.host._set_status_rate.assert_called()
+        self.host.status_label.setToolTip.assert_called()
         self.assertFalse(self.messages)
         self.assertTrue(self.host._device_coordinator.last_result.committed)
         self.assertEqual(self.host._device_coordinator.last_result.recovery, 'committed')

@@ -1,5 +1,7 @@
 """Quit retains verified durable tags without starting another source write."""
 from copy import deepcopy
+from dataclasses import asdict
+import json
 import threading
 import unittest
 from unittest import mock
@@ -36,11 +38,17 @@ class TagQuit(unittest.TestCase):
         self.assertEqual(read_state(self.w._state_repository.path)['settings'][KEY],saved)
         self.assertEqual(self.w._quit_saves.retained(),(KEY,))
         self.assertTrue(tags.request(['two'],'11',True))
+        successor=tags.tag_state_lane.queue[0]['request']
+        successor_job=dict(source=saved[0]['source'],library_id=successor.library_id,
+            request=json.loads(json.dumps(asdict(successor))),error='')
+        self.case.expected_publication_queues=[[successor_job],[]]
         self.assertFalse(tags.quit_requested)
         self.assertFalse(self.w._quit_saves.requested)
         self.case.settled()
         self.assertEqual(len(self.case.writes),2)
         self.assertEqual(self.case.writes[0].operation_id,saved[0]['request']['operation_id'])
+        self.assertEqual(self.case.writes[1],successor)
+        self.assertEqual(self.case.expected_publication_queues,[])
         self.closed.assert_called_once_with()
 
     def test_quit_finishes_active_ack_and_ram_admission_but_retains_unstarted_successor(self):

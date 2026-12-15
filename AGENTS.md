@@ -72,8 +72,17 @@ for native input or appearance. Reuse meaningful tests without weakening oracles
 skipping selected cases or substituting required fixtures. Do not repeat passing
 checks without changed inputs or an unresolved concern.
 
-Before commit/push or wrap-up, run complete bare ./check.sh --render on the final
-source tree. Every discovered test runs exactly once across the required phases.
+Before commit/push or wrap-up, qualify the final tree with complete bare
+./check.sh --render. ./check.sh --verify may retain that complete result only
+for identical software/environment/native/fixture inputs; it runs no tests.
+Prose-only docs/README/CONTRIBUTING changes receive fresh layout/link validation
+through --verify. Agent instructions, tests, policies and executable inputs
+remain bound to a complete gate; no filtered test run becomes release evidence.
+Every discovered test runs exactly once across the unmodified required phases.
+Separate disposable fault runs must prove their intended behavioral assertions
+detect broken production guards. Source spelling and synthetic signal output
+cannot establish real music or visual acceptance. Keep release evidence scoped
+to what its oracles prove; optimize wasted work without arbitrary time targets.
 Build/isolated checks grant no live-source or device permission. A user-facing
 handoff requires a fresh package, guarded installation, normal authorized launch
 and verification of actual curated state. Never restamp an older binary as new.

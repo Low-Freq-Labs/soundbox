@@ -1,0 +1,227 @@
+{
+  "version": 1,
+  "contracts": [
+    {
+      "name": "Canonical saves and restore",
+      "proves": "Durable state, record integrity, stale-writer refusal and crash recovery in disposable state.",
+      "selectors": [
+        "test_state_patch",
+        "test_state_records",
+        "test_state_persistence",
+        "test_backup"
+      ]
+    },
+    {
+      "name": "Native authority and source ownership",
+      "proves": "Exact source permission, shared ownership and refusal before mutation in encrypted fixture libraries.",
+      "selectors": [
+        "test_native_domain_permissions",
+        "test_native_source_ownership",
+        "test_target_source_guards",
+        "test_native_alias_recovery"
+      ]
+    },
+    {
+      "name": "Metadata editing",
+      "proves": "Captured edits, real encrypted SQL, readback, failed ACK retry and newer-edit preservation; native compatibility remains bounded by pinned references.",
+      "selectors": [
+        "test_metadata_save_controller",
+        "test_rekordbox_metadata_store",
+        "test_rekordbox_metadata_field_store",
+        "test_metadata_occurrence_admission",
+        "test_modern_metadata_chain"
+      ]
+    },
+    {
+      "name": "Tags and definitions",
+      "proves": "Assignment/order/rename/delete, durable intentions and failure recovery.",
+      "selectors": [
+        "test_rekordbox_write",
+        "test_rekordbox_tag_order",
+        "test_tag_deletion_recovery",
+        "test_tag_quit"
+      ]
+    },
+    {
+      "name": "Playlists and organization",
+      "proves": "Occurrence order, native XML/SQL publication, identity and process-loss recovery.",
+      "selectors": [
+        "test_playlist_transaction",
+        "test_playlist_presentation",
+        "test_playlist_track_order",
+        "test_smart_playlist_creation",
+        "test_native_playlist_tree_moves_ui"
+      ]
+    },
+    {
+      "name": "Cue and grid prep",
+      "proves": "Ordered requests, independent domain permissions, real encrypted writes and recovery.",
+      "selectors": [
+        "test_rekordbox_cue_store",
+        "test_rekordbox_grid_store",
+        "test_rekordbox_grid_proof",
+        "test_prep_edit_pressure"
+      ]
+    },
+    {
+      "name": "Import and analysis",
+      "proves": "Import intentions, bounded analysis, component ownership, conversion and process loss; no general musical-accuracy claim.",
+      "selectors": [
+        "test_import_analysis_flow",
+        "test_initial_analysis_pilot",
+        "test_component_analysis_pilot",
+        "test_media_pilot",
+        "test_media_conversion_store"
+      ]
+    },
+    {
+      "name": "Source audio preservation",
+      "proves": "Captured bytes, redirects, replacement races, cancellation and digest validation.",
+      "selectors": [
+        "test_source_acquisition",
+        "test_export_snapshot",
+        "test_verified_copy"
+      ]
+    },
+    {
+      "name": "Real music pipeline",
+      "proves": "Pinned real recording and six derived codec variants, independent FFmpeg decoding/header checks, analysis/cache and retagged export.",
+      "selectors": [
+        "test_real_media_pipeline"
+      ]
+    },
+    {
+      "name": "Native real music playback",
+      "proves": "Muted native load/switch/play/pause/seek/end in six real-music formats; complete presented waveforms. Not a sound-quality or colour-pumping verdict.",
+      "selectors": [
+        "test_real_media_native"
+      ]
+    },
+    {
+      "name": "Player and native controls",
+      "proves": "Transport, readiness, selection fences and native input during admission/SQL/readback/ACK holds.",
+      "selectors": [
+        "test_native_deck",
+        "test_native_write_controls",
+        "test_playback_navigation",
+        "test_playback_preparation",
+        "test_player_gesture_freshness"
+      ]
+    },
+    {
+      "name": "Waveform numerical behavior",
+      "proves": "Compiled production helpers against independent arithmetic and actual drawable checks; no perceptual equivalence claim.",
+      "selectors": [
+        "test_waveform_gpu_math",
+        "test_waveform_mode_geometry",
+        "test_waveform_zoom_scale",
+        "test_native_shader",
+        "test_rekordbox_reference_waveforms"
+      ]
+    },
+    {
+      "name": "Browser and drafts",
+      "proves": "Complete prepared rows, first-use startup, selection/occurrences and inline draft preservation.",
+      "selectors": [
+        "test_browser_readiness",
+        "test_browser_startup",
+        "test_inline_drafts",
+        "test_prepared_browser_refresh"
+      ]
+    },
+    {
+      "name": "Artwork",
+      "proves": "Source-bound acquisition, eligibility, complete selected art and durable ownership.",
+      "selectors": [
+        "test_artwork_completion",
+        "test_artwork_selection",
+        "test_artwork_identity",
+        "test_track_info_preparation"
+      ]
+    },
+    {
+      "name": "Worker lifecycle and shutdown",
+      "proves": "Actual thread joins, launch failures, cancellation, Quit and durable admissions.",
+      "selectors": [
+        "test_task_owner_start",
+        "test_task_owner_retirement",
+        "test_source_worker_failures",
+        "test_save_shutdown",
+        "test_quit_saves_host"
+      ]
+    },
+    {
+      "name": "Removal and recovery",
+      "proves": "Exact confirmed resources, concurrent edits, source transaction, local ACK and failed cleanup recovery in temporary roots.",
+      "selectors": [
+        "test_removal_store",
+        "test_removal_edit_concurrency",
+        "test_removal_source_turn",
+        "test_graveyard_delete_cocoa"
+      ]
+    },
+    {
+      "name": "CDJ and generic USB",
+      "proves": "Selected-playlist export, compiled renderer/independent readers, scoped publication and FAT32/exFAT images; no physical player claim.",
+      "selectors": [
+        "test_cdj_integration",
+        "test_cdj_transaction",
+        "test_usb_export_behavior",
+        "test_device_staging_filesystems"
+      ]
+    },
+    {
+      "name": "Stock iPod, Rockbox and dual",
+      "proves": "Distinct device protocols, offline native capture, scoped media/database rollback, foreign-file preservation.",
+      "selectors": [
+        "test_stock_ipod",
+        "test_ipod_capture",
+        "test_rockbox_media",
+        "test_dual_ipod",
+        "test_dual_cancel_recovery",
+        "test_stock_delete_filesystems"
+      ]
+    },
+    {
+      "name": "Device lifecycle",
+      "proves": "Lazy initialization, exact target identity, cancellation and joined finalization.",
+      "selectors": [
+        "test_device_demand",
+        "test_device_identity",
+        "test_device_finalization_ownership",
+        "test_device_cancel_presenters"
+      ]
+    },
+    {
+      "name": "Setup and connected services",
+      "proves": "Isolated onboarding, recovery, provider admission and connection state; no live account access.",
+      "selectors": [
+        "test_onboarding",
+        "test_onboarding_recovery",
+        "test_providers",
+        "test_soundcloud_connection",
+        "test_provider_socket_guard"
+      ]
+    },
+    {
+      "name": "Package boundaries and installer",
+      "proves": "Source composition, startup hooks, provenance and isolated guarded-install logic; actual packaged/installed artifacts need their own release handoff.",
+      "selectors": [
+        "test_build_notices",
+        "test_package_runtime_code",
+        "test_packaged_worker_hook",
+        "test_app_provenance",
+        "test_macos_installer"
+      ]
+    },
+    {
+      "name": "Validation infrastructure",
+      "proves": "Isolation, actual executed inventory, stale/failed report refusal and deliberate fault detection.",
+      "selectors": [
+        "test_release_gate",
+        "test_validation",
+        "test_test_suites"
+      ]
+    }
+  ]
+}

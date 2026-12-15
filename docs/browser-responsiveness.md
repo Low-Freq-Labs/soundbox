@@ -91,7 +91,8 @@ frame at peak and no writer backpressure; evidence capture/serialization remains
 part of that fixture's measured load. These results do not qualify arbitrary
 rapid bursts, physical audio latency, live-source writes or real device exports.
 
-Compact receipts and retained raw observations are under
-`build/source-review/responsiveness`. Installed identity remains authoritative
+The compact summary is `build/source-review/responsiveness/receipt.json`;
+intermediate runs and old installation observations have been retired.
+Installed identity remains authoritative
 in [HANDOFF](HANDOFF.md); source measurements do not replace package or actual
 curated-state handoff checks.

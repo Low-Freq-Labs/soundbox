@@ -37,6 +37,7 @@ class TagAsyncState(unittest.TestCase):
         w._state_committer=None;w._refresh_worker=None;w.lib=library()
         self.source=deepcopy(w.lib);self.writes=[];self.receipts={};self.saves=[]
         self.saved=[];self.errors=[];self.main=threading.get_ident()
+        self.expected_publication_queues=None
         outer=self
         class Store:
             def apply(self,request):
@@ -70,7 +71,11 @@ class TagAsyncState(unittest.TestCase):
 
     def publish(self,fresh):
         document=read_state(self.w._state_repository.path)
-        self.assertEqual(document['settings'][KEY],[])
+        expected=[]
+        if self.expected_publication_queues is not None:
+            self.assertTrue(self.expected_publication_queues,'Unexpected extra tag publication')
+            expected=self.expected_publication_queues.pop(0)
+        self.assertEqual(document['settings'][KEY],expected)
         self.assertEqual(document['settings'].get(order.KEY),self.w.settings.get(order.KEY))
         self.saved.append(fresh)
 
