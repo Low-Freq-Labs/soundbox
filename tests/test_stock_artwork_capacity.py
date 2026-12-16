@@ -50,18 +50,18 @@ class StockArtworkCapacity(unittest.TestCase):
     def test_upstream_policy_is_256_decimal_megabytes_per_file(self):
         self.assertEqual(art.ITHMB_PER_FILE_PERFORMANCE_BUDGET, 256_000_000)
 
-    def test_full_render_refuses_before_payload_assembly_or_track_link_mutation(self):
+    def test_full_render_rolls_to_next_file_without_omitting_art(self):
         tracks = self.tracks(2)
-        original = [(row.mhii_link, row.artwork_count, row.artwork_size) for row in tracks]
-        with (mock.patch.object(art, 'ITHMB_PER_FILE_PERFORMANCE_BUDGET', 159_999),
-              mock.patch.object(art, '_combined_sha256', side_effect=AssertionError('Payload assembly started')),
-              self.assertRaisesRegex(art.StockArtworkError,
-                  r'Artwork capacity: F1029_1.ithmb.*160,000.*159,999.*segmentation')):
-            self.render(tracks, {101: self.prepared[0], 102: self.prepared[1]})
-        self.assertEqual([(row.mhii_link, row.artwork_count, row.artwork_size) for row in tracks], original)
+        with mock.patch.object(art, 'ITHMB_PER_FILE_PERFORMANCE_BUDGET', 159_999):
+            rendered = self.render(tracks, {101:self.prepared[0],102:self.prepared[1]})
         self.assertFalse(self.folder.exists())
+        self.assertEqual({plan.relative_path.name:plan.size for plan in rendered.ithmb_files},
+            {'F1028_1.ithmb':40_000,'F1029_1.ithmb':80_000,'F1029_2.ithmb':80_000})
+        self.assertEqual(rendered.slots[1].filename(1029),'F1029_2.ithmb')
+        self.assertEqual(rendered.slots[1].offset(1029),0)
+        art.validate_stock_artwork(rendered,tracks)
 
-    def test_complete_stock_plan_refuses_without_changing_catalog_playback_or_media(self):
+    def test_complete_stock_plan_segments_without_changing_catalog_playback_or_media(self):
         from soundbox import stock_ipod
         from tests import test_stock_ipod as fixtures
 
@@ -75,12 +75,12 @@ class StockArtworkCapacity(unittest.TestCase):
 
         before = snapshot()
         images = fixtures._FixtureArtCache({'old': self.root / '0.png', 'new': self.root / '1.png'})
-        with (mock.patch.object(art, 'ITHMB_PER_FILE_PERFORMANCE_BUDGET', 159_999),
-              self.assertRaisesRegex(art.StockArtworkError, r'Artwork capacity: F1029_1.ithmb.*segmentation')):
-            stock_ipod.plan_stock_ipod_sync(fixture.library, [fixture.playlist], fixture.ipod,
+        with mock.patch.object(art, 'ITHMB_PER_FILE_PERFORMANCE_BUDGET', 159_999):
+            plan = stock_ipod.plan_stock_ipod_sync(fixture.library, [fixture.playlist], fixture.ipod,
                 model_number='MA446', filesystem='fat32', usb_family='iPod Video',
                 art_cache=images, stock_art_cache=fixture.stock_art_cache)
         self.assertEqual(snapshot(), before)
+        self.assertIn('F1029_2.ithmb', {item.relative_path.name for item in plan.rendered_artwork.ithmb_files})
 
     def test_full_render_exact_boundary_keeps_pixels_and_dimensions(self):
         tracks = self.tracks(2)
@@ -115,16 +115,18 @@ class StockArtworkCapacity(unittest.TestCase):
                              before[plan.relative_path.name][0])
         art.validate_stock_artwork(rendered, tracks)
 
-    def test_incremental_growth_refuses_before_any_device_mutation(self):
-        tracks = self.seed(1)
-        before = self.before()
-        links = [(row.mhii_link, row.artwork_count, row.artwork_size) for row in tracks]
-        with (mock.patch.object(art, 'ITHMB_PER_FILE_PERFORMANCE_BUDGET', 80_000),
-              self.assertRaisesRegex(art.StockArtworkError, r'Artwork capacity: F1029_1.ithmb.*segmentation')):
-            art.render_incremental_stock_artwork(tracks, {101: self.prepared[1]},
-                                                 existing_artwork_dir=self.folder)
-        self.assertEqual(self.before(), before)
-        self.assertEqual([(row.mhii_link, row.artwork_count, row.artwork_size) for row in tracks], links)
+    def test_incremental_growth_rolls_over_without_any_device_mutation(self):
+        tracks=self.seed(1)
+        before=self.before()
+        with mock.patch.object(art,'ITHMB_PER_FILE_PERFORMANCE_BUDGET',80_000):
+            rendered=art.render_incremental_stock_artwork(tracks,{101:self.prepared[1]},existing_artwork_dir=self.folder)
+        self.assertEqual(self.before(),before)
+        self.assertEqual(rendered.slots[0].filename(1029),'F1029_2.ithmb')
+        self.assertEqual(rendered.slots[0].offset(1029),0)
+        new=next(row for row in rendered.ithmb_files if row.relative_path.name=='F1029_2.ithmb')
+        self.assertFalse(new.before_exists)
+        self.assertEqual(new.before_size,0)
+        art.validate_stock_artwork(rendered,tracks)
 
     def test_incremental_exact_growth_boundary_preserves_current_pixels(self):
         tracks = self.seed(1)
@@ -148,7 +150,7 @@ class StockArtworkCapacity(unittest.TestCase):
             _raw, slots, files = art.read_stock_artwork_slots(self.folder)
             rendered = art.render_incremental_stock_artwork(retained, {}, existing_artwork_dir=self.folder)
         self.assertEqual(len(slots), 2)
-        self.assertEqual({fid: row[0] for fid, row in files.items()}, {1028: 40_000, 1029: 160_000})
+        self.assertEqual({fid: row[0] for fid, row in files.items()}, {'F1028_1.ithmb':40_000,'F1029_1.ithmb':160_000})
         self.assertFalse(rendered.range_writes)
         self.assertEqual(len(rendered.slots), 1)
         self.assertEqual(self.before(), before)

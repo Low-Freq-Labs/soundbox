@@ -82,7 +82,8 @@ def cancel_source_syncs(host):
         command['cancelled']=True
         cancel=command.get('cancel_checkpoint')
         if callable(cancel):cancel()
-    retiring=[command for command in queue if _source_request_running(host,command)]
+    retiring=[command for command in queue if _source_request_running(host,command)
+              or callable(command.get('cancelled_callback'))]
     if retiring:
         previous=getattr(host,'_cancelled_source_syncs',None) or []
         retained=[*previous,*retiring]
@@ -93,10 +94,14 @@ def cancel_source_syncs(host):
                 QTimer.singleShot(50,host,retired);return
             host._cancelled_source_syncs=None
             if host._shutting_down:return
+            handled=False
+            for command in retained:
+                callback=command.pop('cancelled_callback',None)
+                if callable(callback):handled=bool(callback()) or handled
             active=getattr(getattr(host,'_device_coordinator',None),'active',None)
             if active is None or not active.cancellation.is_set():
                 host._cancelling=False
-            if retire_source_presentation(host):
+            if not handled and retire_source_presentation(host):
                 host._flash_status('iPod request cancelled — no export was started',15)
             host._maybe_finish_export_target()
         QTimer.singleShot(0,host,retired)
@@ -108,7 +113,7 @@ def cancel_source_syncs(host):
 def _source_request_running(host,request):
     """Retained pointers/tokens retire only after their TaskOwner joined them."""
     token=request.get('checkpoint')
-    return bool(request.get('manifest_worker') is not None or token is not None
+    return bool(request.get('view_pending') or request.get('manifest_worker') is not None or token is not None
                 and getattr(getattr(host,'_state_committer',None),'token',None) is token)
 
 

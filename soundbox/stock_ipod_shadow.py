@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import ctypes
 import errno
 import secrets
@@ -33,6 +34,27 @@ SCHEMA = 1
 PROFILE = "ma446-stock-shadow-v1"
 _LOCKS: dict[str, Any] = {}
 _LOCKS_GUARD = Lock()
+
+
+def artwork_filenames(offsets: Mapping, filenames: Mapping | None = None) -> dict[int, str]:
+    """Normalize a cached layout, retaining legacy first-file semantics."""
+    formats = {int(key) for key in offsets}
+    if len(formats) != len(offsets) or any(not 0 < fid <= 0xFFFFFFFF for fid in formats):
+        raise ValueError('Artwork format keys are invalid')
+    if filenames is None:
+        return {fid: f'F{fid}_1.ithmb' for fid in formats}
+    if not isinstance(filenames, Mapping):
+        raise ValueError('Artwork filenames must be a format map')
+    result = {int(key): value for key, value in filenames.items()}
+    if len(result) != len(filenames) or set(result) != formats:
+        raise ValueError('Artwork filename formats differ from their offsets')
+    for fid, name in result.items():
+        if (not isinstance(name, str) or len(name) > 64
+                or re.fullmatch(rf'F{fid}_[1-9][0-9]*\.ithmb', name) is None):
+            raise ValueError('Artwork filename is not a canonical segment')
+        if int(name.split('_', 1)[1].split('.', 1)[0]) > 0xFFFFFFFF:
+            raise ValueError('Artwork segment ordinal is not representable')
+    return result
 
 
 def _store_lock(path: Path):
@@ -137,6 +159,9 @@ class StockIpodShadow:
                     for format_id, offset in offsets.items():
                         int(format_id)
                         int(offset)
+                    if 'filenames' in row and not isinstance(row['filenames'], Mapping):
+                        return None
+                    artwork_filenames(offsets, row.get('filenames'))
                 if group == 'playlists':
                     for field in ('folder_path', 'tracks'):
                         if field in row and (
@@ -228,7 +253,8 @@ def rebase_deleted_shadow(
     previous_ithmb: Mapping[str, Mapping[str, int]], rendered: bytes, artwork_sha256: str,
     ithmb: Mapping[str, Mapping[str, int]], previous_witness: StockCatalogWitness | None,
     deleted_playlist_ids: Sequence[int],
-    artwork_updates: Mapping[int, tuple[int, int, Mapping[str, int]]],
+    artwork_updates: Mapping[int, tuple[int, int, Mapping[str, int]]
+        | tuple[int, int, Mapping[str, int], Mapping[str, str]]],
     previous_artwork_links: Mapping[int, int] | None = None,
     current_artwork_links: Mapping[int, int] | None = None,
 ) -> StockIpodShadow | None:
@@ -308,12 +334,17 @@ def rebase_deleted_shadow(
             row = deepcopy(original)
             update = artwork_updates.get(dbid)
             if update is not None:
-                image_id, source_size, offsets = update
+                if len(update) not in (3, 4):
+                    return None
+                image_id, source_size, offsets = update[:3]
+                filenames = artwork_filenames(offsets, update[3] if len(update) == 4 else None)
                 if (image_id != current_image_id or source_size < 0
                         or any(type(name) is not str or type(offset) is not int or offset < 0
                                for name, offset in offsets.items())):
                     return None
                 row.update(image_id=image_id, source_size=source_size, offsets=dict(offsets))
+                if len(update) == 4 or 'filenames' in row:
+                    row['filenames'] = {str(fid): name for fid, name in filenames.items()}
             elif (artwork_sha256 != previous_artwork_sha256
                     or any(new_rows[dbid].get(field) != old_rows[dbid].get(field)
                            for field in ('mhiiLink', 'artworkCount', 'artworkSize'))):

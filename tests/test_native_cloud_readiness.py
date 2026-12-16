@@ -1,4 +1,6 @@
 """Decode admission errors/retries without touching a live cloud provider."""
+import errno
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -11,7 +13,12 @@ class NativeCloudReadiness(unittest.TestCase):
         program = r'''
 #include "CloudReadiness.h"
 #include <cassert>
-int main() {
+#include <cstdio>
+int main(int argc, char **argv) {
+    if (argc == 2) {
+        std::printf("%d\n", sbReadSourceByte(argv[1]));
+        return 0;
+    }
     const std::string cloud = "/Users/test/Library/CloudStorage/Provider/a.m4a";
     int reads = 0, waits = 0;
     auto waiting = [&] { ++waits; return true; };
@@ -43,3 +50,28 @@ int main() {
                             str(source), "-o", str(binary)], check=True,
                            capture_output=True)
             subprocess.run([str(binary)], cwd=area, check=True)
+            directory = Path(area)
+            audio = directory/'regular.wav'
+            payload = b'\x00generated source bytes'
+            audio.write_bytes(payload)
+            (directory/'empty.wav').touch()
+            (directory/'folder.wav').mkdir()
+            os.mkfifo(directory/'pipe.wav')
+            (directory/'regular-alias.wav').symlink_to(audio)
+            (directory/'empty-alias.wav').symlink_to(directory/'empty.wav')
+            (directory/'pipe-alias.wav').symlink_to(directory/'pipe.wav')
+            for name, expected in (
+                    ('regular.wav', 0), ('empty.wav', 0),
+                    ('regular-alias.wav', 0), ('empty-alias.wav', 0),
+                    ('folder.wav', errno.EISDIR), ('pipe.wav', errno.EINVAL),
+                    ('pipe-alias.wav', errno.EINVAL)):
+                with self.subTest(source=name):
+                    try:
+                        result = subprocess.run([str(binary), str(directory/name)],
+                            capture_output=True, text=True, timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self.fail('Native readiness probe blocked on a nonregular source')
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(int(result.stdout), expected)
+            self.assertEqual(audio.read_bytes(), payload)
+            self.assertEqual((directory/'empty.wav').stat().st_size, 0)

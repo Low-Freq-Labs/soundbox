@@ -15,7 +15,7 @@ from .stock_artwork import parse_stock_artwork_slots
 from .stock_artwork_links import prepare_native_artwork_references
 from .stock_ipod_capture import StockIpodNativeCapture
 from .stock_ipod_catalog_state import StockCatalogWitness
-from .stock_ipod_shadow import StockIpodShadow
+from .stock_ipod_shadow import StockIpodShadow, artwork_filenames
 
 
 @dataclass(frozen=True)
@@ -43,7 +43,9 @@ def linked_artwork_matches(observed: LinkedCatalogObservation, shadow: StockIpod
             if (slot is None or observed.artwork_links.get(dbid) != image_id
                     or slot.source_size != int(row.get('source_size') or 0)
                     or dict(slot.offsets) != {int(key): int(value)
-                                             for key, value in (row.get('offsets') or {}).items()}):
+                                             for key, value in (row.get('offsets') or {}).items()}
+                    or {fid: slot.filename(fid) for fid, _offset in slot.offsets}
+                        != artwork_filenames(row.get('offsets') or {}, row.get('filenames'))):
                 return False
     except (StockArtworkError, ValueError, TypeError, KeyError, OverflowError):
         return False

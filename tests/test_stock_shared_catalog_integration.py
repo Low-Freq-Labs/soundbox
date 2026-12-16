@@ -1,4 +1,5 @@
 """Copied native shared covers across export capture, planning and publication."""
+import builtins
 import io
 from pathlib import Path
 import shutil
@@ -177,16 +178,34 @@ class SharedCatalogIntegration(unittest.TestCase):
         self.library.tracks_by_id['new'] = Track('new', 'New', 'Artist', new.as_uri())
         self.playlist.keys.insert(1, 'new'); self.cover('new', 'yellow')
         acquire = stock_ipod.acquire_source; acquired = []
+        actual_glob, actual_open = Path.glob, Path.open
+        actual_stream = builtins.open
+        artwork_dir = self.target / 'iPod_Control/Artwork'
+        music_dir = self.target / 'iPod_Control/Music'
+        retained_sources = {track.path for key, track in self.library.tracks_by_id.items() if key != 'new'}
+        new_outputs = set()
         def observe(contract, *args, **kwargs):
             self.assertEqual(contract.canonical, new)
             acquired.append(contract.canonical)
             return acquire(contract, *args, **kwargs)
+        def metadata_glob(path, pattern, *args, **kwargs):
+            self.assertEqual((path, pattern), (artwork_dir, 'F*.ithmb'), 'Non-artwork directory scan')
+            return actual_glob(path, pattern, *args, **kwargs)
+        def guarded_open(path, *args, **kwargs):
+            self.assertNotIn(path, retained_sources, 'Retained source audio opened')
+            if path.is_relative_to(music_dir):
+                self.assertIn(path, new_outputs, 'Retained device audio opened')
+            opening = actual_stream if 'opener' in kwargs else actual_open
+            return opening(path, *args, **kwargs)
         with mock.patch.object(stock_ipod, 'acquire_source', side_effect=observe), \
-                mock.patch.object(Path, 'glob', side_effect=AssertionError('media scan')), \
+                mock.patch.object(Path, 'glob', metadata_glob), \
+                mock.patch.object(Path, 'open', guarded_open), \
+                mock.patch('soundbox.source_acquisition.open', guarded_open, create=True), \
                 mock.patch.object(Path, 'rglob', side_effect=AssertionError('media scan')):
             plan = self.plan(witness=first.catalog_witness)
             self.assertEqual(len(plan.copies), 1)
             self.assertEqual(plan.reused_track_count, 2)
+            new_outputs.update(self.target / row.relative_path for row in plan.copies)
             stock_ipod.commit_stock_ipod_sync(plan)
         self.assertEqual(acquired, [new, new])
         fresh = self.snapshot()

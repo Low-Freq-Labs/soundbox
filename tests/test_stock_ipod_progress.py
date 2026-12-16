@@ -74,6 +74,13 @@ class StockExportProgress(unittest.TestCase):
 
         def progress(phase, done, total, label):
             events.append((phase, done, total, label))
+            if phase == 'iPod song':
+                self.assertEqual((done,total,label),(1,1,plan.copies[0].source.name))
+                self.assertFalse((f.ipod / plan.copies[0].relative_path).exists())
+            if phase == 'iPod song verified':
+                item=plan.copies[0]
+                self.assertEqual((done,total,label),(1,1,item.source.name))
+                self.assertEqual(hashlib.sha256((f.ipod/item.relative_path).read_bytes()).hexdigest(),item.sha256)
             if phase == 'iTunes media' and done:
                 verified = 0
                 for item in plan.copies:
@@ -146,6 +153,8 @@ class StockExportProgress(unittest.TestCase):
         self.assertTrue(all(done < total for done, total, _ in self.stage(events, 'iTunes verifying')))
         self.assertFalse(self.stage(events, 'iTunes database'))
         self.assertFalse(self.stage(events, 'iTunes cleanup'))
+        self.assertTrue(self.stage(events, 'iPod song'))
+        self.assertFalse(self.stage(events, 'iPod song verified'))
         self.assertEqual(database.read_bytes(), before)
         self.assertFalse((f.ipod / plan.copies[0].relative_path).exists())
 
@@ -191,6 +200,9 @@ class StockExportProgress(unittest.TestCase):
                            if row[0] == 'iTunes verifying' and row[1] == 2 * total)
         self.assertLess(readback_end, verified_ack)
         self.assertEqual(result.copied_tracks, 1)
+        songs=self.stage(events,'iPod song work')
+        self.assertTrue(any(0<done<total for done,total,_ in songs))
+        self.assertEqual(songs[-1][:2],(2*plan.bytes_to_copy,2*plan.bytes_to_copy))
 
     def test_many_fast_members_do_not_flood_primary_progress_callbacks(self):
         f = self.fixture

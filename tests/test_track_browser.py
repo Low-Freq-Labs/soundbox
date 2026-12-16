@@ -128,6 +128,9 @@ class TrackBrowserGestures(unittest.TestCase):
         self.assertEqual(pages._managed_playlist_order(), ('two', 'one'))
         self.assertIs(tree.currentItem(), first)
         self.assertFalse(first.isSelected())
+        self.assertEqual(orders, [])
+        self.assertTrue(pages.save_playlist_button.isEnabled())
+        pages.save_playlist_button.click()
         self.assertEqual(orders, [('two', 'one')])
         self.assertFalse(pages._playlist_order_ready())
         deleted = []

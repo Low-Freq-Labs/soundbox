@@ -1,0 +1,291 @@
+"""Actual prep widgets and canonical ACKs bridge disposable encrypted native stores.
+
+Physical decoding, provider discovery and installed-app observations are isolated.
+The SQLCipher stores, source snapshots, DAT/EXT writes, journals and ACKs are real.
+"""
+import hashlib
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from PySide6.QtCore import QStandardPaths, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from desktop.app import MainWindow
+from desktop.model import TrackModel
+from desktop.native_deck import UnavailableDeckBackend
+from soundbox import analysis, prep_edits, rekordbox_db
+from soundbox import rekordbox_cue_store as cue_store
+from soundbox import rekordbox_grid as grid
+from soundbox import rekordbox_grid_store as grid_store
+from soundbox import rekordbox_tags as tags
+from soundbox import rekordbox_write as writer
+from soundbox.library import Library, Track
+from soundbox.providers import Providers
+from soundbox import native_permission_catalog as permissions
+from soundbox.state_repository import StateRepository, read_state
+from tests import test_rekordbox_cue_store as source_fixture
+from tests import test_grid_tempo_roundtrip as tempo_fixture
+from tests import test_rekordbox_grid as binary_fixture
+from tests.test_pcm_endpoint import wave_bytes
+
+
+class NativePrepJourneys(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        QStandardPaths.setTestModeEnabled(True)
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='prep-native-journey-'))).resolve()
+        self.source = self.root/'source/master.db'
+        self.source.parent.mkdir()
+        conn = source_fixture.fixture(self.source)
+        for name, kind in (('BPM','INTEGER'),('Analysed','INTEGER'),('AnalysisUpdated','TEXT'),
+                           ('TrackInfoUpdated','TEXT'),('AnalysisDataPath','TEXT')):
+            conn.execute(f'ALTER TABLE djmdContent ADD COLUMN {name} {kind}')
+        self.audio = self.root/'generated.wav'
+        self.audio.write_bytes(wave_bytes(frames=31*8000, rate=8000, channels=1, bits=16))
+        self.audio_hash = hashlib.sha256(self.audio.read_bytes()).hexdigest()
+        self.uid = '11111111-2222-4333-8444-555555555555'
+        relative = f'/PIONEER/USBANLZ/{self.uid[:3]}/{self.uid[3:]}/ANLZ0000.DAT'
+        conn.execute("UPDATE djmdContent SET UUID=?,FolderPath=?,Length=31,BPM=9000,Analysed=105,"
+                     "AnalysisUpdated='2',TrackInfoUpdated='6',AnalysisDataPath=?,rb_local_usn=41 WHERE ID='2'",
+                     (self.uid,str(self.audio),relative))
+        self.dat_path = self.source.parent/'share'/relative.lstrip('/')
+        self.dat_path.parent.mkdir(parents=True)
+        self.initial_rows = tempo_fixture.original_rows()
+        self.dat_path.write_bytes(binary_fixture.primary(tuple(grid.Beat(row[0],9000,row[1]) for row in self.initial_rows)))
+        self.ext_path = self.dat_path.with_suffix('.EXT')
+        self.ext_path.write_bytes(tempo_fixture.native_ext())
+        track_row = dict(zip([row[1] for row in conn.execute('PRAGMA table_info(djmdContent)')],
+                             conn.execute("SELECT * FROM djmdContent WHERE ID='2'").fetchone()))
+        content = binary_fixture.content_file(track_row,self.dat_path.read_bytes(),str(self.dat_path))
+        conn.execute('CREATE TABLE contentFile ('+','.join('"'+key+'"' for key in content)+')')
+        conn.execute('INSERT INTO contentFile VALUES ('+','.join('?' for _ in content)+')',tuple(content.values()))
+        schema = tags._schema(conn)
+        self.source_before = writer._state(conn)
+        self.other_content = [row for row in writer._rows(conn,'djmdContent') if row['ID']!='2']
+        self.other_cues = [row for row in writer._rows(conn,'djmdCue') if row['ContentID']!='2']
+        conn.close()
+        self.ext_before = self.ext_path.read_bytes()
+        self.extra_path = self.dat_path.with_suffix('.2EX')
+        self.extra_path.write_bytes(b'Unrelated native companion')
+        self.grid_authority = grid_store.GridWriteAuthority(str(self.source),'synthetic-library',schema,'2',
+                                                           track_uuid=self.uid,manual_bpm_accepted=True)
+        self.cue_authority = cue_store.CueWriteAuthority(str(self.source),'synthetic-library',schema,'2')
+        for target in ('soundbox.rekordbox_cue_store._closed','soundbox.rekordbox_tags._assert_closed',
+                       'desktop.prep_controller.assert_rekordbox_closed'):
+            self.enterContext(mock.patch(target))
+        for target in ('soundbox.rekordbox_cue_store._installed_version','soundbox.rekordbox_tags._installed_version'):
+            self.enterContext(mock.patch(target,return_value=tags.NATIVE_VERSION))
+        self.enterContext(mock.patch('soundbox.rekordbox_installations.installed_version',return_value=tags.NATIVE_VERSION))
+        self.enterContext(mock.patch.object(MainWindow,'_refresh_devices',lambda *_:None))
+        self.enterContext(mock.patch('soundbox.rekordbox_db.db_available',return_value=False))
+        self.enterContext(mock.patch('desktop.player.NativeDeckBackend',
+            side_effect=lambda _wave,parent:UnavailableDeckBackend('Generated physical transport isolation',parent)))
+        self.repository = StateRepository(self.root/'app/library.json')
+        record = dict(engine=analysis.ENGINE,path=str(self.audio),epoch=analysis.identity(self.audio.stat()),
+            size=self.audio.stat().st_size,sha256=self.audio_hash,duration=31,bpm=90,key='8A',
+            first_cue=None,beats=self.initial_rows)
+        analysis.validate_result(record)
+        self.repository.save({'settings':{prep_edits.KEY:[], 'analysis_results':{analysis.result_key(self.audio):record}}})
+        grants = {'grid':grid_store.GridLibraryAuthority(str(self.source),'synthetic-library',schema,True,
+                                                        manual_bpm_accepted=True),
+                  'cues':cue_store.CueLibraryAuthority(str(self.source),'synthetic-library',schema,True)}
+        for domain, grant in grants.items():
+            filename = 'rekordbox-grid-authority.json' if domain=='grid' else 'rekordbox-cue-authority.json'
+            (self.root/'app'/filename).write_bytes(permissions.encode_authority(domain,grant))
+        self.window = None
+        self.addCleanup(self.close_window)
+        self.open_window()
+
+    def open_window(self):
+        window = MainWindow(providers=Providers('public'),isolated_dir=self.root/'app',repository=self.repository)
+        self.window = window
+        snapshot = cue_store.PilotCueStore(self.cue_authority,self.root/'readback').snapshot()
+        track = Track('logical-2','Generated','',self.audio.as_uri(),bpm=f"{snapshot.track['BPM']/100:.2f}",
+            source_native_id='2',source_uuid=self.uid,source_analysis_path=str(self.dat_path),
+            info={'nativeFileType':11,'nativeAnalysisFlags':105},**rekordbox_db.cue_snapshot_fields(snapshot))
+        library = Library({track.track_id:track},[],self.source,source_kind='rekordbox-db',source_library_id='synthetic-library')
+        window.lib = library
+        window.tag_controller.configure(library,True)
+        window.grid_controller.configure()
+        self.assertTrue(window.grid_controller._requires_authority)
+        self.assertTrue(window.tag_controller._requires_cue_authority)
+        self.assertEqual(window.grid_controller._authority.bind('2',self.uid),self.grid_authority)
+        window.model = TrackModel([window._row_for(track)])
+        pb = window.player_bar
+        pb._track_id = track.track_id
+        pb._src_path = str(self.audio)
+        pb._native_error = ''
+        pb._pending_autoplay = False
+        pb._dur = 31_000
+        pb.reserve_load_request()
+        pb.cue_panel._loaded = True
+        rows = [[beat.number,beat.time_ms,beat.tempo/100] for beat in grid.read_grid(self.dat_path.read_bytes())]
+        pb._analysis_parts = dict(beats=rows,provenance={'grid':'rekordbox'},
+                                  _prep_audio_epoch=tuple(analysis.identity(self.audio.stat())))
+        pb.wave.set_grid(rows)
+        window.grid_controller.set_current(track.track_id,force=True)
+        window.prep_controller._native_owner_not_before = time.monotonic()+3600
+        window.prep_controller.timer.stop()
+        window.show()
+        self.wait(lambda:not window.grid_controller.reason(track.track_id))
+        self.wait(lambda:window.tag_controller.observed_native_version is not None)
+        window._sync_grid()
+        window._sync_cue_editing()
+
+    def close_window(self):
+        if self.window is not None:
+            self.window.shutdown()
+            self.window.close()
+            self.window.deleteLater()
+            self.app.processEvents()
+            self.window = None
+
+    def wait(self,condition,pump=False):
+        deadline=time.monotonic()+10
+        while not condition() and time.monotonic()<deadline:
+            if pump:
+                self.window.prep_controller._native_owner_not_before=0
+                self.window.prep_controller.pump()
+            self.app.processEvents()
+            time.sleep(.001)
+        self.assertTrue(condition(),self.window.prep_controller.errors)
+
+    def settle(self):
+        controller=self.window.prep_controller
+        self.wait(lambda:not controller.pending and not controller.busy and not controller.admission_pending,pump=True)
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY],[])
+
+    def assert_unrelated_preserved(self, allowed_tables):
+        conn=writer._connect(self.source,readonly=True)
+        try:
+            current=writer._state(conn)
+            self.assertEqual(current['schema'],self.source_before['schema'])
+            self.assertEqual(current['metadata'],self.source_before['metadata'])
+            self.assertEqual({table:value for table,value in current['tables'].items() if table not in allowed_tables},
+                {table:value for table,value in self.source_before['tables'].items() if table not in allowed_tables})
+            self.assertEqual([row for row in writer._rows(conn,'djmdContent') if row['ID']!='2'],self.other_content)
+            self.assertEqual([row for row in writer._rows(conn,'djmdCue') if row['ContentID']!='2'],self.other_cues)
+        finally:
+            conn.close()
+        self.assertEqual(hashlib.sha256(self.audio.read_bytes()).hexdigest(),self.audio_hash)
+        self.assertEqual(self.extra_path.read_bytes(),b'Unrelated native companion')
+        for kind in (b'PCOB',b'PWV3'):
+            self.assertEqual(grid.AnalysisImage.parse(self.ext_path.read_bytes()).section(kind).raw,
+                             grid.AnalysisImage.parse(self.ext_before).section(kind).raw)
+
+    def test_rapid_grid_controls_overlap_real_cue_write_and_reopen_preserves_both(self):
+        window=self.window
+        if window.player_bar.quantize_enabled:
+            QTest.mouseClick(window.quantize_btn,Qt.LeftButton)
+        self.assertFalse(window.player_bar.quantize_enabled)
+        step=window.player_bar.grid_nudge_ms()
+        for button in (1,1,2,1):
+            self.assertTrue(window.grid_edit_buttons[button].isEnabled())
+            QTest.mouseClick(window.grid_edit_buttons[button],Qt.LeftButton)
+        window._sync_cue_editing()
+        slot=window.player_bar.cue_panel.hot_slots[0]
+        self.assertTrue(slot.isEnabled(),(window.tag_controller.cue_reason('logical-2'),window.player_bar.cue_panel._edit_reason,window.player_bar.cue_panel._loaded))
+        QTest.mouseClick(slot,Qt.LeftButton)
+        self.wait(lambda:not window.prep_controller.admission_pending)
+        self.settle()
+        expected=[[number,position-2*step,bpm] for number,position,bpm in self.initial_rows]
+        actual=[[beat.number,beat.time_ms,beat.tempo/100] for beat in grid.read_grid(self.dat_path.read_bytes())]
+        self.assertEqual(actual,expected)
+        conn=writer._connect(self.source,readonly=True)
+        try:
+            self.assertEqual(conn.execute("SELECT Kind,InMsec FROM djmdCue WHERE ContentID='2'").fetchall(),[(1,0)])
+        finally:
+            conn.close()
+        self.assert_unrelated_preserved({'djmdContent','agentRegistry','djmdCue','contentCue'})
+        self.close_window()
+        self.repository=StateRepository(self.root/'app/library.json')
+        self.open_window()
+        self.assertEqual(self.window.player_bar.wave._beat_times,[row[1] for row in expected])
+        self.assertEqual(self.window.player_bar.cue_panel._cues['hot'][0]['position_ms'],0)
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY],[])
+
+    def test_failed_canonical_ack_retries_actual_committed_native_result_once(self):
+        window=self.window
+        recovery=window.tag_controller._write_root(window.lib)
+        failed=[]
+        def guard(original):
+            def commit(*args,**kwargs):
+                if (recovery/'grid-completed.json').is_file() and not failed:
+                    failed.append(True)
+                    raise OSError('Injected durable ACK storage failure')
+                return original(*args,**kwargs)
+            return commit
+        with mock.patch.object(self.repository,'commit_patch',guard(self.repository.commit_patch)), \
+             mock.patch.object(self.repository,'commit_prep_record_update',guard(self.repository.commit_prep_record_update)):
+            field=window.bpm_value
+            field.setFocus()
+            field.selectAll()
+            QTest.keyClicks(field,'120.00')
+            QTest.keyClick(field,Qt.Key_Return)
+            self.wait(lambda:bool(failed) and not window.prep_controller.busy,pump=True)
+        self.assertEqual(failed,[True])
+        self.assertTrue(read_state(self.repository.path)['settings'][prep_edits.KEY])
+        native=self.dat_path.read_bytes()
+        conn=writer._connect(self.source,readonly=True)
+        try:
+            committed=writer._state(conn)
+            self.assertEqual(conn.execute("SELECT BPM FROM djmdContent WHERE ID='2'").fetchone(),(12000,))
+        finally:
+            conn.close()
+        window.prep_controller.retry()
+        self.wait(lambda:not window.prep_controller.state_lane.failed,pump=True)
+        window.prep_controller.retry()
+        self.settle()
+        conn=writer._connect(self.source,readonly=True)
+        try:
+            self.assertEqual(writer._state(conn),committed)
+        finally:
+            conn.close()
+        self.assertEqual(self.dat_path.read_bytes(),native)
+        self.assert_unrelated_preserved({'djmdContent','agentRegistry','contentFile'})
+        self.close_window()
+        self.repository=StateRepository(self.root/'app/library.json')
+        self.open_window()
+        self.assertEqual(self.window.bpm_value.text(),'120.00')
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY],[])
+
+    def test_grid_buttons_manual_bpm_real_native_ack_and_reopened_window_agree(self):
+        window=self.window
+        self.assertTrue(window.grid_edit_buttons[1].isEnabled())
+        QTest.mouseClick(window.grid_edit_buttons[1],Qt.LeftButton)
+        QTest.mouseClick(window.grid_edit_buttons[2],Qt.LeftButton)
+        self.wait(lambda:not window.prep_controller.admission_pending)
+        self.settle()
+        self.assertEqual([[beat.number,beat.time_ms,beat.tempo/100] for beat in grid.read_grid(self.dat_path.read_bytes())],
+                         self.initial_rows)
+        field=window.bpm_value
+        self.assertFalse(field.isReadOnly())
+        field.setFocus()
+        field.selectAll()
+        QTest.keyClicks(field,'120.00')
+        QTest.keyClick(field,Qt.Key_Return)
+        self.settle()
+        rows=grid.read_grid(self.dat_path.read_bytes())
+        self.assertEqual(rows[0],grid.Beat(4,12000,600))
+        self.assertTrue(all(row.tempo==12000 for row in rows))
+        conn=writer._connect(self.source,readonly=True)
+        try:
+            self.assertEqual(conn.execute("SELECT BPM FROM djmdContent WHERE ID='2'").fetchone(),(12000,))
+            self.assertEqual(conn.execute('SELECT Hash,Size FROM contentFile').fetchone(),
+                (hashlib.md5(self.dat_path.read_bytes()).hexdigest(),len(self.dat_path.read_bytes())))
+        finally:
+            conn.close()
+        self.assert_unrelated_preserved({'djmdContent','agentRegistry','contentFile'})
+        self.close_window()
+        self.repository=StateRepository(self.root/'app/library.json')
+        self.open_window()
+        self.assertEqual(self.window.bpm_value.text(),'120.00')
+        self.assertEqual(self.window.player_bar.wave._beat_times,[row.time_ms for row in rows])
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY],[])

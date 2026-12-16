@@ -232,7 +232,7 @@ class TrackInfoDialog(QDialog):
         visible=[('title','Track title'),('artist','Artist'),('album','Album'),('year','Year'),
             ('releaseDate','Release date'),('bpm','BPM'),('key','Key'),('playCount','DJ play count'),
             ('rating','Rating'),('genre','Genre'),('label','Label'),('color','Color'),
-            ('hotCueAutoLoad','Hot cue auto load'),('publishInfo','Publish track information'),
+            ('hotCueAutoLoad','Hot Cue auto load'),('publishInfo','Publish track information'),
             ('lyricist','Lyricist'),('comments','Comments'),('message','Message'),('myTags','My Tag')]
         for at,(key,label) in enumerate(visible):
             field=QWidget();fl=QVBoxLayout(field);fl.setContentsMargins(0,0,0,0);fl.setSpacing(4)

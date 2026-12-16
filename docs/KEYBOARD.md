@@ -1,8 +1,11 @@
 # Keyboard
 
 Settings → Keyboard is prepared before the main window appears. It shows a
-searchable two-column action list with keycaps, Add shortcut, per-action Reset and
-removal controls together. These are SoundBox mappings, not global OS hotkeys.
+searchable two-column action list with expandable sections, keycaps, Add shortcut,
+per-action Reset and removal controls together. Transport starts expanded; other
+sections open on click. Expansion survives binding edits. Search opens matching
+sections temporarily; clearing it restores the previous expansion. These are
+SoundBox mappings, not global OS hotkeys.
 
 ## Editing a binding
 
@@ -32,6 +35,8 @@ editor and router together.
 | = / - | Zoom in / out |
 | Command-R | Rename the selected item |
 | Command-A | Select all songs in the active browser |
+| Up / Down | Select the previous / next song in the visible browser |
+| Escape | Close Settings; a popup or shortcut recorder handles Escape first |
 
 Existing explicit custom assignments take precedence over added defaults. Text
 editors retain native Select All. Graveyard keeps its ordinary multi-selection.
@@ -62,10 +67,24 @@ previous mapping. Stored inactive extension bindings cannot trigger hidden actio
 
 ## Focus boundaries
 
-Search, inline editors, dialogs and settings lists retain normal text/navigation.
-A shortcut cannot steal typing from an editor. Settings toggle works from nontext
-settings controls. Sidebar Rename edits only the plain name; Enter saves and
-Escape cancels without editing icons/counts.
+Player shortcuts remain active across every Settings tab, including Keyboard,
+using the configured bindings. Recording a shortcut captures input until Save,
+Unbind or Cancel; ordinary modal dialogs and popups retain their input boundaries.
+The Keyboard search field takes focus only when clicked, never on tab entry.
+Search and inline/text editors retain typing and navigation while focused. Clicking
+a background ends text entry and restores ordinary shortcuts. Sidebar Rename
+edits only the plain name; Enter saves and Escape cancels without editing icons/counts.
+
+With the browser visible, its configured previous/next song-selection bindings
+(including Shift selection and held repeat) follow its active track view after
+sidebar or player/control clicks and application reactivation. Ordinary Cocoa
+arrows also match when macOS supplies the keypad modifier. Existing explicit
+bindings retain priority. Remapping or unbinding song selection also disables its
+former native arrow behavior. Focused editors retain text input. Settings never
+redirects navigation into the hidden browser; its ordinary navigation remains
+available unless a key is mapped to a player action. Escape closes Settings and
+returns focus to the visible browser; popups and shortcut recording handle their
+own Escape first.
 
 Load selected track uses the visible active browser selection, including Artists;
 a filtered/hidden track cannot supply it. Play/Pause operates the loaded deck

@@ -5,7 +5,8 @@ from unittest import mock
 
 from PySide6.QtCore import QEvent, QTimer, Qt
 from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QPlainTextEdit
 
 from desktop.keyboard_page import BindingDialog
 from desktop.native_deck import NativeGainControl, PlaybackState
@@ -37,6 +38,7 @@ class KeyboardCaptureLifecycle(unittest.TestCase):
         pb._set_session_cue(500);pb.cue_panel.set_loaded(True)
         pb.cue_panel.set_cues([dict(kind='hot',slot=0,position_ms=500)])
         pb.cue_panel.pages.setCurrentIndex(0)
+        pb._update_transport()
         self.assertTrue(self.w._save_state())
 
     def restore_deck(self):self.pb.player=self.original;self.pb.audio=self.audio
@@ -152,6 +154,320 @@ class KeyboardCaptureLifecycle(unittest.TestCase):
             finally:dialog.reject()
         QTimer.singleShot(0,dialog,during);dialog.exec()
         if errors:raise errors[0]
+
+    def test_pointer_session_cue_retires_on_application_deactivation_and_late_release_is_inert(self):
+        pb=self.pb
+        QTest.mousePress(pb.cue_btn,Qt.LeftButton)
+        self.assertTrue(pb._session_cue_held)
+        self.assertTrue(pb._cue_preview_active)
+        self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+        self.app.sendEvent(self.app,QEvent(QEvent.ApplicationDeactivate))
+        self.assertFalse(pb._session_cue_held)
+        self.assertFalse(pb._cue_preview_active)
+        self.assertFalse(pb.cue_btn.isDown())
+        self.assertEqual(self.deck.state,PlaybackState.PAUSED)
+        self.assertEqual(self.deck.seeks[-1],500)
+        self.key(Qt.Key_Space)
+        self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+        QTest.mouseRelease(pb.cue_btn,Qt.LeftButton)
+        self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+
+    def test_pointer_hot_and_memory_preview_retire_original_page_owner_on_deactivation(self):
+        pb=self.pb;panel=pb.cue_panel
+        panel.set_cues([dict(kind='hot',slot=0,position_ms=500),
+                        dict(kind='memory',slot=0,position_ms=1000)])
+        for page,kind,target in ((0,'hot',500),(1,'memory',1000)):
+            with self.subTest(kind=kind):
+                panel.pages.setCurrentIndex(page);self.app.processEvents()
+                button=(panel.hot_slots if kind=='hot' else panel.memory_slots)[0]
+                QTest.mousePress(button,Qt.LeftButton)
+                self.assertIn((kind,0),panel._pressed_controls)
+                self.assertTrue(pb._cue_preview_active)
+                panel.pages.setCurrentIndex(1-page)
+                self.app.sendEvent(self.app,QEvent(QEvent.ApplicationDeactivate))
+                self.assertFalse(panel._pressed_controls)
+                self.assertFalse(button.isDown())
+                self.assertFalse(pb._cue_preview_active)
+                self.assertEqual(self.deck.state,PlaybackState.PAUSED)
+                self.assertEqual(self.deck.seeks[-1],target)
+                QTest.mouseRelease(button,Qt.LeftButton)
+
+    def test_deactivation_retires_pointer_cue_hold_without_stopping_play_latched_transport(self):
+        pb=self.pb
+        QTest.mousePress(pb.cue_btn,Qt.LeftButton)
+        self.key(Qt.Key_Space)
+        self.assertTrue(pb._cue_preview_latched)
+        self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+        self.app.sendEvent(self.app,QEvent(QEvent.ApplicationDeactivate))
+        self.assertFalse(pb._session_cue_held)
+        self.assertFalse(pb._cue_preview_active)
+        self.assertFalse(pb.cue_btn.isDown())
+        self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+        QTest.mouseRelease(pb.cue_btn,Qt.LeftButton)
+        self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+
+    def test_deactivation_retires_pointer_hot_control_but_preserves_ordinary_playback(self):
+        pb=self.pb;panel=pb.cue_panel
+        self.key(Qt.Key_Space)
+        self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+        QTest.mousePress(panel.hot_slots[0],Qt.LeftButton)
+        self.assertTrue(pb._cue_preview_latched)
+        self.app.sendEvent(self.app,QEvent(QEvent.ApplicationDeactivate))
+        self.assertFalse(panel._pressed_controls)
+        self.assertFalse(panel.hot_slots[0].isDown())
+        self.assertFalse(pb._cue_preview_active)
+        self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+        QTest.mouseRelease(panel.hot_slots[0],Qt.LeftButton)
+        self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+
+    def test_pointer_beat_jump_deactivation_stops_repeat_and_retires_button_holds(self):
+        pb=self.pb;pb._bpm=120;pb.set_jump_mode('4 BEATS')
+        for button in (pb.beat_back_btn,pb.beat_forward_btn):
+            with self.subTest(button=button.text()):
+                pb._pos=10000
+                QTest.mousePress(button,Qt.LeftButton)
+                self.assertTrue(pb._jump_holds)
+                self.app.sendEvent(self.app,QEvent(QEvent.ApplicationDeactivate))
+                self.assertFalse(pb._jump_holds)
+                self.assertFalse(button.isDown())
+                seeks=tuple(self.deck.seeks)
+                QTest.qWait(350)
+                self.assertEqual(tuple(self.deck.seeks),seeks)
+                QTest.mouseRelease(button,Qt.LeftButton)
+
+    def test_every_settings_tab_keeps_loaded_deck_controls_and_browser_stationary(self):
+        w=self.w;pb=self.pb
+        mapping=w._keyboard_router.keymap
+        mapping.assign('transport.back','Left');mapping.assign('transport.forward','Right')
+        pb._bpm=120;pb.set_jump_mode('4 BEATS')
+        pb.cue_panel.set_cues([dict(kind='hot',slot=0,position_ms=500),
+                               dict(kind='memory',slot=0,position_ms=1000)])
+        w._open_settings();self.app.processEvents()
+        row=w.table.currentIndex()
+        for tab in range(w._settings_tabs.count()):
+            with self.subTest(tab=w._settings_tabs.tabText(tab)):
+                QTest.mouseClick(w._settings_tabs,Qt.LeftButton,
+                                 pos=w._settings_tabs.tabRect(tab).center())
+                self.app.processEvents()
+                target=QApplication.focusWidget()
+                self.assertIsNotNone(target)
+                self.assertIsNot(target,w._keyboard_page.search)
+                QTest.keyClick(target,Qt.Key_Space)
+                self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+                QTest.keyClick(target,Qt.Key_Space)
+                self.assertEqual(self.deck.state,PlaybackState.PAUSED)
+                for page_key in (Qt.Key_9,Qt.Key_0):
+                    QTest.keyClick(target,page_key)
+                    QTest.keyPress(target,Qt.Key_1)
+                    self.assertTrue(w._keyboard_router.held)
+                    self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+                    QTest.keyRelease(target,Qt.Key_1)
+                    self.assertFalse(w._keyboard_router.held)
+                    self.assertEqual(self.deck.state,PlaybackState.PAUSED)
+                QTest.keyPress(target,Qt.Key_C)
+                self.assertTrue(pb._session_cue_held)
+                QTest.keyRelease(target,Qt.Key_C)
+                self.assertFalse(pb._session_cue_held)
+                for key,direction in ((Qt.Key_Right,1),(Qt.Key_Left,-1)):
+                    start=pb._pos
+                    QTest.keyClick(target,key)
+                    self.assertEqual(self.deck.seeks[-1],max(0,start+direction*2000))
+                    self.assertFalse(w._keyboard_router.held)
+                QTest.keyClick(target,Qt.Key_Down)
+                QTest.keyClick(target,Qt.Key_Up)
+                self.assertEqual(w.table.currentIndex(),row)
+
+    def test_keyboard_search_requires_click_and_typing_does_not_play(self):
+        w=self.w;w._open_settings()
+        tab=next(i for i in range(w._settings_tabs.count()) if w._settings_tabs.tabText(i)=='Keyboard')
+        w._settings_tabs.setCurrentIndex(tab);self.app.processEvents()
+        search=w._keyboard_page.search
+        self.assertEqual(search.focusPolicy(),Qt.ClickFocus)
+        self.assertIsNot(QApplication.focusWidget(),search)
+        QTest.mouseClick(search,Qt.LeftButton);self.app.processEvents()
+        self.assertIs(QApplication.focusWidget(),search)
+        QTest.keyClicks(search,'space c 1')
+        self.assertEqual(search.text(),'space c 1')
+        self.assertEqual(self.deck.state,PlaybackState.PAUSED)
+        self.assertFalse(w._keyboard_router.held)
+        w._settings_tabs.setCurrentIndex(0);w._settings_tabs.setCurrentIndex(tab)
+        self.app.processEvents()
+        self.assertIsNot(QApplication.focusWidget(),search)
+        QTest.keyClick(QApplication.focusWidget(),Qt.Key_Space)
+        self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+
+    def test_multiline_editor_keeps_typing_and_arrow_navigation(self):
+        editor=QPlainTextEdit(self.w);self.addCleanup(editor.deleteLater)
+        editor.show();editor.setFocus();self.app.processEvents()
+        self.assertFalse(self.w._space_should_play(editor.viewport()))
+        row=self.w.table.currentIndex()
+        QTest.keyClicks(editor,'c 1');QTest.keyClick(editor,Qt.Key_Down)
+        self.assertEqual(editor.toPlainText(),'c 1')
+        self.assertEqual(self.w.table.currentIndex(),row)
+        self.assertEqual(self.deck.state,PlaybackState.PAUSED)
+
+    def test_receiving_editor_keeps_player_keys_when_focus_owner_is_the_browser(self):
+        editor=QLineEdit(self.w);self.addCleanup(editor.deleteLater)
+        editor.show();self.w.table.setFocus();self.app.processEvents()
+        self.assertIs(QApplication.focusWidget(),self.w.table)
+        QTest.keyClicks(editor,'Before Eject c 1')
+        self.assertEqual(editor.text(),'Before Eject c 1')
+        self.assertEqual(self.deck.state,PlaybackState.PAUSED)
+        self.assertFalse(self.w._keyboard_router.held)
+
+    def test_capture_cancel_and_save_immediately_restore_settings_controls(self):
+        w=self.w;w._open_settings();self.app.processEvents()
+        w._settings_tabs.setCurrentIndex(next(i for i in range(w._settings_tabs.count())
+            if w._settings_tabs.tabText(i)=='Keyboard'))
+        self.app.processEvents()
+        for save in (False,True):
+            with self.subTest(save=save):
+                def during(dialog):
+                    self.key(Qt.Key_V,target=dialog)
+                    self.assertEqual(self.deck.state,PlaybackState.PAUSED)
+                    if save:dialog.save.click()
+                    else:dialog.reject()
+                self.capture(during)
+                w.activateWindow()
+                self.app.processEvents()
+                target=QApplication.focusWidget()
+                self.assertIsNotNone(target)
+                self.assertIs(target.window(),w)
+                self.assertIsNone(QApplication.activeModalWidget())
+                self.assertTrue(w._space_should_play(target),target.metaObject().className())
+                self.assertEqual(self.pb.current_track(),'1')
+                self.assertTrue(self.pb._waveform_ready)
+                self.assertFalse(self.pb._pending_autoplay)
+                QTest.keyClick(target,Qt.Key_V if save else Qt.Key_Space)
+                self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+                QTest.keyClick(target,Qt.Key_V if save else Qt.Key_Space)
+                self.assertEqual(self.deck.state,PlaybackState.PAUSED)
+
+    def test_browser_arrows_survive_control_clicks_sidebar_focus_and_reactivation(self):
+        w=self.w
+        for name in ('play_btn','tree','sb_tree','device_tree','window'):
+            control=(w.player_bar.play_btn if name=='play_btn' else w if name=='window' else getattr(w,name))
+            with self.subTest(control=name):
+                w.table.setCurrentIndex(w.model.index(0,0))
+                control.setFocus();self.app.processEvents()
+                self.app.sendEvent(self.app,QEvent(QEvent.ApplicationDeactivate))
+                self.app.sendEvent(self.app,QEvent(QEvent.ApplicationActivate))
+                QTest.keyClick(control,Qt.Key_Down)
+                self.assertEqual(w.table.currentIndex().row(),1)
+                QTest.keyClick(w.table,Qt.Key_Up)
+                self.assertEqual(w.table.currentIndex().row(),0)
+
+    def test_background_click_leaves_search_and_restores_browser_arrows(self):
+        from PySide6.QtWidgets import QLabel
+        w=self.w;label=QLabel('Background',w);self.addCleanup(label.deleteLater)
+        label.show();w.search.setFocus();self.app.processEvents()
+        self.assertIs(QApplication.focusWidget(),w.search)
+        w.table.setCurrentIndex(w.model.index(0,0))
+        QTest.mouseClick(label,Qt.LeftButton)
+        self.assertIs(QApplication.focusWidget(),w.table)
+        QTest.keyClick(w.table,Qt.Key_Down)
+        self.assertEqual(w.table.currentIndex().row(),1)
+
+    def test_sidebar_arrows_follow_visible_artists_instead_of_hidden_table(self):
+        w=self.w;w._show_artists();self.app.processEvents()
+        group=w.artists_view.topLevelItem(0);group.setExpanded(True)
+        self.assertGreaterEqual(group.childCount(),2)
+        w.artists_view.setCurrentItem(group.child(0))
+        table_row=w.table.currentIndex()
+        w.sb_tree.setFocus();self.app.processEvents()
+        QTest.keyClick(w.sb_tree,Qt.Key_Down)
+        self.assertIs(w.artists_view.currentItem(),group.child(1))
+        self.assertEqual(w.table.currentIndex(),table_row)
+
+    def test_browser_shift_selection_and_repeat_keep_the_same_sidebar_view(self):
+        w=self.w;w.table.setCurrentIndex(w.model.index(0,0))
+        sidebar=w.sb_tree.currentItem();w.sb_tree.setFocus();self.app.processEvents()
+        QTest.keyPress(w.sb_tree,Qt.Key_Down,Qt.ShiftModifier)
+        self.assertEqual(w.table.currentIndex().row(),1)
+        self.key(Qt.Key_Down,modifiers=Qt.ShiftModifier,repeat=True,target=w.table)
+        self.assertEqual(w.table.currentIndex().row(),2)
+        QTest.keyRelease(w.table,Qt.Key_Down,Qt.ShiftModifier)
+        self.assertEqual(len(w.table.selectionModel().selectedRows()),3)
+        self.assertIs(w.sb_tree.currentItem(),sidebar)
+
+    def test_custom_player_arrow_in_settings_does_not_move_hidden_browser(self):
+        w=self.w;w._keyboard_router.keymap.assign('transport.play','Up',move=True)
+        w._open_settings();self.app.processEvents();row=w.table.currentIndex()
+        QTest.keyClick(w._settings_tabs,Qt.Key_Up)
+        self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+        self.assertEqual(w.table.currentIndex(),row)
+
+    def test_clicked_sidebar_routes_native_cocoa_arrows_to_songs(self):
+        w=self.w;tree=w.sb_tree
+        item=tree.currentItem();self.assertIsNotNone(item)
+        tree.scrollToItem(item);self.app.processEvents()
+        point=tree.visualItemRect(item).center()
+        QTest.mouseClick(tree.viewport(),Qt.LeftButton,pos=point)
+        w.table.setCurrentIndex(w.model.index(0,0))
+        self.assertIs(QApplication.focusWidget(),tree)
+        QTest.keyClick(w.windowHandle(),Qt.Key_Down,Qt.KeypadModifier)
+        self.assertIs(tree.currentItem(),item)
+        self.assertEqual(w.table.currentIndex().row(),1)
+        QTest.keyClick(w.windowHandle(),Qt.Key_Up,Qt.KeypadModifier)
+        self.assertEqual(w.table.currentIndex().row(),0)
+
+    def test_custom_song_navigation_works_from_main_controls_and_never_in_settings(self):
+        w=self.w;mapping=w._keyboard_router.keymap
+        mapping.assign('browser.up','W',replace='Up');mapping.assign('browser.down','S',replace='Down')
+        self.assertTrue(w._save_keyboard(mapping.dump()))
+        for name in ('tree','sb_tree','device_tree','play_btn'):
+            control=w.player_bar.play_btn if name=='play_btn' else getattr(w,name)
+            with self.subTest(control=name):
+                w.table.setCurrentIndex(w.model.index(0,0))
+                control.setFocus();self.app.processEvents()
+                QTest.keyClick(control,Qt.Key_S)
+                self.assertEqual(w.table.currentIndex().row(),1)
+                QTest.keyClick(w.table,Qt.Key_W)
+                self.assertEqual(w.table.currentIndex().row(),0)
+                QTest.keyClick(w.table,Qt.Key_Down,Qt.KeypadModifier)
+                self.assertEqual(w.table.currentIndex().row(),0)
+        w._open_settings();self.app.processEvents();row=w.table.currentIndex()
+        QTest.keyClick(w._settings_tabs,Qt.Key_S)
+        self.assertEqual(w.table.currentIndex(),row)
+
+    def test_escape_closes_every_settings_tab_including_focused_keyboard_search(self):
+        w=self.w
+        for tab in range(w._settings_tabs.count()):
+            with self.subTest(tab=w._settings_tabs.tabText(tab)):
+                w._open_settings();w._settings_tabs.setCurrentIndex(tab);self.app.processEvents()
+                target=QApplication.focusWidget()
+                if w._settings_tabs.tabText(tab)=='Keyboard':
+                    target=w._keyboard_page.search;QTest.mouseClick(target,Qt.LeftButton)
+                QTest.keyClick(target,Qt.Key_Escape)
+                self.assertEqual(w.body_stack.currentIndex(),0)
+                self.assertIs(QApplication.focusWidget(),w.table)
+
+    def test_escape_cancels_shortcut_recording_without_closing_settings(self):
+        w=self.w;w._open_settings();self.app.processEvents()
+        self.capture(lambda dialog:self.key(Qt.Key_Escape,target=dialog))
+        self.assertEqual(w.body_stack.currentIndex(),1)
+
+    def test_navigation_key_release_retires_cue_owner_after_modifier_is_released_first(self):
+        w=self.w
+        for binding,modifiers in (('Shift+Up',Qt.ShiftModifier),
+                                  ('Shift+Num+Up',Qt.ShiftModifier|Qt.KeypadModifier)):
+            with self.subTest(binding=binding):
+                w._keyboard_router.keymap.assign('transport.cue',binding)
+                w.table.setCurrentIndex(w.model.index(1,0))
+                w.table.setFocus();self.app.processEvents();row=w.table.currentIndex()
+                self.key(Qt.Key_Up,modifiers=modifiers)
+                self.assertTrue(w._keyboard_router.held)
+                self.assertTrue(self.pb._cue_preview_active)
+                self.assertEqual(self.deck.state,PlaybackState.PLAYING)
+                self.key(Qt.Key_Shift,QEvent.KeyRelease,modifiers=modifiers & ~Qt.ShiftModifier)
+                self.key(Qt.Key_Up,modifiers=modifiers & ~Qt.ShiftModifier,repeat=True)
+                self.assertEqual(w.table.currentIndex(),row)
+                self.assertTrue(self.pb._cue_preview_active)
+                self.key(Qt.Key_Up,QEvent.KeyRelease,modifiers=modifiers & ~Qt.ShiftModifier)
+                self.assertFalse(w._keyboard_router.held)
+                self.assertFalse(self.pb._cue_preview_active)
+                self.assertEqual(self.deck.state,PlaybackState.PAUSED)
+                self.assertEqual(w.table.currentIndex(),row)
 
 
 

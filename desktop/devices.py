@@ -76,6 +76,7 @@ class DeviceFacts:
     model_number: str = ""
     model_source: str = ""
     identity_conflict: bool = False
+    usb_mode: str = ''
 
 
 def _volume_writable(info: dict) -> bool:
@@ -140,6 +141,8 @@ def _ioreg_records(*args: str) -> list[dict]:
         value = plistlib.loads(result.stdout)
     except Exception:
         return []
+    if isinstance(value, dict):
+        return [value]
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
@@ -215,9 +218,10 @@ def _ipod_hardware_for_bsd(records: list[dict], device_identifier: str) -> dict[
         if item.get('IOObjectClass') in {'IOUSBHostDevice', 'IOUSBDevice'}:
             # A nested USB device starts a new ancestry. Other vendors cannot
             # inherit an enclosing Apple device's signing identity.
+            product_name = str(item.get('USB Product Name') or item.get('kUSBProductString')
+                               or item.get('IORegistryEntryName') or '').strip()
             usb = item if (type(item.get('idVendor')) is int and item['idVendor'] == 1452
-                and str(item.get('USB Product Name') or item.get('kUSBProductString')
-                        or item.get('IORegistryEntryName') or '').strip() == 'iPod') else None
+                and product_name in {'iPod', 'Rockbox media player'}) else None
             revision = ''
         if (str(item.get('Vendor Identification') or '').strip() == 'Apple'
                 and str(item.get('Product Identification') or '').strip() == 'iPod'):
@@ -229,18 +233,34 @@ def _ipod_hardware_for_bsd(records: list[dict], device_identifier: str) -> dict[
                 continue
             entry_id = usb.get('IORegistryEntryID')
             key = ('entry', entry_id) if type(entry_id) is int else ('object', id(usb))
-            candidates[key] = (serial, product, revision, entry_id if type(entry_id) is int else 0)
+            mode = ('rockbox' if str(usb.get('USB Product Name') or usb.get('kUSBProductString')
+                                    or usb.get('IORegistryEntryName') or '').strip()
+                    == 'Rockbox media player' else 'apple')
+            candidates[key] = (serial, product, revision, entry_id if type(entry_id) is int else 0, mode)
         children = item.get('IORegistryEntryChildren', ())
         if isinstance(children, (list, tuple)):
             stack.extend((child, usb, revision) for child in children)
     if len(candidates) != 1:
         return {}
-    serial, product, revision, registry = next(iter(candidates.values()))
+    serial, product, revision, registry, mode = next(iter(candidates.values()))
     from clickwheel.ipod.ipod_models import USB_PID_TO_MODEL  # type: ignore[import-untyped]
     family = USB_PID_TO_MODEL.get(product, ('', ''))[0]
-    guid = serial.upper() if re.fullmatch(r'[0-9A-Fa-f]{16}', serial) and int(serial, 16) else ''
+    if mode == 'rockbox' and family not in {'iPod Video', 'iPod Classic'}:
+        return {}
+    guid = serial.upper() if (mode == 'apple' and re.fullmatch(r'[0-9A-Fa-f]{16}', serial)
+                             and int(serial, 16)) else ''
     return dict(usb_serial=serial, firewire_guid=guid, usb_family=family, transport_revision=revision,
-                usb_registry_id=str(registry),usb_product_id=str(product))
+                usb_registry_id=str(registry),usb_product_id=str(product),usb_mode=mode)
+
+
+def _rockbox_signing_identity_for_volume(path: str) -> str:
+    from soundbox.stock_ipod_signing_identity import resolve_stock_signing_identity
+    return resolve_stock_signing_identity(path)
+
+
+def _portable_signing_candidate_for_volume(path: str) -> str:
+    from soundbox.stock_ipod_signing_identity import read_portable_signing_candidate
+    return read_portable_signing_candidate(path)
 
 
 def _stock_identity_for_volume(path: str):
@@ -304,7 +324,7 @@ def _usb_identity_observation(path,info,hardware,root_identity):
     return observed
 
 
-def _classic_ipod_facts(path: str) -> dict[str, str]:
+def _classic_ipod_facts(path: str, *, resolve_signing: bool = False) -> dict[str, str]:
     """Read-only hardware facts scoped to this volume's actual BSD ancestry."""
     token=object()
     with _USB_IDENTITY_LOCK:_IPOD_FACTS_OWNERS[path]=token
@@ -318,16 +338,24 @@ def _classic_ipod_facts(path: str) -> dict[str, str]:
                       and cached.get('_volume_uuid') == volume_uuid
                       and (cached.get('_root_device',''),cached.get('_root_inode',''))==root_identity)
     # -l is needed for descendant IOMedia BSD names in the IOService tree.
-    if same_mount and cached.get('firewire_guid'):
+    if same_mount and cached.get('firewire_guid') and not resolve_signing:
         hardware = {key:cached.get(key,'') for key in
-                    ('usb_serial','firewire_guid','usb_family','transport_revision','usb_registry_id','usb_product_id')}
+                    ('usb_serial','firewire_guid','usb_family','transport_revision','usb_registry_id','usb_product_id','usb_mode')}
     else:
         hardware = (_ipod_hardware_for_bsd(_ioreg_records('-r', '-n', 'iPod', '-l'), identifier)
                     if re.fullmatch(r'disk\d+(?:s\d+)*',identifier) else {})
+        if not hardware and re.fullmatch(r'disk\d+(?:s\d+)*',identifier) and (Path(path)/'.rockbox').is_dir():
+            hardware = _ipod_hardware_for_bsd(
+                _ioreg_records('-r', '-n', 'Rockbox media player', '-l'), identifier)
     usb_serial = hardware.get('usb_serial', '')
     observed = _stock_identity_for_volume(path) if re.fullmatch(r'disk\d+(?:s\d+)*',identifier) else None
     observed_serial = getattr(observed,'serial_number','')
     identity_conflict = bool(getattr(observed,'identity_conflict',False))
+    if not identity_conflict and hardware.get('usb_mode') == 'rockbox':
+        # A small candidate can enable header-level readiness. Snapshots and
+        # planners still verify the complete current catalog before any write.
+        hardware['firewire_guid'] = (_rockbox_signing_identity_for_volume(path) if resolve_signing
+                                    else _portable_signing_candidate_for_volume(path))
     preferences = (_classic_ipod_preferences(usb_serial,hardware_serial=observed_serial)
                    if not identity_conflict and (usb_serial or observed_serial) else {})
     fallback=None
@@ -335,7 +363,7 @@ def _classic_ipod_facts(path: str) -> dict[str, str]:
                   and (getattr(observed,'firmware_version','') or preferences.get('firmware_version',''))
                   and (hardware_model(getattr(observed,'model_number',''))
                        or model_from_serial(observed_serial or preferences.get('hardware_serial',''))[0]))
-    if not identity_conflict and not complete:
+    if not identity_conflict and not complete and hardware.get('usb_mode') != 'rockbox':
         fallback=_usb_identity_observation(path,info,hardware,root_identity)
         if fallback is not None:
             identity_conflict=bool(fallback.identity_conflict or
@@ -364,6 +392,7 @@ def _classic_ipod_facts(path: str) -> dict[str, str]:
         "usb_family": hardware.get('usb_family', ''),
         "usb_registry_id": hardware.get('usb_registry_id',''),
         "usb_product_id": hardware.get('usb_product_id',''),
+        "usb_mode": hardware.get('usb_mode',''),
         "_device_identifier": identifier,
         "_volume_uuid": volume_uuid,
         "_root_device": root_identity[0],
@@ -428,7 +457,7 @@ def device_profile(path) -> DeviceProfile:
     return profile
 
 
-def device_facts(path, *, cached_only: bool = False) -> DeviceFacts:
+def device_facts(path, *, cached_only: bool = False, resolve_signing: bool = False) -> DeviceFacts:
     """Stable display/identity facts from the successful diskutil probe."""
     key = str(path)
     if key not in _INFO_CACHE and not cached_only:
@@ -436,7 +465,7 @@ def device_facts(path, *, cached_only: bool = False) -> DeviceFacts:
     info = _INFO_CACHE.get(key) or {}
     profile = _PROFILE_CACHE.get(key)
     ipod = (
-        _classic_ipod_facts(key)
+        _classic_ipod_facts(key, resolve_signing=resolve_signing)
         if not cached_only and info.get('DeviceIdentifier') and (
             str(info.get("MediaType") or "").casefold() == "ipod"
             or getattr(profile,'has_stock_ipod',False) or (Path(key)/'iPod_Control').is_dir())
@@ -467,6 +496,7 @@ def device_facts(path, *, cached_only: bool = False) -> DeviceFacts:
         model_number=ipod.get("model_number", ""),
         model_source=ipod.get("model_source", ""),
         identity_conflict=bool(ipod.get('_identity_conflict')),
+        usb_mode=ipod.get('usb_mode', ''),
     )
 
 

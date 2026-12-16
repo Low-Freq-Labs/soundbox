@@ -23,6 +23,7 @@ from clickwheel.ipod import (  # type: ignore[import-untyped]
 from .stock_ipod_capture import StockIpodNativeCapture, capture_stock_ipod_native
 from .stock_ipod_format import StockWriteFormat, inspect_stock_write_format
 from .stock_ipod_identity import hardware_model, model_from_serial, normalize_display_model
+from .stock_ipod_signing_identity import read_portable_device_details, PORTABLE_DETAIL_SOURCE
 
 
 @dataclass(frozen=True)
@@ -269,6 +270,7 @@ def read_stock_ipod_snapshot(
     native_capture: StockIpodNativeCapture | None = None,
     usb_family: str = "",
     firewire_guid: str = "",
+    usb_mode: str = "",
     observed_model_number: str = "",
     observed_model_source: str = "",
     identity_conflict: bool = False,
@@ -277,6 +279,7 @@ def read_stock_ipod_snapshot(
     target = Path(root).expanduser().resolve(strict=True)
     captured = native_capture or capture_stock_ipod_native(target, include_artwork=False)
     captured.require_target(target)
+    signing_guid = firewire_guid or (usb_serial if usb_mode != 'rockbox' else '')
     header = _header_from_bytes(captured.database)
     database = parse_itunesdb(io.BytesIO(captured.database))
     raw_tracks = [dict(item) for item in get_ipod_tracks(database)]
@@ -343,6 +346,21 @@ def read_stock_ipod_snapshot(
     elif not model:
         model = serial_model
         model_source = f"serial suffix {serial_suffix}" if model else ""
+    if not identity_conflict and (not model or not serial_number or not firmware_version):
+        saved = read_portable_device_details(target, captured.database, firewire_guid=signing_guid)
+        saved_hardware = hardware_model(saved.model_number)
+        compatible = not (
+            serial_number and saved.serial_number and serial_number.casefold() != saved.serial_number.casefold()
+            or model and saved.model_number and model != saved.model_number
+            or saved_hardware is not None and usb_family in {'iPod Video', 'iPod Classic'}
+            and saved_hardware.family != usb_family)
+        if compatible:
+            if not model:
+                model, model_source = saved.model_number, saved.model_source
+            if not serial_number:
+                serial_number, serial_source = saved.serial_number, saved.serial_source
+            if not firmware_version:
+                firmware_version, firmware_source = saved.firmware_version, saved.firmware_source
     if not model and not identity_conflict:
         model = normalize_display_model(model_number)
         model_source = "remembered confirmation" if model else ""
@@ -354,6 +372,8 @@ def read_stock_ipod_snapshot(
     family, generation, dac_name = ((hardware.family, hardware.generation, hardware.dac_name)
         if hardware else (usb_family or "Classic stock iPod", "Unknown generation", ""))
     dac_source = f"verified {model} hardware catalog" if dac_name else ""
+    if dac_name and model_source == PORTABLE_DETAIL_SOURCE:
+        dac_source = f'{PORTABLE_DETAIL_SOURCE}; verified {model} hardware catalog'
     identity_key = stock_ipod_device_key(volume_uuid, header.library_persistent_id)
     if not capacity_bytes or not free_bytes:
         try:
@@ -396,9 +416,9 @@ def read_stock_ipod_snapshot(
         playlists=_playlist_snapshots(database, raw_tracks),
         artwork_database_sha256=captured.artwork_database_sha256,
         stock_format=inspect_stock_write_format(captured.database, captured.artwork_database,
-            usb_family=usb_family, firewire_guid=firewire_guid or usb_serial),
+            usb_family=usb_family, firewire_guid=signing_guid),
         usb_family=usb_family,
-        firewire_guid=firewire_guid or usb_serial,
+        firewire_guid=signing_guid,
         serial_number=str(serial_number or ""),
         serial_source=str(serial_source or ""),
         usb_serial=str(usb_serial or ""),

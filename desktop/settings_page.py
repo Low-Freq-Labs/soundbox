@@ -1118,9 +1118,14 @@ class SettingsPageMixin:
             self._refresh_graveyard()  # the graveyard reflects the latest deletes
             self._refresh_title_rules()
         self.body_stack.setCurrentIndex(0 if on_settings else 1)
+        if not on_settings:
+            self._settings_tabs.setFocus(Qt.OtherFocusReason)
 
     def _close_settings(self):
         self.body_stack.setCurrentIndex(0)
+        browser = self._keyboard_track_browser()
+        if browser is not None:
+            browser.setFocus(Qt.ShortcutFocusReason)
 
     def _on_hide_toggled(self, checked: bool):
         return self._commit_filter_settings({"hide_untracked": bool(checked)})

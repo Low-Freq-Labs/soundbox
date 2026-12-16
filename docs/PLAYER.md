@@ -49,6 +49,10 @@ engine with different timing or visuals.
   selected preparation without discarding a valid resident cache.
 - Local fast loads and cloud/unpinned acquisition waits are distinct. Do not
   trade complete first frames or native save correctness for earlier partial UI.
+- The decode-thread cloud readiness probe opens without waiting for a pipe peer
+  and rejects nonregular descriptors before reading. Regular-file aliases and
+  empty files retain their availability semantics. This one-byte probe preserves
+  provider error/retry behavior; it is neither audio validation nor identity proof.
 
 ## Load and navigation ownership
 
@@ -134,11 +138,19 @@ ownership independently of later modifier/page changes.
   at the native playhead; creation does not audition and its release stays inert.
 - Text editors retain normal text entry and selection. Browser shortcuts cannot
   consume their edits; a new default cannot displace an explicit conflicting map.
+- Configured player shortcuts remain active on all Settings tabs outside focused
+  text editors, modal dialogs and shortcut recording. Keyboard search is click to
+  focus. Unassigned Up/Down follow the visible track browser from surrounding
+  controls; Settings never navigates a hidden browser.
 - Cocoa press-and-hold is disabled for this bundle before Qt import. Browser
   views do not invoke the accent-character input client during a held C gate.
   Other applications keep their own input preferences.
 - Keymap replacement/recording hands off held releases before changing routing.
   Focus loss, source change, shutdown and successful remapping retire holds.
+- Application deactivation releases pointer-held Session/Hot/Memory Cue controls
+  and jump repeats as well as keyboard holds. The captured control's own release
+  returns an unlatched preview; ordinary and Play-latched transport keep playing.
+  Later mouse releases cannot undo a newer Play command.
 - Only the accepted left-button waveform gesture controls scrubbing/zoom. A
   secondary press/release must not commit or cancel its pending seek.
 

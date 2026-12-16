@@ -68,6 +68,21 @@ before = source_truth.stage_scope(before, libcache.load(root / 'libcache.json'),
 app = QApplication([])
 app.setOrganizationName('LowFreqLabs')
 app.setApplicationName('Soundbox')
+phases = []
+returned = False
+original_ready = Startup._state_ready
+def state_ready(self, prepared):
+    global returned
+    window_type = self.runtime[0].MainWindow
+    original_finish = window_type._finish_window_preparation
+    def finish(window):
+        phases.append(('settings', returned, window.isVisible()))
+        return original_finish(window)
+    window_type._finish_window_preparation = finish
+    original_ready(self, prepared)
+    phases.append(('constructed', self.window._window_preparation_complete, self.window.isVisible()))
+    returned = True
+Startup._state_ready = state_ready
 startup = Startup(app, isolated_dir=root)
 ticks = []
 report = {}
@@ -83,6 +98,9 @@ def tick():
     assert window._desktop_runtime_errors == ()
     assert window.native_reader.available and window._cache_process.available
     assert window._artists_generation is not None
+    assert window._window_preparation_complete
+    assert len(window._global_my_settings.controls) == 44
+    assert window._keyboard_page is not None and window._analysis_controls is not None
     assert not window.grab().isNull()
     app.quit()
 timer = QTimer()
@@ -95,6 +113,7 @@ assert report.get('rows') == 3740, report
 assert report['settings'] == 6 and report['artwork'] and report['prepared_released'], report
 assert report['splash_closed'] and report['ticks'] >= 2, report
 assert report['max_gap'] < 2.0, report
+assert phases == [('constructed', False, False), ('settings', True, False)], phases
 from soundbox.state_repository import read_state
 after = read_state(root / 'library.json')
 for key in ('custom', 'title_overrides', 'artist_overrides', 'artist_aliases', 'imported'):
@@ -105,6 +124,40 @@ assert startup.window.native_reader.worker.process.poll() is not None
 ''', area)
             report = json.loads((Path(area) / 'report.json').read_text())
             self.assertLess(report['max_gap'], 2.0)
+
+    def test_quit_between_library_and_settings_preparation_closes_helpers_without_building_controls(self):
+        with tempfile.TemporaryDirectory(prefix='soundbox-startup-quit-') as area:
+            self.probe('''
+import sys
+from pathlib import Path
+from PySide6.QtCore import QStandardPaths, QTimer
+from PySide6.QtWidgets import QApplication
+QStandardPaths.setTestModeEnabled(True)
+from scripts.benchmark_startup import prepare
+from desktop.startup import Startup
+root = Path(sys.argv[1])
+prepare(root, None, 40)
+app = QApplication([])
+app.setOrganizationName('LowFreqLabs')
+app.setApplicationName('Soundbox')
+original_finish = Startup._finish_window
+def cancel_before_settings(self):
+    assert self.window is not None and not self.window.isVisible()
+    self.stop()
+    original_finish(self)
+    self.application.quit()
+Startup._finish_window = cancel_before_settings
+startup = Startup(app, isolated_dir=root)
+QTimer.singleShot(25000, app.quit)
+startup.start()
+app.exec()
+assert startup.stopping and startup.tasks.pending == 0
+assert startup.prepared is None
+assert not startup.window._window_preparation_complete
+assert not getattr(startup.window, '_settings_page_created', False)
+assert startup.window._cache_process.process.poll() is not None
+assert startup.window.native_reader.worker.process.poll() is not None
+''', area)
 
     def test_quit_during_preparation_drains_before_releasing_result(self):
         self.probe('''
@@ -135,6 +188,41 @@ assert startup.tasks.pending == 0
 assert completed == ['joined']
 assert startup.window is None
 ''')
+
+    def test_settings_preparation_failure_reports_once_and_closes_owned_helpers(self):
+        with tempfile.TemporaryDirectory(prefix='soundbox-startup-failure-') as area:
+            self.probe('''
+import sys
+from pathlib import Path
+from PySide6.QtCore import QStandardPaths, QTimer
+from PySide6.QtWidgets import QApplication, QMessageBox
+QStandardPaths.setTestModeEnabled(True)
+from scripts.benchmark_startup import prepare
+from desktop.startup import Startup
+root = Path(sys.argv[1])
+prepare(root, None, 40)
+app = QApplication([])
+app.setOrganizationName('LowFreqLabs')
+app.setApplicationName('Soundbox')
+messages = []
+QMessageBox.critical = lambda parent,title,text: messages.append((title,text))
+original_ready = Startup._state_ready
+def state_ready(self, prepared):
+    original_ready(self, prepared)
+    def refused(): raise ValueError('Generated Settings preparation refusal')
+    self.window._finish_window_preparation = refused
+Startup._state_ready = state_ready
+startup = Startup(app, isolated_dir=root)
+QTimer.singleShot(25000, app.quit)
+startup.start()
+app.exec()
+assert messages == [('SoundBox could not start', 'Generated Settings preparation refusal')], messages
+assert startup.stopping and startup.tasks.pending == 0
+assert startup.prepared is None and not startup.window.isVisible()
+assert not startup.window._window_preparation_complete
+assert startup.window._cache_process.process.poll() is not None
+assert startup.window.native_reader.worker.process.poll() is not None
+''', area)
 
     def test_prepared_state_refuses_another_area_or_second_consumer(self):
         from unittest import mock

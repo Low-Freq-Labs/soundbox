@@ -27,11 +27,13 @@ from typing import Any, Callable, Sequence
 from collections.abc import Mapping
 from .stock_ipod_catalog_state import StockCatalogWitness
 from .ipod_export_metadata import freeze_display_rows, frozen_pair
+from .stock_ipod_signing_identity import portable_identity_warning
 
 from . import artencode
 from . import manifest as legacy_manifest
 from . import playlists as pl_mod
 from . import rockbox_config
+from .rockbox_title_display import TitleDisplayUpdate, plan_title_display
 from . import sync as sync_mod
 from .ipod_policy import pace_classic_usb as _pace_classic_usb
 from .library import Library, Playlist
@@ -314,6 +316,7 @@ class DualIpodSyncPlan:
         default=None, repr=False, compare=False)
     source_guard_paths: tuple[Path, ...] = ()
     catalog_only: bool = False
+    title_display_update: TitleDisplayUpdate | None = field(default=None, repr=False)
 
     @property
     def rockbox_bytes_to_copy(self) -> int:
@@ -377,6 +380,7 @@ class DualIpodSyncPlan:
             or any(item.changed for item in self.playlists)
             or any(item.order_changed for item in self.playlists)
             or self.manifest_changed
+            or self.title_display_update is not None
         )
 
     def summary(self) -> dict[str, Any]:
@@ -384,6 +388,7 @@ class DualIpodSyncPlan:
         return {
             "profile": DUAL_EXPORT_PROFILE,
             "stock_safe_sources": self.stock_safe_sources,
+            "rockbox_tagged_title_update": self.title_display_update is not None,
             "rockbox_only_sources": self.rockbox_only_sources,
             "missing_sources": len(self.missing),
             "unsupported_sources": len(self.unsupported),
@@ -1409,18 +1414,17 @@ def _playlist_writes(
                 f"Managed device file changed outside SoundBox: {prior[0]}")
         return relative, len(payload), digest
 
-    order_width = max(2, len(str(len(selected))))
-    for index, (playlist, device_name) in enumerate(zip(
-            selected, device_names, strict=True)):
+    from .playlist_names import numbered_playlist_names
+    catalogue_names = numbered_playlist_names(device_names)
+    for index, (playlist, catalogue_name) in enumerate(zip(
+            selected, catalogue_names, strict=True)):
         identity = legacy_manifest.playlist_key(playlist)
         prior = prior_by_key.get(identity)
         # Rockbox's Playlist Catalogue scans direct children of /Playlists and
         # the physical iPod has proven to display them alphabetically even when
         # date sorting is requested.  A zero-padded Rockbox-only filename is
-        # therefore the durable catalogue-order authority.  Stock titles and
-        # manifest device names remain clean and unnumbered.
-        catalogue_name = (
-            f"{index + 1:0{order_width}d} - {device_name}")
+        # therefore the durable catalogue-order authority. Native titles share
+        # the same ordinal; manifest display names remain clean.
         desired_relative = pl_mod.flat_playlist_path(
             Path("Playlists"), [], catalogue_name)
         relative = desired_relative
@@ -1559,6 +1563,7 @@ def plan_dual_ipod_sync(
     firewire_guid: str = '',
     display_rows: Mapping[str, Mapping] | None = None,
     catalog_witness: StockCatalogWitness | None = None,
+    playlist_order_only: bool = False,
 ) -> DualIpodSyncPlan:
     """Build a no-target-write composite plan.
 
@@ -1672,6 +1677,8 @@ def plan_dual_ipod_sync(
     effective, missing, unsupported = _filtered_playlists(
         library, combined, source_presence={})
     device_playlist_names = _device_playlist_names(effective)
+    from .playlist_names import numbered_playlist_names
+    native_playlist_names = numbered_playlist_names(device_playlist_names)
     unique_sources: dict[Path, Any] = {}
     display_by_source: dict[Path, tuple[str, str]] = {}
     canonical_sources: dict[Path, Path] = {}
@@ -1849,9 +1856,9 @@ def plan_dual_ipod_sync(
         rockbox_media_cache=rockbox_media_cache,
         allow_dual_boot=True,
         allow_empty_selection=bool(reconcile and existing_manifest is not None),
-        playlist_names=tuple(device_playlist_names),
+        playlist_names=tuple(native_playlist_names),
         managed_playlist_names_before=tuple(
-            str(row.get("device_name") or " / ".join(
+            str(row.get('native_device_name') or row.get("device_name") or " / ".join(
                 [*map(str, row.get("folder_path") or []),
                  str(row.get("name") or "")]))
             for row in ((existing_manifest or {}).get("playlists") or {}).values()
@@ -1901,6 +1908,7 @@ def plan_dual_ipod_sync(
         display_rows=display_rows,
         catalog_witness=catalog_witness,
         extra_playlists=tuple(extra_playlists),
+        playlist_order_candidate=playlist_order_only,
     )
     planning_done += 1
     emit_planning("Stock library")
@@ -2302,8 +2310,8 @@ def plan_dual_ipod_sync(
         ))
 
     playlist_rows = {}
-    for playlist, device_name in zip(
-            effective, device_playlist_names, strict=True):
+    for playlist, device_name, native_name in zip(
+            effective, device_playlist_names, native_playlist_names, strict=True):
         row = _composite_entry_for_effective_playlist(
             library,
             playlist,
@@ -2313,6 +2321,7 @@ def plan_dual_ipod_sync(
             display_rows=display_rows,
         )
         row["device_name"] = device_name
+        row['native_device_name'] = native_name
         playlist_rows[legacy_manifest.playlist_key(playlist)] = row
     playlist_order = [
         legacy_manifest.playlist_key(playlist) for playlist in effective]
@@ -2356,8 +2365,9 @@ def plan_dual_ipod_sync(
 
     planning_session.revalidate()
     timings.mark('finalize')
-    return DualIpodSyncPlan(
+    result = DualIpodSyncPlan(
         target=root,
+        title_display_update=plan_title_display(planning_session) if stock_paths else None,
         source_guard_paths=guard_paths,
         target_mount_identity=planning_session.mount_identity,
         stock=stock_plan,
@@ -2385,6 +2395,10 @@ def plan_dual_ipod_sync(
         rockbox_media_cache=rockbox_media_cache,
         interrupted_verifier=interrupted_verifier,
     )
+    if playlist_order_only:
+        from .dual_playlist_order import playlist_order_plan
+        return playlist_order_plan(result, existing_manifest)
+    return result
 
 
 def plan_dual_ipod_catalog_update(
@@ -2416,6 +2430,7 @@ def plan_dual_ipod_catalog_update(
     manifest, payload, digest = _read_existing_manifest(stock.target)
     return DualIpodSyncPlan(
         target=stock.target, target_mount_identity=stock.target_mount_identity, stock=stock,
+        title_display_update=None,
         media_copies=(), artwork_copies=(), file_adoptions=(), file_rewrites=(),
         file_deletes=(), orphan_deletes=(), playlists=(), media_plans=(),
         manifest_payload=payload or b"", manifest_payload_before=payload,
@@ -2513,22 +2528,28 @@ def commit_dual_ipod_sync(
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> DualIpodCommitResult:
     """Commit one incremental composite generation with exact rollback."""
+    from .ipod_progress import IpodSongProgress
     total_tracks = plan.progress_total
     progress_done = 0
     sources = [*plan.source_guard_paths, *[item.source for item in (
         plan.media_copies + plan.artwork_copies + plan.file_rewrites)]]
     session = sync_mod.DeviceSession(plan.target, sources, create=False)
+    songs = IpodSongProgress(len(plan.stock.copies) + len(plan.stock.rewrites)
+        + sum(item.kind == 'rockbox-media' for item in plan.media_copies + plan.file_rewrites))
     if plan.catalog_only and (
             not plan.stock.catalog_only or not plan.stock.dual_boot
             or any((plan.media_copies, plan.artwork_copies, plan.file_adoptions,
                     plan.file_rewrites, plan.file_deletes, plan.orphan_deletes,
                     plan.playlists, plan.media_plans, plan.playlist_additions,
-                    plan.playlist_updates))
+                    plan.playlist_updates, plan.title_display_update))
             or plan.manifest_payload != (plan.manifest_payload_before or b"")):
         raise DualIpodError("A catalog-only plan cannot change media or composite ownership")
     if session.mount_identity != plan.target_mount_identity:
         raise DualIpodError(
             "iPod target was remounted after dry-run; make a fresh plan")
+
+    if plan.title_display_update is not None:
+        plan.title_display_update.require_current(session)
 
     def emit_progress(label: str = "") -> None:
         if on_progress is not None:
@@ -2660,6 +2681,9 @@ def commit_dual_ipod_sync(
     recovery_bytes += sum(item.size_before for item in plan.file_deletes)
     recovery_bytes += sum(
         int(item.size_before or 0) for item in changed_playlists)
+    display_update = plan.title_display_update
+    if display_update is not None:
+        recovery_bytes += len(display_update.before.payload or b'') + len(display_update.payload)
     required = plan.rockbox_bytes_to_copy + recovery_bytes + sum(
         len(item.payload) for item in changed_playlists) + len(plan.manifest_payload)
     if required > free:
@@ -2669,6 +2693,8 @@ def commit_dual_ipod_sync(
     emit_progress()
     if not plan.requires_commit:
         witness, witness_warning = committed_stock_export_witness(plan.stock, session)
+        identity_warning = portable_identity_warning(session, plan.stock.stock_format,
+            serial_number=plan.stock.serial_number, model_number=plan.stock.model_number)
         noop_stock_result = StockIpodCommitResult(
             recovery_directory=plan.target / ".soundbox",
             copied_tracks=0,
@@ -2683,6 +2709,7 @@ def commit_dual_ipod_sync(
         )
         return DualIpodCommitResult(
             stock=noop_stock_result,
+            cleanup_failures=(identity_warning,) if identity_warning else (),
             copied_media=0,
             copied_artwork=0,
             recovered_media=0,
@@ -2708,6 +2735,7 @@ def commit_dual_ipod_sync(
     stock_result: StockIpodCommitResult | None = None
     stock_committed = False
     manifest_published = False
+    display_publication = None
     deleted_orphans = 0
     deleted_orphan_bytes = 0
     deleted_orphan_items: list[DualOrphanDelete] = []
@@ -2718,6 +2746,13 @@ def commit_dual_ipod_sync(
             "intended_manifest_sha256": hashlib.sha256(
                 plan.manifest_payload).hexdigest(),
             "transaction_state": "executing",
+            "rockbox_title_display": ({
+                "path": str(display_update.relative),
+                "before_sha256": (hashlib.sha256(display_update.before.payload).hexdigest()
+                    if display_update.before.payload is not None else None),
+                "after_sha256": hashlib.sha256(display_update.payload).hexdigest(),
+                "backup": "rockbox-display.before" if display_update.before.payload is not None else None,
+            } if display_update is not None else None),
         }
         with cancellation_disabled():
             previous_retirement_warnings = resume_completed_payload_retirement(session, 'dual-recovery')
@@ -2727,6 +2762,12 @@ def commit_dual_ipod_sync(
                 json.dumps(journal, indent=2, sort_keys=True).encode("utf-8")
                 + b"\n",
             )
+        if display_update is not None and display_update.before.payload is not None:
+            saved_display = recovery / 'rockbox-display.before'
+            session.atomic_write(saved_display, display_update.before.payload)
+            if session.guard(saved_display).read_bytes() != display_update.before.payload:
+                raise DualIpodError('Rockbox display preference backup failed verification')
+            recovery_payloads = recovery_payloads.remember(session, (saved_display,))
         for rewrite_item in plan.file_rewrites:
             checkpoint()
             if rewrite_item.kind == "rockbox-media":
@@ -2759,6 +2800,8 @@ def commit_dual_ipod_sync(
             recovery_payloads = recovery_payloads.remember(session, (saved.relative_to(plan.target),))
         for file_item in plan.media_copies + plan.artwork_copies:
             checkpoint()
+            if file_item.kind == 'rockbox-media':
+                songs.start(file_item.source)
             destination = session.guard(file_item.relative_path)
             prepared = None
             copy_source = file_item.source
@@ -2769,7 +2812,8 @@ def commit_dual_ipod_sync(
                         file_item.media_plan)
                     copy_source = prepared.payload
                 with session.atomic_copy_verified(copy_source, destination,
-                        expected_size=file_item.size, expected_sha256=file_item.sha256) as receipt:
+                        expected_size=file_item.size, expected_sha256=file_item.sha256,
+                        on_progress=songs.work if file_item.kind == 'rockbox-media' else None) as receipt:
                     entity = stock_delete.capture(session, file_item.relative_path)
                     receipt.require_current(session, destination, size=file_item.size, sha256=file_item.sha256)
                     if entity is None:raise DualIpodError(f'New dual copy disappeared: {destination}')
@@ -2780,11 +2824,14 @@ def commit_dual_ipod_sync(
                     assert plan.rockbox_media_cache is not None
                     plan.rockbox_media_cache.discard(prepared)
             if file_item.kind == "rockbox-media":
+                songs.finish()
                 progress_done += 1
                 emit_progress(str(file_item.relative_path))
                 _pace_classic_usb()
         for rewrite_item in plan.file_rewrites:
             checkpoint()
+            if rewrite_item.kind == 'rockbox-media':
+                songs.start(rewrite_item.source)
             destination = session.guard(rewrite_item.relative_path)
             prepared = None
             copy_source = rewrite_item.source
@@ -2815,6 +2862,7 @@ def commit_dual_ipod_sync(
                     assert plan.rockbox_media_cache is not None
                     plan.rockbox_media_cache.discard(prepared)
             if rewrite_item.kind == "rockbox-media":
+                songs.finish()
                 progress_done += 1
                 emit_progress(str(rewrite_item.relative_path))
                 _pace_classic_usb()
@@ -2823,6 +2871,7 @@ def commit_dual_ipod_sync(
                 stock_result = commit_stock_ipod_sync(
                     plan.stock,
                     on_track_committed=stock_track_committed,
+                    song_progress=songs,
                 )
             except CommittedOperationError as exc:
                 # Stock publication is an intermediate composite phase. Keep
@@ -2908,6 +2957,8 @@ def commit_dual_ipod_sync(
                 progress_done += 1
                 emit_progress(str(orphan.relative_path))
                 _pace_classic_usb()
+        if display_update is not None:
+            display_publication = display_update.publish(session)
         if not plan.catalog_only:
             session.atomic_write(manifest_path, plan.manifest_payload)
             manifest_published = True
@@ -2927,6 +2978,11 @@ def commit_dual_ipod_sync(
                     manifest_path.unlink(missing_ok=True)
             except Exception as exc:  # noqa: BLE001 - preserve all failures
                 failures.append(f"manifest: {exc}")
+            if display_update is not None and display_publication is not None:
+                try:
+                    display_update.rollback(session, display_publication, recovery)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    failures.append(f'Rockbox title display rollback: {exc}')
             for changed_playlist in reversed(rewritten_playlists):
                 try:
                     baseline_relative = (
@@ -3089,6 +3145,10 @@ def commit_dual_ipod_sync(
             {item.relative_path for item in plan.orphan_deletes}
             | {item.relative_path for item in plan.file_deletes})
         cleanup_failures: list[str] = list(stock_result.cleanup_failures)
+        identity_warning = portable_identity_warning(session, plan.stock.stock_format,
+            serial_number=plan.stock.serial_number, model_number=plan.stock.model_number)
+        if identity_warning:
+            cleanup_failures.append(identity_warning)
         with cancellation_disabled():
             try:
                 recovery_payloads.retire(session)

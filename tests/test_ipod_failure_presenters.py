@@ -50,6 +50,121 @@ class IpodFailurePresenters(unittest.TestCase):
                 self.assertIn('No device files were changed',text)
                 self.assertNotIn('attempted',text)
 
+    def test_queued_plan_failure_retains_prior_success_and_retires_planning(self):
+        owner,target=self.owner();dev=str(target)
+        owner._dual_active_preconfirmed=True
+        owner._dual_batch_results=[(object(),object())]
+        presentation=object();owner._ipod_export_progress=presentation;owner._ipod_export_device=dev
+        with mock.patch.object(QMessageBox,'warning') as warning, self.assertLogs('soundbox',level='ERROR'):
+            MainWindow._on_dual_ipod_plan(owner,dev,RuntimeError('Generated queued planning failure'))
+            warning.assert_not_called()
+            self.assertTrue(owner._finalize_ipod_operation.call_args.kwargs['operation_failed'])
+            self.assertIs(owner._ipod_export_progress,presentation)
+            owner._finalize_ipod_operation.call_args.args[1]()
+        self.assertIn('This queued job made no device changes',warning.call_args.args[2])
+        self.assertIn('Earlier exports remain saved',warning.call_args.args[2])
+        self.assertNotIn('No device files were changed',warning.call_args.args[2])
+        owner._set_status_text.assert_called_with('iPod export stopped — earlier exports saved')
+        owner.progress.setVisible.assert_called_with(False)
+        owner.cancel_btn.setVisible.assert_called_with(False)
+        self.assertFalse(owner._exporting)
+
+    def test_queued_commit_failure_also_waits_for_final_refresh_and_keeps_original_outcome(self):
+        owner,target=self.owner();dev=str(target)
+        owner._dual_active_preconfirmed=True
+        owner._dual_batch_results=[(object(),object())]
+        owner.rockbox_media_cache=SimpleNamespace(clear=mock.Mock())
+        owner._show_dual_ipod_failure=mock.Mock()
+        error=StockIpodError('Generated queued commit failure');error.recovery_status='rolled back'
+        MainWindow._on_dual_ipod_commit(owner,dev,error)
+        owner._show_dual_ipod_failure.assert_not_called()
+        self.assertTrue(owner._finalize_ipod_operation.call_args.kwargs['operation_failed'])
+        owner._finalize_ipod_operation.call_args.args[1]()
+        owner._show_dual_ipod_failure.assert_called_once_with(error,dev=dev,queued=True,earlier_exports_saved=True)
+        owner._refresh_devices.assert_not_called()
+
+    def test_queued_playlist_save_refusal_also_waits_for_final_refresh(self):
+        owner,target=self.owner();dev=str(target)
+        owner._dual_active_preconfirmed=True;owner._dual_batch_generation=object()
+        owner._dual_batch_results=[(object(),object())]
+        owner._dual_sync_queue={dev:[object()]}
+        owner._persist_rockbox_playlist_additions=mock.Mock(side_effect=RuntimeError('Generated canonical save refusal'))
+        with mock.patch.object(QMessageBox,'critical') as critical, self.assertLogs('soundbox',level='ERROR'):
+            MainWindow._commit_dual_ipod_plan(owner,dev,object())
+            critical.assert_not_called()
+            self.assertTrue(owner._finalize_ipod_operation.call_args.kwargs['operation_failed'])
+            owner._finalize_ipod_operation.call_args.args[1]()
+        self.assertIn('Generated canonical save refusal',critical.call_args.args[2])
+        self.assertIn('Earlier exports remain saved',critical.call_args.args[2])
+        self.assertNotIn(dev,owner._dual_sync_queue)
+        owner._refresh_devices.assert_not_called()
+
+    def test_failed_queued_capture_retires_only_its_queue_generation(self):
+        from desktop.export_dialog import _retire_dual_capture_queue
+        for replaced in (False,True):
+            with self.subTest(replaced=replaced):
+                owner,target=self.owner();dev=str(target);generation=object();presentation=object()
+                owner._dual_batch_generation=generation
+                owner._dual_batch_keys={'queued'};owner._dual_batch_names=['Queued']
+                owner._dual_batch_total_tracks=8;owner._dual_batch_done_tracks=5
+                owner._dual_batch_results=[(object(),object())]
+                owner._dual_sync_queue={dev:['Queued']}
+                owner._ipod_export_progress=presentation;owner._ipod_export_device=dev
+                owner._reset_dual_batch=MethodType(MainWindow._reset_dual_batch,owner)
+                if replaced:owner._dual_batch_generation=object()
+                result=_retire_dual_capture_queue(owner,dev,generation,presentation)
+                if replaced:
+                    self.assertFalse(result)
+                    self.assertEqual(owner._dual_sync_queue[dev],['Queued'])
+                    self.assertEqual(owner._dual_batch_total_tracks,8)
+                    self.assertIs(owner._ipod_export_progress,presentation)
+                else:
+                    self.assertTrue(result)
+                    self.assertNotIn(dev,owner._dual_sync_queue)
+                    self.assertEqual(owner._dual_batch_total_tracks,0)
+                    self.assertEqual(owner._dual_batch_results,[])
+                    self.assertIsNone(owner._dual_batch_generation)
+                    self.assertIsNone(owner._ipod_export_progress)
+
+    def test_normal_export_continuation_keeps_prior_committed_evidence_and_progress(self):
+        from PySide6.QtCore import QObject
+        from desktop.device_progress import IpodExportProgress
+        from desktop.export_dialog import _retire_dual_capture_queue
+        from soundbox.library import Playlist
+        fixture,target=self.owner();owner=QObject();owner.__dict__.update(fixture.__dict__)
+        self.addCleanup(owner.deleteLater);dev=str(target)
+        owner.rockbox_media_cache=SimpleNamespace(clear=mock.Mock())
+        playlist=Playlist('Queued',[],['one'],pid='queued')
+        owner._shutting_down=False;owner._state_maintenance=False
+        owner._dual_batch_keys={'queued'};owner._dual_batch_names=['Queued'];owner._dual_batch_results=[]
+        owner._dual_active_playlist_keys={'earlier'};owner._dual_active_track_total=5
+        owner._dual_active_playlist_names=('Earlier',)
+        owner._dual_active_preconfirmed=False
+        owner._dual_sync_queue={dev:[playlist]}
+        owner._dual_batch_total_tracks=0;owner._dual_batch_done_tracks=0
+        owner._merge_device_playlists=MainWindow._merge_device_playlists
+        owner._start_confirmed_dual_jobs=MethodType(MainWindow._start_confirmed_dual_jobs,owner)
+        owner._reset_dual_batch=MethodType(MainWindow._reset_dual_batch,owner)
+        owner._begin_dual_ipod_sync=mock.Mock()
+        presentation=IpodExportProgress(dual=True);presentation.value=575
+        owner._ipod_export_progress=presentation;owner._ipod_export_device=dev
+        result=SimpleNamespace(stock=SimpleNamespace(copied_tracks=1,rewritten_tracks=0,reused_tracks=0,
+            recovered_tracks=0,recovery_directory=target),copied_media=0,recovered_media=0,copied_artwork=0,
+            playlists=1,deleted_orphans=0,deleted_orphan_bytes=0,cleanup_failures=())
+        plan=SimpleNamespace(playlist_additions=(),playlists=(),generation=4)
+        MainWindow._on_dual_ipod_commit(owner,dev,result,plan)
+        self.app.processEvents()
+        owner._begin_dual_ipod_sync.assert_called_once_with(dev,[playlist],preconfirmed=True)
+        self.assertEqual(owner._dual_batch_results,[(plan,result)])
+        self.assertEqual(owner._dual_batch_done_tracks,5)
+        self.assertEqual(owner._dual_batch_total_tracks,6)
+        self.assertEqual(owner._dual_batch_keys,{'earlier','queued'})
+        self.assertEqual(owner._dual_batch_names,['Earlier','Queued'])
+        owner._set_device_progress.assert_called_once_with(575)
+        self.assertIs(owner._ipod_export_progress,presentation)
+        self.assertTrue(_retire_dual_capture_queue(owner,dev,owner._dual_batch_generation,presentation))
+        self.assertIsNone(owner._ipod_export_progress)
+
     def test_stock_export_and_delete_commit_errors_keep_explicit_outcome_visible(self):
         for deleting in (False,True):
             for outcome in ('unknown','rolled back','recovery required','committed'):

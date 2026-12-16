@@ -7,7 +7,7 @@ import hashlib
 import io
 from pathlib import Path
 import struct
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Sequence, Mapping
 
 from clickwheel.ipod import parse_itunesdb, get_ipod_tracks  # type: ignore[import-untyped]
 
@@ -15,7 +15,7 @@ from .ipod_export_witness import verify_export_witness
 from .operation_control import CommittedOperationError, checkpoint
 from .stock_ipod_capture import capture_stock_ipod_native
 from .stock_ipod_catalog_state import StockCatalogWitness
-from .stock_ipod_native_preserve import _datasets, _list, _rebuilt_dataset
+from .stock_ipod_native_preserve import _datasets, _list, _rebuilt_dataset, _mhods, _string
 from .stock_ipod_shadow import StockIpodShadow, StockIpodShadowStore
 from .stock_ipod_signing import sign_stock_database, verified_stock_signing_context
 from .sync import DeviceSession
@@ -36,7 +36,29 @@ def _regular(database: bytes) -> list[dict]:
             and int(row.get('playlistID') or 0) in eligible]
 
 
-def _order(database: bytes, requested: tuple[int, ...], *, firewire_guid: str = '') -> bytes:
+def _renamed(chunk: bytes, title: str) -> bytes:
+    """Change only the one title string, retaining opaque headers and membership."""
+    from .stock_ipod import StockIpodError
+    children, end = _mhods(chunk)
+    titles = [child for child in children if struct.unpack_from('<I', child, 12)[0] == 1]
+    if len(titles) != 1 or not title:
+        raise StockIpodError('Native playlist title is unavailable or ambiguous')
+    original = titles[0]
+    if _string(original) == title:return chunk
+    offset = struct.unpack_from('<I', original, 4)[0]
+    encoding, length = struct.unpack_from('<II', original, offset)
+    text = title.encode('utf-16-le' if encoding == 1 else 'utf-8')
+    renamed = bytearray(original[:offset + 16] + text + original[offset + 16 + length:])
+    struct.pack_into('<I', renamed, 8, len(renamed))
+    struct.pack_into('<I', renamed, offset + 4, len(text))
+    body = b''.join(bytes(renamed) if child is original else child for child in children) + chunk[end:]
+    header = bytearray(chunk[:struct.unpack_from('<I', chunk, 4)[0]])
+    struct.pack_into('<I', header, 8, len(header) + len(body))
+    return bytes(header) + body
+
+
+def _order(database: bytes, requested: tuple[int, ...], *, firewire_guid: str = '',
+           names: Mapping[int, str] = {}) -> bytes:
     """Permute complete MHYP chunks in regular datasets; all other bytes stay exact."""
     from .stock_ipod import StockIpodError
     rows = _regular(database)
@@ -46,6 +68,8 @@ def _order(database: bytes, requested: tuple[int, ...], *, firewire_guid: str = 
             or Counter(identities) != Counter(requested) or any(count != 1 for count in Counter(identities).values())):
         raise StockIpodError('Playlist order must contain every current regular native playlist exactly once')
     wanted = set(requested)
+    if not set(names) <= wanted:
+        raise StockIpodError('Renamed playlist is outside the ordered native selection')
     root, datasets = _datasets(database)
     result = []
     for kind, dataset in datasets.items():
@@ -60,24 +84,27 @@ def _order(database: bytes, requested: tuple[int, ...], *, firewire_guid: str = 
             if identity in wanted:
                 if identity in native:
                     raise StockIpodError('Native playlist order is ambiguous')
-                native[identity] = chunk
+                native[identity] = _renamed(chunk, names[identity]) if identity in names else chunk
         if set(native) != wanted:
             raise StockIpodError('Native playlist mirrors do not describe the same regular playlists')
         ordered = iter(native[identity] for identity in requested)
         rewritten = [next(ordered) if struct.unpack_from('<Q', chunk, 0x1C)[0] in native else chunk
                      for chunk in chunks]
         result.append(_rebuilt_dataset(dataset, dataset, rewritten))
-    rendered = root + b''.join(result)
+    output = bytearray(root + b''.join(result))
+    struct.pack_into('<I', output, 8, len(output))
+    rendered = bytes(output)
     if struct.unpack_from('<H', database, 0x30)[0] == 1 and rendered != database:
         rendered = sign_stock_database(rendered, verified_stock_signing_context(database, firewire_guid))
     return rendered
 
 
-def validate_order_only_payload(before: bytes, after: bytes, *, firewire_guid: str = '') -> None:
+def validate_order_only_payload(before: bytes, after: bytes, *, firewire_guid: str = '',
+                                names: Mapping[int, str] = {}) -> None:
     """A preserved history sidecar can never bypass an unrelated track mutation."""
     from .stock_ipod import StockIpodError
     requested = tuple(int(row.get('playlistID') or 0) for row in _regular(after))
-    if _order(before, requested, firewire_guid=firewire_guid) != after:
+    if _order(before, requested, firewire_guid=firewire_guid, names=names) != after:
         raise StockIpodError('Playlist-order output changed native data outside playlist ordering')
 
 

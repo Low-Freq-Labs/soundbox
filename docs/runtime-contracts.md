@@ -1,7 +1,7 @@
 # Runtime contracts
 
-Current engineering and operating rules for SoundBox 191. These contracts describe
-implemented behavior; they are not a work list or permission to operate a real
+Current engineering and operating rules for SoundBox. Build 191 remains the
+accepted ground-zero baseline. These contracts describe implemented behavior; they are not a work list or permission to operate a real
 application, source library or device.
 
 ## Ownership boundaries
@@ -204,6 +204,11 @@ absence under the checkpoint's original revision, while saving unrelated curatio
 
 ## Worker and presentation lifecycle
 
+Startup returns to the GUI timer dispatcher between library-window construction
+and complete Settings preparation, retaining the splash and owned helpers. It
+reveals the desktop only after both stages and browser presentation are ready.
+Direct MainWindow construction retains synchronous, fully prepared controls.
+
 Adopt a worker before start. `TaskOwner` retains it through queued `finished`
 delivery and actual join. Retirement uses a zero-timeout join and a queued retry
 while thread cleanup remains unfinished, keeping ordinary input dispatch alive.
@@ -241,6 +246,16 @@ for concrete implementation and test traps.
 - Dual libraries use their composite schema/manifest, stock shadow and shared
   payload ownership. Do not migrate unknown schemas or approximate one composite
   transaction with two independent exporters.
+- Apple-mode connection inspection may enroll the immutable portable signing-ID
+  text file from directly observed Classic/Video Apple USB hardware under fresh
+  source/mount/command guards, without requiring a catalog, playlist export or
+  unrelated recovery history. Ordinary polling is read-only. Portable IDs enable
+  preparation in Rockbox mode but never replace current signature verification or
+  physical identity. Recognized same-ID files may gain missing Apple-observed
+  display facts through pinned byte/epoch CAS and atomic durable readback;
+  conflicting/foreign occupants and unknown fields survive. Saved details require
+  current signature verification, retain saved provenance and never become fresh
+  host hardware observations. The signing ID and source/native data stay intact.
 - Device exports use immutable selected generations. Later library edits retain
   their own saves without retargeting an admitted export.
 - Preserve authored playlist occurrences, stable native/local bindings and foreign

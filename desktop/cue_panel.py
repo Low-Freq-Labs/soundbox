@@ -52,8 +52,8 @@ class CuePanel(QWidget):
         tabs = QHBoxLayout()
         tabs.setContentsMargins(0, 0, 0, 0)
         tabs.setSpacing(2)
-        self.hot_tab = self._tab("HOT CUE", 0)
-        self.memory_tab = self._tab("MEM CUE", 1)
+        self.hot_tab = self._tab("Hot Cue", 0)
+        self.memory_tab = self._tab("Memory Cue", 1)
         group = QButtonGroup(self)
         group.setExclusive(True)
         group.addButton(self.hot_tab)
@@ -162,7 +162,7 @@ class CuePanel(QWidget):
                         button.setStyleSheet('')
                     button.setToolTip(
                         'Set at the current position' if self._editable else
-                        self._edit_reason or f"{'Hot' if kind == 'hot' else 'Memory'} cue {label}")
+                        self._edit_reason or f"{'Hot' if kind == 'hot' else 'Memory'} Cue {label}")
                     button.setEnabled(self._loaded and self._editable)
                 else:
                     position = max(0, int(cue.get("position_ms", 0)))

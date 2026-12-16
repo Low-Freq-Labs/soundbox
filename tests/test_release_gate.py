@@ -133,7 +133,7 @@ class ParallelRunner(unittest.TestCase):
         source=Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory(prefix='soundbox-runner-contract-') as area:
             root=Path(area);(root/'scripts').mkdir();(root/'tests').mkdir();(root/'ready').mkdir()
-            for name in ('check_tests.py','test_suites.py','verify_test_reports.py','test-module-costs.json'):
+            for name in ('check_tests.py','test_suites.py','validation_inputs.py','verify_test_reports.py','test-module-costs.json'):
                 shutil.copyfile(source/'scripts'/name,root/'scripts'/name)
             template='''from pathlib import Path
 import time,unittest
@@ -286,6 +286,7 @@ class FocusedRunner(unittest.TestCase):
         source=Path(__file__).resolve().parents[1]
         shutil.copy2(source/'scripts/check_tests.py',self.root/'scripts/check_tests.py')
         shutil.copy2(source/'scripts/test_suites.py',self.root/'scripts/test_suites.py')
+        shutil.copy2(source/'scripts/validation_inputs.py',self.root/'scripts/validation_inputs.py')
         self.report=self.root/'focused.json'
         self.chosen=self.root/'tests/test_chosen.py'
         self.chosen.write_text('''from pathlib import Path

@@ -29,7 +29,8 @@
         "test_rekordbox_metadata_store",
         "test_rekordbox_metadata_field_store",
         "test_metadata_occurrence_admission",
-        "test_modern_metadata_chain"
+        "test_modern_metadata_chain",
+        "test_track_info_edit_journeys"
       ]
     },
     {
@@ -60,7 +61,9 @@
         "test_rekordbox_cue_store",
         "test_rekordbox_grid_store",
         "test_rekordbox_grid_proof",
-        "test_prep_edit_pressure"
+        "test_prep_edit_pressure",
+        "test_prep_edit_journeys",
+        "test_prep_edit_stress_journey"
       ]
     },
     {
@@ -136,7 +139,10 @@
         "test_artwork_completion",
         "test_artwork_selection",
         "test_artwork_identity",
-        "test_track_info_preparation"
+        "test_track_info_preparation",
+        "test_stock_artwork_capacity",
+        "test_stock_artwork_segments",
+        "test_stock_artwork_observation_segments"
       ]
     },
     {
@@ -167,7 +173,9 @@
         "test_cdj_integration",
         "test_cdj_transaction",
         "test_usb_export_behavior",
-        "test_device_staging_filesystems"
+        "test_device_staging_filesystems",
+        "test_cdj_export_edges",
+        "test_export_scenario_matrix.ExportScenarioMatrix.test_cdj_folder_with_257_distinct_covers_roundtrips_both_catalogs_and_repeats"
       ]
     },
     {
@@ -179,7 +187,11 @@
         "test_rockbox_media",
         "test_dual_ipod",
         "test_dual_cancel_recovery",
-        "test_stock_delete_filesystems"
+        "test_stock_delete_filesystems",
+        "test_stock_ithmb_transaction",
+        "test_export_scenario_matrix.ExportScenarioMatrix.test_stock_child_then_overlapping_folder_then_collection_preserves_pixels_and_noops",
+        "test_export_scenario_matrix.ExportScenarioMatrix.test_dual_child_then_overlapping_folder_then_collection_verifies_both_views_and_noops",
+        "test_stock_empty_artwork"
       ]
     },
     {
@@ -189,7 +201,8 @@
         "test_device_demand",
         "test_device_identity",
         "test_device_finalization_ownership",
-        "test_device_cancel_presenters"
+        "test_device_cancel_presenters",
+        "test_queued_export_journeys"
       ]
     },
     {

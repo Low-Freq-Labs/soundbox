@@ -250,6 +250,31 @@ class IpodArtworkAdmission(unittest.TestCase):
         self.assertTrue(self.window._shutting_down)
         self.assertEqual(self.refreshes, [])
 
+    def test_readiness_refusal_retires_capture_cancel_and_progress_before_ready(self):
+        window = self.window
+        self.facts = replace(self.facts, writable=False)
+        window._start_pulse('Preparing iPod export')
+        window.cancel_btn.setVisible(True)
+        window.progress.setVisible(True)
+        self.assertIsNone(window._stock_write_access(self.device))
+        window._set_status_text('Ready')
+        self.assertEqual(window.status_label.text(), 'Ready')
+        self.assertTrue(window.cancel_btn.isHidden())
+        self.assertTrue(window.progress.isHidden())
+        self.assertFalse(window._pulse_timer.isActive())
+
+    def test_readiness_refusal_does_not_retire_a_successor_operation_controls(self):
+        window = self.window
+        self.facts = replace(self.facts, writable=False)
+        window._start_pulse('Exporting')
+        window.cancel_btn.setVisible(True)
+        window.progress.setVisible(True)
+        with mock.patch.object(window, '_device_operation_owned', return_value=True):
+            self.assertIsNone(window._stock_write_access(self.device))
+        self.assertFalse(window.cancel_btn.isHidden())
+        self.assertFalse(window.progress.isHidden())
+        self.assertTrue(window._pulse_timer.isActive())
+
     def test_cached_admission_rechecks_shutdown_maintenance_owner_and_changed_identity(self):
         w = self.window
         access=w._stock_write_access

@@ -365,7 +365,8 @@ def _composite_playlist_rows(
             *map(str, row.get("folder_path") or []),
             str(row.get("name") or "Untitled playlist"),
         ]))
-        stock_playlist = stock_playlists.pop(title, None)
+        native_title = str(row.get('native_device_name') or title)
+        stock_playlist = stock_playlists.pop(native_title, None)
         changed = key in composite.changed_playlist_keys
         entries = () if changed else tuple(
             by_path[path] for path in composite.playlist_entries.get(key, ())
@@ -538,7 +539,7 @@ class StockIpodPages(QWidget):
         self._music_widths_applied = False
         self.stack.addWidget(self.music_table)
 
-        playlist_page = create_playlist_page(DevicePlaylistTree(self))
+        playlist_page = create_playlist_page(DevicePlaylistTree(self), order_save=True)
         self.playlist_tree = playlist_page.tree
         self.playlist_tree.customContextMenuRequested.connect(
             self._playlist_context_menu)
@@ -550,11 +551,16 @@ class StockIpodPages(QWidget):
         self.sync_playlist_button.clicked.connect(self._request_primary_action)
         self.delete_playlist_button = playlist_page.delete
         self.delete_playlist_button.clicked.connect(self._request_playlist_delete)
+        self.save_playlist_button = playlist_page.save
+        self.save_playlist_button.clicked.connect(self._save_playlist_order)
         self.stack.addWidget(playlist_page.page)
         self._playlist_delete_available = False
         self._playlist_order_available = False
         self._pending_playlist_order = None
         self._pending_playlist_order_token = None
+        self._draft_playlist_order = None
+        self._draft_order_scope = None
+        self._authoritative_order_scope = None
         self._order_refresh_seat = None
         self._snapshot_scope = None
         self._committed_playlist_order: tuple[str, ...] = ()
@@ -683,6 +689,7 @@ class StockIpodPages(QWidget):
         self._committed_playlist_order = ()
         self._pending_playlist_order = None
         self._pending_playlist_order_token = None
+        self._draft_playlist_order = None
         self._update_playlist_drag_state()
         self._clear_details()
         QTreeWidgetItem(self.general_tree, ["Reading iPod…", "Read-only database scan"])
@@ -706,6 +713,7 @@ class StockIpodPages(QWidget):
         self._committed_playlist_order = ()
         self._pending_playlist_order = None
         self._pending_playlist_order_token = None
+        self._draft_playlist_order = None
         self._update_playlist_drag_state()
         self._clear_details()
         QTreeWidgetItem(self.general_tree, ["Device details unavailable", str(message)])
@@ -741,10 +749,15 @@ class StockIpodPages(QWidget):
             self._update_playlist_drag_state()
             self._sync_playlist_button()
             return True
-        self._presented_snapshot = None
         scope = str(snapshot.target), snapshot.identity_key
+        draft = self._draft_playlist_order
+        order_scope = self._playlist_order_scope(snapshot, composite)
+        retain_draft = (draft is not None and self._pending_playlist_order is None
+            and self._draft_order_scope == order_scope)
+        self._authoritative_order_scope = order_scope
+        self._presented_snapshot = None
         self._order_refresh_seat = (self._capture_playlist_order_seat()
-            if self._pending_playlist_order is not None and self._snapshot_scope == scope else None)
+            if (self._pending_playlist_order is not None or retain_draft) and self._snapshot_scope == scope else None)
         self._snapshot_scope = scope
         self._has_snapshot = True
         self._sync_revision += 1
@@ -893,7 +906,10 @@ class StockIpodPages(QWidget):
         self._playlist_order_available = readiness.ready
         self._pending_playlist_order = None
         self._pending_playlist_order_token = None
+        self._draft_playlist_order = None
         self._committed_playlist_order = self._managed_playlist_order()
+        if retain_draft and self._set_playlist_order(draft):
+            self._draft_playlist_order = draft
         self._update_delete_playlist_button()
         self._update_playlist_drag_state()
         self._sync_playlist_button()
@@ -961,11 +977,7 @@ class StockIpodPages(QWidget):
     def _update_delete_playlist_button(self, *_args):
         checked = self._checked_playlist_items()
         count = len(checked)
-        self.delete_playlist_button.setText(
-            "Delete checked playlist…"
-            if count == 1 else (
-                f"Delete {count} checked playlists…"
-                if count > 1 else "Delete checked playlists…"))
+        self.delete_playlist_button.setText('Delete')
         self.delete_playlist_button.setEnabled(
             self._playlist_delete_available
             and count > 0)
@@ -984,6 +996,16 @@ class StockIpodPages(QWidget):
             for index in range(self.playlist_tree.topLevelItemCount())
             if self.playlist_tree.topLevelItem(index).data(0, _ORDER_KEY))
 
+    @staticmethod
+    def _playlist_order_scope(snapshot, composite):
+        manifest = composite.manifest if composite is not None else {}
+        return (str(snapshot.target), snapshot.volume_uuid, snapshot.device_identifier,
+            snapshot.identity_key, snapshot.library_persistent_id,
+            tuple((row.playlist_id, row.title, row.kind) for row in snapshot.playlists),
+            tuple(manifest.get('playlist_order', ())),
+            tuple(sorted((key, row.get('device_name'), row.get('native_device_name'))
+                for key, row in manifest.get('playlists', {}).items())))
+
     def _playlist_order_ready(self):
         order = self._managed_playlist_order()
         return bool(self._playlist_order_available and self._playlist_action_ready()
@@ -992,6 +1014,7 @@ class StockIpodPages(QWidget):
 
     def _update_playlist_drag_state(self):
         ready = self._playlist_order_ready()
+        self.save_playlist_button.setEnabled(bool(ready and self._draft_playlist_order is not None))
         for index in range(self.playlist_tree.topLevelItemCount()):
             item = self.playlist_tree.topLevelItem(index)
             flags = item.flags() & ~Qt.ItemIsDragEnabled & ~Qt.ItemIsDropEnabled
@@ -1016,11 +1039,18 @@ class StockIpodPages(QWidget):
         return True
 
     def _drop_playlist_order(self, order):
-        if not self._playlist_order_ready() or order == self._committed_playlist_order:return
+        if not self._playlist_order_ready() or order == self._managed_playlist_order():return
         if not self._set_playlist_order(order):return
         if self.playlist_tree._drag_active and self.playlist_tree._drag_seat is not None:
             self.playlist_tree._restore_seat(self.playlist_tree._drag_seat)
         self._sync_revision += 1
+        self._draft_playlist_order = order if order != self._committed_playlist_order else None
+        self._draft_order_scope = self._authoritative_order_scope if self._draft_playlist_order is not None else None
+        self._update_playlist_drag_state()
+
+    def _save_playlist_order(self):
+        if not self._playlist_order_ready() or self._draft_playlist_order is None:return
+        order = self._draft_playlist_order
         self._pending_playlist_order = order
         self._pending_playlist_order_token = object()
         self._update_playlist_drag_state()
@@ -1033,11 +1063,12 @@ class StockIpodPages(QWidget):
     def restore_playlist_order(self, token=None):
         """Reject an uncommitted gesture; a fresh snapshot settles successful writes."""
         if token is not None and token is not self._pending_playlist_order_token:return
-        if self._pending_playlist_order is None:return
+        if self._pending_playlist_order is None and self._draft_playlist_order is None:return
         self._set_playlist_order(self._committed_playlist_order)
         self._sync_revision += 1
         self._pending_playlist_order = None
         self._pending_playlist_order_token = None
+        self._draft_playlist_order = None
         self._update_playlist_drag_state()
 
     @staticmethod

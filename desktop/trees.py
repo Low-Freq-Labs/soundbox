@@ -234,7 +234,8 @@ def _chip_pixmap(text: str) -> QPixmap:
 def _start_chip_drag(view, md, label: str, actions, *, default_action=Qt.IgnoreAction) -> None:
     """Begin a drag from `view` carrying `md`, using the chip pixmap as the ghost."""
     if md is None or not (md.hasText() or md.hasFormat('application/x-soundbox-native-playlist')
-                          or md.hasFormat('application/x-soundbox-tag-order-v1')):
+                          or md.hasFormat('application/x-soundbox-tag-order-v1')
+                          or md.hasFormat('application/x-soundbox-device-playlist-order-v1')):
         return
     drag = QDrag(view)
     drag.setMimeData(md)

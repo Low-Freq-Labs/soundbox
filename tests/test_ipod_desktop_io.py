@@ -81,6 +81,8 @@ class IpodDesktopIOTests(unittest.TestCase):
 
     def test_dashboard_and_status_share_one_worker_capture(self):
         owner = host(self)
+        device = owner._data_file.parent / 'generated-ipod'
+        device.mkdir()
         facts = devices.DeviceFacts(volume_uuid="uuid", filesystem_name="msdos")
         capture = object()
         status = SimpleNamespace(state="up_to_date", detail="ok", local_changes=0, committed_at="now")
@@ -90,14 +92,14 @@ class IpodDesktopIOTests(unittest.TestCase):
             mock.patch("soundbox.stock_ipod_info.read_stock_ipod_snapshot", return_value=Snapshot()) as snapshot,
             mock.patch("soundbox.stock_ipod.inspect_stock_ipod_sync_status", return_value=status) as inspect,
         ):
-            MainWindow._read_stock_device_view(owner, "/fixture/ipod")
+            MainWindow._read_stock_device_view(owner, str(device))
             probe.assert_not_called()
             read.assert_not_called()
             worker = owner._stock_view_worker
             worker.run()
             self.assertEqual(worker.result[0].sync_state, "up_to_date")
-            probe.assert_called_once_with("/fixture/ipod")
-            read.assert_called_once_with("/fixture/ipod", include_artwork=True)
+            probe.assert_called_once_with(str(device), resolve_signing=True)
+            read.assert_called_once_with(str(device), include_artwork=True)
             self.assertIs(snapshot.call_args.kwargs["native_capture"], capture)
             self.assertIs(inspect.call_args.kwargs["native_capture"], capture)
             owner.stock_catalog_witness_store.load.assert_called_once_with("identity")

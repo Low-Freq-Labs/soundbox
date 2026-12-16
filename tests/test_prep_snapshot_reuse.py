@@ -1,4 +1,5 @@
 """Exact published prep snapshots share identities without weakening durability."""
+import ast
 from copy import deepcopy
 from dataclasses import replace
 import inspect
@@ -22,8 +23,14 @@ class ValidationRowVisits:
         self.rows = 0
         self.code = prep_edits.validate.__code__
         lines, first = inspect.getsourcelines(prep_edits.validate)
-        self.line = first + next(index for index, line in enumerate(lines)
-                                 if 'if (not isinstance(row, list)' in line)
+        grid_loops = [node for node in ast.walk(ast.parse(''.join(lines)))
+                      if isinstance(node, ast.For)
+                      and isinstance(node.iter, ast.Subscript)
+                      and isinstance(node.iter.slice, ast.Constant)
+                      and node.iter.slice.value == 'grid']
+        if len(grid_loops) != 1:
+            raise AssertionError('Expected exactly one grid row validation loop')
+        self.line = first + grid_loops[0].body[0].lineno - 1
         self.tool = next(identity for identity in (3, 4) if sys.monitoring.get_tool(identity) is None)
         sys.monitoring.use_tool_id(self.tool, 'soundbox-selected-validation-test')
         sys.monitoring.register_callback(self.tool, sys.monitoring.events.LINE, self.visit)

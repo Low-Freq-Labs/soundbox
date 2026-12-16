@@ -180,6 +180,26 @@ class DeviceWaitLifecycle(unittest.TestCase):
         repeat(True); repeat(False)
         self.assertEqual(len(batch['results']), 1)
 
+    def test_old_scan_retirement_cannot_consume_new_target_binding_for_reused_callback(self):
+        h=self.host;callback=mock.Mock();first=SimpleNamespace();second=SimpleNamespace()
+        h._dev_scan_worker=first
+        self.assertTrue(h._defer_device_operation_until_scan_finishes(callback,target=self.device))
+        original=first._operation_resume_callbacks[0]
+        h._pending_device_operation=None
+        h._pending_device_operation_binding=None
+        other=self.device+'-second';h._device_mount_tokens[other]=99
+        h._dev_scan_worker=second
+        self.assertTrue(h._defer_device_operation_until_scan_finishes(callback,target=other))
+        binding=h._pending_device_operation_binding
+        original(True)
+        self.assertIs(h._pending_device_operation,callback)
+        self.assertIs(h._pending_device_operation_binding,binding)
+        callback.assert_not_called()
+        second._operation_resume_callbacks[0](True)
+        callback.assert_called_once_with()
+        self.assertIsNone(h._pending_device_operation)
+        self.assertIsNone(h._pending_device_operation_binding)
+
     def test_prepare_deferred_native_path_change_finishes_batch_once(self):
         batch, _worker, release, repeat = self.deferred(prepare=True)
         self.host.lib.tracks_by_id['alpha'].source_native_path = '/synthetic/replacement.wav'

@@ -8,7 +8,12 @@ import re
 
 ROOT=Path(__file__).resolve().parents[1]
 LEVELS=('quick','integration','recovery')
-NATIVE_MODULES=frozenset(('test_native_deck','test_window_geometry','test_playlist_click_drag','test_graveyard_delete_cocoa','test_native_write_controls','test_real_media_native'))
+NATIVE_MODULES = frozenset((
+    'test_native_deck', 'test_window_geometry', 'test_playlist_click_drag',
+    'test_graveyard_delete_cocoa', 'test_native_write_controls', 'test_real_media_native',
+    'test_prep_edit_journeys', 'test_prep_edit_stress_journey',
+    'test_track_info_edit_journeys', 'test_queued_export_journeys',
+))
 
 
 def normalize_selector(selector,root=ROOT):

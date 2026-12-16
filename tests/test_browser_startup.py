@@ -24,6 +24,7 @@ class _Window(QWidget):
     def __init__(self):
         super().__init__()
         self._shutting_down = False
+        self._window_preparation_complete = True
         self.model = SimpleNamespace(query_pending=False)
         self._browser_queries = SimpleNamespace(pending=False, error=None)
         self._browser_refresh = SimpleNamespace(pending=False, error=None)
@@ -114,6 +115,18 @@ class CompleteBrowserStartup(unittest.TestCase):
         self.startup._reveal()
         self.assertTrue(self.window.isVisible())
         self.assertEqual(self.window.frames, [True])
+
+    def test_settings_preparation_holds_reveal_until_its_own_completion(self):
+        self.window._window_preparation_complete = False
+        self.startup._reveal()
+        self.assertFalse(self.window.isVisible())
+        self.assertTrue(self.startup.splash.isVisible())
+        self.assertEqual(self.window.frames, [])
+        self.window._window_preparation_complete = True
+        self.startup._reveal()
+        self.assertTrue(self.window.isVisible())
+        self.assertEqual(self.window.frames, [True])
+        self.assertFalse(self.startup.splash.isVisible())
 
     def test_stop_cancels_a_queued_reveal_even_if_preparation_finishes_later(self):
         self.window._browser_queries.pending = True

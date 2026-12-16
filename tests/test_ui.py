@@ -26,7 +26,7 @@ QStandardPaths.setTestModeEnabled(True)
 from soundbox import engine, manifest as device_manifest, rekordbox_db
 from soundbox.library import Library, Playlist, Track
 from soundbox.device_operations import DeviceSessionIdentity
-from soundbox.state_repository import StateRepository
+from soundbox.state_repository import StateRepository, read_state
 from desktop.native_deck import PlaybackState
 
 _app = _win = None
@@ -48,7 +48,8 @@ def _make_lib() -> Library:
 
 def setUpModule():
     global _app, _win
-    rekordbox_db.db_available = lambda *_args: False  # tests never read the live DB
+    unittest.enterModuleContext(mock.patch.object(
+        rekordbox_db, "db_available", return_value=False))
     from desktop.app import MainWindow, make_app
     _app = make_app()
     area = unittest.enterModuleContext(tempfile.TemporaryDirectory(
@@ -82,7 +83,17 @@ def setUpModule():
 
 
 def tearDownModule():
-    _win.shutdown()
+    global _win
+    if _win is None:
+        return
+    result = _win.shutdown()
+    if result is False or not getattr(_win, "_shutdown_complete", False):
+        raise AssertionError("Shared UI window did not finish joined shutdown")
+    _win.close()
+    _win.deleteLater()
+    _app.sendPostedEvents(None, QEvent.DeferredDelete)
+    _app.processEvents()
+    _win = None
 
 
 def _finish_metadata_admission():
@@ -114,6 +125,25 @@ def _finish_local_playlist_admission():
             return
         QTest.qWait(5)
     raise AssertionError('Shared UI local playlist durability/presentation did not finish')
+
+
+def _finish_ui_preferences():
+    """Retire this shared window's real preference writes before the next case."""
+    from PySide6.QtTest import QTest
+    for _ in range(1000):
+        _win._settings_save_timer.stop()
+        if not _win._flush_settings_preferences():
+            raise AssertionError('Shared UI preferences were not admitted')
+        committer = _win._state_committer
+        if committer is None:
+            return
+        if committer.preferences_error is not None:
+            raise AssertionError(str(committer.preferences_error))
+        if (not committer.preferences_pending and not committer.owner.pending
+                and not _win._state_publication and not _win._settings_dirty_keys):
+            return
+        QTest.qWait(5)
+    raise AssertionError('Shared UI preference worker/acknowledgement did not retire')
 
 
 def _playlist_source_blockers():
@@ -1701,6 +1731,31 @@ class StockIpodUI(unittest.TestCase):
             _win._set_status_text("Ready")
             _win.progress.setVisible(False)
 
+    def test_source_acquisition_shows_song_without_resetting_file_byte_counter(self):
+        from soundbox.device_operations import DeviceCommand, DeviceOperationState, Phase
+        worker = object()
+        active = DeviceOperationState(
+            DeviceCommand(DeviceSessionIdentity('/fixture/iPod', 1), 'commit-dual'),
+            Phase.EXECUTING, worker)
+        try:
+            _win._set_device_progress(321)
+            _win._set_status_count(9, 37)
+            with mock.patch.object(_win, '_dual_commit_worker', worker), mock.patch.object(
+                    _win._device_coordinator, 'active', active):
+                for song, done in [('First song.wav', 0), ('First song.wav', 30_000_000),
+                                   ('Second song.wav', 0)]:
+                    _win._on_device_phase_progress(worker, 'Acquiring source', done, 31_000_000, song)
+                    self.assertIn(song, _win.status_label.text())
+                    self.assertTrue(_win.status_count_label.isHidden())
+                    self.assertEqual(_win.progress.value(), 321)
+                _win._on_device_phase_progress(worker, 'iTunes verifying', 30, 60, 'Second song.wav')
+                self.assertIn('Transfer + verification work', _win.status_label.toolTip())
+        finally:
+            _win._stop_pulse()
+            _win._set_status_count()
+            _win._set_status_text('Ready')
+            _win.progress.hide()
+
     def test_static_statuses_stop_old_animation_and_fit_their_text(self):
         try:
             for text in ("Ready", "Prep paused · Low Power", "Fetch failed ✕",
@@ -2012,6 +2067,38 @@ class StockIpodUI(unittest.TestCase):
             _win._exporting = old_exporting
             _win._eject_ready_device = old_ready
             _win._device_finalization_error = None
+
+    def test_ipod_export_waits_at_99_until_readback_and_failed_readback_never_reaches_100(self):
+        from desktop.device_progress import IpodExportProgress
+        dev='/Volumes/IPOD'
+        presentation=IpodExportProgress();pending=[];completed=[];values=[]
+        for field in ('_device_finalization_token','_device_finalization_mounts','_device_finalization_refreshing',
+                '_device_finalization_error','_exporting','_eject_ready_device'):
+            self.enterContext(mock.patch.object(_win,field,getattr(_win,field,None),create=True))
+        self.enterContext(mock.patch.object(_win._device_coordinator,'last_result',_win._device_coordinator.last_result))
+        old_value=_win.progress.value();old_visible=_win.progress.isVisible()
+        self.addCleanup(lambda:_win.progress.setValue(old_value))
+        self.addCleanup(lambda:_win.progress.setVisible(old_visible))
+        self.addCleanup(lambda:_win._set_status_text('Ready',force=True))
+        _win.progress.setValue(750)
+        self.enterContext(mock.patch.dict(_win._device_coordinator.mounts,{dev:DeviceSessionIdentity(dev,1)}))
+        self.enterContext(mock.patch.object(_win,'_ipod_export_progress',presentation,create=True))
+        self.enterContext(mock.patch.object(_win,'_ipod_export_device',dev,create=True))
+        def refresh(_dev,*,after_finished=None,surface_progress=0):
+            self.assertEqual(surface_progress,990);pending.append(after_finished)
+        with mock.patch.object(_win,'_refresh_device_surfaces',side_effect=refresh),mock.patch.object(
+                _win,'_set_device_progress',side_effect=lambda value:values.append(value)),mock.patch(
+                'desktop.app.QMessageBox.warning'):
+            _win._finalize_ipod_operation(dev,lambda:completed.append(True))
+            self.assertEqual(_win.status_label.text(),'Finalizing')
+            self.assertEqual(values,[990]);self.assertEqual(completed,[])
+            _win._device_finalization_error=RuntimeError('Generated final readback refusal')
+            pending.pop()()
+            self.assertNotIn(1000,values);self.assertEqual(completed,[])
+            self.assertEqual(_win.status_label.text(),'Final refresh failed')
+            self.assertIsNone(_win._ipod_export_progress)
+        _win._device_finalization_error=None
+        _win._set_status_text('Ready',force=True)
 
     def test_multi_device_export_finalizes_every_target_before_done(self):
         self.enterContext(mock.patch.dict(_win._device_coordinator.mounts,
@@ -3166,6 +3253,10 @@ class StockIpodUI(unittest.TestCase):
              for index in range(2)],
             ["managed:rockbox", "managed:managed"],
         )
+        self.assertTrue(dual._playlist_order_ready())
+        self.assertEqual(order_calls, [])
+        self.assertTrue(dual.save_playlist_button.isEnabled())
+        dual.save_playlist_button.click()
         self.assertFalse(dual._playlist_order_ready())
         self.assertEqual(order_calls, [("rockbox", "managed")])
         dual.close()
@@ -3199,12 +3290,12 @@ class StockIpodUI(unittest.TestCase):
         self.assertTrue(standalone.delete_playlist_button.isEnabled())
         self.assertEqual(
             standalone.delete_playlist_button.text(),
-            "Delete checked playlist…",
+            "Delete",
         )
         standalone.playlist_tree.topLevelItem(1).setCheckState(0, Qt.Checked)
         self.assertEqual(
             standalone.delete_playlist_button.text(),
-            "Delete 2 checked playlists…",
+            "Delete",
         )
         standalone.delete_playlist_button.click()
         self.assertEqual(calls, [(
@@ -3371,6 +3462,9 @@ class StockIpodUI(unittest.TestCase):
         dev = "/Volumes/IPOD"
         old_profile = _win._device_profiles.get(dev)
         old_pending = _win._pending_device_operation
+        old_binding = _win._pending_device_operation_binding
+        old_scan = _win._dev_scan_worker
+        old_exporting = _win._exporting
         old_queue = dict(_win._dual_sync_queue)
         real_confirm = _win._confirm_dual_ipod_drop
         real_begin = _win._begin_dual_ipod_sync
@@ -3385,7 +3479,12 @@ class StockIpodUI(unittest.TestCase):
             _win._dual_batch_keys = {device_manifest.playlist_key(first)}
             _win._dual_batch_names = [first.display_path]
             _win._dual_batch_total_tracks = len(_win.lib.resolve(first))
-            _win._pending_device_operation = lambda: None
+            _win._dev_scan_worker = SimpleNamespace()
+            waiting = lambda: None
+            waiting._dual_action = 'sync'
+            waiting._dual_playlist_keys = frozenset(_win._dual_batch_keys)
+            with mock.patch('desktop.app.device_facts', return_value=SimpleNamespace(volume_uuid='generated')):
+                self.assertTrue(_win._defer_device_operation_until_scan_finishes(waiting, target=dev))
             _win._confirm_dual_ipod_drop = lambda _device, _playlist: True
             _win._begin_dual_ipod_sync = (
                 lambda *args, **kwargs: calls.append((args, kwargs)))
@@ -3402,6 +3501,10 @@ class StockIpodUI(unittest.TestCase):
             _win._confirm_dual_ipod_drop = real_confirm
             _win._begin_dual_ipod_sync = real_begin
             _win._pending_device_operation = old_pending
+            _win._pending_device_operation_binding = old_binding
+            _win._dev_scan_worker = old_scan
+            _win._exporting = old_exporting
+            _win._stop_pulse(force=True)
             _win._dual_sync_queue = old_queue
             _win._reset_dual_batch()
             if old_profile is None:
@@ -4028,7 +4131,7 @@ class StockIpodUI(unittest.TestCase):
         device_source = (
             Path(__file__).parents[1] / "desktop" / "stock_device_view.py"
         ).read_text()
-        self.assertIn("Delete checked playlists…", device_source)
+        self.assertIn("setText('Delete')", device_source)
         self.assertIn("Delete this playlist from iPod…", device_source)
 
 
@@ -4193,6 +4296,7 @@ class TrackRemovalMenu(unittest.TestCase):
 
 class DeckTrackMenu(unittest.TestCase):
     def test_menu_order_and_hamburger_geometry_share_toolbar_spacing(self):
+        self.addCleanup(_finish_ui_preferences)
         self.addCleanup(_win.setVisible, _win.isVisible())
         self.addCleanup(_win.body_stack.setCurrentIndex, _win.body_stack.currentIndex())
         _win.show()
@@ -4212,13 +4316,19 @@ class DeckTrackMenu(unittest.TestCase):
 
     def test_beat_mode_is_persistent_and_does_not_seek_or_reload(self):
         original = _win.settings.get('beat_count_mode',0)
+        def restore():
+            _win._set_beat_count_mode(original)
+            _finish_ui_preferences()
+            self.assertEqual(read_state(_win._data_file)['settings']['beat_count_mode'],original)
+        self.addCleanup(restore)
         with mock.patch.object(_win.player_bar.player,'setPosition') as seek, \
              mock.patch.object(_win.player_bar,'play_track') as load:
             _win._set_beat_count_mode(2)
             self.assertEqual(_win.settings['beat_count_mode'],2)
             self.assertEqual(_win.player_bar.wave.beat_count_mode,2)
+            _finish_ui_preferences()
+            self.assertEqual(read_state(_win._data_file)['settings']['beat_count_mode'],2)
             seek.assert_not_called();load.assert_not_called()
-        _win._set_beat_count_mode(original,save=False)
 
 
 class TrackReanalysisMenu(unittest.TestCase):
@@ -7203,7 +7313,7 @@ class QtTrapAudit(unittest.TestCase):
         _win._finish_oneshot(w)
         self.assertEqual(_win._oneshots, before)
 
-    def test_space_only_plays_from_browsing_surfaces(self):
+    def test_space_plays_from_ordinary_controls_but_preserves_text_and_scoped_browsers(self):
         # Policy tested directly (offscreen focus doesn't propagate reliably).
         self.assertTrue(_win._space_should_play(None))
         self.assertTrue(_win._space_should_play(_win.table))
@@ -7211,7 +7321,7 @@ class QtTrapAudit(unittest.TestCase):
         self.assertTrue(_win._space_should_play(_win.device_tree))
         self.assertFalse(_win._space_should_play(_win.search))   # types a space
         self.assertFalse(_win._space_should_play(_win._grave))   # enabled per playback action only
-        self.assertFalse(_win._space_should_play(_win._rules))
+        self.assertTrue(_win._space_should_play(_win._rules))
         self.assertFalse(_win._space_should_play(_win.fs_view))  # device browser
 
     def test_c_key_routes_press_and_release_to_momentary_cue(self):

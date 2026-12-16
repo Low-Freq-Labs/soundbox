@@ -49,11 +49,13 @@ class RekordboxSection(QWidget):
             buttons.addWidget(button)
         buttons.addStretch()
         layout.addLayout(buttons)
+        self.permission_heading = QLabel('Saved field edit permissions')
+        layout.addWidget(self.permission_heading)
         permissions = QHBoxLayout()
         self.permission_choices = QComboBox()
         self.permission_choices.setObjectName('MetadataPermissionChoices')
         self.permission_choices.setMinimumContentsLength(24)
-        self.revoke_permission = QPushButton('Revoke selected permission')
+        self.revoke_permission = QPushButton('Revoke field permission')
         self.revoke_permission.setObjectName('RevokeMetadataPermission')
         self.revoke_permission.setCursor(Qt.PointingHandCursor)
         self.revoke_permission.clicked.connect(self._revoke_permission)
@@ -62,7 +64,7 @@ class RekordboxSection(QWidget):
         permissions.addStretch()
         layout.addLayout(permissions)
         self.permission_note = QLabel(
-            'Revocation turns off this permission. Other approved editing paths remain available.')
+            'Select a saved field edit permission to revoke. Cue, grid and playlist permissions are separate.')
         self.permission_note.setWordWrap(True)
         self.permission_note.setObjectName('SettingsSub')
         self.permission_note.setTextFormat(Qt.PlainText)
@@ -93,12 +95,14 @@ class RekordboxSection(QWidget):
                     break
             self._permission_options = options
         if not options and self.permission_choices.count() == 0:
-            self.permission_choices.addItem('No enabled field permissions', None)
+            self.permission_choices.addItem('No field permissions to revoke', None)
         self._permission_callback = callback
         self.permission_choices.setEnabled(bool(options) and not busy)
         self.revoke_permission.setEnabled(bool(options) and callback is not None and not busy)
-        self.permission_note.setText(message or
-            'Revocation turns off this permission. Other approved editing paths remain available.')
+        explanation = ('Select a saved field edit permission to revoke. Other editing permissions remain unchanged.'
+                       if options else 'No saved field edit permissions are enabled for this source. '
+                       'This list does not control Cue, grid or playlist editing.')
+        self.permission_note.setText(message or explanation)
 
     def _revoke_permission(self):
         pair = self.permission_choices.currentData()

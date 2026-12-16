@@ -187,6 +187,74 @@ class StockIdentitySnapshots(unittest.TestCase):
         self.database = self.root / 'iPod_Control/iTunes/iTunesDB'
         self.before = self.database.read_bytes()
 
+    def portable_classic(self):
+        from soundbox.stock_ipod_signing_identity import ConnectedAppleIdentity, enroll_connected_stock_identity
+        guid = '0011223344556677'
+        raw = bytearray(self.before)
+        struct.pack_into('<I', raw, 0x10, 117)
+        self.database.write_bytes(sign_stock_database(bytes(raw),
+            StockSigningContext(bytes.fromhex(guid), bytes(range(16)), bytes(range(12)))))
+        observed = self.root.stat()
+        self.assertTrue(enroll_connected_stock_identity(ConnectedAppleIdentity(self.root,
+            True, 'fat32', guid, 'iPod Classic', serial_number='GENERATED9ZU', model='MC297',
+            firmware_version='2.0.4'), (), usb_mode='apple',
+            expected_mount_identity=(observed.st_dev, observed.st_ino), revalidate=lambda: None))
+        return guid
+
+    def test_portable_apple_facts_restore_rockbox_page_without_becoming_write_admission(self):
+        guid = self.portable_classic()
+        from soundbox.stock_ipod_signing_identity import PORTABLE_DETAIL_SOURCE
+        from soundbox.device_identity import remember_identity
+        snapshot = read_stock_ipod_snapshot(self.root, usb_mode='rockbox',
+            usb_family='iPod Classic', usb_serial='ROCKBOX', volume_uuid='generated')
+        self.assertEqual((snapshot.model, snapshot.serial_number, snapshot.firmware_version),
+                         ('MC297', 'GENERATED9ZU', '2.0.4'))
+        self.assertIn('2009', snapshot.generation)
+        self.assertEqual(snapshot.dac_name, 'Cirrus Logic CS42L55')
+        self.assertEqual(snapshot.model_source, PORTABLE_DETAIL_SOURCE)
+        self.assertEqual(snapshot.firewire_guid, '')
+        self.assertFalse(snapshot.stock_format.writable)
+        verified = read_stock_ipod_snapshot(self.root, usb_mode='rockbox', firewire_guid=guid,
+                                           usb_family='iPod Classic')
+        self.assertTrue(verified.stock_format.signature_verified)
+        records = {}
+        remember_identity(snapshot, records)
+        saved = records.get(snapshot.identity_key, {})
+        self.assertFalse({'serial_number', 'model', 'firmware_version'} & saved.keys())
+        raw = bytearray(self.database.read_bytes()); raw[-1] ^= 1
+        self.database.write_bytes(raw)
+        invalid = read_stock_ipod_snapshot(self.root, usb_mode='rockbox', usb_family='iPod Classic',
+            usb_serial='ROCKBOX', volume_uuid='generated')
+        invalid = remember_identity(invalid, records)
+        self.assertEqual((invalid.model, invalid.serial_number, invalid.firmware_version), ('', '', ''))
+
+    def test_direct_conflicting_facts_suppress_saved_details_and_current_firmware_wins(self):
+        guid = self.portable_classic()
+        for changes in (dict(observed_model_number='MB029'), dict(serial_number='OTHER9ZU'),
+                        dict(usb_family='iPod Video'), dict(identity_conflict=True),
+                        dict(firewire_guid='8899AABBCCDDEEFF')):
+            with self.subTest(changes=changes):
+                snapshot = read_stock_ipod_snapshot(self.root, usb_mode='rockbox',
+                    **(dict(usb_family='iPod Classic') | changes))
+                self.assertEqual(snapshot.firmware_version, '')
+                self.assertNotEqual(snapshot.serial_source, 'Saved Apple connection (.soundbox/ipod-identity.txt)')
+        current = read_stock_ipod_snapshot(self.root, firewire_guid=guid, firmware_version='2.0.5',
+            firmware_source='current Apple observation', observed_model_number='MC297')
+        self.assertEqual(current.firmware_version, '2.0.5')
+        self.assertEqual(current.firmware_source, 'current Apple observation')
+
+    def test_saved_derived_hardware_labels_are_not_trusted_over_catalog(self):
+        self.portable_classic()
+        from soundbox.stock_ipod_signing_identity import IDENTITY_PATH
+        import json
+        path = self.root / IDENTITY_PATH
+        fields = json.loads(path.read_bytes())
+        fields.update(generation='invented', dac_name='invented')
+        path.write_text(json.dumps(fields))
+        snapshot = read_stock_ipod_snapshot(self.root, usb_mode='rockbox', usb_family='iPod Classic')
+        self.assertEqual(snapshot.dac_name, 'Cirrus Logic CS42L55')
+        self.assertIn('2009', snapshot.generation)
+
     def test_all_classic_suffixes_populate_snapshot_without_changing_native_format(self):
         expected = dict(Y5N='2007', YMV='2007', YMU='2007', YMX='2007',
                         **{'2C5': '2008', '2C7': '2008', '9ZS': '2009', '9ZU': '2009'})

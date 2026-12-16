@@ -14,7 +14,6 @@ from shiboken6 import isValid
 
 from desktop.app import MainWindow
 from desktop.device_progress import stock_phase_progress
-from desktop.devices import human
 from desktop.workers import OneShotTask
 from soundbox.device_operations import DeviceOperationCoordinator
 from soundbox.operation_control import phase_progress
@@ -36,15 +35,20 @@ class StockProgressUI(unittest.TestCase):
             _device_coordinator=DeviceOperationCoordinator(),
             _device_mount_tokens={str(self.root): self.root.stat().st_dev},
             _stock_plan_worker=None, _stock_commit_worker=None,
-            _shutting_down=False, _cancelling=False,
+            _shutting_down=False, _cancelling=False, _exporting=False,
             progress=self.progress, status_label=self.status, cancel_btn=self.cancel,
             _start_pulse=mock.Mock(), _set_status_count=mock.Mock(),
+            _set_status_text=mock.Mock(side_effect=self.status.setText),
             _update_device_action_state=mock.Mock())
         self.host._set_device_progress = MethodType(MainWindow._set_device_progress, self.host)
         self.host._on_device_phase_progress = MethodType(MainWindow._on_device_phase_progress, self.host)
         self.addCleanup(self.close)
 
     def close(self):
+        self.host._shutting_down = True
+        timer = getattr(self.host, '_pulse_timer', None)
+        if timer is not None and isValid(timer):
+            timer.stop()
         for worker, release in self.workers:
             release.set()
             if isValid(worker): worker.wait()
@@ -68,72 +72,6 @@ class StockProgressUI(unittest.TestCase):
         MainWindow._start_device_worker(self.host, worker, str(self.root), intent)
         return worker, release
 
-    def test_verified_byte_phases_advance_large_export_but_never_claim_final_readback(self):
-        total = 4_500_000_000
-        rows = [('Checking iPod files', 1, 2), ('Checking iPod files', 2, 2),
-                ('iTunes copying', total // 2, 2 * total), ('iTunes copying', total, 2 * total),
-                ('iTunes verifying', total + total // 2, 2 * total),
-                ('iTunes verifying', 2 * total, 2 * total),
-                ('iTunes media', total, total), ('iTunes artwork', 10, 20),
-                ('iTunes artwork', 20, 20), ('iTunes database', 1, 1),
-                ('iTunes cleanup', 1, 1)]
-        seen = []
-        original = self.host._on_device_phase_progress
-        def observed(worker, stage, done, count, label):
-            original(worker, stage, done, count, label)
-            seen.append((stage, done, self.progress.value()))
-        self.host._on_device_phase_progress = observed
-        self.host._set_device_progress(150)
-        def work(release):
-            for stage, done, count in rows: phase_progress(stage, done, count, 'Generated song')
-            if not release.wait(3): raise RuntimeError('Generated progress wait expired')
-        worker, release = self.start(work)
-        self.until(lambda: len(seen) == len(rows))
-        values = [value for _, _, value in seen]
-        self.assertEqual(values, sorted(values))
-        self.assertGreater(len(set(values)), 5)
-        self.assertEqual(seen[2], ('iTunes copying', total // 2, 350))
-        self.assertEqual(seen[3], ('iTunes copying', total, 450))
-        self.assertEqual(seen[4], ('iTunes verifying', total + total // 2, 550))
-        self.assertEqual(seen[5], ('iTunes verifying', 2 * total, 650))
-        self.assertEqual(values[-1], 800)
-        self.assertNotIn(1000, values)
-        self.assertIn('Finishing iPod', self.host._start_pulse.call_args.args)
-        release.set(); self.until(lambda: self.host._stock_commit_worker is None)
-        self.assertIsNone(self.host._device_coordinator.active)
-
-    def test_cancelled_and_foreign_worker_events_cannot_advance_or_replace_status(self):
-        entered = threading.Event()
-        def work(release):
-            entered.set()
-            if not release.wait(3): raise RuntimeError('Generated progress wait expired')
-        worker, release = self.start(work)
-        self.until(entered.is_set)
-        self.host._set_device_progress(377)
-        self.host._device_coordinator.active.cancellation.set()
-        self.host._on_device_phase_progress(worker, 'iTunes media', 100, 100, 'late')
-        self.host._on_device_phase_progress(object(), 'iTunes database', 1, 1, 'foreign')
-        self.host._on_device_phase_progress(worker, 'Acquiring source', 50, 100, 'late.wav')
-        self.host._on_device_phase_progress(object(), 'Acquiring source', 50, 100, 'foreign.wav')
-        self.host._on_device_phase_progress(worker, 'Waiting for cloud source', 1, 2, 'late.wav')
-        self.host._on_device_phase_progress(object(), 'Waiting for cloud source', 1, 2, 'foreign.wav')
-        self.assertEqual(self.progress.value(), 377)
-        self.host._start_pulse.assert_not_called()
-        release.set(); self.until(lambda: self.host._stock_commit_worker is None)
-
-    def test_dual_primary_progress_keeps_its_existing_owner(self):
-        entered = threading.Event()
-        def work(release):
-            entered.set()
-            if not release.wait(3): raise RuntimeError('Generated progress wait expired')
-        worker, release = self.start(work, stock=False)
-        self.until(entered.is_set)
-        self.host._set_device_progress(377)
-        self.host._on_device_phase_progress(worker, 'iTunes media', 100, 100, 'nested stock copy')
-        self.assertEqual(self.progress.value(), 377)
-        self.host._start_pulse.assert_not_called()
-        release.set(); self.until(lambda: self.host._dual_commit_worker is None)
-
     def real_footer(self):
         host=self.host
         host._cancel_export=mock.Mock()
@@ -143,6 +81,9 @@ class StockProgressUI(unittest.TestCase):
         self.progress.deleteLater();self.status.deleteLater();self.cancel.deleteLater()
         self.progress=host.progress;self.status=host.status_label;self.cancel=host.cancel_btn
         host._stock_view_warming=False;host._pulse_word=None;host._status_generation=0
+        host._preparing_library=False;host._edit_status_deferred=lambda:False
+        host._stop_pulse=MethodType(MainWindow._stop_pulse,host)
+        host._set_status_text=MethodType(MainWindow._set_status_text,host)
         host._pulse_timer=QTimer();host._pulse_timer.setInterval(500)
         self.addCleanup(host._pulse_timer.stop)
         host._pulse_timer.timeout.connect(lambda:MainWindow._pulse_tick(host))
@@ -152,50 +93,110 @@ class StockProgressUI(unittest.TestCase):
         footer.resize(640,28);footer.show();self.app.processEvents()
         return footer
 
-    def test_source_bytes_are_visible_in_the_real_narrow_footer_without_advancing_overall_work(self):
+    def test_measured_song_work_is_identical_for_stock_and_dual_and_stops_before_completion(self):
+        total = 4_500_000_000
+        rows = [('Checking iPod files', 1, 2, ''), ('Checking iPod files', 2, 2, ''),
+                ('iPod song', 1, 1, 'Actual title.wav'),
+                ('iPod song work', total // 2, 2 * total, ''),
+                ('iPod song work', total, 2 * total, ''),
+                ('iPod song work', total + total // 2, 2 * total, ''),
+                ('iPod song work', 2 * total, 2 * total, ''),
+                ('iPod song verified', 1, 1, 'Actual title.wav'),
+                ('iTunes artwork', 1, 2, ''), ('iTunes artwork', 2, 2, ''),
+                ('iTunes database', 1, 1, ''), ('iTunes cleanup', 1, 1, '')]
+        for stock in (True, False):
+            with self.subTest(stock=stock):
+                self.host._ipod_export_progress = None
+                seen = []
+                original = self.host._on_device_phase_progress
+                def observed(worker, stage, done, count, label):
+                    original(worker, stage, done, count, label)
+                    seen.append(self.progress.value())
+                def work(release):
+                    for row in rows: phase_progress(*row)
+                    if not release.wait(3):raise RuntimeError('Generated progress wait expired')
+                with mock.patch.object(self.host, '_on_device_phase_progress', observed):
+                    worker, release = self.start(work, stock=stock)
+                    try:
+                        self.until(lambda:len(seen)==len(rows))
+                        self.assertEqual(seen,[0,0,160,355,550,745,940,940,955,970,980,990])
+                        self.assertEqual(seen,sorted(seen))
+                        self.assertNotIn(1000,seen)
+                        self.assertEqual(worker.ipod_export_progress.name,'Actual title.wav')
+                    finally:
+                        release.set();self.until(lambda:self.host._device_coordinator.active is None)
+
+    def test_cancelled_and_foreign_worker_events_cannot_advance_or_replace_status(self):
+        entered=threading.Event()
+        def work(release):
+            entered.set()
+            if not release.wait(3):raise RuntimeError('Generated wait expired')
+        worker,release=self.start(work);self.until(entered.is_set)
+        self.host._start_pulse.reset_mock();self.host._set_status_text.reset_mock()
+        self.host._set_device_progress(377)
+        self.host._device_coordinator.active.cancellation.set()
+        for stage in ('iPod song','iPod song work','iTunes database','Acquiring source','Waiting for cloud source'):
+            self.host._on_device_phase_progress(worker,stage,1,2,'late.wav')
+            self.host._on_device_phase_progress(object(),stage,1,2,'foreign.wav')
+        self.assertEqual(self.progress.value(),377)
+        self.host._start_pulse.assert_not_called();self.host._set_status_text.assert_not_called()
+        release.set();self.until(lambda:self.host._stock_commit_worker is None)
+
+    def test_nested_dual_byte_events_cannot_replace_the_measured_song_owner(self):
+        entered=threading.Event()
+        def work(release):
+            entered.set()
+            if not release.wait(3):raise RuntimeError('Generated wait expired')
+        worker,release=self.start(work,stock=False);self.until(entered.is_set)
+        worker.ipod_export_progress.value=377;self.host._set_device_progress(377)
+        self.host._on_device_phase_progress(worker,'iTunes media',100,100,'ABCD.mp3')
+        self.assertEqual(self.progress.value(),377)
+        self.host._start_pulse.assert_called_with('Planning iPod')
+        self.assertEqual(worker.ipod_export_progress.name,'')
+        release.set();self.until(lambda:self.host._dual_commit_worker is None)
+
+    def test_export_footer_is_inline_count_original_filename_without_pulse_or_file_byte_counter(self):
         host=self.host;footer=self.real_footer()
         next_bytes=threading.Event();next_phase=threading.Event()
         self.addCleanup(next_bytes.set);self.addCleanup(next_phase.set)
         name='Generated '+('long current source filename '*12)+'.wav'
         total=512*1024*1024
         def work(release):
+            phase_progress('iPod song',1,2,name)
             phase_progress('Acquiring source',128*1024*1024,total,name)
-            if not next_bytes.wait(3):raise RuntimeError('Generated byte update was not released')
+            if not next_bytes.wait(3):raise RuntimeError('Byte update was not released')
             phase_progress('Acquiring source',256*1024*1024,total,name)
-            if not next_phase.wait(3):raise RuntimeError('Generated phase update was not released')
-            phase_progress('iTunes planning',2,10,'Source ready')
-            if not release.wait(3):raise RuntimeError('Generated footer test was not released')
+            if not next_phase.wait(3):raise RuntimeError('Next phase was not released')
+            phase_progress('iPod song work',total,2*total,'')
+            if not release.wait(3):raise RuntimeError('Footer test was not released')
         _worker,release=self.start(work)
-        first=f'{human(128*1024*1024)} / {human(total)}'
-        second=f'{human(256*1024*1024)} / {human(total)}'
-        self.until(lambda:host.status_count_label.text()==first)
-        self.assertEqual(host.progress.value(),110)
-        self.assertIn(name,host.status_label.text())
-        self.assertFalse(host.status_count_label.isHidden())
-        self.assertFalse(host.cancel_btn.isHidden())
+        self.until(lambda:str(128*1024*1024) in host.status_label.toolTip())
+        # Status reservation posts a layout request; inspect the geometry after
+        # the real layout applies it, as it does before the next rendered frame.
+        footer.layout().activate()
+        self.assertEqual(host.status_label.text(),'1/2 '+name)
+        self.assertFalse(host._pulse_timer.isActive())
+        self.assertEqual(host.progress.value(),160)
+        self.assertTrue(host.status_count_label.isHidden());self.assertFalse(host.cancel_btn.isHidden())
         self.assertLess(host.status_label.width(),host.status_label.fontMetrics().horizontalAdvance(host.status_label.text()))
         self.assertEqual(footer.width(),640)
-        controls=(host.progress.geometry(),host.cancel_btn.geometry(),host.status_count_label.geometry())
-        self.assertLessEqual(host.cancel_btn.geometry().right(),host.status_count_label.geometry().left())
-        self.assertLessEqual(host.status_count_label.geometry().right(),host.status_label.geometry().left())
-        next_bytes.set();self.until(lambda:host.status_count_label.text()==second)
-        self.assertEqual(host.progress.value(),110)
-        self.assertEqual((host.progress.geometry(),host.cancel_btn.geometry(),host.status_count_label.geometry()),controls)
-        next_phase.set();self.until(lambda:host._pulse_word=='Preparing iPod')
-        self.assertTrue(host.status_count_label.isHidden())
-        self.assertNotIn(name,host.status_label.text())
-        self.assertEqual(host.progress.value(),110)
-        release.set();self.until(lambda:host._stock_commit_worker is None)
-        footer.hide()
+        controls=(host.progress.geometry(),host.cancel_btn.geometry())
+        self.assertLessEqual(host.cancel_btn.geometry().right(),host.status_label.geometry().left())
+        next_bytes.set();self.until(lambda:str(256*1024*1024) in host.status_label.toolTip())
+        self.assertEqual(host.status_label.text(),'1/2 '+name)
+        self.assertEqual(host.progress.value(),160)
+        self.assertEqual((host.progress.geometry(),host.cancel_btn.geometry()),controls)
+        next_phase.set();self.until(lambda:host.progress.value()==355)
+        self.assertEqual(host.status_label.text(),'1/2 '+name)
+        release.set();self.until(lambda:host._stock_commit_worker is None);footer.hide()
 
     def test_source_byte_details_never_claim_transaction_or_verification_completion(self):
         progress=stock_phase_progress('Acquiring source',200,100)
         self.assertEqual((progress.message,progress.value,progress.unit),('Preparing source',None,'bytes'))
         waiting=stock_phase_progress('Waiting for cloud source',1,2)
-        self.assertEqual((waiting.message,waiting.value,waiting.unit),('Waiting for cloud source',None,'retries'))
+        self.assertEqual((waiting.value,waiting.unit),(None,'retries'))
         for done,total in ((-1,100),(1,-1),(True,100),(1,'100')):
-            with self.subTest(done=done,total=total):
-                self.assertIsNone(stock_phase_progress('Acquiring source',done,total))
+            self.assertIsNone(stock_phase_progress('Acquiring source',done,total))
         counter=QLabel();self.addCleanup(counter.deleteLater)
         host=SimpleNamespace(status_count_label=counter)
         MainWindow._set_status_count(host,200,100,byte_counts=True)
@@ -203,94 +204,163 @@ class StockProgressUI(unittest.TestCase):
         MainWindow._set_status_count(host,200,100)
         self.assertEqual(counter.text(),'100/100')
 
-    def test_catalog_probe_keeps_overall_work_and_source_detail_while_normal_plan_advances(self):
+    def test_catalog_probe_and_plan_hide_all_song_names_and_keep_measured_planning_boundaries(self):
         host=self.host;footer=self.real_footer()
-        for intent,initial in (('plan-catalog-probe',0),('plan-catalog-probe',110),('plan',0)):
-            with self.subTest(intent=intent,initial=initial):
-                host._set_device_progress(initial)
-                host._start_pulse('Checking playlist changes')
-                before_source=threading.Event();after_source=threading.Event()
-                self.addCleanup(before_source.set);self.addCleanup(after_source.set)
+        for intent in ('plan-catalog-probe','plan'):
+            with self.subTest(intent=intent):
                 seen=[]
                 original=host._on_device_phase_progress
                 def observed(worker,stage,done,total,label):
                     original(worker,stage,done,total,label)
-                    seen.append((stage,done,host.progress.value(),host._pulse_word,
-                        host.status_count_label.isHidden(),host.status_label.toolTip()))
-                host._on_device_phase_progress=observed
+                    seen.append((host.progress.value(),host._pulse_word,host.status_count_label.isHidden()))
                 def work(release):
-                    for done in range(1,5):phase_progress('iTunes planning',done,4,'Generated playlist')
-                    if not before_source.wait(3):raise RuntimeError('Generated probe source not released')
-                    phase_progress('Waiting for cloud source',1,2,'Current source.wav')
-                    phase_progress('Acquiring source',50,100,'Current source.wav')
-                    if not after_source.wait(3):raise RuntimeError('Generated probe finish not released')
-                    if not release.wait(3):raise RuntimeError('Generated probe worker not released')
-                _worker,release=self.start(work,owner_name='_stock_plan_worker',intent=intent)
-                self.until(lambda:len(seen)==4)
-                if intent=='plan-catalog-probe':
-                    self.assertEqual([row[2] for row in seen],[initial]*4)
-                    self.assertTrue(all(row[3]=='Checking playlist changes' and row[4] for row in seen))
-                else:
-                    self.assertEqual([row[2] for row in seen],[37,75,112,150])
-                    self.assertEqual(host._pulse_word,'Preparing iPod')
-                self.assertIn('4 / 4 checks',host.status_label.toolTip())
-                before_source.set();self.until(lambda:len(seen)==6)
-                held=initial if intent=='plan-catalog-probe' else 150
-                self.assertEqual(seen[4][2:4],(held,'Waiting for cloud source: Current source.wav'))
-                self.assertEqual(host._pulse_word,'Preparing source: Current source.wav')
-                self.assertEqual(host.status_count_label.text(),'50.0 B / 100.0 B')
-                self.assertEqual(host.progress.value(),held)
-                after_source.set();release.set()
-                self.until(lambda:host._stock_plan_worker is None)
-                host._on_device_phase_progress=original
+                    for i in range(1,5):phase_progress('iTunes planning',i,4,'Private planning song.wav')
+                    phase_progress('Waiting for cloud source',1,2,'Private planning song.wav')
+                    phase_progress('Acquiring source',50,100,'Private planning song.wav')
+                    if not release.wait(3):raise RuntimeError('Plan test was not released')
+                with mock.patch.object(host,'_on_device_phase_progress',observed):
+                    _worker,release=self.start(work,owner_name='_stock_plan_worker',intent=intent)
+                    try:
+                        self.until(lambda:len(seen)==6)
+                        expected=[0]*6 if intent=='plan-catalog-probe' else [38,75,112,150,150,150]
+                        self.assertEqual([row[0] for row in seen],expected)
+                        self.assertTrue(all(word=='Planning iPod' and hidden for _,word,hidden in seen))
+                        self.assertNotIn('song.wav',host.status_label.text())
+                        self.assertNotIn('song.wav',host.status_label.toolTip())
+                        self.assertIn('50 / 100',host.status_label.toolTip())
+                    finally:
+                        release.set();self.until(lambda:host._stock_plan_worker is None)
         footer.hide()
 
     def test_generic_device_primary_progress_is_not_replaced_by_ipod_source_detail(self):
         entered=threading.Event()
         def work(release):
             entered.set()
-            if not release.wait(3):raise RuntimeError('Generated generic worker was not released')
-        worker,release=self.start(work,owner_name='_cdj_worker')
-        self.until(entered.is_set)
+            if not release.wait(3):raise RuntimeError('Generic worker was not released')
+        worker,release=self.start(work,owner_name='_cdj_worker');self.until(entered.is_set)
         self.host._set_device_progress(110)
         self.host._on_device_phase_progress(worker,'Acquiring source',50,100,'Generic source.wav')
         self.host._on_device_phase_progress(worker,'Waiting for cloud source',1,2,'Generic source.wav')
-        self.host._start_pulse.assert_not_called()
-        self.host._set_status_count.assert_not_called()
+        self.host._start_pulse.assert_not_called();self.host._set_status_count.assert_not_called()
         self.assertEqual(self.progress.value(),110)
         release.set();self.until(lambda:self.host._cdj_worker is None)
 
-    def test_real_cloud_wait_shows_filename_retry_then_source_bytes_without_false_overall_work(self):
+    def test_real_cloud_wait_stays_planning_without_filename_count_or_false_progress(self):
         from soundbox import source_read_retry
         from soundbox.source_acquisition import acquire_source,SourceContract
         host=self.host;footer=self.real_footer()
         source=self.root/'Generated cloud waiting.wav';payload=b'Generated local source snapshot'
         source.write_bytes(payload)
         finish_capture=threading.Event();self.addCleanup(finish_capture.set)
+        seen=[]
+        original=host._on_device_phase_progress
+        def observed(worker,stage,done,total,label):
+            original(worker,stage,done,total,label)
+            seen.append(stage)
         def hold_capture(_done):
-            if not finish_capture.wait(3):raise RuntimeError('Generated source capture was not released')
+            if not finish_capture.wait(3):raise RuntimeError('Source capture was not released')
         def work(release):
             retry=source_read_retry.ProviderReadRetry()
             if not retry.wait_after(OSError(81,'Generated provider readiness'),source):
                 raise RuntimeError('Generated readiness retry was refused')
             with acquire_source(SourceContract(source),self.root/'staging',on_bytes=hold_capture) as captured:
-                if captured.path.read_bytes()!=payload:raise RuntimeError('Generated capture changed bytes')
+                if captured.path.read_bytes()!=payload:raise RuntimeError('Capture changed bytes')
             phase_progress('iTunes planning',2,10,'Source ready')
-            if not release.wait(3):raise RuntimeError('Generated cloud UI worker was not released')
-        with mock.patch.object(source_read_retry,'is_cloud_storage_source',return_value=True):
-            _worker,release=self.start(work)
-            self.until(lambda:host._pulse_word=='Waiting for cloud source: '+source.name)
-            self.assertEqual(host.status_count_label.text(),'1/2')
-            self.assertIn(source.name,host.status_label.text())
-            self.assertEqual(host.progress.value(),110)
-            self.assertIn('1 / 2 retries',host.status_label.toolTip())
-            self.until(lambda:host._pulse_word=='Preparing source: '+source.name,timeout=5)
-            self.assertEqual(host.status_count_label.text(),f'{human(0)} / {human(len(payload))}')
-            self.assertEqual(host.progress.value(),110)
-            finish_capture.set();self.until(lambda:host._pulse_word=='Preparing iPod')
-            self.assertTrue(host.status_count_label.isHidden())
-            self.assertEqual(host.progress.value(),110)
-            release.set();self.until(lambda:host._stock_commit_worker is None)
+            if not release.wait(3):raise RuntimeError('Cloud worker was not released')
+        with mock.patch.object(source_read_retry,'is_cloud_storage_source',return_value=True),mock.patch.object(host,'_on_device_phase_progress',observed):
+            _worker,release=self.start(work,owner_name='_stock_plan_worker',intent='plan')
+            self.until(lambda:'Waiting for cloud source' in seen)
+            self.assertEqual(host._pulse_word,'Planning iPod')
+            self.assertTrue(host.status_count_label.isHidden());self.assertNotIn(source.name,host.status_label.text())
+            self.assertEqual(host.progress.value(),0)
+            self.until(lambda:'Acquiring source' in seen,timeout=5)
+            self.assertEqual(host._pulse_word,'Planning iPod')
+            self.assertTrue(host.status_count_label.isHidden());self.assertEqual(host.progress.value(),0)
+            finish_capture.set();self.until(lambda:host.progress.value()==30)
+            release.set();self.until(lambda:host._stock_plan_worker is None)
         self.assertEqual(source.read_bytes(),payload)
-        self.assertFalse(list((self.root/'staging').iterdir()))
+        self.assertFalse(list((self.root/'staging').iterdir()));footer.hide()
+
+    def test_queued_job_metadata_cannot_consume_the_remaining_jobs_progress(self):
+        from desktop.device_progress import IpodExportProgress
+        progress=IpodExportProgress(dual=True)
+        progress.configure_job(0,5,10)
+        self.assertEqual(progress.observe('iPod planning',1,2,'Hidden.wav'),'Planning iPod')
+        self.assertEqual(progress.value,38)
+        progress.begin_export()
+        progress.observe('iPod song',1,1,'First.wav')
+        progress.observe('iPod song verified',1,1,'First.wav')
+        progress.observe('iTunes cleanup',1,1,'')
+        first=progress.value
+        self.assertEqual(first,575)
+        progress.configure_job(5,5,10)
+        self.assertEqual(progress.observe('iPod planning',1,1,'Hidden second.wav'),'1/1 First.wav')
+        self.assertEqual(progress.value,first)
+        self.assertEqual(progress.observe('iPod song',1,1,'Second.wav'),'1/1 Second.wav')
+        self.assertEqual(progress.value,first)
+        progress.observe('iPod song work',1,2,'')
+        self.assertGreater(progress.value,first);self.assertLess(progress.value,990)
+        progress.observe('iTunes cleanup',1,1,'')
+        self.assertEqual(progress.value,990)
+
+    def test_late_dual_queue_addition_preserves_active_footer_and_budgets_remaining_work(self):
+        from desktop.device_progress import IpodExportProgress
+        from soundbox.library import Library,Playlist,Track
+        h=self.host;footer=self.real_footer();dev=str(self.root)
+        track=Track('one','One','', (self.root/'one.wav').as_uri())
+        h.lib=Library({'one':track},[],self.root/'source.xml')
+        h._merge_device_playlists=MainWindow._merge_device_playlists
+        queued=Playlist('Queued',[],['one']*5,pid='queued')
+        for preconfirmed in (False,True):
+            with self.subTest(preconfirmed=preconfirmed):
+                h._dual_sync_queue={};h._dual_batch_keys={'active'};h._dual_batch_names=['Active'] if preconfirmed else []
+                h._dual_active_device=dev;h._dual_active_playlist_keys={'active'}
+                h._dual_active_preconfirmed=preconfirmed;h._dual_active_track_total=5
+                h._dual_batch_total_tracks=5 if preconfirmed else 0;h._dual_batch_done_tracks=0
+                h._flash_status=mock.Mock()
+                progress=IpodExportProgress(dual=True);progress.configure_job(0,5,5)
+                progress.value=550;progress.exporting=True;progress.song=1;progress.total=1;progress.name='Active.wav'
+                h._ipod_export_progress=progress;h._ipod_export_device=dev
+                h._set_device_progress(550);h._set_status_text('1/1 Active.wav')
+                self.assertEqual(MainWindow._queue_dual_ipod_playlists(h,dev,[queued]),1)
+                self.assertEqual(h.progress.maximum(),1000)
+                self.assertEqual(h.progress.value(),550)
+                self.assertEqual(h.status_label.text(),'1/1 Active.wav')
+                h._flash_status.assert_not_called()
+                self.assertEqual((progress.job_weight,progress.batch_weight),(5,10))
+                progress.observe('iTunes cleanup',1,1,'')
+                self.assertEqual(progress.value,575)
+        footer.hide()
+
+    def test_completed_status_and_ready_timer_cannot_replace_successor_or_attention(self):
+        host=self.host;footer=self.real_footer();callbacks=[]
+        presentation=object();host._ipod_export_progress=presentation
+        host._set_status_text('Finalizing')
+        generation=host._status_generation
+        with mock.patch('desktop.app.QTimer.singleShot',side_effect=lambda _ms,_context,callback:callbacks.append(callback)):
+            MainWindow._complete_ipod_export_presentation(host,presentation,expected_generation=generation,attention=True)
+            self.assertEqual(host.status_label.text(),'Finalizing');self.assertEqual(callbacks,[])
+            self.assertIsNone(host._ipod_export_progress);self.assertTrue(host.progress.isHidden())
+            host._ipod_export_progress=presentation
+            MainWindow._complete_ipod_export_presentation(host,presentation,expected_generation=generation)
+            self.assertEqual(host.status_label.text(),'Export Completed');self.assertEqual(len(callbacks),1)
+            MainWindow._complete_ipod_export_presentation(host,presentation)
+            self.assertEqual(len(callbacks),1)
+            host._ipod_export_progress=object();host._start_pulse('Planning iPod')
+            host._set_device_progress(20)
+            MainWindow._complete_ipod_export_presentation(host,presentation)
+            callbacks[0]()
+            self.assertEqual(host._pulse_word,'Planning iPod');self.assertEqual(host.progress.value(),20)
+            self.assertEqual(len(callbacks),1)
+            current=host._ipod_export_progress
+            MainWindow._complete_ipod_export_presentation(host,current)
+            self.assertEqual(host.status_label.text(),'Export Completed')
+            callbacks[-1]()
+            self.assertEqual(host.status_label.text(),'Ready');self.assertTrue(host.progress.isHidden())
+            host._ipod_export_progress=object();host.progress.setVisible(True)
+            MainWindow._complete_ipod_export_presentation(host,host._ipod_export_progress)
+            host._set_status_text('Unrelated newer notice')
+            callbacks[-1]()
+            self.assertEqual(host.status_label.text(),'Unrelated newer notice')
+            self.assertTrue(host.progress.isHidden());self.assertIsNone(host._ipod_export_progress)
         footer.hide()

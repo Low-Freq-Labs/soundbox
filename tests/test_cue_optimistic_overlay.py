@@ -45,8 +45,15 @@ class OptimisticCueOverlay(unittest.TestCase):
         w=self.window
         source=w.lib.tracks_by_id['A']
         path=source.path.with_name('other.wav');path.write_bytes(b'other generated cue identity')
-        w.lib.tracks_by_id['B']=replace(source,track_id='B',location_uri=path.as_uri(),
+        track=replace(source,track_id='B',location_uri=path.as_uri(),
             source_uuid='uuid-B',source_native_id='2')
+        # Publish the complete fixture through the normal library boundary;
+        # mutating the already-pinned A-only mapping races playback warmup.
+        w.lib=replace(w.lib,tracks_by_id={**w.lib.tracks_by_id,'B':track})
+        w._apply_loaded_library()
+        preparation=w._playback_preparation
+        self.wait(lambda:not preparation.pending and preparation.snapshot is not None
+                  and preparation.snapshot.current(w.lib,w._prep_source_occurrence()))
 
     def test_hot_and_memory_cues_are_usable_before_any_canonical_ack(self):
         entered,release=self.hold_commit()
@@ -70,7 +77,7 @@ class OptimisticCueOverlay(unittest.TestCase):
         self.assertEqual(len(w.prep_controller.pending[0]['operations']),2)
 
     def test_held_a_ack_allows_b_cue_and_a_b_reload_without_overlay_loss(self):
-        entered,release=self.hold_commit();self.add_track()
+        self.add_track();entered,release=self.hold_commit()
         w=self.window;pb=self.player
         pb.cue_panel._press('hot',0);pb.cue_panel._release('hot',0)
         self.wait(entered.is_set)

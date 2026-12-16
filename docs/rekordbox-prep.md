@@ -42,6 +42,11 @@ metadata cleanup never rewrites audio tags or original audio bytes.
 
 ## Permission and source ownership
 
+Settings → Connections lists saved metadata-field edit permissions for revocation.
+It is not a global Read Only / Read and Write selector. An empty list means there
+are no prepared field grants to revoke, not that every editing path is disabled.
+Cue, grid and playlist permissions retain their separate existing boundaries.
+
 Selecting or browsing a library prepares support but issues no permission. The
 default worker may bind a missing qualified domain only for an existing durable
 user operation. It observes the actual source/version/schema and physical owner,

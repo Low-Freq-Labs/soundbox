@@ -117,6 +117,46 @@ class IpodCancelPresentation(unittest.TestCase):
                 self.assertFalse(host._cancelling)
                 self.assertTrue(host.cancel_btn.isHidden())
 
+    def test_normal_dual_queue_failure_and_cancel_refresh_after_real_worker_retirement(self):
+        for stage in ('plan','commit'):
+            for cancelled in (False,True):
+                with self.subTest(stage=stage,cancelled=cancelled):
+                    case,host=self.host();entered=Event();release=Event();case.releases.append(release)
+                    generation=object();host._dual_batch_generation=generation
+                    host._dual_batch_keys={'queued'};host._dual_batch_names=['Queued']
+                    host._dual_batch_total_tracks=1;host._dual_batch_done_tracks=0;host._dual_batch_results=[]
+                    host._dual_sync_queue={case.dev:[Playlist('Queued',[],[],pid='queued')]}
+                    host._reset_dual_batch=MethodType(MainWindow._reset_dual_batch,host)
+                    host._finalize_ipod_operation=mock.Mock()
+                    def work():
+                        entered.set()
+                        if not release.wait(3):raise RuntimeError('Generated queue worker was not released')
+                        checkpoint()
+                        raise ValueError('Generated queued worker failure')
+                    worker=OneShotTask(work);case.workers.append(worker);attr=f'_dual_{stage}_worker'
+                    setattr(host,attr,worker)
+                    worker.finished.connect(lambda name=attr,task=worker:
+                        host._finish_device_result_worker(name,task,
+                            lambda result:getattr(host,f'_on_dual_ipod_{stage}')(case.dev,result)))
+                    host._start_device_worker(worker,case.dev,stage)
+                    self.assertTrue(entered.wait(2))
+                    if cancelled:
+                        host._cancel_export()
+                        self.assertEqual(host._dual_sync_queue,{})
+                        self.assertIs(host._dual_batch_generation,generation)
+                    release.set();self.until(lambda:host._finalize_ipod_operation.called)
+                    self.assertIsNone(getattr(host,attr))
+                    self.assertTrue(host._finalize_ipod_operation.call_args.kwargs['operation_failed'])
+                    case.warning.assert_not_called();case.critical.assert_not_called()
+                    host._finalize_ipod_operation.call_args.args[1]()
+                    if cancelled:
+                        case.warning.assert_not_called();case.critical.assert_not_called()
+                        self.assertIn('cancelled',host.status_label.text().lower())
+                    elif stage=='plan':case.warning.assert_called_once()
+                    else:case.critical.assert_called_once()
+                    self.assertIsNone(host._dual_batch_generation)
+                    self.assertEqual(host._dual_sync_queue,{})
+
     def test_safe_commit_cancel_is_quiet_but_failed_recovery_remains_visible(self):
         for kind in ('stock', 'dual'):
             with self.subTest(kind=kind):

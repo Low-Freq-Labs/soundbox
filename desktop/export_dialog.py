@@ -1,5 +1,5 @@
 """Playlist/device selection and one queue over the existing guarded exporters."""
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import logging
 from pathlib import Path
 
@@ -9,6 +9,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox,
     QHBoxLayout, QLabel, QMessageBox, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from soundbox.manifest import playlist_key
+from soundbox.device_operations import Phase
+from soundbox.operation_control import OperationCancelled
 from .devices import device_export_readiness, device_facts, device_target_profile, human
 from . import theme
 
@@ -19,6 +21,44 @@ class DeviceRequestNotStarted(RuntimeError):
     def __init__(self,message):
         super().__init__(message)
         self.recovery_status='not needed'
+
+
+@dataclass(frozen=True)
+class CompletedDualExport:
+    plan: object
+    result: object
+    track_total: int
+    playlist_keys: frozenset[str]
+    playlist_names: tuple[str, ...]
+
+
+def _retire_dual_capture_queue(host,device,owner,presentation,*,keep_presentation=False):
+    """A refused capture retires its queue, never a replacement generation."""
+    if owner is None or getattr(host,'_dual_batch_generation',None) is not owner:
+        return False
+    earlier_saved=any(value is not None for _plan,value in host._dual_batch_results)
+    host._dual_sync_queue.pop(device,None)
+    if host._dual_active_device in {'',device}:
+        host._dual_active_device=''
+        host._dual_active_playlist_keys.clear()
+        host._dual_active_preconfirmed=False
+        host._dual_active_confirmed=False
+        host._dual_active_action='sync'
+        host._dual_active_track_total=0
+    host._reset_dual_batch()
+    if (not keep_presentation and presentation is not None and getattr(host,'_ipod_export_progress',None) is presentation
+            and getattr(host,'_ipod_export_device','')==device):
+        host._ipod_export_progress=None
+        host._ipod_export_device=''
+    return earlier_saved
+
+
+def queue_failure_guidance(host):
+    text='Remaining queued jobs were cancelled.'
+    refresh_error=getattr(host,'_device_finalization_error',None)
+    if refresh_error is not None:
+        text+='\n\nFinal device refresh also failed:\n'+device_attention_text((str(refresh_error),))
+    return text
 
 
 def stock_export_summary(plan):
@@ -70,11 +110,13 @@ def device_attention_text(issues):
     return '\n\n'.join(shown) or 'The device operation needs attention. Review the export log before retrying.'
 
 
-def device_failure_outcome(error,*,phase='unknown',committed=False):
+def device_failure_outcome(error,*,phase='unknown',committed=False,earlier_exports_saved=False):
     """Only transaction evidence establishes a commit or completed rollback."""
     if committed or getattr(error,'committed',False):
         return 'Device changes were committed; the operation did not finish.'
     recovery=getattr(error,'__dict__',{}).get('recovery_status')
+    if earlier_exports_saved and (phase=='plan' or recovery=='not needed'):
+        return 'This queued job made no device changes. Earlier exports remain saved.'
     if recovery=='not needed':
         return 'The operation stopped before device writes. No device files were changed.'
     if recovery=='rolled back':
@@ -86,10 +128,11 @@ def device_failure_outcome(error,*,phase='unknown',committed=False):
     return 'Device recovery status could not be established. Check the device status before retrying.'
 
 
-def device_failure_text(error,*,phase='unknown',committed=False):
+def device_failure_text(error,*,phase='unknown',committed=False,earlier_exports_saved=False):
     """Bound the popup while retaining its full cause and outcome in the log."""
     reason=str(error) or type(error).__name__
-    outcome=device_failure_outcome(error,phase=phase,committed=committed)
+    outcome=device_failure_outcome(error,phase=phase,committed=committed,
+        earlier_exports_saved=earlier_exports_saved)
     traceback=getattr(error,'__traceback__',None)
     recovery=getattr(error,'recovery_directory',None) or getattr(getattr(error,'result',None),'recovery_directory',None)
     logging.getLogger('soundbox').error('Device failure (phase=%s, committed=%s, recovery=%r, recovery_directory=%r): %s\n%s',
@@ -98,15 +141,17 @@ def device_failure_text(error,*,phase='unknown',committed=False):
     return device_attention_text((reason,outcome))
 
 
-def present_ipod_failure(host,device,title,error,*,phase='unknown',committed=False,critical=False,guidance=''):
+def present_ipod_failure(host,device,title,error,*,phase='unknown',committed=False,critical=False,guidance='',earlier_exports_saved=False):
     """An owned export batch presents one terminal failure, not two dialogs."""
     committed=bool(committed or getattr(error,'committed',False))
-    message=device_failure_text(error,phase=phase,committed=committed)
+    message=device_failure_text(error,phase=phase,committed=committed,
+        earlier_exports_saved=earlier_exports_saved)
     if guidance:
         message+='\n\n'+guidance
         logging.getLogger('soundbox').error('%s: %s',title,guidance)
     host._last_device_failure=dict(device=device,title=title,diagnostic=str(error),
-        outcome=device_failure_outcome(error,phase=phase,committed=committed),
+        outcome=device_failure_outcome(error,phase=phase,committed=committed,
+            earlier_exports_saved=earlier_exports_saved),
         recovery=getattr(error,'recovery_status',None),committed=committed,guidance=guidance)
     batch=getattr(host,'_export_batch',None)
     target=batch.get('active') if batch else None
@@ -119,7 +164,8 @@ def present_ipod_failure(host,device,title,error,*,phase='unknown',committed=Fal
         host._export_target_result(device,failure)
         if batch.get('outcome') in {'failed','attention'}:
             key='note' if batch.get('outcome')=='attention' else 'error'
-            batch[key]=device_failure_outcome(error,phase=phase,committed=committed)+(
+            batch[key]=device_failure_outcome(error,phase=phase,committed=committed,
+                earlier_exports_saved=earlier_exports_saved)+(
                 '\n'+guidance if guidance else '')+'\n\n'+str(error)
         return False
     (QMessageBox.critical if critical else QMessageBox.warning)(host,title,message)
@@ -360,9 +406,15 @@ class ExportSelectionMixin:
                 summaries=tuple(batch.get('summaries',{}).values())
                 summary=(summaries[0][1] if len(summaries)==1 and completed==1 else
                          ' · '+'; '.join(name+text for name,text in summaries) if summaries else '')
-                self._flash_status(('Export cancelled' if cancelled else 'Export complete')
-                    + (f' — {completed} target(s) completed' if completed else '')
-                    + (summary if not cancelled else ''),15)
+                presentation=getattr(self,'_ipod_export_progress',None)
+                if not cancelled and batch.get('active_kind') in {'stock_ipod','dual_boot'} and presentation is not None:
+                    from .app import MainWindow
+                    self._set_device_progress(1000)
+                    MainWindow._complete_ipod_export_presentation(self,presentation)
+                else:
+                    self._flash_status(('Export cancelled' if cancelled else 'Export complete')
+                        + (f' — {completed} target(s) completed' if completed else '')
+                        + (summary if not cancelled else ''),15)
             else:
                 issues=[f'{name}: {note}' for index,(name,note) in enumerate(batch['results'])
                         if index>=len(outcomes) or outcomes[index] in {'failed','attention'}]
@@ -380,6 +432,7 @@ class ExportSelectionMixin:
             QTimer.singleShot(100,self._start_next_export_target)
             return
         target=batch['pending'].pop(0);batch['active']=target
+        batch['active_kind']=target['kind']
         batch['error']='';batch['started']=False;batch['outcome']='';batch['note']=''
         try:
             if self.lib is None or (str(self.lib.source),str(self.lib.source_library_id))!=batch['binding']:
@@ -518,28 +571,62 @@ class ExportSelectionMixin:
         target=batch.get('active') if batch else None
         context=dict(batch=batch if target and target.get('path')==dev else None,
                      batch_target=target)
+        queue_owner=(getattr(self,'_dual_batch_generation',None)
+            if kind=='dual' and options.get('preconfirmed') else None)
+        presentation=(getattr(self,'_ipod_export_progress',None)
+            if getattr(self,'_ipod_export_device','')==dev else None)
+        coordinator=getattr(self,'_device_coordinator',None)
+        identity=coordinator.mounts.get(dev) if coordinator is not None else None
         order_drop=(getattr(self,'_playlist_order_drop',None)
                     if kind=='dual' and options.get('action')=='order' else None)
         def failed(error,request):
             from .export_wait import retire_source_presentation
+            batch=request.get('batch');target=request.get('batch_target')
+            if batch is not None and (getattr(self,'_export_batch',None) is not batch or batch.get('active') is not target):return
+            queue_owned=queue_owner is not None and getattr(self,'_dual_batch_generation',None) is queue_owner
+            active=getattr(coordinator,'active',None)
+            refresh=bool(queue_owned and not self._shutting_down and identity is not None
+                and coordinator.mounts.get(dev)==identity
+                and getattr(self,'_device_finalization_token',None) is request.get('view_owner')
+                and (active is None or active.phase==Phase.DISCOVERING))
+            earlier_saved=_retire_dual_capture_queue(self,dev,queue_owner,presentation,keep_presentation=refresh)
             restore=getattr(self,'_restore_playlist_order_drop',None)
             if restore is not None and order_drop is not None and getattr(self,'_playlist_order_drop',None)==order_drop:
                 restore(dev)
-            batch=request.get('batch');target=request.get('batch_target')
-            if batch is not None:
-                if getattr(self,'_export_batch',None) is not batch or batch.get('active') is not target:return
-                retire_source_presentation(self)
-                self._export_target_result(dev,error)
-                self._maybe_finish_export_target()
-            elif not self._shutting_down:
-                retired=retire_source_presentation(self)
-                if getattr(error,'choose_playlists',False):
-                    QTimer.singleShot(0,lambda:self._show_export_dialog(preferred=dev)
-                                      if not self._shutting_down and self.lib is not None else None)
-                else:
-                    notice=self._flash_status if retired else getattr(self,'_background_notice',self._flash_status)
-                    brief=device_failure_text(error,phase='plan').splitlines()[0]
-                    notice('iPod export needs attention — '+(brief[:237]+'…' if len(brief)>240 else brief),20)
+            def finish_failure():
+                if batch is not None and (getattr(self,'_export_batch',None) is not batch or batch.get('active') is not target):return
+                if (presentation is not None and getattr(self,'_ipod_export_progress',None) is presentation
+                        and getattr(self,'_ipod_export_device','')==dev):
+                    self._ipod_export_progress=None;self._ipod_export_device=''
+                if batch is not None:
+                    retire_source_presentation(self)
+                    self._export_target_result(dev,error)
+                    self._maybe_finish_export_target()
+                elif not self._shutting_down:
+                    retired=retire_source_presentation(self)
+                    if getattr(error,'choose_playlists',False):
+                        QTimer.singleShot(0,lambda:self._show_export_dialog(preferred=dev)
+                                          if not self._shutting_down and self.lib is not None else None)
+                    else:
+                        notice=self._flash_status if retired else getattr(self,'_background_notice',self._flash_status)
+                        if isinstance(error,OperationCancelled) and not getattr(self,'_device_finalization_error',None):
+                            notice('iPod queue cancelled — earlier exports saved' if earlier_saved
+                                else 'iPod request cancelled — no export was started',15)
+                            return
+                        brief=device_failure_text(error,phase='plan',earlier_exports_saved=earlier_saved).splitlines()[0]
+                        prefix=('iPod export stopped — earlier exports saved' if earlier_saved
+                            else 'iPod export needs attention')
+                        if refresh and getattr(self,'_device_finalization_error',None) is not None:
+                            prefix+='; final device refresh failed'
+                        notice(prefix+' — '+(brief[:237]+'…' if len(brief)>240 else brief),20)
+            if refresh:
+                self._finalize_ipod_operation(dev,finish_failure,terminal_text='iPod export stopped',operation_failed=True)
+            else:finish_failure()
+
+        def cancelled(request):
+            if queue_owner is None or getattr(self,'_dual_batch_generation',None) is not queue_owner:return False
+            failed(OperationCancelled('Queued iPod request cancelled before device writes'),request)
+            return True
 
         def ready(capture):
             try:
@@ -551,7 +638,8 @@ class ExportSelectionMixin:
                 failed(exc,context)
 
         try:
-            return request_ipod_export(self,kind,dev,playlists,options=options,ready=ready,failed=failed)
+            return request_ipod_export(self,kind,dev,playlists,options=options,ready=ready,failed=failed,
+                **({'cancelled':cancelled} if queue_owner is not None else {}))
         except Exception as exc:
             failed(exc,context)
             return True

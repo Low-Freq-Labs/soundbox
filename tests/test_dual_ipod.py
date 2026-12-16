@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 import wave
+from dataclasses import replace
 from contextlib import contextmanager
 import builtins
 import io
@@ -593,7 +594,8 @@ class DualIpodSyncTests(unittest.TestCase):
             ]["playlists"],
             ["dual-test"],
         )
-        self.assertFalse((self.ipod / ".rockbox/config.cfg").exists())
+        self.assertEqual((self.ipod / ".rockbox/config.cfg").read_bytes(),
+                         b"playlist viewer track display: title from tags\n")
 
     def test_stock_rejected_wavex_stays_in_rockbox_after_export_and_repeat_sync(self):
         import numpy as np
@@ -630,23 +632,37 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertTrue(exported.is_file())
         self.assertEqual(self.unsafe.read_bytes(), original)
 
-    def test_sync_never_owns_firmware_preferences(self):
+    def test_sync_sets_playlist_titles_and_preserves_other_firmware_preferences(self):
         config = self.ipod / ".rockbox/config.cfg"
         before = b"tagcache_autoupdate: off\r\nmax files in playlist: 5000\r\nplaylist viewer track display: track name\r\n"
-        config.write_bytes(before)
+        changed = before + b"shuffle: on\r\n"
+        config.write_bytes(changed)
         pending = config.with_name("config.cfg.new")
         pending.write_bytes(b"volume: -30\n")
         first = self._plan()
-        # Preferences can change after planning without invalidating device work.
-        changed = before + b"shuffle: on\r\n"
-        config.write_bytes(changed)
+        self.assertIsNotNone(first.title_display_update)
         commit_dual_ipod_sync(first)
-        self.assertEqual(config.read_bytes(), changed)
-        self.assertEqual(pending.read_bytes(), b"volume: -30\n")
+        expected = changed
+        self.assertEqual(config.read_bytes(), expected)
+        self.assertEqual(pending.read_bytes(),
+                         b"volume: -30\nplaylist viewer track display: title from tags\n")
         self.assertFalse(engine.device_drift(self.library, self.ipod).any())
-        commit_dual_ipod_sync(self._plan(reconcile=True))
-        self.assertEqual(config.read_bytes(), changed)
+        repeated = self._plan(reconcile=True)
+        self.assertIsNone(repeated.title_display_update)
+        self.assertFalse(repeated.requires_commit)
+        commit_dual_ipod_sync(repeated)
+        self.assertEqual(config.read_bytes(), expected)
         self.assertFalse(list(self.ipod.rglob("config.cfg.before")))
+
+    def test_changed_rockbox_preferences_refuse_before_any_media_or_catalog_write(self):
+        config = self.ipod / '.rockbox/config.cfg'
+        config.write_bytes(b'playlist viewer track display: track name\nvolume: -30\n')
+        plan = self._plan()
+        config.write_bytes(b'playlist viewer track display: track name\nvolume: -20\n')
+        before = {path: path.read_bytes() for path in self.ipod.rglob('*') if path.is_file()}
+        with self.assertRaisesRegex(RuntimeError, 'preferences changed after planning'):
+            commit_dual_ipod_sync(plan)
+        self.assertEqual({path: path.read_bytes() for path in self.ipod.rglob('*') if path.is_file()}, before)
 
     def test_commit_refuses_same_name_target_replacement_after_plan(self):
         plan = self._plan()
@@ -1741,6 +1757,181 @@ class DualIpodSyncTests(unittest.TestCase):
         with self.assertRaisesRegex(DualIpodError, 'must be unique'):
             dual_ipod._device_playlist_names(duplicated)
 
+    def test_numbered_device_names_sort_numerically_past_nine_and_preserve_real_prefixes(self):
+        from soundbox.playlist_names import numbered_playlist_names
+        names=['1. Intro', *[f'Playlist {i}' for i in range(2,13)]]
+        numbered=numbered_playlist_names(names)
+        self.assertEqual(numbered[0],'01. 1. Intro')
+        self.assertEqual(numbered[-1],'12. Playlist 12')
+        self.assertEqual(sorted(numbered),numbered)
+
+    def test_legacy_clean_native_and_hyphen_catalogue_names_migrate_without_audio_copies(self):
+        calls=[]
+        def legacy(names):
+            rows=list(names);calls.append(rows)
+            return rows if len(calls)==1 else [f'{i:02d} - {name}' for i,name in enumerate(rows,1)]
+        with mock.patch('soundbox.playlist_names.numbered_playlist_names',side_effect=legacy):
+            legacy_plan=self._plan()
+        commit_dual_ipod_sync(legacy_plan)
+        manifest_path=self.ipod/'.soundbox/manifest.json'
+        legacy_manifest=json.loads(manifest_path.read_text())
+        for row in legacy_manifest['playlists'].values():row.pop('native_device_name',None)
+        manifest_path.write_text(json.dumps(legacy_manifest))
+        media={str(path):path.read_bytes() for path in (self.ipod/'iPod_Control/Music').rglob('*') if path.is_file()}
+        media.update({str(path):path.read_bytes() for path in (self.ipod/'Music').rglob('*') if path.is_file()})
+        migrated=self._plan(reconcile=True)
+        self.assertEqual(migrated.stock.copies,());self.assertEqual(migrated.stock.rewrites,())
+        self.assertEqual(migrated.media_copies,());self.assertEqual(migrated.file_rewrites,())
+        self.assertEqual(migrated.playlists[0].relative_path,Path('Playlists/1. Dual Test.m3u8'))
+        commit_dual_ipod_sync(migrated)
+        self.assertEqual({name:Path(name).read_bytes() for name in media},media)
+        manifest=device_manifest.load_composite(self.ipod)
+        row=manifest['playlists']['dual-test']
+        self.assertEqual(row['device_name'],'Dual Test')
+        self.assertEqual(row['native_device_name'],'1. Dual Test')
+        self.assertFalse((self.ipod/'Playlists/01 - Dual Test.m3u8').exists())
+        self.assertIn('1. Dual Test',{row.get('Title') for row in read_ipod(self.ipod).get('mhlp',())})
+        self.assertFalse(self._plan(reconcile=True).requires_commit)
+
+    def test_commit_song_events_use_original_names_and_one_total_across_both_media_stores(self):
+        from threading import Event
+        from soundbox.operation_control import operation_scope
+        plan=self._plan();events=[]
+        expected=[item.source.name for item in plan.media_copies if item.kind=='rockbox-media']
+        expected += [item.source.name for item in plan.file_rewrites if item.kind=='rockbox-media']
+        expected += [item.source.name for item in plan.stock.copies+plan.stock.rewrites]
+        with operation_scope(Event(),lambda *event:events.append(event)):
+            commit_dual_ipod_sync(plan)
+        starts=[event[1:] for event in events if event[0]=='iPod song']
+        verified=[event[1:] for event in events if event[0]=='iPod song verified']
+        self.assertEqual(starts,[(i,len(expected),name) for i,name in enumerate(expected,1)])
+        self.assertEqual(verified,starts)
+        self.assertTrue(all(not name.startswith('AAAA') for _,_,name in starts))
+
+    def test_explicit_order_save_changes_only_native_titles_order_and_playlist_files_with_history_preserved(self):
+        from soundbox.stock_ipod_native_preserve import _datasets
+        from tests.support.ipod import play_counts
+        commit_dual_ipod_sync(self._plan())
+        second=Playlist('Second Test',[],['safe'],pid='second-test')
+        self.library.playlists.append(second)
+        commit_dual_ipod_sync(self._plan([second]))
+        counts=self.ipod/'iPod_Control/iTunes/Play Counts'
+        history=play_counts([(2,1,80,12000)]*len(get_ipod_tracks(read_ipod(self.ipod))))
+        counts.write_bytes(history);counts_epoch=(counts.stat().st_ino,counts.stat().st_mtime_ns)
+        config=self.ipod/'.rockbox/config.cfg'
+        config.write_bytes(b'# User setting\nplaylist viewer track display: full path\nvolume: -10\n')
+        before=device_manifest.load_composite(self.ipod)
+        database=self.ipod/'iPod_Control/iTunes/iTunesDB'
+        native_before=database.read_bytes()
+        broad=self._plan([second,self.playlist],reconcile=True,respect_selected_order=True,
+            expected_manifest=before,expected_playlist_rows=before['playlists'],playlist_order_only=True)
+        narrowed=broad
+        self.assertIsNone(narrowed.title_display_update)
+        self.assertTrue(narrowed.stock.preserve_play_counts)
+        commit_dual_ipod_sync(narrowed)
+        self.assertEqual(counts.read_bytes(),history)
+        self.assertEqual((counts.stat().st_ino,counts.stat().st_mtime_ns),counts_epoch)
+        self.assertEqual(config.read_bytes(),b'# User setting\nplaylist viewer track display: full path\nvolume: -10\n')
+        old=_datasets(native_before)[1];new=_datasets(database.read_bytes())[1]
+        for kind in old:
+            if kind not in {2,3}:self.assertEqual(old[kind],new[kind])
+        self.assertEqual([row.get('Title') for row in read_ipod(self.ipod).get('mhlp',()) if row.get('Title') in
+            {'1. Second Test','2. Dual Test'}],['1. Second Test','2. Dual Test'])
+
+    def test_captured_order_save_renews_comparison_links_against_preserved_native_payload(self):
+        from soundbox.ipod_export_witness import verify_export_witness
+        rows={tid:dict(track.to_row(),id=tid) for tid,track in self.library.tracks_by_id.items()}
+        first=commit_dual_ipod_sync(self._plan(display_rows=rows))
+        second=Playlist('Second Test',[],['safe'],pid='second-test')
+        self.library.playlists.append(second)
+        added=commit_dual_ipod_sync(self._plan([second],display_rows=rows,
+            catalog_witness=first.stock.catalog_witness))
+        before=device_manifest.load_composite(self.ipod)
+        plan=self._plan([second,self.playlist],reconcile=True,respect_selected_order=True,
+            expected_manifest=before,expected_playlist_rows=before['playlists'],playlist_order_only=True,
+            display_rows=rows,catalog_witness=added.stock.catalog_witness)
+        self.assertIsNotNone(plan.stock.catalog_witness)
+        self.assertEqual(plan.stock.catalog_witness.database_sha256,
+                         hashlib.sha256(plan.stock.rendered_database).hexdigest(),
+                         'Order Save retained the broader renderer comparison digest')
+        verify_export_witness(plan.stock.catalog_witness,plan.stock.rendered_database,
+                              plan.stock.catalog_witness.artwork_database_sha256)
+        result=commit_dual_ipod_sync(plan)
+        self.assertEqual(result.stock.catalog_warning,'')
+        witness=result.stock.catalog_witness
+        self.assertIsNotNone(witness)
+        actual=(self.ipod/'iPod_Control/iTunes/iTunesDB').read_bytes()
+        verify_export_witness(witness,actual,witness.artwork_database_sha256)
+        native={row['Title']:int(row['playlistID']) for row in read_ipod(self.ipod)['mhlp']}
+        self.assertEqual({row.name:row.device_playlist_id for row in witness.bindings},
+            {name:native[name] for name in ('1. Second Test','2. Dual Test')})
+
+    def test_folder_adds_shared_file_alias_with_identical_separate_art_without_reexporting_audio(self):
+        import shutil
+        commit_dual_ipod_sync(self._plan())
+        alias=replace(self.library.tracks_by_id['safe'],track_id='alias')
+        self.library.tracks_by_id['alias']=alias
+        image=self.base/'art/alias.jpg';shutil.copy2(self.art_cache.values['safe'],image)
+        self.art_cache.values['alias']=image
+        child=Playlist('Another child',[],['alias'],pid='alias-child')
+        self.library.playlists.append(child)
+        rows={tid:dict(track.to_row(),id=tid) for tid,track in self.library.tracks_by_id.items()}
+        before=device_manifest.load_composite(self.ipod)
+        audio={self.ipod/path.lstrip('/'): (self.ipod/path.lstrip('/')).read_bytes()
+            for path,row in before['files'].items() if row['kind'] in {'shared-stock-media','rockbox-media'}}
+        try:
+            plan=self._plan([self.playlist,child],display_rows=rows)
+        except stock_ipod.StockIpodError as exc:
+            if 'different metadata or artwork' not in str(exc):
+                raise
+            self.fail('Folder export rejected identical artwork under different library-entry filenames')
+        self.assertFalse(plan.stock.copies);self.assertFalse(plan.stock.rewrites)
+        self.assertFalse(plan.media_copies);self.assertFalse(plan.file_rewrites)
+        commit_dual_ipod_sync(plan)
+        self.assertEqual({path:path.read_bytes() for path in audio},audio)
+        after=device_manifest.load_composite(self.ipod)
+        native={row['Title']:row for row in read_ipod(self.ipod)['mhlp']}
+        self.assertEqual(len(native[after['playlists']['alias-child']['native_device_name']]['items']),1)
+        self.assertIn('/iPod_Control/Music/',(self.ipod/plan.playlists[1].relative_path).read_text())
+        repeated=self._plan([self.playlist,child],display_rows=rows)
+        self.assertFalse(repeated.requires_commit)
+
+    def test_order_save_manifest_failure_rolls_back_exact_native_catalog_and_keeps_play_counts(self):
+        from tests.support.ipod import play_counts
+        commit_dual_ipod_sync(self._plan())
+        second=Playlist('Second Test',[],['safe'],pid='second-test')
+        self.library.playlists.append(second);commit_dual_ipod_sync(self._plan([second]))
+        counts=self.ipod/'iPod_Control/iTunes/Play Counts'
+        history=play_counts([(2,1,80,12000)]*len(get_ipod_tracks(read_ipod(self.ipod))))
+        counts.write_bytes(history)
+        manifest_before=(self.ipod/'.soundbox/manifest.json').read_bytes()
+        database=self.ipod/'iPod_Control/iTunes/iTunesDB';native_before=database.read_bytes()
+        old_playlists={p.name:p.read_bytes() for p in (self.ipod/'Playlists').iterdir() if p.is_file()}
+        plan=self._plan([second,self.playlist],reconcile=True,respect_selected_order=True,playlist_order_only=True)
+        write=DeviceSession.atomic_write
+        def fail(session,path,data):
+            if Path(path).name=='manifest.json':raise OSError('Generated order publication refusal')
+            return write(session,path,data)
+        with mock.patch.object(DeviceSession,'atomic_write',new=fail):
+            with self.assertRaisesRegex(OSError,'Generated order publication refusal'):commit_dual_ipod_sync(plan)
+        self.assertEqual(database.read_bytes(),native_before)
+        self.assertEqual(counts.read_bytes(),history)
+        self.assertEqual((self.ipod/'.soundbox/manifest.json').read_bytes(),manifest_before)
+        self.assertEqual({p.name:p.read_bytes() for p in (self.ipod/'Playlists').iterdir() if p.is_file()},old_playlists)
+
+    def test_engine_order_only_refuses_same_media_membership_changes_without_ui_preconditions(self):
+        commit_dual_ipod_sync(self._plan())
+        manifest=(self.ipod/'.soundbox/manifest.json').read_bytes()
+        database=(self.ipod/'iPod_Control/iTunes/iTunesDB').read_bytes()
+        original=list(self.playlist.keys)
+        for changed in (list(reversed(original)),original+[original[0]]):
+            with self.subTest(members=changed):
+                self.playlist.keys=changed
+                with self.assertRaisesRegex(ValueError,'pending playlist changes'):
+                    self._plan(reconcile=True,respect_selected_order=True,playlist_order_only=True)
+                self.assertEqual((self.ipod/'.soundbox/manifest.json').read_bytes(),manifest)
+                self.assertEqual((self.ipod/'iPod_Control/iTunes/iTunesDB').read_bytes(),database)
+
     def test_reordered_manifest_sequence_drives_stock_and_rockbox_order(self):
         commit_dual_ipod_sync(self._plan())
         second = Playlist(
@@ -1757,7 +1948,7 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertTrue(all(item.changed for item in reordered.playlists))
         self.assertEqual(
             [item.relative_path.name for item in reordered.playlists],
-            ["01 - Second Test.m3u8", "02 - Dual Test.m3u8"],
+            ["1. Second Test.m3u8", "2. Dual Test.m3u8"],
         )
         self.assertTrue(any(
             item.order_changed for item in reordered.playlists))
@@ -1780,9 +1971,9 @@ class DualIpodSyncTests(unittest.TestCase):
             str(row.get("Title") or "")
             for row in (parsed.get("mhlp") or [])
             if not row.get("isMaster")
-            and str(row.get("Title") or "") in {"Second Test", "Dual Test"}
+            and str(row.get("Title") or "") in {"1. Second Test", "2. Dual Test"}
         ]
-        self.assertEqual(managed_names, ["Second Test", "Dual Test"])
+        self.assertEqual(managed_names, ["1. Second Test", "2. Dual Test"])
 
         noop = self._plan(
             [second, self.playlist],
@@ -1820,7 +2011,7 @@ class DualIpodSyncTests(unittest.TestCase):
         commit_dual_ipod_sync(self._plan())
         manifest_path = self.ipod / ".soundbox/manifest.json"
         manifest_before = manifest_path.read_bytes()
-        playlist_path = self.ipod / "Playlists/01 - Dual Test.m3u8"
+        playlist_path = self.ipod / "Playlists/1. Dual Test.m3u8"
         playlist_before = playlist_path.read_bytes()
         database_before = _hash(self.ipod / "iPod_Control/iTunes/iTunesDB")
 
@@ -1983,7 +2174,7 @@ class DualIpodSyncTests(unittest.TestCase):
         new_playlist = self.ipod / plan.playlists[0].relative_path
         self.assertEqual(
             plan.playlists[0].relative_path,
-            Path("Playlists/01 - Dual Renamed.m3u8"),
+            Path("Playlists/1. Dual Renamed.m3u8"),
         )
         commit_dual_ipod_sync(plan)
 
@@ -1998,13 +2189,13 @@ class DualIpodSyncTests(unittest.TestCase):
             str(row.get("Title") or "")
             for row in (parsed.get("mhlp") or []) if not row.get("isMaster")
         }
-        self.assertIn("Dual Renamed", regular_names)
-        self.assertNotIn("Dual Test", regular_names)
+        self.assertIn("1. Dual Renamed", regular_names)
+        self.assertNotIn("1. Dual Test", regular_names)
         self.assertFalse(engine.device_drift(self.library, self.ipod).any())
 
     def test_case_only_playlist_rename_publishes_requested_fat_spelling(self):
         commit_dual_ipod_sync(self._plan())
-        old_relative = Path("Playlists/01 - Dual Test.m3u8")
+        old_relative = Path("Playlists/1. Dual Test.m3u8")
         old_payload = (self.ipod / old_relative).read_bytes()
 
         self.playlist.name = "DUAL TEST"
@@ -2013,7 +2204,7 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertTrue(plan.requires_commit)
         self.assertEqual(
             plan.playlists[0].relative_path,
-            Path("Playlists/01 - DUAL TEST.m3u8"),
+            Path("Playlists/1. DUAL TEST.m3u8"),
         )
         self.assertEqual(plan.playlists[0].relative_path_before, old_relative)
         self.assertFalse(any(
@@ -2025,17 +2216,17 @@ class DualIpodSyncTests(unittest.TestCase):
             path.name for path in (self.ipod / "Playlists").iterdir()
             if path.is_file()
         }
-        self.assertIn("01 - DUAL TEST.m3u8", playlist_names)
-        self.assertNotIn("01 - Dual Test.m3u8", playlist_names)
+        self.assertIn("1. DUAL TEST.m3u8", playlist_names)
+        self.assertNotIn("1. Dual Test.m3u8", playlist_names)
         self.assertEqual(
-            (self.ipod / "Playlists/01 - DUAL TEST.m3u8").read_bytes(),
+            (self.ipod / "Playlists/1. DUAL TEST.m3u8").read_bytes(),
             old_payload,
         )
         manifest = device_manifest.load_composite(self.ipod)
         self.assertIn(
-            "/Playlists/01 - DUAL TEST.m3u8", manifest["files"])
+            "/Playlists/1. DUAL TEST.m3u8", manifest["files"])
         self.assertNotIn(
-            "/Playlists/01 - Dual Test.m3u8", manifest["files"])
+            "/Playlists/1. Dual Test.m3u8", manifest["files"])
         self.assertEqual(
             manifest["playlists"]["dual-test"]["device_name"],
             "DUAL TEST",
@@ -2048,7 +2239,7 @@ class DualIpodSyncTests(unittest.TestCase):
         manifest_before = manifest_path.read_bytes()
         database_path = self.ipod / "iPod_Control/iTunes/iTunesDB"
         database_before = _hash(database_path)
-        old_relative = Path("Playlists/01 - Dual Test.m3u8")
+        old_relative = Path("Playlists/1. Dual Test.m3u8")
         old_playlist = self.ipod / old_relative
         old_payload = old_playlist.read_bytes()
         old_mtime = old_playlist.stat().st_mtime
@@ -2070,8 +2261,8 @@ class DualIpodSyncTests(unittest.TestCase):
             path.name for path in (self.ipod / "Playlists").iterdir()
             if path.is_file()
         }
-        self.assertIn("01 - Dual Test.m3u8", playlist_names)
-        self.assertNotIn("01 - DUAL TEST.m3u8", playlist_names)
+        self.assertIn("1. Dual Test.m3u8", playlist_names)
+        self.assertNotIn("1. DUAL TEST.m3u8", playlist_names)
         self.assertEqual(old_playlist.read_bytes(), old_payload)
         self.assertAlmostEqual(old_playlist.stat().st_mtime, old_mtime, delta=2.1)
         self.assertEqual(manifest_path.read_bytes(), manifest_before)
@@ -2080,7 +2271,7 @@ class DualIpodSyncTests(unittest.TestCase):
     def test_legacy_nested_playlist_migrates_into_catalogue_root(self):
         self.playlist.folder_path = ["GENRES"]
         commit_dual_ipod_sync(self._plan())
-        flat = self.ipod / "Playlists/01 - Dual Test.m3u8"
+        flat = self.ipod / "Playlists/1. Dual Test.m3u8"
         legacy_flat = self.ipod / "Playlists/GENRES - Dual Test.m3u8"
         nested = self.ipod / "Playlists/GENRES/Dual Test.m3u8"
         nested.parent.mkdir(parents=True)
@@ -2094,14 +2285,14 @@ class DualIpodSyncTests(unittest.TestCase):
         for row in manifest["playlists"].values():
             row["export_profile"] = legacy_profile
         file_row = manifest["files"].pop(
-            "/Playlists/01 - Dual Test.m3u8")
+            "/Playlists/1. Dual Test.m3u8")
         manifest["files"]["/Playlists/GENRES/Dual Test.m3u8"] = file_row
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
 
         plan = self._plan()
         self.assertEqual(
             [item.relative_path for item in plan.playlists],
-            [Path("Playlists/01 - Dual Test.m3u8")],
+            [Path("Playlists/1. Dual Test.m3u8")],
         )
         self.assertIn(
             Path("Playlists/GENRES/Dual Test.m3u8"),
@@ -2119,7 +2310,7 @@ class DualIpodSyncTests(unittest.TestCase):
 
     def test_current_profile_unnumbered_playlist_migrates_on_normal_sync(self):
         commit_dual_ipod_sync(self._plan())
-        numbered = self.ipod / "Playlists/01 - Dual Test.m3u8"
+        numbered = self.ipod / "Playlists/1. Dual Test.m3u8"
         unnumbered = self.ipod / "Playlists/Dual Test.m3u8"
         numbered.rename(unnumbered)
 
@@ -2128,7 +2319,7 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertEqual(
             manifest["profile"], device_manifest.COMPOSITE_EXPORT_PROFILE)
         file_row = manifest["files"].pop(
-            "/Playlists/01 - Dual Test.m3u8")
+            "/Playlists/1. Dual Test.m3u8")
         manifest["files"]["/Playlists/Dual Test.m3u8"] = file_row
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
 
@@ -2137,7 +2328,7 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertTrue(plan.requires_commit)
         self.assertEqual(
             [item.relative_path for item in plan.playlists],
-            [Path("Playlists/01 - Dual Test.m3u8")],
+            [Path("Playlists/1. Dual Test.m3u8")],
         )
         self.assertIn(
             Path("Playlists/Dual Test.m3u8"),
@@ -2649,7 +2840,7 @@ class DualIpodSyncTests(unittest.TestCase):
         manifest_path = device_manifest.manifest_path(self.ipod)
         manifest_before = manifest_path.read_bytes()
         database_before = _hash(self.ipod / "iPod_Control/iTunes/iTunesDB")
-        old_playlist = self.ipod / "Playlists/01 - Dual Test.m3u8"
+        old_playlist = self.ipod / "Playlists/1. Dual Test.m3u8"
         old_payload = old_playlist.read_bytes()
         self.playlist.name = "Moved"
         self.playlist.folder_path = ["Other"]

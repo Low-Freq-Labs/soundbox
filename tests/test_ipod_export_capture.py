@@ -21,6 +21,7 @@ from desktop.prep_controller import PrepEditController
 from desktop.state_commit import StateCommitter
 from desktop.tag_controller import TagEditController
 from soundbox import analysis,engine,media_conversion_jobs,prep_edits,source_truth
+from soundbox.dual_ipod import commit_dual_ipod_sync
 from soundbox.library import Library,Playlist,Track
 from soundbox.state_repository import StateRepository,read_state
 
@@ -46,7 +47,14 @@ class IpodExportCaptureTests(unittest.TestCase):
         w._shutting_down=False;w._state_maintenance=False;w._state_publication=False
         w._source_sync_waiting=None;w._export_batch=None;w._device_mount_tokens={'/generated/ipod':9}
         w._device_operation_owned=lambda:False;w._stock_view_cache={};w._stock_catalog_witness_cache={}
+        w._device_profiles={'/generated/ipod':SimpleNamespace(kind='dual_boot')}
+        def read_view(dev,profile,*,after_result):
+            if dev not in w._stock_view_cache:
+                w._stock_view_cache[dev]=(SimpleNamespace(identity_key='device'),None)
+            after_result(None)
+        w._read_stock_device_view=mock.Mock(side_effect=read_view)
         w._start_pulse=mock.Mock();w._stop_pulse=mock.Mock();w.cancel_btn=mock.Mock();w._flash_status=mock.Mock()
+        w.progress=mock.Mock();w._update_device_action_state=mock.Mock();w._maybe_finish_export_target=mock.Mock()
         w._export_playlists=lambda **options:list(w.lib.playlists)
         w._sync_playlists=lambda:[]
         w.art_cache=SimpleNamespace(selection_token=lambda ids:tuple(ids),selection_current=lambda token:True,
@@ -95,6 +103,31 @@ class IpodExportCaptureTests(unittest.TestCase):
         self.assertEqual(capture.selected_playlists[0].destination_folder_path,['HAMDI'])
         self.assertEqual(capture.materialize().playlists[0].folder_path,['SETS','HAMDI'])
         self.assertIsNone(original.export_folder_path)
+
+    def test_queued_dual_job_controller_and_capture_keep_existing_whole_operation_progress(self):
+        from desktop.app import MainWindow
+        from desktop.device_progress import IpodExportProgress
+        dev='/generated/ipod';w=self.w
+        presentation=IpodExportProgress(dual=True)
+        presentation.value=575;presentation.exporting=True
+        presentation.song=1;presentation.total=1;presentation.name='First.wav'
+        w._ipod_export_progress=presentation;w._ipod_export_device=dev
+        w._dual_batch_done_tracks=5;w._dual_batch_total_tracks=10
+        w._dual_sync_queue={dev:[w.lib.playlists[0]]}
+        w._dual_commit_worker=None;w._dual_plan_worker=None
+        w._stock_view_cache[dev]=(SimpleNamespace(identity_key='device'),None)
+        w._set_device_progress=mock.Mock();w._set_status_text=mock.Mock()
+        w._request_ipod_export_capture=lambda kind,device,playlists,**options:request_ipod_export(
+            w,kind,device,playlists,options=options,ready=self.ready,failed=self.failed)
+        w._begin_dual_ipod_sync=lambda device,playlists,**options:MainWindow._begin_dual_ipod_sync(
+            w,device,playlists,**options)
+        MainWindow._start_next_confirmed_dual_job(w,dev)
+        self.until(lambda:self.ready.called or self.failed.called)
+        self.failed.assert_not_called();self.assertTrue(self.ready.called)
+        self.assertTrue(w._set_device_progress.called)
+        self.assertTrue(all(call.args==(575,) for call in w._set_device_progress.call_args_list))
+        w._set_status_text.assert_called_with('1/1 First.wav')
+        self.assertFalse(any(call.args==('Planning iPod',) for call in w._start_pulse.call_args_list))
 
     def test_paused_and_running_bulk_backlog_both_export_before_it_drains(self):
         for paused in (True,False):
@@ -278,8 +311,12 @@ class IpodExportCaptureTests(unittest.TestCase):
         job=self.media_job();self.w.settings[media_conversion_jobs.KEY]=[job]
         folder=self.w.tag_controller.data_root/'media-conversion-originals'/job['id']
         folder.mkdir(parents=True);self.save()
+        from desktop import ipod_export_capture as capture_module
+        build=self.enterContext(mock.patch.object(capture_module,'_build',wraps=capture_module._build))
         self.request()
-        self.until(lambda:any('conversion' in str(call) for call in self.w._start_pulse.call_args_list))
+        self.until(lambda:build.called and not self.w._state_committer.pending)
+        QTest.qWait(20)
+        self.w._start_pulse.assert_called_with('Planning iPod')
         self.ready.assert_not_called();self.failed.assert_not_called()
         self.until(lambda:not self.w._state_committer.pending)
         folder.rmdir();self.w.settings[media_conversion_jobs.KEY]=[];self.save()
@@ -557,7 +594,9 @@ class IpodExportCaptureTests(unittest.TestCase):
 
     def test_dual_preload_is_owned_once_and_observed_absence_is_preserved(self):
         self.w._device_profiles={'/generated/ipod':SimpleNamespace(kind='dual_boot')}
-        def read(dev,profile):self.w._stock_view_cache[dev]=(SimpleNamespace(identity_key='device'),None)
+        def read(dev,profile,*,after_result):
+            self.w._stock_view_cache[dev]=(SimpleNamespace(identity_key='device'),None)
+            after_result(None)
         self.w._read_stock_device_view=mock.Mock(side_effect=read)
         self.request('dual');self.until(lambda:self.ready.called or self.failed.called);self.failed.assert_not_called()
         capture=self.ready.call_args.args[0]
@@ -565,6 +604,247 @@ class IpodExportCaptureTests(unittest.TestCase):
         self.assertIsNone(capture.expected_manifest)
         self.w._read_stock_device_view.assert_called_once()
         self.assertTrue(capture.require_current(self.w,'/generated/ipod'))
+
+    def test_dual_capture_waits_for_fresh_committed_view_instead_of_cached_prior_generation(self):
+        dev='/generated/ipod';w=self.w
+        prior={'generation':1,'playlists':{},'playlist_order':[]}
+        current={'generation':2,'playlists':{'43':{'name':'Retained'}},'playlist_order':['43']}
+        retained=Playlist('Retained',[],['other'],'43')
+        w.lib.playlists.append(retained)
+        w.lib.source_playlist_catalog['nodes'].append(dict(ID='43',UUID='retained-uuid',rb_local_deleted=0))
+        w._stock_view_cache[dev]=(SimpleNamespace(identity_key='device'),SimpleNamespace(manifest=prior))
+        callbacks=[]
+        w._read_stock_device_view=mock.Mock(side_effect=lambda device,profile,*,after_result:callbacks.append(after_result))
+        self.request('dual');QTest.qWait(20)
+        self.ready.assert_not_called();self.failed.assert_not_called()
+        self.assertEqual(len(callbacks),1)
+        self.assertFalse(w._state_committer.pending)
+        w._stock_view_cache[dev]=(SimpleNamespace(identity_key='device'),SimpleNamespace(manifest=current))
+        callbacks[0](None)
+        self.until(lambda:self.ready.called or self.failed.called)
+        self.failed.assert_not_called();self.ready.assert_called_once()
+        capture=self.ready.call_args.args[0]
+        self.assertEqual(capture.expected_manifest,current)
+        self.assertEqual(set(capture.materialize().display_rows),{'one','other'})
+        self.assertTrue(capture.require_current(w,dev))
+        w._read_stock_device_view.assert_called_once()
+        w._stock_view_cache[dev]=(SimpleNamespace(identity_key='device'),SimpleNamespace(manifest=prior))
+        with self.assertRaisesRegex(RuntimeError,'managed iPod catalog changed'):
+            capture.require_current(w,dev)
+
+    def test_queued_capture_uses_new_committed_manifest_with_real_dual_planner_and_writer(self):
+        from copy import deepcopy
+        from soundbox import manifest as device_manifest
+        from clickwheel.ipod import read_ipod
+        from tests.test_dual_ipod import DualIpodSyncTests
+        case=DualIpodSyncTests();case.setUp();self.addCleanup(case.doCleanups)
+        first=Playlist('First',[],['safe'],pid='first')
+        second=Playlist('Second',[],['safe'],pid='second')
+        queued=Playlist('Queued',[],['safe'],pid='queued')
+        case.library.playlists=[first,second,queued]
+        commit_dual_ipod_sync(case._plan([first]))
+        prior=deepcopy(device_manifest.load_composite(case.ipod))
+        commit_dual_ipod_sync(case._plan([second]))
+        current=device_manifest.load_composite(case.ipod)
+        self.assertNotEqual(current,prior)
+        dev=str(case.ipod);w=self.w;w.lib=case.library;w.settings={};self.save()
+        w._device_mount_tokens[dev]=9;w._device_profiles[dev]=SimpleNamespace(kind='dual_boot')
+        w._stock_view_cache[dev]=(SimpleNamespace(identity_key='device'),SimpleNamespace(manifest=prior))
+        def read(device,profile,*,after_result):
+            w._stock_view_cache[device]=(SimpleNamespace(identity_key='device'),
+                SimpleNamespace(manifest=device_manifest.load_composite(device)))
+            after_result(None)
+        w._read_stock_device_view=mock.Mock(side_effect=read)
+        before=case.safe.read_bytes()
+        request_ipod_export(w,'dual',dev,[queued],options={'preconfirmed':True},ready=self.ready,failed=self.failed)
+        self.until(lambda:self.ready.called or self.failed.called)
+        self.failed.assert_not_called();capture=self.ready.call_args.args[0]
+        self.assertEqual(capture.expected_manifest,current)
+        with self.assertRaisesRegex(RuntimeError,'manifest changed before planning'):
+            case._plan([queued],expected_manifest=prior)
+        plan=case._plan([queued],expected_manifest=capture.expected_manifest)
+        commit_dual_ipod_sync(plan)
+        published=device_manifest.load_composite(case.ipod)
+        self.assertGreater(published['generation'],current['generation'])
+        self.assertEqual(set(published['playlists']),{'first','second','queued'})
+        native=read_ipod(str(case.ipod))
+        names={row.get('Title') for row in native['mhlp'] if not row.get('isMaster')}
+        self.assertTrue({'1. First','2. Second','3. Queued'}<=names)
+        self.assertEqual(case.safe.read_bytes(),before)
+        w._read_stock_device_view.assert_called_once()
+
+    def test_failed_dual_refresh_never_falls_back_to_populated_old_view(self):
+        dev='/generated/ipod';w=self.w
+        w._stock_view_cache[dev]=(SimpleNamespace(identity_key='device'),SimpleNamespace(manifest={'generation':1}))
+        callbacks=[]
+        w._read_stock_device_view=mock.Mock(side_effect=lambda device,profile,*,after_result:callbacks.append(after_result))
+        before=w._state_repository.path.read_bytes()
+        self.request('dual');self.assertEqual(len(callbacks),1)
+        callbacks[0](RuntimeError('Owned catalog refresh failed'))
+        self.until(lambda:self.ready.called or self.failed.called)
+        self.ready.assert_not_called();self.failed.assert_called_once()
+        self.assertIn('refresh failed',str(self.failed.call_args.args[0]))
+        self.assertIsNone(w._source_sync_waiting)
+        self.assertFalse(w._state_committer.pending)
+        self.assertEqual(w._state_repository.path.read_bytes(),before)
+        callbacks[0](None);self.app.processEvents()
+        self.ready.assert_not_called();self.failed.assert_called_once()
+
+    def test_synchronous_queued_refresh_failure_clears_queue_and_cannot_restart_planning(self):
+        from types import MethodType
+        from desktop.app import MainWindow
+        from desktop.device_progress import IpodExportProgress
+        from desktop.export_dialog import ExportSelectionMixin
+        from soundbox.device_operations import DeviceOperationCoordinator,DeviceSessionIdentity
+        dev='/generated/ipod';w=self.w;generation=object();presentation=IpodExportProgress(dual=True)
+        presentation.value=575
+        w._dual_batch_generation=generation;w._dual_batch_keys={'prior','42'}
+        w._dual_batch_names=['Earlier export','Favorites'];w._dual_batch_total_tracks=6
+        w._dual_batch_done_tracks=5;w._dual_batch_results=[(object(),object())]
+        w._dual_active_device='';w._dual_active_playlist_keys=set()
+        w._dual_active_preconfirmed=False;w._dual_active_confirmed=False
+        w._dual_active_action='sync';w._dual_active_track_total=0
+        w._dual_sync_queue={dev:[w.lib.playlists[0]]}
+        w._ipod_export_progress=presentation;w._ipod_export_device=dev
+        w._reset_dual_batch=MethodType(MainWindow._reset_dual_batch,w)
+        w._device_coordinator=DeviceOperationCoordinator()
+        w._device_coordinator.observe(DeviceSessionIdentity(dev,9))
+        w._finalize_ipod_operation=mock.Mock()
+        w.progress=mock.Mock();w._update_device_action_state=mock.Mock()
+        w._read_stock_device_view=mock.Mock(side_effect=lambda device,profile,*,after_result:
+            after_result(RuntimeError('Generated refreshed catalog failure')))
+        before=w._state_repository.path.read_bytes()
+        ExportSelectionMixin._request_ipod_export_capture(w,'dual',dev,[w.lib.playlists[0]],preconfirmed=True)
+        self.assertIsNone(w._source_sync_waiting)
+        self.assertNotIn(dev,w._dual_sync_queue)
+        self.assertIsNone(w._dual_batch_generation)
+        self.assertIs(w._ipod_export_progress,presentation)
+        w._flash_status.assert_not_called()
+        self.assertTrue(w._finalize_ipod_operation.call_args.kwargs['operation_failed'])
+        with self.assertLogs('soundbox',level='ERROR'):
+            w._finalize_ipod_operation.call_args.args[1]()
+        self.assertIsNone(w._ipod_export_progress)
+        self.assertEqual(w._dual_batch_total_tracks,0)
+        self.assertIn('earlier exports saved',w._flash_status.call_args.args[0])
+        w.cancel_btn.setVisible.assert_called_with(False)
+        w.progress.setVisible.assert_called_with(False)
+        self.assertEqual(w._state_repository.path.read_bytes(),before)
+        self.assertEqual(w._start_pulse.call_count,1)
+        self.assertFalse(w._state_committer.pending)
+
+    def test_cancelled_queued_capture_joins_its_view_then_refreshes_before_reporting_prior_success(self):
+        from types import MethodType
+        from desktop.app import MainWindow
+        from desktop.device_progress import IpodExportProgress
+        from desktop.export_dialog import ExportSelectionMixin
+        from soundbox.device_operations import DeviceOperationCoordinator,DeviceSessionIdentity
+        dev='/generated/ipod';w=self.w;generation=object()
+        w._dual_batch_generation=generation;w._dual_batch_keys={'prior','42'}
+        w._dual_batch_names=['Earlier export','Favorites'];w._dual_batch_total_tracks=6
+        w._dual_batch_done_tracks=5;w._dual_batch_results=[(object(),object())]
+        w._dual_active_device='';w._dual_active_playlist_keys=set()
+        w._dual_active_preconfirmed=False;w._dual_active_confirmed=False
+        w._dual_active_action='sync';w._dual_active_track_total=0
+        w._dual_sync_queue={dev:[w.lib.playlists[0]]}
+        presentation=IpodExportProgress(dual=True);presentation.value=575
+        presentation.exporting=True;presentation.name='Earlier.wav';presentation.song=1;presentation.total=1
+        w._ipod_export_progress=presentation;w._ipod_export_device=dev
+        w._set_status_text=mock.Mock();w._reset_dual_batch=MethodType(MainWindow._reset_dual_batch,w)
+        w._device_coordinator=DeviceOperationCoordinator();w._device_coordinator.observe(DeviceSessionIdentity(dev,9))
+        w._finalize_ipod_operation=mock.Mock();callbacks=[]
+        w._read_stock_device_view=mock.Mock(side_effect=lambda device,profile,*,after_result:callbacks.append(after_result))
+        before=w._state_repository.path.read_bytes()
+        ExportSelectionMixin._request_ipod_export_capture(w,'dual',dev,[w.lib.playlists[0]],preconfirmed=True)
+        self.assertEqual(len(callbacks),1)
+        self.assertTrue(cancel_source_syncs(w))
+        self.app.processEvents();w._finalize_ipod_operation.assert_not_called()
+        self.assertIs(w._dual_batch_generation,generation)
+        callbacks[0](None)
+        self.until(lambda:w._finalize_ipod_operation.called)
+        self.assertTrue(w._finalize_ipod_operation.call_args.kwargs['operation_failed'])
+        w._flash_status.assert_not_called()
+        self.assertIsNone(w._cancelled_source_syncs)
+        self.assertIsNone(w._source_sync_waiting)
+        w._finalize_ipod_operation.call_args.args[1]()
+        self.assertIn('queue cancelled — earlier exports saved',w._flash_status.call_args.args[0])
+        self.assertIsNone(w._dual_batch_generation)
+        self.assertIsNone(w._ipod_export_progress)
+        self.assertEqual(w._dual_sync_queue,{})
+        self.assertEqual(w._state_repository.path.read_bytes(),before)
+
+    def test_cancelled_queued_batch_checkpoint_keeps_target_until_joined_final_refresh(self):
+        from types import MethodType
+        from desktop.app import MainWindow
+        from desktop.export_dialog import ExportSelectionMixin
+        from soundbox.device_operations import DeviceOperationCoordinator,DeviceSessionIdentity
+        dev='/generated/ipod';w=self.w
+        w._dual_batch_generation=object();w._dual_batch_results=[(object(),object())]
+        w._dual_batch_names=['Earlier','Favorites'];w._dual_batch_total_tracks=6;w._dual_batch_done_tracks=5
+        w._dual_sync_queue={dev:[w.lib.playlists[0]]}
+        w._dual_active_playlist_keys=set();w._dual_batch_keys={'42'}
+        w._dual_active_device='';w._dual_active_preconfirmed=False;w._dual_active_confirmed=False
+        w._dual_active_action='sync';w._dual_active_track_total=0
+        w._reset_dual_batch=MethodType(MainWindow._reset_dual_batch,w)
+        w._device_coordinator=DeviceOperationCoordinator()
+        w._device_coordinator.observe(DeviceSessionIdentity(dev,9))
+        w._EJECT_BLOCKING_WORKERS=();w._stock_view_warming=set();w._stock_view_pending={}
+        w._pending_device_operation=None;w._exporting=False;w._deleting=False;w._cdj_waiting=None
+        w._device_operation_owned=MethodType(MainWindow._device_operation_owned,w)
+        w._maybe_finish_export_target=MethodType(ExportSelectionMixin._maybe_finish_export_target,w)
+        w._export_target_result=MethodType(ExportSelectionMixin._export_target_result,w)
+        w._start_next_export_target=mock.Mock()
+        target=dict(path=dev,name='Generated iPod',kind='dual_boot')
+        batch=dict(active=target,pending=[],results=[],outcomes=[],started=True,error='',cancelled=False)
+        w._export_batch=batch
+        def finalizing(*args,**kwargs):w._exporting=True
+        w._finalize_ipod_operation=mock.Mock(side_effect=finalizing)
+        entered=threading.Event();release=threading.Event();self.addCleanup(release.set)
+        original=w._state_repository.verify_selected_values
+        def held(*args,**kwargs):
+            entered.set()
+            if not release.wait(3):raise RuntimeError('Generated batch checkpoint hold expired')
+            return original(*args,**kwargs)
+        before=w._state_repository.path.read_bytes()
+        with mock.patch.object(w._state_repository,'verify_selected_values',side_effect=held):
+            ExportSelectionMixin._request_ipod_export_capture(w,'dual',dev,[w.lib.playlists[0]],preconfirmed=True)
+            self.until(entered.is_set)
+            self.assertTrue(cancel_source_syncs(w))
+            self.app.processEvents()
+            self.assertIs(batch['active'],target)
+            self.assertEqual(batch['results'],[])
+            w._finalize_ipod_operation.assert_not_called()
+            release.set();self.until(lambda:w._finalize_ipod_operation.called)
+        self.assertFalse(w._state_committer.owner.pending)
+        self.assertIs(batch['active'],target)
+        self.assertEqual(batch['results'],[])
+        self.assertTrue(w._finalize_ipod_operation.call_args.kwargs['operation_failed'])
+        w._exporting=False
+        w._finalize_ipod_operation.call_args.args[1]()
+        self.app.processEvents()
+        self.assertIsNone(batch['active'])
+        self.assertEqual(batch['outcomes'],['cancelled'])
+        self.assertEqual(len(batch['results']),1)
+        w._start_next_export_target.assert_called_once()
+        self.assertEqual(w._state_repository.path.read_bytes(),before)
+
+    def test_dual_refresh_callback_cannot_retarget_cancelled_remounted_or_replaced_request(self):
+        for change in ('cancel','mount','source','restore','owner'):
+            with self.subTest(change=change):
+                self.ready.reset_mock();self.failed.reset_mock();callbacks=[]
+                w=self.w;old=w.lib
+                w._read_stock_device_view=mock.Mock(side_effect=lambda device,profile,*,after_result:callbacks.append(after_result))
+                self.request('dual');self.assertEqual(len(callbacks),1)
+                if change=='cancel':cancel_source_syncs(w)
+                elif change=='mount':self.uuid='replacement'
+                elif change=='source':w.lib=replace(old,source_library_id='replacement')
+                elif change=='restore':w._state_repository.area.generation+=1
+                else:w._device_finalization_token=object()
+                callbacks[0](None);QTest.qWait(20)
+                self.ready.assert_not_called()
+                self.assertIsNone(w._source_sync_waiting)
+                self.assertFalse(w._state_committer.pending)
+                w.lib=old;self.uuid='generated-volume';w._device_finalization_token=None
+                if change=='restore':w._state_repository.load()
 
     def rockbox_target(self,payload):
         target=self.root/'generated-rockbox';target.mkdir()

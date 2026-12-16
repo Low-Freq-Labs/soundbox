@@ -359,13 +359,21 @@ class DeviceDemand(unittest.TestCase):
 
     def test_key_release_reaches_router_with_ready_settings(self):
         win = self.window()
+        release = mock.Mock()
+        press = QKeyEvent(QEvent.KeyPress, Qt.Key_C, Qt.NoModifier)
         event = QKeyEvent(QEvent.KeyRelease, Qt.Key_C, Qt.NoModifier)
-        with mock.patch.object(QApplication, 'focusWidget', return_value=win.table), \
-                mock.patch.object(win, '_space_should_play', return_value=True), \
-                mock.patch.object(win._keyboard_router, 'handle', return_value=True) as keyboard:
-            self.assertTrue(win.eventFilter(win.table, event))
-        keyboard.assert_called_once_with(event, True)
+        with mock.patch.object(win._keyboard_router, 'dispatch', return_value=release) as dispatch:
+            self.assertTrue(win._keyboard_router.handle(press, True))
+        dispatch.assert_called_once_with('transport.cue')
+        win.body_stack.setCurrentIndex(1)
+        editor = win._keyboard_page.search
+        with mock.patch.object(QApplication, 'focusWidget', return_value=editor):
+            self.assertTrue(win.eventFilter(editor, event))
+            win.eventFilter(editor, event)
+        release.assert_called_once_with()
+        self.assertFalse(win._keyboard_router.held)
         self.assertTrue(hasattr(win, '_settings_tabs'))
+        self.assertNotIn('usb_device_pages', vars(win))
 
     def test_saved_global_usb_profile_does_not_construct_device_surface(self):
         from soundbox import my_settings

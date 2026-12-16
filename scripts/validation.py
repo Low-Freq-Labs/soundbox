@@ -152,6 +152,7 @@ def junit(reports, destination, gate_error=None):
 
 
 def verify_current():
+    inputs.require_assertions_enabled()
     record = json.loads(RECEIPT.read_text())
     current = inputs.capture()
     if (record.get('status') != 'passed' or record.get('version') != 1
@@ -201,6 +202,7 @@ def refresh_documentation(record, current):
 
 
 def release(args):
+    inputs.require_assertions_enabled()
     run_id = uuid.uuid4().hex
     started = time.monotonic()
     record = dict(version=1, run_id=run_id, status='running', render=True,
@@ -267,6 +269,7 @@ def release(args):
 
 
 def main():
+    inputs.require_assertions_enabled()
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         'Development: ./check.sh --focus SELECTOR... or --suite AREA... --level quick|integration|recovery. '
         'Use --list-suites and --plan to inspect focused coverage.'))

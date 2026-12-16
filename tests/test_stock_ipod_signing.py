@@ -119,6 +119,29 @@ class ClassicSigningTests(unittest.TestCase):
         alpha=next(row for row in get_ipod_tracks(parse_itunesdb(io.BytesIO(data)))if row['dbid']==101)
         self.assertEqual(alpha['playCount'],5);self.assertFalse(counts.exists())
 
+    def test_stock_export_creates_portable_identity_after_verifying_the_committed_catalog(self):
+        from soundbox.stock_ipod_signing_identity import IDENTITY_PATH, resolve_stock_signing_identity
+        portable = self.fixture.target / IDENTITY_PATH
+        plan = self.plan(title_overrides={'alpha': 'Portable stock export'})
+        self.assertFalse(portable.exists())
+        result = stock_ipod.commit_stock_ipod_sync(plan)
+        self.assertFalse(result.cleanup_failures)
+        self.assertTrue(portable.is_file())
+        self.assertEqual(resolve_stock_signing_identity(self.fixture.target,
+            preferences_path=self.fixture.base / 'absent-preferences'), GUID)
+        verified_stock_signing_context(self.db.read_bytes(), GUID)
+
+    def test_known_rockbox_mode_requires_explicit_resolved_id_in_native_snapshot(self):
+        options = dict(usb_serial=GUID, usb_family='iPod Classic')
+        unresolved = read_stock_ipod_snapshot(self.fixture.target, usb_mode='rockbox', **options)
+        self.assertEqual(unresolved.firewire_guid, '')
+        self.assertFalse(unresolved.stock_format.writable)
+        resolved = read_stock_ipod_snapshot(self.fixture.target, usb_mode='rockbox',
+            firewire_guid=GUID, **options)
+        self.assertTrue(resolved.stock_format.signature_verified)
+        apple = read_stock_ipod_snapshot(self.fixture.target, usb_mode='apple', **options)
+        self.assertTrue(apple.stock_format.signature_verified)
+
     def set_gapped_playlist_positions(self):
         data=self.db.read_bytes();root,datasets=_datasets(data)
         for kind in (2,3):

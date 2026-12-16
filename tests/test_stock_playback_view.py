@@ -147,7 +147,7 @@ class StockPlaybackView(unittest.TestCase):
         self.tree.topLevelItem(0).setCheckState(0, Qt.Checked)
         self.assertEqual(changes.count(), before+1)
         self.assertTrue(self.pages.delete_playlist_button.isEnabled())
-        self.assertEqual(self.pages.delete_playlist_button.text(), 'Delete checked playlist…')
+        self.assertEqual(self.pages.delete_playlist_button.text(), 'Delete')
 
     def test_same_catalog_hash_does_not_hide_changed_complete_snapshot_values(self):
         old = self.win._stock_snapshot

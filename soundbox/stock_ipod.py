@@ -77,7 +77,10 @@ from .stock_artwork_links import (NativeArtworkLinkError, NativeArtworkReference
 from .stock_artwork import (
     RenderedStockArtwork,
     StockArtworkCache,
+    StockArtworkError,
+    artwork_file_identity,
     parse_stock_artwork_slots,
+    declared_stock_artwork_filenames,
     render_incremental_stock_artwork,
     render_stock_artwork,
 )
@@ -97,7 +100,8 @@ from .stock_ipod_catalog import (
     catalog_witness_target_rows,
 )
 from .stock_ipod_catalog_state import CatalogWitnessRow, StockCatalogWitness
-from .ipod_export_metadata import freeze_display_rows, frozen_pair
+from .ipod_export_metadata import ArtworkAliasProofs, freeze_display_rows, frozen_pair
+from .stock_ipod_signing_identity import portable_identity_warning
 from .ipod_export_witness import (build_export_witness, rebase_export_witness,
                                   stored_metadata, verify_export_witness)
 from .stock_ipod_playlist_binding import PlaylistBinding, source_playlist_identity
@@ -107,6 +111,7 @@ from .stock_plan_observations import (NegativeSourceOmissions, PlanTimings, sour
 from .stock_ipod_format import StockWriteFormat, inspect_stock_write_format, stock_renderer_capabilities, _artwork_formats
 from .stock_ipod_signing import verified_stock_signing_context, sign_stock_database
 from .stock_ipod_native_preserve import preserve_native_catalog
+from .stock_ithmb_transaction import hash_existing_segment, require_file_baseline, publish_new_segments
 from .sync import DeviceSession, VerifiedCopyReceipt, assert_target_safe
 from .device_staging import PublicationOwnershipLost, new_file_output
 from .device_plan_selection import StockContentIndex
@@ -295,6 +300,7 @@ class StockIpodSyncPlan:
     preserve_play_counts: bool = False
     noop_shadow_before: StockIpodShadow | None = field(default=None, repr=False, compare=False)
     noop_source_epochs: tuple[tuple[Path, tuple[int, ...]], ...] | None = field(default=None, repr=False, compare=False)
+    playlist_order_names: tuple[tuple[int, str], ...] = ()
 
     @property
     def bytes_to_copy(self) -> int:
@@ -408,6 +414,7 @@ class StockIpodCommitResult:
     catalog_notice: str = ""
     recovery_payloads: RecoveryPayloads | None = field(default=None, repr=False, compare=False)
     copied_entities: tuple[stock_delete.IndexedFile, ...] = field(default=(), repr=False, compare=False)
+    artwork_entities: tuple[stock_delete.IndexedFile, ...] = field(default=(), repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -552,15 +559,50 @@ def _native_artwork_paths(captured: StockIpodNativeCapture, write_format: StockW
                           cache: StockArtworkCache | None) -> tuple[Path, ...]:
     format_ids = (cache.format_ids if cache is not None else tuple(_artwork_formats(captured.artwork_database))
                   if write_format.supports_artwork and captured.artwork_database is not None else ())
+    names = (declared_stock_artwork_filenames(captured.artwork_database)
+             if captured.artwork_database is not None else tuple(f'F{fid}_1.ithmb' for fid in format_ids))
     return (Path('iPod_Control/Artwork/ArtworkDB'),
-            *(Path('iPod_Control/Artwork') / f'F{format_id}_1.ithmb' for format_id in format_ids))
+            *(Path('iPod_Control/Artwork') / name for name in names))
+
+
+def _capture_full_artwork_before(session, format_ids):
+    """Freeze existing output entities before the full renderer can run."""
+    folder = session.guard(Path('iPod_Control/Artwork'))
+    names = {'ArtworkDB'}
+    if folder.is_dir():
+        for path in folder.iterdir():
+            if not path.name.startswith('F') or not path.name.endswith('.ithmb'):
+                continue
+            try:
+                format_id, _ordinal = artwork_file_identity(path.name)
+            except StockArtworkError:
+                continue
+            if format_id in format_ids:
+                names.add(path.name)
+    result = {}
+    for name in names:
+        relative = Path('iPod_Control/Artwork') / name
+        entity = stock_delete.capture(session, relative)
+        if entity is None:
+            continue
+        digest = hash_existing_segment(session, entity)
+        result[relative] = (StockArtworkBefore(relative, entity.size, digest), entity)
+    return result
+
+
+def _full_artwork_before(session, captured, relative):
+    before = captured.get(relative)
+    current = stock_delete.capture(session, relative)
+    if current != (before[1] if before else None):
+        raise StockIpodError(f'Artwork file changed during rendering: {relative}')
+    return before[0] if before else None
 
 
 def _stock_ithmb_tokens(session: DeviceSession, artwork: bytes | None) -> dict[str, dict[str, int]]:
     """Observe only declared thumbnail file epochs, never audio or pixel bytes."""
     result = {}
-    for format_id in _artwork_formats(artwork) if artwork is not None else ():
-        relative = Path('iPod_Control/Artwork') / f'F{format_id}_1.ithmb'
+    for name in declared_stock_artwork_filenames(artwork) if artwork is not None else ():
+        relative = Path('iPod_Control/Artwork') / name
         with session.parent_fd(relative) as (parent, name):
             info = os.stat(name, dir_fd=parent, follow_symlinks=False)
             if not stat_mod.S_ISREG(info.st_mode):
@@ -1917,9 +1959,20 @@ def plan_stock_ipod_catalog_update(
         else:
             # Full new-art rendering reads no previous pixels. Capture any
             # pre-existing format files before rendering, never a newer occupant.
-            for name in (f'F{format_id}_1.ithmb' for format_id in stock_art_cache.format_ids):
+            names = []
+            if artwork_dir.is_dir():
+                for path in artwork_dir.iterdir():
+                    if not path.name.startswith('F') or not path.name.endswith('.ithmb'):
+                        continue
+                    try:
+                        format_id, _index = artwork_file_identity(path.name)
+                    except StockArtworkError:
+                        continue
+                    if format_id in stock_art_cache.format_ids:
+                        names.append(path.name)
+            for name in names:
                 path = artwork_dir / name
-                if path.is_file():
+                if path.is_file() and not path.is_symlink():
                     artwork_before.append(StockArtworkBefore(
                         Path("iPod_Control/Artwork") / name, path.stat().st_size, _sha256(path)))
             artwork = render_stock_artwork(
@@ -2131,9 +2184,12 @@ def plan_stock_ipod_sync(
     catalog_witness: StockCatalogWitness | None = None,
     extra_playlists: tuple[Playlist, ...] = (),
     omission_cache_root: Path | None = None,
+    playlist_order_candidate: bool = False,
 ) -> StockIpodSyncPlan:
     """Render and validate a complete stock-iPod sync without target writes."""
     timings = PlanTimings('stock')
+    if playlist_order_candidate and not allow_dual_boot:
+        raise StockIpodError('A playlist-order candidate requires the coordinated dual planner')
     display_rows = freeze_display_rows(library, display_rows, titles=title_overrides, artists=artist_overrides)
     planning = _StockProgress('iTunes planning',
         sum(len(library.resolve(playlist)) for playlist in selected) + 4,
@@ -2369,6 +2425,7 @@ def plan_stock_ipod_sync(
     source_observations: dict[Path, Path | None] = {}
     alias_values: dict[Path, tuple[str, tuple, str]] = {}
     alias_by_track: dict[str, tuple[tuple, str]] = {}
+    alias_artwork = ArtworkAliasProofs()
 
     def observe_source(path: Path, observations: dict[Path, Path | None]) -> Path | None:
         # Memberships can repeat a source thousands of times. This is only a
@@ -2404,7 +2461,7 @@ def plan_stock_ipod_sync(
                 values, image_key = alias_by_track[track.track_id]
                 previous = alias_values.get(source)
                 if (previous is not None and previous[0] != track.track_id
-                        and (previous[1], previous[2]) != (values, image_key)):
+                        and (previous[1] != values or not alias_artwork.same(previous[2], image_key))):
                     raise StockIpodError('Different library songs share one audio file but have different '
                         'metadata or artwork. Export one matching song entry before retrying: ' + str(source))
                 alias_values[source] = (track.track_id, values, image_key)
@@ -2451,8 +2508,9 @@ def plan_stock_ipod_sync(
             raise StockIpodError(
                 "Play Counts is unreadable or does not match the iTunesDB; "
                 "refusing to risk playback history.")
-        merge_playcounts(parsed_tracks, entries)
-        merged_entries = sum(1 for item in entries if item.has_data)
+        if not playlist_order_candidate:
+            merge_playcounts(parsed_tracks, entries)
+            merged_entries = sum(1 for item in entries if item.has_data)
 
     track_id_to_dbid: dict[int, int] = {}
     occupied_dbids: set[int] = set()
@@ -3007,6 +3065,8 @@ def plan_stock_ipod_sync(
             if artwork_dbid and image_path is not None:
                 prepared_by_dbid[artwork_dbid] = stock_art_cache.prepare(
                     image_path, verify_cache=shadow is None)
+                alias_artwork.require_prepared(image_path, prepared_by_dbid[artwork_dbid].source_sha256)
+    full_artwork_before = {}
     if stock_art_cache is None:
         rendered_artwork = None
     elif shadow is not None and (root / "iPod_Control/Artwork/ArtworkDB").is_file():
@@ -3027,6 +3087,7 @@ def plan_stock_ipod_sync(
                     raise StockIpodError(
                         "Prepared stock artwork cache changed during planning")
     else:
+        full_artwork_before = _capture_full_artwork_before(planning_session, stock_art_cache.format_ids)
         rendered_artwork = render_stock_artwork(
             track_infos,
             prepared_by_dbid,
@@ -3034,6 +3095,7 @@ def plan_stock_ipod_sync(
             existing_artwork_dir=root / "iPod_Control" / "Artwork",
             native_references=native_references,
         )
+    alias_artwork.require_current()
     managed_artwork_paths = _native_artwork_paths(captured, write_format, stock_art_cache)
     artwork_delete_paths = tuple(
         relative for relative in managed_artwork_paths
@@ -3188,6 +3250,11 @@ def plan_stock_ipod_sync(
             artwork_paths.extend(
                 item.relative_path for item in rendered_artwork.ithmb_files)
         for relative in artwork_paths:
+            if not rendered_artwork.incremental:
+                before = _full_artwork_before(planning_session, full_artwork_before, relative)
+                if before is not None:
+                    artwork_before.append(before)
+                continue
             live = root / relative
             if live.is_file():
                 artwork_before.append(StockArtworkBefore(
@@ -3273,6 +3340,7 @@ def plan_stock_ipod_sync(
                 "source_size": slot.source_size,
                 "cache_key": slot.cache_key,
                 "offsets": {str(key): value for key, value in slot.offsets},
+                "filenames": {str(key): slot.filename(key) for key, _value in slot.offsets},
             })
             if dbid in prepared_by_dbid:
                 shadow_art_row['source_sha256'] = prepared_by_dbid[dbid].source_sha256
@@ -3348,6 +3416,7 @@ def plan_stock_ipod_sync(
         final_track_count=len(track_infos),
         removed_track_count=len(pruned_dbids),
         merged_play_count_entries=merged_entries,
+        preserve_play_counts=playlist_order_candidate,
         identity_key=identity_key,
         serial_number=serial_number,
         shadow_fast_path=shadow_fast_path,
@@ -3423,7 +3492,7 @@ def committed_stock_export_witness(
 
 
 def accept_stock_ipod_noop(plan: StockIpodSyncPlan) -> StockIpodCommitResult:
-    """Acknowledge a checked full no-op without changing any device entity.
+    """Acknowledge unchanged media/catalogs and enroll optional portable identity.
 
     Planning leaves the previous source membership baseline intact. Only the
     owned completion boundary can publish its exact checked replacement.
@@ -3469,9 +3538,12 @@ def accept_stock_ipod_noop(plan: StockIpodSyncPlan) -> StockIpodCommitResult:
             current = plan.shadow_store.load(before.identity_key)
             if (current != before or current is None or current._storage_token != before._storage_token):
                 raise StockIpodError('The stock comparison baseline changed before no-op acceptance')
+    identity_warning = portable_identity_warning(session, plan.stock_format,
+        serial_number=plan.serial_number, model_number=plan.model_number)
     return StockIpodCommitResult(plan.target / '.soundbox', 0, 0, plan.reused_track_count, 0,
         plan.playlist_names, plan.database_sha256_before, shadow_updated=shadow_updated,
-        catalog_witness=witness, catalog_warning=plan.catalog_warning, catalog_notice=plan.catalog_notice)
+        catalog_witness=witness, catalog_warning=plan.catalog_warning, catalog_notice=plan.catalog_notice,
+        cleanup_failures=(identity_warning,) if identity_warning else ())
 
 
 def _require_copy_cleanup_catalog(session: DeviceSession, relative: Path,
@@ -3505,6 +3577,20 @@ def _require_copy_cleanup_catalog(session: DeviceSession, relative: Path,
     session.revalidate()
 
 
+def _require_new_artwork_cleanup(session, plan, original_database, recovery):
+    _require_copy_cleanup_catalog(session, plan.database_relative_path, original_database)
+    relative = Path('iPod_Control/Artwork/ArtworkDB')
+    before = next((row for row in plan.artwork_before if row.relative_path == relative), None)
+    if before is None:
+        if stock_delete.capture(session, relative) is not None:
+            raise PublicationOwnershipLost('ArtworkDB appeared before new artwork cleanup')
+        return
+    saved = session.guard(recovery / 'artwork/ArtworkDB.before').read_bytes()
+    if len(saved) != before.size or hashlib.sha256(saved).hexdigest() != before.sha256:
+        raise PublicationOwnershipLost('Original ArtworkDB recovery changed')
+    _require_copy_cleanup_catalog(session, relative, saved)
+
+
 def _record_new_media_conflict(session: DeviceSession, recovery: Path,
                                copied: Mapping[Path, stock_delete.IndexedFile],
                                database_sha256_before: str, failures: Sequence[str]) -> None:
@@ -3535,8 +3621,11 @@ def _record_new_media_conflict(session: DeviceSession, recovery: Path,
 def commit_stock_ipod_sync(
     plan: StockIpodSyncPlan,
     on_track_committed: Callable[[Path], None] | None = None,
+    *, song_progress=None,
 ) -> StockIpodCommitResult:
     """Commit a validated plan with DB-last ordering and exact-file rollback."""
+    from .ipod_progress import IpodSongProgress
+    songs = song_progress if song_progress is not None else IpodSongProgress(len(plan.copies) + len(plan.rewrites))
     sources = [*plan.source_guard_paths, *[item.source for item in plan.copies + plan.rewrites]]
     session = DeviceSession(plan.target, sources, create=False)
     preflight = _StockProgress('Checking iPod files',
@@ -3570,7 +3659,8 @@ def commit_stock_ipod_sync(
         if not plan.catalog_only or plan.rendered_artwork is not None:
             raise StockIpodError('Preserved playback sidecars require a pure playlist-order plan')
         validate_order_only_payload(original_database, plan.rendered_database,
-                                    firewire_guid=plan.stock_format.firewire_guid if plan.stock_format else '')
+            firewire_guid=plan.stock_format.firewire_guid if plan.stock_format else '',
+            names=dict(plan.playlist_order_names))
     for adoption in plan.adoptions:
         destination = session.guard(adoption.relative_path)
         if (
@@ -3672,19 +3762,10 @@ def commit_stock_ipod_sync(
                     f"Artwork file changed after dry-run: {relative}")
         if plan.rendered_artwork.incremental:
             for ithmb in plan.rendered_artwork.ithmb_files:
-                live = session.guard(ithmb.relative_path)
                 try:
-                    stat = live.stat()
-                except OSError as exc:
-                    raise StockIpodError(
-                        f"Artwork file disappeared after dry-run: {ithmb.relative_path}"
-                    ) from exc
-                if (
-                    stat.st_size != ithmb.before_size
-                    or stat.st_mtime_ns != ithmb.before_mtime_ns
-                ):
-                    raise StockIpodError(
-                        f"Artwork file changed after dry-run: {ithmb.relative_path}")
+                    require_file_baseline(session, ithmb)
+                except RuntimeError as exc:
+                    raise StockIpodError(str(exc)) from exc
             segments = [item.segment for item in plan.rendered_artwork.range_writes]
         else:
             segments = [
@@ -3768,6 +3849,7 @@ def commit_stock_ipod_sync(
                     "size": item.before_size,
                     "mtime_ns": item.before_mtime_ns,
                     "final_size": item.size,
+                    "exists": item.before_exists,
                 }
                 for item in plan.rendered_artwork.ithmb_files
             },
@@ -3791,12 +3873,14 @@ def commit_stock_ipod_sync(
     media_progress = _StockProgress('iTunes media', plan.bytes_to_copy, 'Copying songs to iPod')
     copied: list[Path] = []
     copied_entities: dict[Path, stock_delete.IndexedFile] = {}
+    artwork_entities: dict[Path, stock_delete.IndexedFile] = {}
     rewritten: list[StockMediaRewrite] = []
     committed = False
     artwork_committed = False
     try:
         for copy_item in plan.copies:
             checkpoint()
+            songs.start(copy_item.source)
             destination = session.guard(copy_item.relative_path)
             prepared = None
             copy_source = copy_item.source
@@ -3814,6 +3898,7 @@ def commit_stock_ipod_sync(
                     copy_source = snapshot.path
                 prior = media_progress.done
                 def copy_progress(phase, done, _total):
+                    songs.work(phase, done, _total)
                     work = 2 * prior + done + (copy_item.size if phase == 'verifying' else 0)
                     phase_progress('iTunes verifying' if phase == 'verifying' else 'iTunes copying',
                                    work, 2 * plan.bytes_to_copy, copy_item.source.name)
@@ -3837,12 +3922,14 @@ def commit_stock_ipod_sync(
                     assert plan.rockbox_media_cache is not None
                     plan.rockbox_media_cache.discard(prepared)
             media_progress.advance(copy_item.size, copy_item.source.name)
+            songs.finish()
             if on_track_committed is not None:
                 on_track_committed(copy_item.relative_path)
             if plan.dual_boot:
                 _pace_classic_usb()
         for rewrite_item in plan.rewrites:
             checkpoint()
+            songs.start(rewrite_item.source)
             destination = session.guard(rewrite_item.relative_path)
             prepared = None
             copy_source = rewrite_item.source
@@ -3880,6 +3967,7 @@ def commit_stock_ipod_sync(
                     assert plan.rockbox_media_cache is not None
                     plan.rockbox_media_cache.discard(prepared)
             media_progress.advance(rewrite_item.size, rewrite_item.source.name)
+            songs.finish()
             if on_track_committed is not None:
                 on_track_committed(rewrite_item.relative_path)
             if plan.dual_boot:
@@ -3904,10 +3992,19 @@ def commit_stock_ipod_sync(
                 plan.rendered_artwork.publish_artwork_db
                 or plan.rendered_artwork.range_writes):
             if plan.rendered_artwork.incremental:
+                def remember_artwork_journal(path):
+                    nonlocal recovery_payloads
+                    recovery_payloads = recovery_payloads.remember(session, (path,))
+                publish_new_segments(session, plan.rendered_artwork, recovery, artwork_entities,
+                                     remember_artwork_journal)
+                new_paths = set(artwork_entities)
                 for write in sorted(
                     plan.rendered_artwork.range_writes,
                     key=lambda item: (str(item.relative_path), item.offset),
                 ):
+                    if write.relative_path in new_paths:
+                        artwork_progress.advance(write.segment.size, str(write.relative_path))
+                        continue
                     session.write_verified_range(
                         write.segment.path,
                         write.relative_path,
@@ -4004,6 +4101,16 @@ def commit_stock_ipod_sync(
                             session.atomic_copy(saved, destination)
                     except Exception as rollback_exc:
                         rollback_failures.append(f"{relative}: {rollback_exc}")
+            for entity in reversed(tuple(artwork_entities.values())):
+                if not catalog_safe:
+                    continue
+                try:
+                    stock_delete.retire(session, entity,
+                        recovery / ('.new-artwork-' + entity.relative_path.name + '.pending'),
+                        before_unlink=lambda: _require_new_artwork_cleanup(
+                            session, plan, original_database, recovery))
+                except (OSError, RuntimeError) as rollback_exc:
+                    rollback_failures.append(f'New artwork {entity.relative_path}: {rollback_exc}')
             for destination in reversed(copied):
                 if not catalog_safe:
                     continue  # A changed catalog may now own this accepted copy.
@@ -4072,6 +4179,11 @@ def commit_stock_ipod_sync(
             (0 if plan.defer_cleanup else len(plan.media_deletes) + len(plan.artwork_delete_paths)) + 2,
             'Finishing the iPod export')
         cleanup_failures: list[str] = []
+        if not plan.dual_boot and not plan.preserve_play_counts:
+            identity_warning = portable_identity_warning(session, plan.stock_format,
+                serial_number=plan.serial_number, model_number=plan.model_number)
+            if identity_warning:
+                cleanup_failures.append(identity_warning)
         deleted_media_files = 0
         deleted_bytes = 0
         if not plan.defer_cleanup:
@@ -4168,6 +4280,7 @@ def commit_stock_ipod_sync(
             catalog_witness=witness,
             recovery_payloads=recovery_payloads if plan.dual_boot else None,
             copied_entities=tuple(copied_entities.values()),
+            artwork_entities=tuple(artwork_entities.values()),
         )
 
     except Exception as exc:
@@ -4179,7 +4292,8 @@ def commit_stock_ipod_sync(
                 rewritten_tracks=len(rewritten), playlists=plan.playlist_names,
                 database_sha256=hashlib.sha256(plan.rendered_database).hexdigest(),
                 recovery_payloads=recovery_payloads if plan.dual_boot else None,
-                copied_entities=tuple(copied_entities.values())),
+                copied_entities=tuple(copied_entities.values()),
+                artwork_entities=tuple(artwork_entities.values())),
         ) from exc
 
 
@@ -4196,7 +4310,7 @@ def rollback_committed_stock_ipod_sync(
     iTunesDB is published last; newly copied media is removed only afterward,
     when it is already unreferenced.
     """
-    if plan.preserve_play_counts:
+    if plan.preserve_play_counts and not (plan.dual_boot and plan.playlist_order_names):
         raise StockIpodError('A stock-only playlist-order plan cannot enter composite rollback')
     if (plan.media_deletes or plan.artwork_delete_paths) and not plan.defer_cleanup:
         raise StockIpodError(
@@ -4232,6 +4346,19 @@ def rollback_committed_stock_ipod_sync(
         failure = StockIpodError(f'New stock media changed before composite rollback: {error}')
         failure.recovery_status = 'recovery required'
         raise failure from error
+
+    expected_artwork = {row.relative_path for row in plan.rendered_artwork.ithmb_files
+        if not row.before_exists} if plan.rendered_artwork is not None and plan.rendered_artwork.incremental else set()
+    try:
+        if (len(result.artwork_entities) != len(expected_artwork)
+                or {row.relative_path for row in result.artwork_entities} != expected_artwork):
+            raise StockIpodError('New artwork rollback ownership is incomplete')
+        for entity in result.artwork_entities:
+            stock_delete.verify(session, entity)
+    except (OSError, RuntimeError) as exc:
+        failure = StockIpodError(f'New artwork changed before composite rollback: {exc}')
+        failure.recovery_status = 'recovery required'
+        raise failure from exc
 
     before_by_path = {item.relative_path: item for item in plan.artwork_before}
     if plan.rendered_artwork is not None and (
@@ -4274,7 +4401,11 @@ def rollback_committed_stock_ipod_sync(
             session.atomic_copy(saved, destination)
 
     play_counts = session.guard(database.with_name("Play Counts"))
-    if plan.play_counts_sha256_before is not None:
+    if plan.preserve_play_counts:
+        current_counts = _sha256(play_counts) if play_counts.is_file() else None
+        if current_counts != plan.play_counts_sha256_before:
+            raise StockIpodError('Play Counts changed independently; refusing playlist-order rollback')
+    elif plan.play_counts_sha256_before is not None:
         saved_counts = session.guard(recovery / "Play Counts.before")
         if not saved_counts.is_file() or _sha256(
                 saved_counts) != plan.play_counts_sha256_before:
@@ -4288,6 +4419,11 @@ def rollback_committed_stock_ipod_sync(
     if _sha256(database) != plan.database_sha256_before:
         raise StockIpodError("Restored iTunesDB failed verification")
     original_database = saved_database.read_bytes()
+    for entity in result.artwork_entities:
+        stock_delete.retire(session, entity,
+            recovery.relative_to(plan.target) / ('.new-artwork-' + entity.relative_path.name + '.pending'),
+            before_unlink=lambda: _require_new_artwork_cleanup(
+                session, plan, original_database, recovery.relative_to(plan.target)))
     for copy_item in plan.copies:
         destination = session.guard(copy_item.relative_path)
         try:
@@ -4786,7 +4922,8 @@ def _finish_deleted_baselines(plan: StockIpodDeletePlan, session: DeviceSession,
         try:
             if captured is not None and plan.shadow_ithmb_before is not None:
                 updates = {dbid:(slot.image_id, slot.source_size,
-                                {str(key):value for key,value in slot.offsets})
+                                {str(key):value for key,value in slot.offsets},
+                                {str(key):slot.filename(key) for key,_value in slot.offsets})
                     for slot in (plan.rendered_artwork.slots if plan.rendered_artwork else ())
                     for dbid in slot.track_dbids or (slot.song_id,)}
                 renewed = rebase_deleted_shadow(plan.shadow_before,

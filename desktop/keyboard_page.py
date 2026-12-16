@@ -4,7 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
     QDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QPushButton, QScrollArea, QSizePolicy, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .keyboard import BY_ID, COMMANDS, Keymap, display, event_binding
@@ -85,11 +85,16 @@ class KeyboardPage(QWidget):
         super().__init__(parent)
         self.keymap, self.save = keymap, save
         self.before_capture = before_capture
+        self._expanded_groups = {'Transport'}
+        self._search_collapsed = set()
+        self._last_query = ''
+        self.setFocusPolicy(Qt.StrongFocus)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 16, 0, 0)
         head = QHBoxLayout()
         head.setContentsMargins(24,0,24,0)
         self.search = QLineEdit()
+        self.search.setFocusPolicy(Qt.ClickFocus)
         self.search.setPlaceholderText("Find an action or shortcut…")
         self.search.setClearButtonEnabled(True)
         self.search.setMaximumWidth(400)
@@ -117,6 +122,10 @@ class KeyboardPage(QWidget):
         layout.addWidget(self.scroll, 1)
         self._render()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.setFocus(Qt.OtherFocusReason)
+
     def set_keymap(self, keymap):
         self.keymap = keymap
         self._render()
@@ -133,7 +142,7 @@ class KeyboardPage(QWidget):
             side.setSpacing(8)
             sides.append(side)
             columns.addLayout(side, 1)
-        self.rows, self.groups = [], {}
+        self.rows, self.groups, self.group_buttons = [], {}, {}
         group = None
         group_index = -1
         for command in COMMANDS:
@@ -145,10 +154,17 @@ class KeyboardPage(QWidget):
                 box.setContentsMargins(0, 0, 0, 0)
                 box.setSpacing(5)
                 sides[group_index % 2].addWidget(card)
-                label = QLabel(group.upper())
-                label.setObjectName("SettingsSection")
-                box.addWidget(label)
+                header = QToolButton()
+                header.setObjectName("SettingsSection")
+                header.setText(group)
+                header.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+                header.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                header.setCursor(Qt.PointingHandCursor)
+                header.setCheckable(True)
+                header.clicked.connect(lambda checked, name=group: self._toggle_group(name, checked))
+                box.addWidget(header)
                 self.groups[group] = card
+                self.group_buttons[group] = header
             row = QWidget()
             row.setObjectName("ShortcutRow")
             line = QHBoxLayout(row)
@@ -208,16 +224,38 @@ class KeyboardPage(QWidget):
 
     def _filter(self):
         query = self.search.text().casefold().strip()
+        if query != self._last_query:
+            self._search_collapsed.clear()
+            self._last_query = query
         visible = set()
         for command, row in self.rows:
             text = " ".join((command.group, command.label, *self.keymap.bindings(command.id),
                              *(display(key) for key in self.keymap.bindings(command.id)))).casefold()
             match = all(word in text for word in query.split())
-            row.setVisible(match)
+            expanded = (command.group not in self._search_collapsed if query
+                        else command.group in self._expanded_groups)
+            row.setVisible(match and expanded)
             if match:
                 visible.add(command.group)
-        for group, label in self.groups.items():
-            label.setVisible(group in visible)
+        for group, card in self.groups.items():
+            card.setVisible(group in visible)
+            expanded = (group not in self._search_collapsed if query
+                        else group in self._expanded_groups)
+            header = self.group_buttons[group]
+            header.setChecked(expanded)
+            header.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
+
+    def _toggle_group(self, group, expanded):
+        if self._last_query:
+            if expanded:
+                self._search_collapsed.discard(group)
+            else:
+                self._search_collapsed.add(group)
+        elif expanded:
+            self._expanded_groups.add(group)
+        else:
+            self._expanded_groups.discard(group)
+        self._filter()
 
     def _change(self, mutation):
         before = self.keymap.dump()
@@ -244,6 +282,8 @@ class KeyboardPage(QWidget):
             elif dialog.binding:
                 self._change(lambda: self.keymap.assign(action, dialog.binding, replace=old, move=dialog.move))
         dialog.deleteLater()
+        if self.isVisible():
+            self.setFocus(Qt.OtherFocusReason)
 
     def _reset_all(self):
         if QMessageBox.question(self, "Reset keyboard shortcuts", "Reset all customized shortcuts to the defaults?",

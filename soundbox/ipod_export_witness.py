@@ -238,6 +238,38 @@ def verify_export_witness(witness: StockCatalogWitness, database: bytes, artwork
             raise ValueError('Committed playlist membership did not survive readback')
 
 
+def playlist_order_witness(witness: StockCatalogWitness | None, *, previous_database: bytes,
+                            rendered: bytes, artwork_sha256: str) -> StockCatalogWitness | None:
+    """Renew captured source links against the exact opaque-preserving order output."""
+    if witness is None:
+        return None
+    verify_export_witness(witness, previous_database, artwork_sha256)
+    native = parse_itunesdb(io.BytesIO(rendered))
+    tracks = get_ipod_tracks(native)
+    by_dbid = {int(row.get('dbid') or 0): row for row in tracks}
+    if len(by_dbid) != len(tracks):
+        raise ValueError('Playlist order output song identities are ambiguous')
+    rows = []
+    for row in witness.rows:
+        actual = by_dbid.get(row.dbid)
+        if (actual is None or str(actual.get('location') or '') != row.location
+                or stored_metadata(actual) != row.metadata):
+            raise ValueError('Playlist order output changed captured song correspondence')
+        rows.append(replace(row, device_track_id=int(actual['trackID'])))
+    bindings = []
+    for binding in witness.bindings:
+        matches = [row for row in native.get('mhlp', ())
+                   if not row.get('isMaster') and row.get('Title') == binding.name]
+        if len(matches) != 1:
+            raise ValueError('Playlist order output playlist correspondence is ambiguous')
+        bindings.append(replace(binding, device_playlist_id=int(matches[0]['playlistID'])))
+    renewed = replace(witness, database_sha256=hashlib.sha256(rendered).hexdigest(),
+                      rows=tuple(rows), bindings=tuple(bindings))
+    renewed.encode()
+    verify_export_witness(renewed, rendered, artwork_sha256)
+    return renewed
+
+
 def rebase_export_witness(
     previous_witness: StockCatalogWitness | None, *, device_key: str,
     previous_database: bytes, previous_artwork_sha256: str, rendered: bytes,

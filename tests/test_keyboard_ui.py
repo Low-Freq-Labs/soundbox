@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from desktop.keyboard import Keymap
@@ -21,6 +22,33 @@ def setUpModule():
 
 
 class KeyboardEditor(unittest.TestCase):
+    def test_sections_collapse_independently_and_survive_keymap_rerender(self):
+        page=KeyboardPage(Keymap(),lambda _state:True)
+        self.addCleanup(page.deleteLater);page.show();_app.processEvents()
+        rows={command.id:row for command,row in page.rows}
+        self.assertFalse(rows['transport.play'].isHidden())
+        self.assertTrue(rows['cues.slot.0'].isHidden())
+        QTest.mouseClick(page.group_buttons['Cues'],Qt.LeftButton)
+        self.assertFalse(rows['cues.slot.0'].isHidden())
+        QTest.mouseClick(page.group_buttons['Transport'],Qt.LeftButton)
+        self.assertTrue(rows['transport.play'].isHidden())
+        page._change(lambda:page.keymap.assign('transport.next','F12'))
+        rows={command.id:row for command,row in page.rows}
+        self.assertTrue(rows['transport.play'].isHidden())
+        self.assertFalse(rows['cues.slot.0'].isHidden())
+
+    def test_search_opens_matching_sections_then_restores_the_previous_expansion(self):
+        page=KeyboardPage(Keymap(),lambda _state:True)
+        self.addCleanup(page.deleteLater)
+        page.search.setText('Cue')
+        rows={command.id:row for command,row in page.rows}
+        self.assertFalse(rows['cues.slot.0'].isHidden())
+        self.assertFalse(page.groups['Cues'].isHidden())
+        self.assertTrue(page.groups['Library'].isHidden())
+        page.search.clear()
+        self.assertTrue(rows['cues.slot.0'].isHidden())
+        self.assertFalse(rows['transport.cue'].isHidden())
+
     def test_capture_explains_conflict_without_changing_or_executing_it(self):
         mapping = Keymap()
         dialog = BindingDialog(mapping, "transport.cue")
@@ -82,7 +110,7 @@ class KeyboardEditor(unittest.TestCase):
     def test_search_matches_actions_and_bindings_without_collapsing_categories(self):
         page = KeyboardPage(Keymap(), lambda _state: True)
         self.addCleanup(page.deleteLater)
-        page.search.setText("session")
+        page.search.setText("transport cue")
         visible = [command.id for command, row in page.rows if not row.isHidden()]
         self.assertEqual(visible, ["transport.cue"])
         page.search.setText("Space")

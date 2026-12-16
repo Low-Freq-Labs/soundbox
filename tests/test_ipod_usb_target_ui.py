@@ -65,7 +65,7 @@ class IpodUsbTargets(unittest.TestCase):
         self.assertEqual(len(w._device_coordinator.mounts),1)
         self.assertNotIn('Sync',rows['ipod_usb'].text(0)+rows['ipod_usb'].toolTip(0))
         self.assertNotIn('iPod USB',rows['ipod_usb'].text(0))
-        self.select('');self.assertEqual(w.device_sync_btn.text(),'Sync')
+        self.select('');self.assertEqual(w.device_sync_btn.text(),'Export')
         pages=self.select('ipod_usb')
         self.assertEqual(w.device_sync_btn.text(),'Export')
         self.assertEqual(w.device_content_stack.currentIndex(),2)

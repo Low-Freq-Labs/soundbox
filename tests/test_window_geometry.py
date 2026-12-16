@@ -280,7 +280,15 @@ class WindowGeometryLifecycle(unittest.TestCase):
         fixed_home.mkdir()
         identifier = 'SoundboxGeometryTest' + uuid4().hex
         available = self.app.primaryScreen().availableGeometry()
-        wanted = [available.left() + 110, available.top() + 100, 1417, 917]
+        def placed(width, height, offset_x, offset_y):
+            self.assertLessEqual(width, available.width())
+            self.assertLessEqual(height, available.height())
+            x = min(available.left() + offset_x, available.right() - width + 1)
+            y = min(available.top() + offset_y, available.bottom() - height + 1)
+            rect = QRect(x, y, width, height)
+            self.assertTrue(available.contains(rect))
+            return [x, y, width, height]
+        wanted = placed(1417, 917, 110, 100)
         previous = None
         for index, action in enumerate(('resize', 'reopen', 'resize', 'reopen')):
             report_path = self.root / ('startup-' + str(index) + '.json')
@@ -303,7 +311,7 @@ class WindowGeometryLifecycle(unittest.TestCase):
             if previous is not None:
                 self.assertEqual(report['ready_client'], previous, repr(report))
             previous = report['saved_rect']
-            wanted = [available.left() + 70, available.top() + 85, 1320, 880]
+            wanted = placed(1320, 880, 70, 85)
 
     def test_normal_manual_sizes_survive_repeated_durable_close_and_fresh_prepared_windows(self):
         window = self.open_prepared()

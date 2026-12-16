@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import copy
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QKeyCombination, Qt
 from PySide6.QtGui import QKeySequence
 
 
@@ -20,7 +20,7 @@ class Command:
 
 COMMANDS = (
     Command("transport.play", "Transport", "Play / pause", ("Space",)),
-    Command("transport.cue", "Transport", "Session CUE", ("C",), True),
+    Command("transport.cue", "Transport", "Cue", ("C",), True),
     Command("transport.previous", "Transport", "Previous track"),
     Command("transport.next", "Transport", "Next track"),
     Command("transport.back", "Transport", "Jump backward", hold=True),
@@ -31,14 +31,16 @@ COMMANDS = (
     Command("grid.double", "Beatgrid", "Double BPM"),
     Command("grid.halve", "Beatgrid", "Halve BPM"),
     Command("grid.quantize", "Beatgrid", "Toggle Quantize"),
-    Command("cues.hot_page", "Cue pages", "Show Hot Cues", ("9",)),
-    Command("cues.memory_page", "Cue pages", "Show Memory Cues", ("0",)),
-    Command("cues.toggle_page", "Cue pages", "Toggle cue page"),
-    Command("cues.set", "Cue pages", "Set cue"),
-    *(Command(f"cues.slot.{i}", "Cue pages", f"Cue {i + 1} · active page", (str(i + 1),), True)
+    Command("cues.hot_page", "Cues", "Show Hot Cues", ("9",)),
+    Command("cues.memory_page", "Cues", "Show Memory Cues", ("0",)),
+    Command("cues.toggle_page", "Cues", "Toggle Cue page"),
+    Command("cues.set", "Cues", "Set Cue"),
+    *(Command(f"cues.slot.{i}", "Cues", f"Cue {i + 1}", (str(i + 1),), True)
       for i in range(8)),
-    *(Command(f"cues.delete.{i}", "Cue pages", f"Delete cue {i + 1} · active page", (f"Ctrl+{i + 1}",))
+    *(Command(f"cues.delete.{i}", "Cues", f"Delete Cue {i + 1}", (f"Ctrl+{i + 1}",))
       for i in range(8)),
+    Command("browser.up", "Library", "Select previous song", ("Up",)),
+    Command("browser.down", "Library", "Select next song", ("Down",)),
     Command("browser.select_all", "Library", "Select all", ("Ctrl+A",)),
     Command("browser.rename", "Library", "Rename selected item", ("Ctrl+R",)),
     Command("browser.load", "Library", "Load selected track"),
@@ -56,6 +58,7 @@ COMMANDS = (
     Command("autoplay.off", "Autoplay", "Turn autoplay off"),
 )
 BY_ID = {command.id: command for command in COMMANDS}
+NAVIGATION = {"browser.up": Qt.Key_Up, "browser.down": Qt.Key_Down}
 _MODIFIERS = {Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt, Qt.Key_Meta,
               Qt.Key_AltGr, Qt.Key_unknown}
 
@@ -91,7 +94,7 @@ class Keymap:
         raw = self.overrides.get(action, BY_ID[action].defaults)
         if not isinstance(raw, (list, tuple)):
             raw = BY_ID[action].defaults
-        if (action.startswith('cues.delete.') or action == 'browser.select_all') and action not in self.overrides:
+        if (action.startswith('cues.delete.') or action in ('browser.select_all', *NAVIGATION)) and action not in self.overrides:
             # New defaults cannot displace a user's preexisting explicit map.
             assigned = {normalize(value) for other, values in self.overrides.items()
                         if other in BY_ID and other != action and isinstance(values, (list, tuple))
@@ -116,6 +119,27 @@ class Keymap:
     def action(self, binding: str) -> str | None:
         found = self.conflicts(binding)
         return found[0] if len(found) == 1 else None  # corrupt/ambiguous saved maps fail closed
+
+    def navigation_action(self, event) -> str | None:
+        """Song selection repeats and extends with Shift across focus changes.
+
+        Cocoa marks ordinary arrows with KeypadModifier. Match that alias only
+        for browser navigation, retaining existing explicit Num bindings.
+        """
+        binding = event_binding(event)
+        found = self.conflicts(binding)
+        if found:
+            return found[0] if len(found) == 1 and found[0] in NAVIGATION else None
+        modifiers = event.modifiers() & ~Qt.ShiftModifier
+        candidates = [modifiers]
+        if event.key() in (Qt.Key_Up, Qt.Key_Down):
+            candidates.extend((modifiers & ~Qt.KeypadModifier, modifiers | Qt.KeypadModifier))
+        for candidate in dict.fromkeys(candidates):
+            key = QKeySequence(QKeyCombination(candidate, Qt.Key(event.key()))).toString(QKeySequence.PortableText)
+            matches = self.conflicts(key)
+            if matches:
+                return matches[0] if len(matches) == 1 and matches[0] in NAVIGATION else None
+        return None
 
     def assign(self, action: str, binding: str, *, replace: str = "", move=False):
         if not self.editable:

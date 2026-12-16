@@ -5,9 +5,9 @@ import unittest
 from unittest import mock
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QDrag, QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton, QTreeWidgetItem
+from PySide6.QtWidgets import QApplication, QTreeWidgetItem
 
 from desktop.stock_device_view import CompositeDeviceData, StockIpodPages
 from soundbox.manifest import COMPOSITE_EXPORT_PROFILE
@@ -51,16 +51,28 @@ class DevicePlaylistDrag(unittest.TestCase):
         self.tree.dropEvent(event)
         return event
 
-    def test_stock_drop_uses_unsigned_native_ids_and_auto_saves_once_without_buttons(self):
+    def test_stock_drop_stages_unsigned_ids_and_save_writes_only_final_order_once(self):
         first, second = self.tree.topLevelItem(0), self.tree.topLevelItem(1)
-        names = [button.text() for button in self.pages.findChildren(QPushButton)]
-        self.assertFalse({'Move up', 'Move down', 'Apply order…'} & set(names))
+        self.assertEqual([button.text() for button in (self.pages.sync_playlist_button,
+            self.pages.save_playlist_button,self.pages.delete_playlist_button)],['Export','Save','Delete'])
+        self.assertFalse(self.pages.save_playlist_button.isEnabled())
+        self.assertFalse(self.pages.delete_playlist_button.isEnabled())
         self.assertTrue(self.drop(first, second, after=True).accepted)
         order = ('22', str(2**63 + 17), '33')
-        self.assertEqual(self.saved, [order]); self.assertEqual(self.pages._managed_playlist_order(), order)
-        self.assertFalse(self.pages._playlist_order_ready())
-        self.assertFalse(self.drop(second, first, after=True).accepted)
-        self.assertEqual(self.saved, [order])
+        self.assertEqual(self.saved, []);self.assertEqual(self.pages._managed_playlist_order(), order)
+        self.assertTrue(self.pages._playlist_order_ready());self.assertTrue(self.pages.save_playlist_button.isEnabled())
+        self.assertTrue(self.drop(second, first, after=True).accepted)
+        self.assertEqual(self.pages._managed_playlist_order(),self.pages._committed_playlist_order)
+        self.assertFalse(self.pages.save_playlist_button.isEnabled());self.assertEqual(self.saved,[])
+        self.assertTrue(self.drop(first, second, after=True).accepted)
+        self.pages.save_playlist_button.click()
+        self.assertEqual(self.saved,[order]);self.assertFalse(self.pages._playlist_order_ready())
+        self.assertFalse(self.pages.save_playlist_button.isEnabled())
+        self.pages.save_playlist_button.click();self.assertEqual(self.saved,[order])
+        first.setCheckState(0,Qt.Checked)
+        self.assertTrue(self.pages.delete_playlist_button.isEnabled())
+        first.setCheckState(0,Qt.Unchecked)
+        self.assertFalse(self.pages.delete_playlist_button.isEnabled())
 
     def test_reorder_and_refusal_preserve_checks_expansion_song_current_and_system_slots(self):
         first, second = self.tree.topLevelItem(0), self.tree.topLevelItem(1)
@@ -119,6 +131,7 @@ class DevicePlaylistDrag(unittest.TestCase):
         self.tree.setCurrentItem(first.child(0)); first.child(0).setSelected(True)
         self.app.processEvents()
         self.drop(first, second, after=True)
+        self.pages.save_playlist_button.click()
         fresh = replace(original, playlists=(self.second, self.first, self.third, VIDEOS))
         self.pages.set_snapshot(fresh)
         moved = self.tree.topLevelItem(1)
@@ -136,6 +149,8 @@ class DevicePlaylistDrag(unittest.TestCase):
         event = Drop(self.tree, self.tree._order_mime(first), QPoint(100, self.tree.viewport().height() - 2))
         self.tree.dropEvent(event)
         self.assertTrue(event.accepted)
+        self.assertEqual(self.saved, [])
+        self.pages.save_playlist_button.click()
         self.assertEqual(self.saved, [('22', '33', str(2**63 + 17))])
         self.assertEqual(self.tree.topLevelItem(3).text(0), 'Videos')
 
@@ -147,6 +162,8 @@ class DevicePlaylistDrag(unittest.TestCase):
         first, second, foreign = self.tree.topLevelItem(0), self.tree.topLevelItem(1), self.tree.topLevelItem(2)
         self.assertFalse(self.drop(foreign, first).accepted)
         self.assertTrue(self.drop(second, first).accepted)
+        self.assertEqual(self.saved, [])
+        self.pages.save_playlist_button.click()
         self.assertEqual(self.saved, [('b', 'a')])
 
     def test_actual_parent_press_and_motion_start_drag_without_toggling_or_losing_song_focus(self):
@@ -166,7 +183,34 @@ class DevicePlaylistDrag(unittest.TestCase):
             drag.assert_called_once()
             QTest.mouseRelease(self.tree.viewport(), Qt.LeftButton, pos=point)
         self.assertTrue(first.isExpanded()); self.assertIs(self.tree.currentItem(), song)
-        self.assertEqual(self.tree.selectedItems(), [song]); self.assertEqual(len(self.saved), 1)
+        self.assertEqual(self.tree.selectedItems(), [song]); self.assertEqual(self.saved, [])
+        self.pages.save_playlist_button.click();self.assertEqual(len(self.saved),1)
+
+    def test_actual_shared_drag_helper_admits_device_order_payload_and_stages_until_save(self):
+        first,second=self.tree.topLevelItem(0),self.tree.topLevelItem(1)
+        self.app.processEvents();point=self.tree.visualItemRect(first).center()
+        started=[]
+        def execute(drag,actions,default_action):
+            started.append(drag)
+            self.assertIs(drag.parent(),self.tree)
+            self.assertEqual(actions,Qt.MoveAction)
+            mime=drag.mimeData()
+            self.assertTrue(mime.hasFormat(self.tree.MIME));self.assertFalse(mime.hasText())
+            self.assertFalse(drag.pixmap().isNull())
+            self.assertTrue(self.drop(first,second,after=True,mime=mime).accepted)
+            return Qt.MoveAction
+        with mock.patch.object(QDrag,'exec',new=execute):
+            QTest.mousePress(self.tree.viewport(),Qt.LeftButton,pos=point)
+            event=QMouseEvent(QEvent.MouseMove,QPointF(point+QPoint(20,0)),QPointF(point+QPoint(20,0)),
+                Qt.NoButton,Qt.LeftButton,Qt.NoModifier)
+            QApplication.sendEvent(self.tree.viewport(),event)
+            QTest.mouseRelease(self.tree.viewport(),Qt.LeftButton,pos=point)
+            self.assertEqual(len(started),1)
+        self.assertEqual(self.saved,[])
+        self.assertEqual(self.pages._managed_playlist_order(),('22',str(2**63+17),'33'))
+        self.assertTrue(self.pages.save_playlist_button.isEnabled())
+        self.pages.save_playlist_button.click()
+        self.assertEqual(self.saved,[('22',str(2**63+17),'33')])
 
     def test_read_only_loading_error_and_preserved_snapshot_refusal_close_drag_admission(self):
         self.pages.set_snapshot(snapshot(self.first, self.second, writable=False))
@@ -181,9 +225,11 @@ class DevicePlaylistDrag(unittest.TestCase):
     def test_late_refusal_cannot_restore_a_newer_order_gesture(self):
         first, second = self.tree.topLevelItem(0), self.tree.topLevelItem(1)
         self.drop(first, second, after=True)
+        self.pages.save_playlist_button.click()
         previous = self.pages.playlist_order_token
         self.pages.restore_playlist_order(previous)
         self.drop(first, second, after=True)
+        self.pages.save_playlist_button.click()
         current = self.pages.playlist_order_token
         self.assertIsNot(previous, current)
         self.pages.restore_playlist_order(previous)
@@ -191,3 +237,32 @@ class DevicePlaylistDrag(unittest.TestCase):
         self.assertEqual(self.pages._managed_playlist_order(), ('22', str(2**63 + 17), '33'))
         self.pages.restore_playlist_order(current)
         self.assertEqual(self.pages._managed_playlist_order(), (str(2**63 + 17), '22', '33'))
+
+    def test_unsaved_order_survives_loading_and_unrelated_refresh_but_not_authoritative_order_change(self):
+        first,second=self.tree.topLevelItem(0),self.tree.topLevelItem(1)
+        first.setCheckState(0,Qt.Checked);first.setExpanded(True)
+        self.drop(first,second,after=True)
+        draft=self.pages._managed_playlist_order()
+        self.pages.set_loading(preserve_page=True)
+        refreshed=replace(self.snapshot,free_bytes=self.snapshot.free_bytes-123,
+            sync_detail='Unrelated fresh comparison',artwork_database_sha256='New artwork observation')
+        self.pages.set_snapshot(refreshed)
+        self.assertEqual(self.pages._managed_playlist_order(),draft)
+        self.assertTrue(self.pages.save_playlist_button.isEnabled());self.assertEqual(self.saved,[])
+        moved=self.tree.topLevelItem(1)
+        self.assertEqual(moved.checkState(0),Qt.Checked);self.assertTrue(moved.isExpanded())
+        self.pages.set_snapshot(replace(refreshed,playlists=(self.third,self.second,self.first,VIDEOS)))
+        self.assertFalse(self.pages.save_playlist_button.isEnabled());self.assertEqual(self.saved,[])
+        self.assertEqual(self.pages._managed_playlist_order(),('33','22',str(2**63+17)))
+
+    def test_numbered_native_titles_use_explicit_clean_mapping_without_duplicate_or_blind_stripping(self):
+        first=replace(self.first,title='2. First')
+        second=replace(self.second,title='1. 1. Intro')
+        composite=CompositeDeviceData(dict(schema=3,profile=COMPOSITE_EXPORT_PROFILE,files={},playlists={
+            'a':dict(name='First',device_name='First',native_device_name='2. First',tracks=[]),
+            'b':dict(name='1. Intro',device_name='1. Intro',native_device_name='1. 1. Intro',tracks=[])},
+            playlist_order=['b','a']),{})
+        self.pages.set_snapshot(snapshot(first,second,VIDEOS),composite)
+        rows=[self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+        self.assertEqual([row.text(0) for row in rows],['1. Intro','First'])
+        self.assertEqual([row.text(2) for row in rows],['iTunes/Rockbox']*2)

@@ -68,7 +68,7 @@ def _resolve(host,request):
     available=_available(host);nodes=_native_nodes(host)
     pins=request.get('selection')
     if pins is None:
-        cached=getattr(host,'_stock_view_cache',{}).get(request['dev'])
+        cached=request.get('dual_view') or getattr(host,'_stock_view_cache',{}).get(request['dev'])
         if request['kind']=='rockbox':
             observed=request.get('managed_manifest')
             baseline=observed[0] if observed is not None else {}
@@ -116,7 +116,7 @@ def _resolve(host,request):
 def _projection_selection(host,request,selected):
     output={manifest.playlist_key(row):row for row in selected};baseline=None
     if request['kind']=='dual':
-        cached=getattr(host,'_stock_view_cache',{}).get(request['dev'])
+        cached=request.get('dual_view') or getattr(host,'_stock_view_cache',{}).get(request['dev'])
         if cached is None:raise SelectedExportWait('Waiting for managed iPod playlist details')
         if cached and cached[1] is not None:
             baseline=deepcopy(cached[1].manifest);available=_available(host)
@@ -329,7 +329,7 @@ def _build(host,request):
     return capture,expected,missing
 
 
-def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed):
+def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed,cancelled=None):
     """Prepare one durable selected generation; bulk migration may stay paused."""
     if kind not in {'stock','dual','rockbox'}:raise ValueError('Unknown iPod export kind')
     batch=getattr(host,'_export_batch',None);target=batch.get('active') if batch else None
@@ -367,12 +367,15 @@ def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed):
     waiting=getattr(host,'_source_sync_waiting',None)
     if waiting is None:waiting=[];host._source_sync_waiting=waiting
     waiting.append(request)
+    if cancelled is not None:request['cancelled_callback']=lambda:cancelled(request)
     if getattr(host,'_state_committer',None) is None:host._state_committer=StateCommitter(host)
     committer=host._state_committer
     def current():
         return bool(not request['cancelled'] and not request['terminal'] and not host._shutting_down
             and getattr(host,'_source_sync_waiting',None) is waiting and request in waiting
             and _source(host)==request['source'] and _repository(host)==request['repository']
+            and (not request.get('view_started') or
+                 getattr(host,'_device_finalization_token',None) is request['view_owner'])
             and _mount(host,dev)==request['target'] and (batch is None or
                 getattr(host,'_export_batch',None) is batch and batch.get('active') is target and not batch.get('cancelled',False)))
     def remove():
@@ -381,7 +384,7 @@ def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed):
     def reject(error):
         if request['terminal'] or request['cancelled']:return
         if isinstance(error,SelectedExportWait):
-            request['checkpoint']=None;host._start_pulse(str(error));QTimer.singleShot(100,poll);return
+            request['checkpoint']=None;present_planning();QTimer.singleShot(100,poll);return
         request['terminal']=True;remove();failed(error,request)
     def accepted(capture):
         if not current():reject(SelectedExportError('The export request changed before capture finished'));return
@@ -391,11 +394,31 @@ def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed):
             if not current():reject(SelectedExportError('The export request changed before delivery'));return
             request['terminal']=True;remove();ready(capture)
         QTimer.singleShot(0,deliver)
+    def continued_presentation():
+        presentation = getattr(host, '_ipod_export_progress', None)
+        if (kind == 'dual' and request['options'].get('preconfirmed')
+                and getattr(host, '_dual_batch_done_tracks', 0) > 0
+                and getattr(host, '_ipod_export_device', '') == dev):
+            return presentation
+        return None
+    def present_planning():
+        presentation = continued_presentation()
+        if presentation is not None and presentation.name:
+            host._set_status_text(presentation.caption())
+        else:
+            host._start_pulse('Planning iPod')
     def poll():
         if request['terminal'] or request['cancelled']:return
         if not current():reject(SelectedExportError('Library or connected iPod changed before export'));return
         if waiting[0] is not request or host._state_maintenance or host._device_operation_owned():
             QTimer.singleShot(100,poll);return
+        if not request.get('presentation_started'):
+            request['presentation_started'] = True
+            set_progress = getattr(host, '_set_device_progress', None)
+            presentation = continued_presentation()
+            if callable(set_progress):set_progress(presentation.value if presentation is not None else 0)
+            present_planning()
+            host.cancel_btn.setVisible(True)
         if request['kind']=='rockbox' and not request.get('manifest_ready'):
             if not request.get('manifest_worker'):
                 from .workers import OneShotTask
@@ -411,17 +434,30 @@ def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed):
                     QTimer.singleShot(0,poll)
                 worker=OneShotTask(lambda:_read_rockbox_manifest(dev))
                 request['manifest_worker']=worker;committer.owner.adopt(worker,observed);worker.start()
-            host._start_pulse('Reading iPod playlist details');host.cancel_btn.setVisible(True)
+            present_planning();host.cancel_btn.setVisible(True)
             return
-        if request['kind']=='dual' and not getattr(host,'_stock_view_cache',{}).get(dev):
-            if not request.get('view_requested'):
-                request['view_requested']=True
+        if request['kind']=='dual' and not request.get('view_ready'):
+            if not request.get('view_started'):
+                request['view_started']=True
+                request['view_pending']=True
+                request['view_owner']=getattr(host,'_device_finalization_token',None)
                 read=getattr(host,'_read_stock_device_view',None)
                 if not callable(read):reject(SelectedExportError('Read this iPod playlist details before exporting'));return
-                read(dev,host._device_profiles.get(dev))
-            failure=getattr(host,'_stock_view_failures',{}).get(dev)
-            if failure:reject(SelectedExportError('iPod playlist details could not be read: '+str(failure)));return
-            host._start_pulse('Reading iPod playlist details');host.cancel_btn.setVisible(True)
+                def observed(error):
+                    request['view_pending']=False
+                    if request['cancelled'] or request['terminal']:return
+                    if not current():reject(SelectedExportError('Library or connected iPod changed during catalog refresh'));return
+                    if error is not None:reject(error);return
+                    cached=getattr(host,'_stock_view_cache',{}).get(dev)
+                    if cached is None:reject(SelectedExportError('The refreshed iPod catalog was not published'));return
+                    request['dual_view']=cached
+                    request['view_ready']=True
+                    QTimer.singleShot(0,poll)
+                try:read(dev,host._device_profiles.get(dev),after_result=observed)
+                except Exception as error:
+                    request['view_pending']=False;reject(error);return
+                if request['terminal'] or request['cancelled']:return
+            present_planning();host.cancel_btn.setVisible(True)
             QTimer.singleShot(100,poll);return
         if request['checkpoint'] is not None:
             committer._pump_checkpoints();QTimer.singleShot(100,poll);return
@@ -430,10 +466,10 @@ def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed):
             require_fences(capture_fences(host,projected))
             if selected_artwork_pending(host,(tid for playlist in projected for tid in playlist.effective_keys)):
                 raise SelectedExportWait('Saving selected artwork')
-        except SelectedExportWait as error:
-            host._start_pulse(str(error));QTimer.singleShot(100,poll);return
+        except SelectedExportWait:
+            present_planning();QTimer.singleShot(100,poll);return
         except Exception as error:reject(error);return
-        host._start_pulse('Preparing iPod export');host.cancel_btn.setVisible(True)
+        present_planning();host.cancel_btn.setVisible(True)
         request['checkpoint']=committer.queue_checkpoint(lambda:_build(host,request),accepted,reject,
             current=current,validate=lambda capture:capture.verify_worker())
     def cancel():

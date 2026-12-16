@@ -171,9 +171,9 @@ class StockSyncHeader(unittest.TestCase):
              mock.patch('desktop.devices.device_export_readiness',
                         return_value=SimpleNamespace(ready=True,reason='')), \
              mock.patch.object(Path,'stat',side_effect=AssertionError('Header filesystem IO')):
-            for drift, state, caption in ((0,'up_to_date','Export'), (2,'up_to_date','Sync'),
+            for drift, state, caption in ((0,'up_to_date','Export'), (2,'up_to_date','Export'),
                     (None,'up_to_date','Export'), (0,'local_changes','Export'),
-                    (None,'local_changes','Sync')):
+                    (None,'local_changes','Export')):
                 with self.subTest(drift=drift,state=state):
                     host._drift_cache = {self.device:drift}
                     self.snapshot.sync_state = state

@@ -60,6 +60,7 @@ class DeviceFinalizationOwnership(unittest.TestCase):
             _current_device_path=self.dev, _device_finalization_token=None,
             _device_finalization_mounts={}, _device_finalization_refreshing=False,
             _device_finalization_error=None, _eject_ready_device='', _eject_verify_worker=None,
+            _status_generation=0,
             _stock_art_worker=None, _stock_art_rescan=False, _pulse_word=None,
             _EJECT_BLOCKING_WORKERS=DeviceBrowserMixin._EJECT_BLOCKING_WORKERS)
         for attr in h._EJECT_BLOCKING_WORKERS:
@@ -131,6 +132,112 @@ class DeviceFinalizationOwnership(unittest.TestCase):
         replacement = DeviceSessionIdentity(dev,self.identity.mount_token)
         coordinator.observe(replacement)
         return replacement
+
+    def test_capture_refresh_delivers_only_after_fresh_view_publication_and_worker_retirement(self):
+        h=self.host;completed=mock.Mock()
+        fresh=replace(self.snapshot,database_sha256='b'*64)
+        with mock.patch('soundbox.stock_ipod_info.read_stock_ipod_snapshot',return_value=fresh):
+            h._read_stock_device_view(self.dev,self.profile,after_result=completed)
+            self.wait(self.entered.is_set)
+            completed.assert_not_called()
+            self.assertIs(h._stock_view_cache[self.dev][0],self.snapshot)
+            self.release.set();self.wait(lambda:completed.called)
+        completed.assert_called_once_with(None)
+        self.assertEqual(h._stock_view_cache[self.dev][0],fresh)
+        self.assertIsNone(h._stock_view_worker)
+        self.assertLess(h.progress.value(),1000)
+        self.assertEqual(h._device_coordinator.last_result.refresh,'not requested')
+
+    def test_capture_refresh_reports_read_failure_and_synchronous_refusal_once(self):
+        h=self.host
+        completed=mock.Mock()
+        with mock.patch('soundbox.stock_ipod_capture.capture_stock_ipod_native',
+                        side_effect=RuntimeError('Generated catalog read failure')):
+            h._read_stock_device_view(self.dev,self.profile,after_result=completed)
+            self.wait(lambda:completed.called)
+        completed.assert_called_once()
+        self.assertIn('catalog read failure',str(completed.call_args.args[0]))
+        self.assertIsNone(h._stock_view_worker)
+        self.assertIsNone(h._device_finalization_error)
+        refused=mock.Mock();h._state_maintenance=True
+        h._read_stock_device_view(self.dev,self.profile,after_result=refused)
+        self.wait(lambda:refused.called)
+        refused.assert_called_once()
+        self.assertIsInstance(refused.call_args.args[0],RuntimeError)
+        self.assertIsNone(h._device_finalization_error)
+
+    def test_capture_refresh_rejects_same_path_remount_without_replacing_new_cache(self):
+        h=self.host;completed=mock.Mock()
+        h._read_stock_device_view(self.dev,self.profile,after_result=completed)
+        self.wait(self.entered.is_set)
+        self.remount()
+        replacement=(replace(self.snapshot,database_sha256='c'*64),object())
+        h._stock_view_cache[self.dev]=replacement
+        self.release.set();self.wait(lambda:completed.called)
+        completed.assert_called_once()
+        self.assertIn('remounted',str(completed.call_args.args[0]))
+        self.assertIs(h._stock_view_cache[self.dev],replacement)
+        self.assertIsNone(h._stock_view_worker)
+
+    def test_failed_queue_refresh_joins_dashboard_and_sidebar_before_reporting_without_success(self):
+        from desktop.device_progress import IpodExportProgress
+        from desktop.workers import OneShotTask
+        h=self.host;reported=[];scan_entered=Event();scan_release=Event()
+        self.addCleanup(scan_release.set)
+        presentation=IpodExportProgress(dual=True);presentation.value=700
+        presentation.exporting=True;presentation.song=1;presentation.total=1;presentation.name='Earlier.wav'
+        h._ipod_export_progress=presentation;h._ipod_export_device=self.dev
+        def refresh_sidebar(*,force=False):
+            self.assertTrue(force)
+            def scan():
+                scan_entered.set()
+                if not scan_release.wait(5):raise RuntimeError('Generated sidebar hold expired')
+                return []
+            worker=OneShotTask(scan);self.workers.append(worker);h._dev_scan_worker=worker
+            def finished():
+                MainWindow._finish_worker(h,'_dev_scan_worker',worker)
+                MainWindow._deliver_device_scan_callbacks(h,worker)
+            worker.finished.connect(finished)
+            MainWindow._start_device_worker(h,worker,self.dev,'discover')
+        h._refresh_devices=mock.Mock(side_effect=refresh_sidebar)
+        h._finalize_ipod_operation(self.dev,lambda:reported.append(
+            (h._stock_view_worker,h._dev_scan_worker,h._device_finalization_error)),
+            terminal_text='iPod export stopped',operation_failed=True)
+        self.wait(self.entered.is_set)
+        self.assertEqual(reported,[])
+        self.release.set();self.wait(scan_entered.is_set)
+        self.assertIsNone(h._stock_view_worker)
+        self.assertEqual(reported,[])
+        self.assertTrue(h._exporting)
+        self.assertLess(h.progress.value(),1000)
+        scan_release.set();self.wait(lambda:bool(reported))
+        self.assertEqual(reported,[(None,None,None)])
+        self.assertFalse(h._exporting)
+        self.assertFalse(h._device_finalization_refreshing)
+        self.assertIsNone(h._device_finalization_token)
+        self.assertIsNone(h._ipod_export_progress)
+        self.assertTrue(h.progress.isHidden())
+        self.assertLess(h.progress.value(),1000)
+        self.assertFalse(any(call.args and call.args[0]=='Export Completed' for call in h._set_status_text.call_args_list))
+        self.warning.assert_not_called()
+
+    def test_failed_queue_still_reports_original_failure_when_final_read_also_fails(self):
+        from desktop.device_progress import IpodExportProgress
+        h=self.host;completed=mock.Mock()
+        h._ipod_export_device=self.dev;h._ipod_export_progress=IpodExportProgress(dual=True)
+        h._ipod_export_progress.value=700
+        with mock.patch('soundbox.stock_ipod_capture.capture_stock_ipod_native',
+                        side_effect=RuntimeError('Generated final catalog read failure')):
+            h._finalize_ipod_operation(self.dev,completed,terminal_text='iPod export stopped',operation_failed=True)
+            self.wait(lambda:completed.called)
+        completed.assert_called_once()
+        self.assertIn('final catalog read failure',str(h._device_finalization_error))
+        h._refresh_devices.assert_called_once_with(force=True)
+        self.assertFalse(h._exporting)
+        self.assertIsNone(h._device_finalization_token)
+        self.assertLess(h.progress.value(),1000)
+        self.assertIsNone(h._ipod_export_progress)
+        self.warning.assert_not_called()
 
     def test_standalone_sync_disables_eject_until_real_dashboard_retirement(self):
         h = self.host

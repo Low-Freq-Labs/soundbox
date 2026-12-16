@@ -387,7 +387,14 @@ class DeviceNavigationPublication(unittest.TestCase):
         self.assertEqual(self.context_seat(),before)
         w._on_device_click(active,0);tree.setFocus();self.app.processEvents();requests=[]
         tree.navigation_requested.connect(requests.append)
-        for key in (Qt.Key_Down,Qt.Key_Up,Qt.Key_End,Qt.Key_Home,Qt.Key_PageDown,Qt.Key_PageUp):
+        for key in (Qt.Key_Down,Qt.Key_Up):
+            tree.setFocus();self.app.processEvents();before=self.context_seat();count=len(requests)
+            QTest.keyClick(tree,key);self.app.processEvents()
+            self.assertEqual(self.context_seat(),before)
+            self.assertEqual(len(requests),count)
+            self.assertIs(QApplication.focusWidget(),w.usb_device_pages.playlist_tree)
+        tree.setFocus()
+        for key in (Qt.Key_End,Qt.Key_Home,Qt.Key_PageDown,Qt.Key_PageUp):
             with self.subTest(key=key):
                 previous=tuple(tree.selectedItems());count=len(requests)
                 QTest.keyClick(tree,key);self.app.processEvents();item=tree.currentItem()

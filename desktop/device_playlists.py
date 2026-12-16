@@ -14,9 +14,10 @@ class DevicePlaylistPage:
     tree: QTreeWidget
     primary: QPushButton
     delete: QPushButton
+    save: QPushButton
 
 
-def create_playlist_page(tree: QTreeWidget, *, selection_mode=QAbstractItemView.SingleSelection):
+def create_playlist_page(tree: QTreeWidget, *, selection_mode=QAbstractItemView.SingleSelection, order_save=False):
     """Keep the stock and USB frame, columns and action placement identical."""
     page = QWidget()
     layout = QVBoxLayout(page)
@@ -41,11 +42,13 @@ def create_playlist_page(tree: QTreeWidget, *, selection_mode=QAbstractItemView.
     actions = QHBoxLayout()
     actions.setContentsMargins(12, 0, 12, 10)
     primary = QPushButton('Export')
-    delete = QPushButton('Delete checked playlists…')
-    for button in (primary, delete):
+    save = QPushButton('Save')
+    delete = QPushButton('Delete' if order_save else 'Delete checked playlists…')
+    for button in (primary, save, delete):
         button.setObjectName('Ghost')
         button.setEnabled(False)
         actions.addWidget(button)
+    save.setVisible(order_save)
     actions.addStretch(1)
     layout.addLayout(actions)
-    return DevicePlaylistPage(page, tree, primary, delete)
+    return DevicePlaylistPage(page, tree, primary, delete, save)

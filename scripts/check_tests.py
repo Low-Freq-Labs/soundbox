@@ -18,6 +18,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from scripts.validation_inputs import require_assertions_enabled
 from scripts.test_suites import LEVELS, NATIVE_MODULES, load_catalog, normalize_selector, suite_plan
 
 
@@ -66,6 +67,7 @@ def qt_test_python_command(code,*arguments,platform=None):
     the payload so paths and ordinary probe arguments retain their exact meaning.
     Offscreen children need no bootstrap and retain their original command.
     """
+    require_assertions_enabled()
     command=[sys.executable,'-c',code,*map(str,arguments)]
     if sys.platform!='darwin' or (platform or os.environ.get('QT_QPA_PLATFORM'))!='cocoa':
         return command
@@ -276,6 +278,7 @@ def run_suites(args,parser):
 
 
 def main():
+    require_assertions_enabled()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--phase', choices=('offscreen', 'native'))
     parser.add_argument('--report', type=Path)
@@ -387,6 +390,7 @@ def main():
 
 
 if __name__ == '__main__':
+    require_assertions_enabled()
     _bootstrap_cocoa_test_process()
     _install_error_hooks()
     if any(option in sys.argv for option in ('--suite','--list-suites','--plan','--help','-h')):

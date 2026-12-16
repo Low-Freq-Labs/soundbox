@@ -245,7 +245,8 @@
         "test_metadata_admission",
         "test_metadata_presentation",
         "test_metadata_occurrence_admission",
-        "test_mixed_track_native_writes"
+        "test_mixed_track_native_writes",
+        "test_track_info_edit_journeys"
       ],
       "recovery": [
         "test_rekordbox_metadata_store",
@@ -412,7 +413,8 @@
         "test_prep_queue_publication_reuse",
         "test_mixed_track_native_writes",
         "test_long_grid_responsiveness",
-        "test_mutation_domain_grid_reuse"
+        "test_mutation_domain_grid_reuse",
+        "test_prep_edit_stress_journey"
       ],
       "recovery": [
         "test_rekordbox_cue_store",
@@ -421,7 +423,8 @@
         "test_grid_tempo_roundtrip",
         "test_save_shutdown",
         "test_state_commit",
-        "test_prepared_prep_commit"
+        "test_prepared_prep_commit",
+        "test_prep_edit_journeys"
       ]
     },
     "player": {
@@ -641,13 +644,17 @@
         "test_stock_omitted_artwork_status",
         "test_stock_noop_acceptance_guards",
         "test_stock_shadow_noop_routing",
-        "test_usb_artwork"
+        "test_usb_artwork",
+        "test_stock_artwork_segments",
+        "test_stock_artwork_observation_segments",
+        "test_stock_empty_artwork"
       ],
       "recovery": [
         "test_artwork_batch",
         "test_artwork_bulk_mutation",
         "test_state_commit",
-        "test_stock_delete_artwork"
+        "test_stock_delete_artwork",
+        "test_stock_ithmb_transaction"
       ]
     },
     "ipod": {
@@ -657,6 +664,7 @@
         "test_stock_planning_observations",
         "test_stock_metadata_status",
         "test_rockbox_config",
+        "test_rockbox_title_display",
         "test_ipod_album_branding"
       ],
       "integration": [
@@ -735,6 +743,7 @@
         "test_stock_ipod_progress",
         "test_stock_ipod_shadow",
         "test_stock_ipod_signing",
+        "test_stock_ipod_signing_identity",
         "test_stock_native_capture",
         "test_stock_omitted_artwork_status",
         "test_stock_noop_acceptance_guards",
@@ -763,7 +772,11 @@
         "test_usb_auto_settings",
         "test_usb_settings_ui",
         "test_eject_navigation",
-        "test_cdj_progress"
+        "test_cdj_progress",
+        "test_stock_artwork_segments",
+        "test_stock_artwork_observation_segments",
+        "test_export_scenario_matrix",
+        "test_stock_empty_artwork"
       ],
       "recovery": [
         "test_device_copy_cancel",
@@ -785,7 +798,9 @@
         "test_cdj_playlist_delete",
         "test_cdj_setup",
         "test_cdj_unicode_paths",
-        "test_cdj_guard_metadata"
+        "test_cdj_guard_metadata",
+        "test_stock_ithmb_transaction",
+        "test_queued_export_journeys"
       ]
     },
     "usb": {
@@ -805,6 +820,7 @@
         "test_cdj_desktop",
         "test_cdj_device_cues",
         "test_cdj_export_compare",
+        "test_cdj_export_edges",
         "test_cdj_inspect_projection",
         "test_cdj_integration",
         "test_cdj_io_efficiency",
@@ -860,7 +876,8 @@
         "test_usb_settings_ui",
         "test_usb_auto_settings",
         "test_eject_navigation",
-        "test_cdj_progress"
+        "test_cdj_progress",
+        "test_export_scenario_matrix"
       ],
       "recovery": [
         "test_cdj_cancellation_lifecycle",

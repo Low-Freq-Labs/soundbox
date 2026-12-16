@@ -118,7 +118,14 @@ class UsbPlaylistLayout(unittest.TestCase):
         self.assertEqual(usb.layout().itemAt(1).layout().contentsMargins(),
                          stock.layout().itemAt(1).layout().contentsMargins())
         self.assertEqual(self.pages.export_playlist_button.geometry(),self.stock.sync_playlist_button.geometry())
-        self.assertEqual(self.pages.delete_playlist_button.geometry(),self.stock.delete_playlist_button.geometry())
+        usb_delete=self.pages.delete_playlist_button.geometry()
+        stock_delete=self.stock.delete_playlist_button.geometry()
+        save=self.stock.save_playlist_button.geometry()
+        self.assertEqual((usb_delete.y(),usb_delete.height()),(stock_delete.y(),stock_delete.height()))
+        self.assertLess(self.stock.sync_playlist_button.geometry().right(),save.left())
+        self.assertLess(save.right(),stock_delete.left())
+        self.assertLess(stock_delete.right(),stock.width())
+        self.assertEqual(self.stock.delete_playlist_button.text(),'Delete')
 
     def test_titles_counts_and_numbered_lazy_children_use_only_three_columns(self):
         first=self.item('11');folder=self.item('10')

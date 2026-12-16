@@ -2,7 +2,7 @@
 
 Behavioral, property, recovery, UI, native audio and Metal contracts.
 
-- `test_*.py`: discovered suites; native deck cases run serially under Cocoa.
+- `test_*.py`: discovered suites; native deck and complete editor/queue journeys run serially under Cocoa.
 - `test_real_media_{pipeline,native}.py`: pinned real recording through codec/cache/export/native journeys.
 - `test_validation.py`: adversarial execution/input evidence; fault detection runs in the release gate.
 - `test_device_staging_filesystems.py`: real, private FAT32/exFAT image publication; never connected physical disks.

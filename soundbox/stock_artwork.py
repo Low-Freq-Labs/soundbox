@@ -19,6 +19,8 @@ import hashlib
 import heapq
 import json
 import os
+import re
+import stat
 import struct
 from pathlib import Path
 import tempfile
@@ -55,14 +57,65 @@ def _pixel_size(formats, format_id):
     return (width + width % 2) * height * 2
 
 
-def _check_artwork_capacity(format_id: int, planned_size: int, before_size: int) -> None:
-    # Preserve existing oversized layouts and allow reuse without growth. Our
-    # single-file-per-format writer needs segmentation before growing past this.
-    if planned_size > before_size and planned_size > ITHMB_PER_FILE_PERFORMANCE_BUDGET:
-        raise StockArtworkError(
-            f'Artwork capacity: F{format_id}_1.ithmb would grow to {planned_size:,} bytes, '
-            f'above the {ITHMB_PER_FILE_PERFORMANCE_BUDGET:,}-byte per-file performance budget. '
-            'Additional artwork file segmentation is required; no cover was omitted.')
+def artwork_filename(format_id: int, ordinal: int = 1) -> str:
+    if not 1 <= ordinal <= 0xffffffff:
+        raise StockArtworkError('Artwork file ordinal is not representable')
+    return f'F{format_id}_{ordinal}.ithmb'
+
+
+def artwork_file_identity(name: str) -> tuple[int, int]:
+    match = re.fullmatch(r'F([1-9][0-9]*)_([1-9][0-9]*)\.ithmb', name) if len(name)<=127 else None
+    if match is None:
+        raise StockArtworkError('ArtworkDB image targets an unsupported ithmb filename')
+    fid, ordinal = map(int, match.groups())
+    if max(fid, ordinal) > 0xffffffff:
+        raise StockArtworkError('Artwork file identity is not representable')
+    return fid, ordinal
+
+
+def _allocate_file(
+    format_id: int,
+    size: int,
+    sizes: dict[str, int],
+    retained_limits: dict[str, int] | None = None,
+) -> tuple[str, int]:
+    """Reserve one slot, returning its filename and local byte offset.
+
+    Full relayout may retain an already oversized file's existing extent. New
+    growth and fresh files still follow the per-file performance budget.
+    """
+    if size > 0xffffffff:
+        raise StockArtworkError('One artwork pixel payload exceeds the per-file capacity')
+    retained_limits = retained_limits or {}
+    names = sorted((name for name in (sizes.keys() | retained_limits.keys()) if artwork_file_identity(name)[0] == format_id),
+                   key=lambda name: artwork_file_identity(name)[1])
+    for name in reversed(names):
+        offset = sizes.get(name, 0)
+        retained_extent = retained_limits.get(name, 0)
+        file_budget = max(ITHMB_PER_FILE_PERFORMANCE_BUDGET, retained_extent)
+        representable_limit = min(file_budget, 0xffffffff)
+        if offset + size <= representable_limit:
+            sizes[name] = offset + size
+            return name, offset
+    if size > ITHMB_PER_FILE_PERFORMANCE_BUDGET:
+        raise StockArtworkError('One artwork pixel payload exceeds the per-file capacity')
+    ordinal = max((artwork_file_identity(name)[1] for name in names), default=0) + 1
+    name = artwork_filename(format_id, ordinal)
+    sizes[name] = size
+    return name, 0
+
+
+def _cached_filenames(row, formats):
+    raw = row.get('filenames')
+    if raw is None:return {fid:artwork_filename(fid) for fid in formats}
+    try:
+        if not isinstance(raw,dict):return None
+        names = {int(fid):name for fid,name in raw.items()}
+        if len(names)!=len(raw) or set(names)!=set(formats):return None
+        for fid,name in names.items():
+            if not isinstance(name,str) or artwork_file_identity(name)[0]!=fid:return None
+        return names
+    except (ValueError,TypeError,StockArtworkError):return None
 
 
 def _database_profile(data: bytes) -> str:
@@ -90,6 +143,44 @@ def _sha256_file(path: Path) -> str:
             checkpoint()
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _read_pixel_slot(path: Path, offset: int, size: int) -> bytes:
+    """Read one fixed slot through a pinned regular descriptor and parent."""
+    if offset < 0 or size <= 0 or size > 204800 or offset + size > 0xffffffff:
+        raise StockArtworkError('Artwork pixel range is not representable')
+    checkpoint()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    descriptor = None
+    def epoch(row):
+        return row.st_dev,row.st_ino,row.st_size,row.st_mtime_ns,row.st_ctime_ns
+    try:
+        parent_row = os.fstat(parent)
+        if not stat.S_ISDIR(parent_row.st_mode):
+            raise StockArtworkError('Artwork parent is not a directory')
+        descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or offset + size > before.st_size:
+            raise StockArtworkError('Artwork pixels are not a complete regular-file range')
+        named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        visible_parent = os.stat(path.parent, follow_symlinks=False)
+        if (not stat.S_ISREG(named.st_mode) or epoch(named) != epoch(before)
+                or not stat.S_ISDIR(visible_parent.st_mode)
+                or (visible_parent.st_dev,visible_parent.st_ino) != (parent_row.st_dev,parent_row.st_ino)):
+            raise StockArtworkError('Artwork pixel ownership changed before reading')
+        pixels = os.pread(descriptor, size, offset)
+        checkpoint()
+        after = os.fstat(descriptor)
+        named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        visible_parent = os.stat(path.parent, follow_symlinks=False)
+        if (len(pixels) != size or epoch(after) != epoch(before) or epoch(named) != epoch(before)
+                or not stat.S_ISDIR(visible_parent.st_mode)
+                or (visible_parent.st_dev,visible_parent.st_ino) != (parent_row.st_dev,parent_row.st_ino)):
+            raise StockArtworkError('Artwork pixels changed during reading')
+        return pixels
+    finally:
+        if descriptor is not None:os.close(descriptor)
+        os.close(parent)
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -151,6 +242,7 @@ class StockIthmbPlan:
     sha256: str
     before_size: int = 0
     before_mtime_ns: int = 0
+    before_exists: bool = True
 
 
 @dataclass(frozen=True)
@@ -172,6 +264,11 @@ class StockArtworkSlot:
     cache_key: str = ""
     raw: bytes = field(default=b"", repr=False, compare=False)
     track_dbids: tuple[int, ...] = ()
+
+    filenames: tuple[tuple[int, str], ...] = ()
+
+    def filename(self, format_id: int) -> str:
+        return dict(self.filenames).get(format_id, artwork_filename(format_id))
 
     def offset(self, format_id: int) -> int:
         for current, value in self.offsets:
@@ -706,16 +803,60 @@ def _images(record: bytes, formats):
         if (name_header < 24 or name+name_total != len(child) or text+12+count > len(child)
                 or child[text+4] != 2 or count > 256):
             raise StockArtworkError('ArtworkDB image filename framing is invalid')
-        if child[text+12:text+12+count].decode('utf-16-le') != f':F{fid}_1.ithmb':
-            raise StockArtworkError('ArtworkDB image targets an unsupported ithmb filename')
-        result[fid]=(offset,size)
+        try:
+            name = child[text+12:text+12+count].decode('utf-16-le')
+        except UnicodeError as exc:
+            raise StockArtworkError('Artwork filename encoding is invalid') from exc
+        if not name.startswith(':') or artwork_file_identity(name[1:])[0] != fid:
+            raise StockArtworkError('Artwork image filename format does not match')
+        result[fid]=(offset,size,name[1:])
     if set(result) != set(formats):raise StockArtworkError('ArtworkDB image formats are incomplete')
     return result
+
+
+def _relocate_child(child, filename, offset):
+    ni = _u32(child, 4)
+    name = ni + _u32(child, ni + 4)
+    text = name + _u32(child, name + 4)
+    count = _u32(child, text)
+    encoded = (':' + filename).encode('utf-16-le')
+    old_end = text + 12 + count
+    tail = child[old_end + (-count % 4):]
+    output = bytearray(child[:text+12] + encoded + b'\0' * (-len(encoded) % 4) + tail)
+    struct.pack_into('<I', output, text, len(encoded))
+    struct.pack_into('<I', output, name+8, len(output)-name)
+    struct.pack_into('<I', output, ni+8, len(output)-ni)
+    struct.pack_into('<I', output, ni+20, offset)
+    struct.pack_into('<I', output, 8, len(output))
+    return bytes(output)
+
+
+def _segmented_mhli(entries, offsets, filenames):
+    from clickwheel.ipod.artworkdb_writer.artwork_writer import _write_mhli  # type: ignore[import-untyped]
+    raw = _write_mhli(entries, offsets)
+    header = _u32(raw, 4)
+    chunks = []
+    cursor = header
+    for entry in entries:
+        record = raw[cursor:cursor+_u32(raw, cursor+8)]
+        children = []
+        for kind, child in _children(record):
+            if kind == 2:
+                fid = _u32(child, _u32(child, 4)+16)
+                child = _relocate_child(child, filenames[entry.img_id][fid], offsets[entry.img_id][fid])
+            children.append(child)
+        body = b''.join(children)
+        selected = bytearray(record[:_u32(record, 4)])
+        struct.pack_into('<I', selected, 8, len(selected)+len(body))
+        chunks.append(bytes(selected)+body)
+        cursor += len(record)
+    return raw[:header] + b''.join(chunks)
 
 
 def _preserve_artwork(reference: bytes, rendered: bytes, updated: set[int], *, relocate=False) -> bytes:
     """Retain native root/list/opaque children; replace only selected image geometry."""
     if not reference:return rendered
+    formats = _PROFILES[_database_profile(rendered)]
     root,datasets = _datasets(reference);list_header,before = _records(reference)
     _new_list,after = _records(rendered);records=[]
     order = [identity for identity in before if identity in after]
@@ -738,8 +879,8 @@ def _preserve_artwork(reference: bytes, rendered: bytes, updated: set[int], *, r
                     preserved=bytearray(child);ni=_u32(child,4);new_ni=_u32(candidate,4)
                     if child[ni+24:ni+28] != candidate[new_ni+24:new_ni+28]:
                         raise StockArtworkError('Preserved artwork pixel format changed')
-                    preserved[ni+20:ni+24]=candidate[new_ni+20:new_ni+24]
-                    candidate=bytes(preserved)
+                    name_child = _images(new, formats)[_u32(child,ni+16)][2]
+                    candidate = _relocate_child(bytes(preserved), name_child, _u32(candidate,new_ni+20))
                 children.append(candidate)
             else:children.append(child)
         if images:raise StockArtworkError('Artwork image format inventory changed')
@@ -835,13 +976,21 @@ def parse_stock_artwork_slots(data: bytes) -> dict[int, StockArtworkSlot]:
     for image_id,raw in records.items():
         images = _images(raw,formats)
         slots[image_id] = StockArtworkSlot(image_id,_u64(raw,20),_u32(raw,48),
-            tuple(sorted((fid,row[0]) for fid,row in images.items())),raw=raw)
+            tuple(sorted((fid,row[0]) for fid,row in images.items())),raw=raw,
+            filenames=tuple(sorted((fid,row[2]) for fid,row in images.items())))
     return slots
+
+
+def declared_stock_artwork_filenames(data: bytes) -> tuple[str, ...]:
+    if not data:return ()
+    slots = parse_stock_artwork_slots(data)
+    names = {slot.filename(fid) for slot in slots.values() for fid,_offset in slot.offsets}
+    return tuple(sorted(names,key=artwork_file_identity))
 
 
 def read_stock_artwork_slots(
     existing_artwork_dir: str | Path,
-) -> tuple[bytes, dict[int, StockArtworkSlot], dict[int, tuple[int, int]]]:
+) -> tuple[bytes, dict[int, StockArtworkSlot], dict[str, tuple[int, int]]]:
     """Read ArtworkDB linkage/offsets without reading any ithmb pixels."""
     artwork_dir = Path(existing_artwork_dir)
     database = artwork_dir / "ArtworkDB"
@@ -851,26 +1000,29 @@ def read_stock_artwork_slots(
     slots = parse_stock_artwork_slots(data)
     formats = _PROFILES[_database_profile(data)]
 
-    files: dict[int, tuple[int, int]] = {}
-    for format_id, (width, height) in formats.items():
-        path = artwork_dir / f"F{format_id}_1.ithmb"
-        if not path.is_file():
-            if slots:
-                raise StockArtworkError(
-                    f"Existing artwork format {format_id} is incomplete")
-            continue
-        stat = path.stat()
-        slot_size = _pixel_size(formats, format_id)
-        if stat.st_size % slot_size:
-            raise StockArtworkError(
-                f"Existing format {format_id} is not fixed-slot aligned")
-        files[format_id] = (stat.st_size, stat.st_mtime_ns)
+    files: dict[str, tuple[int, int]] = {}
+    names = {slot.filename(fid) for slot in slots.values() for fid, _offset in slot.offsets}
+    for path in artwork_dir.glob('F*.ithmb'):
+        try:fid, _ordinal = artwork_file_identity(path.name)
+        except StockArtworkError:continue
+        if fid in formats:names.add(path.name)
+    for name in sorted(names):
+        fid, _ordinal = artwork_file_identity(name)
+        if fid not in formats:
+            raise StockArtworkError('Existing artwork file has an unsupported format')
+        path = artwork_dir / name
+        if path.is_symlink() or not path.is_file():
+            raise StockArtworkError(f'Existing artwork file {name} is incomplete')
+        observed = path.stat()
+        if observed.st_size % _pixel_size(formats, fid):
+            raise StockArtworkError(f'Existing format {fid} is not fixed-slot aligned')
+        files[name] = (observed.st_size, observed.st_mtime_ns)
     for slot in slots.values():
-        for format_id, offset in slot.offsets:
-            size = _pixel_size(formats, format_id)
-            if format_id not in files or offset % size or offset + size > files[format_id][0]:
-                raise StockArtworkError(
-                    f"Existing artwork image {slot.image_id} points outside format {format_id}")
+        for fid, offset in slot.offsets:
+            size = _pixel_size(formats, fid)
+            name = slot.filename(fid)
+            if name not in files or offset % size or offset + size > files[name][0]:
+                raise StockArtworkError(f'Existing artwork image {slot.image_id} points outside format {fid}')
     return data, slots, files
 
 
@@ -880,48 +1032,40 @@ def validate_stock_artwork(
 ) -> None:
     """Validate every MHIT→MHII→MHNI→ithmb link without touching a device."""
     formats = _PROFILES[_profile(rendered.profile)]
-    plans = {
-        int(item.relative_path.name.removeprefix("F").split("_", 1)[0]): item
-        for item in rendered.ithmb_files
-    }
-    if set(plans) != set(formats):
-        raise StockArtworkError(
-            f"Rendered artwork formats are incomplete: {sorted(plans)}")
-    for format_id, (width, height) in formats.items():
-        plan = plans[format_id]
-        expected_name = f"F{format_id}_1.ithmb"
-        if plan.relative_path.name != expected_name:
-            raise StockArtworkError(f"Unexpected ithmb filename: {plan.relative_path}")
-        expected_segment = _pixel_size(formats, format_id)
-        if any(segment.size != expected_segment for segment in plan.segments):
-            raise StockArtworkError(f"Format {format_id} has an invalid segment size")
-        if not rendered.incremental and plan.size != sum(
-                segment.size for segment in plan.segments):
-            raise StockArtworkError(f"Format {format_id} has an invalid total size")
-    if rendered.incremental:
-        ranges: dict[int, list[tuple[int, int]]] = {
-            format_id: [] for format_id in formats}
-        for write in rendered.range_writes:
-            write_plan = plans.get(write.format_id)
-            if write_plan is None or write.relative_path != write_plan.relative_path:
-                raise StockArtworkError("Incremental artwork targets an unknown ithmb")
-            expected = _pixel_size(formats, write.format_id)
-            if (
-                write.segment.size != expected
-                or write.offset % expected
-                or write.offset < 0
-                or write.offset + expected > write_plan.size
-            ):
-                raise StockArtworkError("Incremental artwork range is invalid")
-            ranges[write.format_id].append((write.offset, write.offset + expected))
-        for current in ranges.values():
-            ordered = sorted(current)
-            if any(after[0] < before[1] for before, after in zip(ordered, ordered[1:])):
-                raise StockArtworkError("Incremental artwork ranges overlap")
-    else:
-        segment_counts = {len(plan.segments) for plan in plans.values()}
-        if len(segment_counts) != 1:
-            raise StockArtworkError("Rendered ithmb files have mismatched image counts")
+    plans = {item.relative_path.name: item for item in rendered.ithmb_files}
+    if len(plans) != len(rendered.ithmb_files):
+        raise StockArtworkError('Duplicate artwork file plan')
+    if {artwork_file_identity(name)[0] for name in plans} != set(formats):
+        raise StockArtworkError('Rendered artwork formats are incomplete')
+    counts = {fid: 0 for fid in formats}
+    ranges: dict[str, list[tuple[int,int]]] = {name: [] for name in plans}
+    for name, plan in plans.items():
+        fid, _ordinal = artwork_file_identity(name)
+        if plan.relative_path != Path('iPod_Control/Artwork') / name:
+            raise StockArtworkError('Unexpected ithmb filename')
+        expected = _pixel_size(formats, fid)
+        if plan.size < 0 or any(row.size != expected for row in plan.segments):
+            raise StockArtworkError('Format has an invalid segment size')
+        if plan.size % expected:
+            raise StockArtworkError('Format has an invalid total size')
+        if not rendered.incremental and plan.size != sum(row.size for row in plan.segments):
+            raise StockArtworkError('Format has an invalid total size')
+        counts[fid] += len(plan.segments)
+    for write in rendered.range_writes:
+        name = write.relative_path.name
+        write_plan = plans.get(name)
+        if write_plan is None or write.relative_path != write_plan.relative_path or artwork_file_identity(name)[0] != write.format_id:
+            raise StockArtworkError('Incremental artwork targets an unknown ithmb')
+        expected = _pixel_size(formats, write.format_id)
+        if write.segment.size != expected or write.offset < 0 or write.offset % expected or write.offset+expected > write_plan.size:
+            raise StockArtworkError('Incremental artwork range is invalid')
+        ranges[name].append((write.offset,write.offset+expected))
+    for rows in ranges.values():
+        ordered = sorted(rows)
+        if any(b[0] < a[1] for a,b in zip(ordered,ordered[1:])):
+            raise StockArtworkError('Incremental artwork ranges overlap')
+    if not rendered.incremental and len(set(counts.values())) != 1:
+        raise StockArtworkError('Rendered ithmb files have mismatched image counts')
 
     data = rendered.artwork_db
     if len(data) < 132 or data[:4] != b"mhfd":
@@ -936,8 +1080,8 @@ def validate_stock_artwork(
         image_entries[image_id] = _u64(raw,20)
         images = _images(raw,formats)
         image_offsets[image_id] = tuple(sorted((fid, row[0]) for fid, row in images.items()))
-        for fid,(offset,size) in images.items():
-            if offset % size or offset+size > plans[fid].size:
+        for fid,(offset,size,name) in images.items():
+            if name not in plans or offset % size or offset+size > plans[name].size:
                 raise StockArtworkError('Artwork image points outside its ithmb file')
 
     native_links = {(dbid, image_id): song_id
@@ -984,11 +1128,12 @@ def validate_stock_artwork(
             if (slot.song_id != image_entries[slot.image_id]
                     or slot.source_size != _u32(records[slot.image_id], 48)
                     or slot.offsets != image_offsets[slot.image_id]
+                    or any(slot.filename(fid) != row[2] for fid,row in _images(records[slot.image_id], formats).items())
                     or slot.track_dbids and (len(set(slot.track_dbids)) != len(slot.track_dbids)
                         or set(slot.track_dbids) != linked[slot.image_id])):
                 raise StockArtworkError('Artwork slot references do not match their native links')
     unique_offsets = {
-        tuple(slot.offset(format_id) for format_id in sorted(formats))
+        tuple((slot.filename(format_id),slot.offset(format_id)) for format_id in sorted(formats))
         for slot in rendered.slots
     } if rendered.slots else set()
     if (
@@ -1000,7 +1145,7 @@ def validate_stock_artwork(
         )
         or (
             not rendered.slots
-            and len(plans[min(formats)].segments) != rendered.unique_images
+            and counts[min(formats)] != rendered.unique_images
         )
     ):
         raise StockArtworkError("Rendered artwork linkage/counts failed validation")
@@ -1019,29 +1164,28 @@ def render_stock_artwork(
     formats = _PROFILES[profile]
     if any(_profile(item.profile) != profile for item in prepared_by_dbid.values()):
         raise StockArtworkError('Prepared artwork belongs to a different pixel profile')
-    from clickwheel.ipod.artworkdb_writer.artwork_writer import (  # type: ignore[import-untyped]
-        ArtworkEntry, _read_existing_artwork, _write_mhfd, _write_mhla,
-        _write_mhlf, _write_mhli, _write_mhsd,
+    from clickwheel.ipod.artworkdb_writer.artwork_writer import (
+        ArtworkEntry, _write_mhfd, _write_mhla,
+        _write_mhlf, _write_mhsd,
     )
 
     artwork_dir = Path(existing_artwork_dir)
-    artwork_db_path = artwork_dir / "ArtworkDB"
     reference, existing_slots, _files = read_stock_artwork_slots(artwork_dir)
     if reference and _database_profile(reference) != profile:
         raise StockArtworkError('Existing artwork belongs to a different pixel profile')
     references, native_links = _artwork_links(tracks, existing_slots, native_references, reference)
     effective_ids = {row.dbid: row.image_id for row in native_references.tracks} if native_references else {}
-    existing = _read_existing_artwork(str(artwork_db_path), str(artwork_dir))
+
     originals: dict[int, PreparedStockArtwork] = {}
 
     def preserved(image_id):
         if image_id not in originals:
-            raw = existing.get(image_id)
-            if not raw:
-                raise StockArtworkError(f'Existing artwork link {image_id} cannot be preserved')
-            originals[image_id] = cache.preserve_preconverted(
-                {int(key): bytes(value) for key, value in raw['formats'].items()},
-                source_size=existing_slots[image_id].source_size)
+            slot = existing_slots[image_id]
+            pixels = {}
+            for fid, offset in slot.offsets:
+                path = artwork_dir / slot.filename(fid)
+                pixels[fid] = _read_pixel_slot(path, offset, _pixel_size(formats, fid))
+            originals[image_id] = cache.preserve_preconverted(pixels, source_size=slot.source_size)
         return originals[image_id]
 
     artwork_for_dbid: dict[int, PreparedStockArtwork] = dict(prepared_by_dbid)
@@ -1057,7 +1201,6 @@ def render_stock_artwork(
         return None
 
     selected = []
-    unique_keys = set()
     for track in tracks:
         dbid = int(getattr(track, "dbid", 0) or 0)
         prepared = artwork_for_dbid.get(dbid)
@@ -1068,14 +1211,7 @@ def render_stock_artwork(
         keep_old = old is not None and all(
             prepared.payload(fid).sha256 == preserved(old_id).payload(fid).sha256
             for fid in formats)
-        unique_keys.add(preserved(old_id).cache_key if keep_old else prepared.cache_key)
         selected.append((track, dbid, prepared, old_id, old, keep_old))
-    # Exact effective-key deduplication precedes payload assembly, hashing and
-    # track-link mutation, including when native covers retain their own bytes.
-    for format_id in formats:
-        _check_artwork_capacity(format_id, _pixel_size(formats, format_id) * len(unique_keys),
-                                _files.get(format_id, (0, 0))[0])
-
     reserved_ids = {
         _effective_artwork_id(track, effective_ids)
         for track in tracks
@@ -1085,9 +1221,10 @@ def render_stock_artwork(
     next_id = 100
     unique_payloads: dict[str, PreparedStockArtwork] = {}
     payload_offsets: dict[str, dict[int, int]] = {}
-    segments_by_format: dict[int, list[StockArtworkSegment]] = {
-        format_id: [] for format_id in formats}
-    offsets = {format_id: 0 for format_id in formats}
+    segments_by_file: dict[str, list[StockArtworkSegment]] = {}
+    file_sizes: dict[str, int] = {}
+    filenames_by_cache: dict[str,dict[int,str]] = {}
+    filenames_by_image = {}
     entries: list[ArtworkEntry] = []
     entries_by_id: dict[int, ArtworkEntry] = {}
     format_offsets_map: dict[int, dict[int, int]] = {}
@@ -1119,14 +1256,18 @@ def render_stock_artwork(
         if prepared.cache_key not in payload_offsets:
             unique_payloads[prepared.cache_key] = prepared
             art_offsets: dict[int, int] = {}
+            names = {}
             for format_id in formats:
                 payload = prepared.payload(format_id)
-                art_offsets[format_id] = offsets[format_id]
-                segments_by_format[format_id].append(StockArtworkSegment(
+                name, offset = _allocate_file(format_id, payload.size, file_sizes, {name:row[0] for name,row in _files.items()})
+                names[format_id] = name
+                art_offsets[format_id] = offset
+                segments_by_file.setdefault(name, []).append(StockArtworkSegment(
                     payload.path, payload.size, payload.sha256))
-                offsets[format_id] += payload.size
             payload_offsets[prepared.cache_key] = art_offsets
+            filenames_by_cache[prepared.cache_key] = names
         format_offsets_map[image_id] = dict(payload_offsets[prepared.cache_key])
+        filenames_by_image[image_id] = filenames_by_cache[prepared.cache_key]
 
         if image_id not in entries_by_id:
             entry = ArtworkEntry(
@@ -1159,16 +1300,16 @@ def render_stock_artwork(
         return None
 
     ithmb_files: list[StockIthmbPlan] = []
-    for format_id in sorted(formats):
-        segments = segments_by_format[format_id]
+    for name in sorted(segments_by_file, key=artwork_file_identity):
+        segments = segments_by_file[name]
         ithmb_files.append(StockIthmbPlan(
-            relative_path=Path("iPod_Control") / "Artwork" / f"F{format_id}_1.ithmb",
+            relative_path=Path("iPod_Control") / "Artwork" / name,
             segments=tuple(segments),
             size=sum(item.size for item in segments),
             sha256=_combined_sha256(segments),
         ))
 
-    mhli = _write_mhli(entries, format_offsets_map)
+    mhli = _segmented_mhli(entries, format_offsets_map, filenames_by_image)
     mhla = _write_mhla()
     image_sizes = {
         format_id: _pixel_size(formats, format_id)
@@ -1194,6 +1335,7 @@ def render_stock_artwork(
                 tuple(sorted(format_offsets_map[entry.img_id].items())),
                 cache_keys[entry.img_id],
                 track_dbids=tuple(final_references[entry.img_id]),
+                filenames=tuple(sorted(filenames_by_image[entry.img_id].items())),
             )
             for entry in entries
         ),
@@ -1223,7 +1365,7 @@ def render_incremental_stock_artwork(
     ArtworkDB/iTunesDB pair is published.
     """
     from clickwheel.ipod.artworkdb_writer.artwork_writer import (
-        ArtworkEntry, _write_mhfd, _write_mhla, _write_mhlf, _write_mhli, _write_mhsd,
+        ArtworkEntry, _write_mhfd, _write_mhla, _write_mhlf, _write_mhsd,
     )
 
     artwork_dir = Path(existing_artwork_dir)
@@ -1237,8 +1379,8 @@ def render_incremental_stock_artwork(
     formats = _PROFILES[profile]
     if any(_profile(item.profile) != profile for item in prepared_by_dbid.values()):
         raise StockArtworkError('Prepared artwork belongs to a different pixel profile')
-    if set(file_state) != set(formats):
-        raise StockArtworkError("Incremental artwork files are incomplete")
+    # Indexed slots already prove their files in read_stock_artwork_slots.
+    # An empty native image list can acquire its first files exclusively.
     references, native_links = _artwork_links(tracks, existing, native_references, reference)
     effective_ids = {row.dbid: row.image_id for row in native_references.tracks} if native_references else {}
 
@@ -1248,39 +1390,29 @@ def render_incremental_stock_artwork(
     used_ids: set[int] = set()
     next_id = max(100,_u32(reference,28))
 
-    referenced: dict[int, set[int]] = {format_id: set() for format_id in formats}
+    referenced: dict[str,set[int]] = {name: set() for name in file_state}
     for slot in existing.values():
-        for format_id, offset in slot.offsets:
-            referenced[format_id].add(offset)
-    free: dict[int, _FreeArtworkSlots] = {}
-    final_sizes = {format_id: file_state[format_id][0] for format_id in formats}
-    for format_id, (width, height) in formats.items():
-        slot_size = _pixel_size(formats, format_id)
-        free[format_id] = _FreeArtworkSlots([
-            offset for offset in (range(0, final_sizes[format_id], slot_size) if prepared_by_dbid else ())
-            if offset not in referenced[format_id]
-        ])
+        for fid, offset in slot.offsets:
+            referenced[slot.filename(fid)].add(offset)
+    free = {}
+    final_sizes = {name: row[0] for name,row in file_state.items()}
+    for name in file_state:
+        fid, _ordinal = artwork_file_identity(name)
+        size = _pixel_size(formats, fid)
+        free[name] = _FreeArtworkSlots([offset for offset in
+            (range(0,final_sizes[name],size) if prepared_by_dbid else ()) if offset not in referenced[name]])
+    pixel_hashes: dict[tuple[str,int],str] = {}
 
-    pixel_hashes: dict[tuple[int, int], str] = {}
-
-    def pixel_hash(format_id: int, offset: int, size: int) -> str | None:
-        """Hash one existing fixed-size slot at most once during this plan."""
-        cache_key = (format_id, offset)
-        digest = pixel_hashes.get(cache_key)
-        if digest is not None:
-            return digest
-        path = artwork_dir / f"F{format_id}_1.ithmb"
+    def pixel_hash(format_id, offset, size, name=None):
+        name = name or artwork_filename(format_id)
+        key = (name,offset)
+        if key in pixel_hashes:return pixel_hashes[key]
         try:
-            with path.open("rb") as source:
-                source.seek(offset)
-                pixels = source.read(size)
-        except OSError:
-            return None
-        if len(pixels) != size:
-            return None
-        digest = _sha256_bytes(pixels)
-        pixel_hashes[cache_key] = digest
-        return digest
+            pixels = _read_pixel_slot(artwork_dir/name, offset, size)
+        except OSError:return None
+        if len(pixels)!=size:return None
+        pixel_hashes[key]=_sha256_bytes(pixels)
+        return pixel_hashes[key]
 
     def pixels_match(
         slot: StockArtworkSlot,
@@ -1292,19 +1424,21 @@ def render_incremental_stock_artwork(
             return False
         for format_id, offset in offsets.items():
             payload = prepared.payload(format_id)
-            if pixel_hash(format_id, offset, payload.size) != payload.sha256:
+            if pixel_hash(format_id, offset, payload.size, slot.filename(format_id)) != payload.sha256:
                 return False
         return True
 
-    def matching_free_offset(
-        format_id: int,
-        payload: StockArtworkPayload,
-    ) -> int | None:
-        """Consume a free slot whose existing pixels already match payload."""
-        return free[format_id].pop_matching(payload.sha256,
-            lambda offset: pixel_hash(format_id, offset, payload.size))
+    def matching_free_offset(format_id, payload):
+        for name in sorted(free, key=artwork_file_identity):
+            if artwork_file_identity(name)[0]!=format_id:continue
+            offset=free[name].pop_matching(payload.sha256,
+                lambda offset: pixel_hash(format_id,offset,payload.size,name))
+            if offset is not None:return name,offset
+        return None
 
     offsets_by_cache: dict[str, dict[int, int]] = {}
+    filenames_by_cache: dict[str,dict[int,str]] = {}
+    filenames_by_image = {}
     for dbid_text, row in known.items():
         try:
             image_id = int(row.get("image_id") or 0)
@@ -1318,8 +1452,10 @@ def render_incremental_stock_artwork(
                 cache_key and live is not None
                 and int(dbid_text) in references.get(image_id, ())
                 and offsets == dict(live.offsets)
+                and _cached_filenames(row, formats) == {fid:live.filename(fid) for fid in formats}
             ):
                 offsets_by_cache.setdefault(cache_key, offsets)
+                filenames_by_cache.setdefault(cache_key, {fid:live.filename(fid) for fid in formats})
         except (TypeError, ValueError):
             continue
 
@@ -1346,22 +1482,32 @@ def render_incremental_stock_artwork(
             continue
 
         cache_key = known_key
-        keep_old = old is not None and (prepared is None or (
-            known_key == prepared.cache_key
-            and int(known_row.get('image_id') or 0) == old.image_id
-            and dict(old.offsets) == {
-                int(key): int(value)
-                for key, value in dict(known_row.get('offsets') or {}).items()
-            }) or pixels_match(old, prepared))
+        if old is None:
+            keep_old = False
+        elif prepared is None:
+            keep_old = True
+        else:
+            cached_reference_matches = (
+                known_key == prepared.cache_key
+                and int(known_row.get('image_id') or 0) == old.image_id
+                and _cached_filenames(known_row, formats) == {fid: old.filename(fid) for fid in formats}
+                and dict(old.offsets) == {
+                    int(key): int(value)
+                    for key, value in dict(known_row.get('offsets') or {}).items()
+                }
+            )
+            keep_old = cached_reference_matches or pixels_match(old, prepared)
         if keep_old:
             assert old is not None
             offsets = dict(old.offsets)
+            filenames = {fid:old.filename(fid) for fid in formats}
             source_size = old.source_size
             image_id = old.image_id
             song_id = old.song_id
             if prepared is not None:
                 cache_key = prepared.cache_key
                 offsets_by_cache.setdefault(cache_key, offsets)
+                filenames_by_cache.setdefault(cache_key, filenames)
         else:
             assert prepared is not None
             if old is not None and old.song_id == dbid and references[old_id] == {dbid}:
@@ -1377,39 +1523,35 @@ def render_incremental_stock_artwork(
                 offsets_by_cache.get(cache_key) or newly_allocated.get(cache_key))
             if cached_offsets is None:
                 offsets = {}
+                filenames = {}
                 for format_id in sorted(formats):
                     payload = prepared.payload(format_id)
-                    matched_offset = matching_free_offset(format_id, payload)
-                    if matched_offset is not None:
-                        offset = matched_offset
+                    matched = matching_free_offset(format_id,payload)
+                    if matched is not None:
+                        name,offset=matched
                     else:
-                        available = free[format_id].pop_first()
-                        if available is not None:
-                            offset = available
-                        else:
-                            offset = final_sizes[format_id]
-                            _check_artwork_capacity(format_id, offset + payload.size,
-                                                    file_state[format_id][0])
-                            final_sizes[format_id] += payload.size
-                    offsets[format_id] = offset
-                    if matched_offset is None:
-                        writes.append(StockArtworkRangeWrite(
-                            format_id=format_id,
-                            relative_path=(
-                                Path("iPod_Control") / "Artwork"
-                                / f"F{format_id}_1.ithmb"
-                            ),
-                            offset=offset,
-                            segment=StockArtworkSegment(
-                                payload.path, payload.size, payload.sha256),
-                        ))
-                newly_allocated[cache_key] = offsets
+                        available=None
+                        for name in sorted(free,key=artwork_file_identity):
+                            if artwork_file_identity(name)[0]!=format_id:continue
+                            free_offset=free[name].pop_first()
+                            if free_offset is not None:
+                                available=(name,free_offset);break
+                        name,offset=available if available is not None else _allocate_file(format_id,payload.size,final_sizes)
+                    offsets[format_id]=offset;filenames[format_id]=name
+                    if matched is None:
+                        writes.append(StockArtworkRangeWrite(format_id,
+                            Path('iPod_Control/Artwork')/name,offset,
+                            StockArtworkSegment(payload.path,payload.size,payload.sha256)))
+                newly_allocated[cache_key]=offsets
+                filenames_by_cache[cache_key]=filenames
             else:
-                offsets = cached_offsets
+                offsets=cached_offsets
+                filenames=filenames_by_cache[cache_key]
             source_size = prepared.source_size
 
         used_ids.add(image_id)
         format_offsets_map[image_id] = dict(offsets)
+        filenames_by_image[image_id] = dict(filenames)
         if image_id not in entries_by_id:
             entry = ArtworkEntry(
                 img_id=image_id,
@@ -1432,7 +1574,8 @@ def render_incremental_stock_artwork(
         entries_by_id[image_id].track_dbids.append(dbid)
         final_references.setdefault(image_id, []).append(dbid)
         if prepared is not None and (old is None or old.image_id != image_id
-                or old.source_size != source_size or old.offsets != tuple(sorted(offsets.items()))):
+                or old.source_size != source_size or old.offsets != tuple(sorted(offsets.items()))
+                or any(old.filename(fid)!=filenames[fid] for fid in formats)):
             updated_dbids.append(dbid)
             updated_images.add(image_id)
         if not keep_old or int(getattr(track, 'mhii_link', 0) or 0):
@@ -1445,9 +1588,10 @@ def render_incremental_stock_artwork(
         return None
     slots = [StockArtworkSlot(entry.img_id, entry.song_id, entry.src_img_size,
              tuple(sorted(format_offsets_map[entry.img_id].items())), cache_keys[entry.img_id],
-             track_dbids=tuple(final_references[entry.img_id])) for entry in entries]
+             track_dbids=tuple(final_references[entry.img_id]),
+             filenames=tuple(sorted(filenames_by_image[entry.img_id].items()))) for entry in entries]
 
-    mhli = _write_mhli(entries, format_offsets_map)
+    mhli = _segmented_mhli(entries, format_offsets_map, filenames_by_image)
     mhla = _write_mhla()
     image_sizes = {
         format_id: _pixel_size(formats, format_id)
@@ -1462,17 +1606,18 @@ def render_incremental_stock_artwork(
     plans = tuple(
         StockIthmbPlan(
             relative_path=(
-                Path("iPod_Control") / "Artwork" / f"F{format_id}_1.ithmb"),
+                Path("iPod_Control") / "Artwork" / name),
             segments=(),
-            size=final_sizes[format_id],
+            size=final_sizes[name],
             sha256="",
-            before_size=file_state[format_id][0],
-            before_mtime_ns=file_state[format_id][1],
+            before_size=file_state.get(name,(0,0))[0],
+            before_mtime_ns=file_state.get(name,(0,0))[1],
+            before_exists=name in file_state,
         )
-        for format_id in sorted(formats)
+        for name in sorted(final_sizes,key=artwork_file_identity)
     )
     unique_offsets = {
-        tuple(slot.offset(format_id) for format_id in sorted(formats))
+        tuple((slot.filename(format_id),slot.offset(format_id)) for format_id in sorted(formats))
         for slot in slots
     }
     artwork_db = _preserve_artwork(reference,artwork_db,updated_images)

@@ -32,6 +32,105 @@ class IpodExportEntries(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_cross_target_dual_drop_refuses_without_losing_or_retargeting_the_active_queue(self):
+        first, second = '/generated/FIRST', '/generated/SECOND'
+        active = Playlist('Active', [], [], pid='active')
+        another = Playlist('Another', [], [], pid='another')
+        library = Library({}, [active, another], Path('/generated/source.xml'))
+        owner = SimpleNamespace(lib=library, _export_batch=None,
+            _device_profiles={first: SimpleNamespace(kind='dual_boot'), second: SimpleNamespace(kind='dual_boot')},
+            _dual_active_device=first, _dual_active_playlist_keys={'active'},
+            _dual_batch_keys={'active'}, _dual_sync_queue={first: []}, _pending_device_operation=None,
+            _dual_batch_generation=object(), _dual_batch_names=['Active'], _dual_batch_total_tracks=0,
+            _dual_active_preconfirmed=False, _ipod_export_progress=None,
+            _resolve_jobs=mock.Mock(), _confirm_dual_ipod_drop=lambda *_args: True,
+            _flash_status=mock.Mock(), _start_confirmed_dual_jobs=mock.Mock())
+        owner._merge_device_playlists = MainWindow._merge_device_playlists
+        owner._queue_dual_ipod_playlists = MethodType(MainWindow._queue_dual_ipod_playlists, owner)
+        generation = owner._dual_batch_generation
+        for playlist in (active, another):
+            with self.subTest(playlist=playlist.pid):
+                owner._resolve_jobs.return_value = [playlist]
+                owner._flash_status.reset_mock()
+                MainWindow._on_device_drop(owner, second, [('playlist', playlist.pid)])
+                self.assertEqual(owner._dual_sync_queue, {first: []})
+                self.assertEqual(owner._dual_batch_keys, {'active'})
+                self.assertEqual(owner._dual_batch_names, ['Active'])
+                self.assertIs(owner._dual_batch_generation, generation)
+                owner._flash_status.assert_called_once()
+                self.assertIn('iPod export', owner._flash_status.call_args.args[0])
+                self.assertIn('in progress', owner._flash_status.call_args.args[0])
+        owner._resolve_jobs.return_value = [another]
+        MainWindow._on_device_drop(owner, first, [('playlist', another.pid)])
+        self.assertEqual(owner._dual_sync_queue, {first: [another]})
+        self.assertEqual(owner._dual_batch_keys, {'active', 'another'})
+
+    def test_drops_during_initial_dual_capture_keep_its_target_and_original_selection(self):
+        first, second = '/generated/FIRST', '/generated/SECOND'
+        active = Playlist('Active', [], [], pid='active')
+        another = Playlist('Another', [], [], pid='another')
+        library = Library({}, [active, another], Path('/generated/source.xml'))
+        request = dict(kind='dual', dev=first, selection=(('active', '', ''),), options={})
+        owner = SimpleNamespace(lib=library, _export_batch=None,
+            _device_profiles={first: SimpleNamespace(kind='dual_boot'), second: SimpleNamespace(kind='dual_boot')},
+            _dual_active_device='', _dual_active_playlist_keys=set(), _source_sync_waiting=[request],
+            _dual_batch_keys={'active'}, _dual_sync_queue={first: []}, _pending_device_operation=None,
+            _dual_batch_generation=object(), _dual_batch_names=['Active'], _dual_batch_total_tracks=0,
+            _dual_active_preconfirmed=False, _ipod_export_progress=None,
+            _resolve_jobs=mock.Mock(), _confirm_dual_ipod_drop=lambda *_args: True,
+            _flash_status=mock.Mock(), _start_confirmed_dual_jobs=mock.Mock())
+        owner._merge_device_playlists = MainWindow._merge_device_playlists
+        owner._queue_dual_ipod_playlists = MethodType(MainWindow._queue_dual_ipod_playlists, owner)
+        for target, playlist in ((second, active), (second, another), (first, active)):
+            owner._resolve_jobs.return_value = [playlist]
+            MainWindow._on_device_drop(owner, target, [('playlist', playlist.pid)])
+            self.assertEqual(owner._dual_sync_queue, {first: []})
+            self.assertEqual(owner._dual_batch_keys, {'active'})
+            self.assertEqual(owner._source_sync_waiting, [request])
+            owner._start_confirmed_dual_jobs.assert_not_called()
+        owner._resolve_jobs.return_value = [another]
+        MainWindow._on_device_drop(owner, first, [('playlist', another.pid)])
+        self.assertEqual(owner._dual_sync_queue, {first: [another]})
+        self.assertEqual(owner._dual_batch_keys, {'active', 'another'})
+        owner._start_confirmed_dual_jobs.assert_not_called()
+
+    def test_scan_wait_queue_requires_its_exact_callback_target_and_dual_action(self):
+        first,second='/generated/FIRST','/generated/SECOND'
+        playlist=Playlist('Another',[],[],pid='another')
+        library=Library({},[playlist],Path('/generated/source.xml'))
+        def waiting():
+            pass
+        waiting._dual_action='sync';waiting._dual_playlist_keys=frozenset({'active'})
+        owner=SimpleNamespace(lib=library,_export_batch=None,
+            _device_profiles={first:SimpleNamespace(kind='dual_boot'),second:SimpleNamespace(kind='dual_boot')},
+            _dual_active_device='',_dual_active_playlist_keys=set(),_source_sync_waiting=None,
+            _dual_batch_keys={'active'},_dual_sync_queue={first:[]},_pending_device_operation=waiting,
+            _pending_device_operation_binding=(waiting,first),_dual_batch_generation=object(),
+            _dual_batch_names=['Active'],_dual_batch_total_tracks=0,_dual_active_preconfirmed=False,
+            _ipod_export_progress=None,_resolve_jobs=lambda *_args:[playlist],
+            _confirm_dual_ipod_drop=lambda *_args:True,_flash_status=mock.Mock(),
+            _start_confirmed_dual_jobs=mock.Mock())
+        owner._merge_device_playlists=MainWindow._merge_device_playlists
+        owner._queue_dual_ipod_playlists=MethodType(MainWindow._queue_dual_ipod_playlists,owner)
+        MainWindow._on_device_drop(owner,second,[('playlist','another')])
+        self.assertEqual(owner._dual_sync_queue,{first:[]})
+        # A stale binding cannot infer ownership even with only one dual device.
+        owner._device_profiles.pop(second)
+        def successor():
+            pass
+        successor._dual_action='sync';successor._dual_playlist_keys=frozenset({'successor'})
+        owner._pending_device_operation=successor
+        MainWindow._on_device_drop(owner,first,[('playlist','another')])
+        self.assertEqual(owner._dual_sync_queue,{first:[]})
+        owner._pending_device_operation=waiting
+        waiting._dual_action='order'
+        MainWindow._on_device_drop(owner,first,[('playlist','another')])
+        self.assertEqual(owner._dual_sync_queue,{first:[]})
+        waiting._dual_action='sync'
+        MainWindow._on_device_drop(owner,first,[('playlist','another')])
+        self.assertEqual(owner._dual_sync_queue,{first:[playlist]})
+        owner._start_confirmed_dual_jobs.assert_not_called()
+
     def generated(self):
         owner = plan_host(self)
         track = Track('one', 'Original title', 'Original artist', 'file:///generated/one.wav')
@@ -251,10 +350,18 @@ class IpodExportEntries(unittest.TestCase):
                     owner._stop_pulse=mock.Mock();owner._export_target_result=mock.Mock()
                     owner._set_status_text=mock.Mock();owner._refresh_devices=mock.Mock()
                     owner._reset_dual_batch=mock.Mock();owner._commit_dual_ipod_plan=mock.Mock()
+                    owner._finalize_ipod_operation=mock.Mock()
                     owner.progress.value.return_value=0
                     if expired:capture.require_current.side_effect=ValueError('Selected conversion or artwork changed')
-                    with mock.patch('desktop.app.QMessageBox.warning'):
+                    with mock.patch('desktop.app.QMessageBox.warning') as failure:
                         MainWindow._on_dual_ipod_plan(owner,'/generated/IPOD',plan,_export_capture=capture)
+                        if expired and preconfirmed:
+                            owner._finalize_ipod_operation.assert_called_once()
+                            self.assertTrue(owner._finalize_ipod_operation.call_args.kwargs['operation_failed'])
+                            failure.assert_not_called()
+                            owner._finalize_ipod_operation.call_args.args[1]()
+                        else:owner._finalize_ipod_operation.assert_not_called()
+                        if expired:failure.assert_called_once()
                     if expired:
                         owner._commit_dual_ipod_plan.assert_not_called()
                         self.assertIn('Selected conversion or artwork changed',str(owner._export_target_result.call_args.args[1]))
@@ -282,6 +389,8 @@ class IpodExportEntries(unittest.TestCase):
                 owner._dual_active_device = dev
                 owner._dual_active_playlist_keys = {'cust:Favorites'}
                 owner._dual_active_preconfirmed = False
+                owner._dual_sync_queue = {}
+                owner._dual_batch_generation = None
                 owner._dual_active_confirmed = True
                 owner._dual_active_action = 'sync';owner._dual_active_track_total = 2
                 owner._dual_commit_worker = None

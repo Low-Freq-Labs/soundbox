@@ -134,6 +134,97 @@ class StockAudioReuse(unittest.TestCase):
         self.assertFalse(repeated.copies)
         self.assertEqual(repeated.final_track_count,1)
 
+    def test_folder_aliases_with_identical_images_at_distinct_paths_reuse_exported_audio(self):
+        f=self.fixture
+        original=self.library.tracks_by_id['old']
+        alias=replace(original,track_id='alias')
+        one=Playlist('First',[],['old'],pid='first')
+        two=Playlist('Second',[],['alias','old'],pid='second')
+        library=replace(self.library,tracks_by_id={'old':original,'alias':alias},playlists=[one,two])
+        image=f.base/'old.jpg';Image.new('RGB',(300,300),(12,34,56)).save(image,'JPEG')
+        other=f.base/'alias.jpg';shutil.copy2(image,other)
+        options=dict(art_cache=fixtures._FixtureArtCache({'old':image,'alias':other}),
+            stock_art_cache=f.stock_art_cache,
+            display_rows={tid:dict(track.to_row(),id=tid) for tid,track in library.tracks_by_id.items()})
+        first=self.plan(library,[one],**options);stock_ipod.commit_stock_ipod_sync(first)
+        audio={path:path.read_bytes() for path in (f.ipod/'iPod_Control/Music').rglob('*') if path.is_file()}
+        try:
+            folder=self.plan(library,[one,two],**options)
+        except stock_ipod.StockIpodError as exc:
+            if 'different metadata or artwork' not in str(exc):
+                raise
+            self.fail('Identical shared-song artwork was rejected because its cache filenames differ')
+        self.assertFalse(folder.copies);self.assertFalse(folder.rewrites)
+        self.assertEqual(folder.final_track_count,1)
+        stock_ipod.commit_stock_ipod_sync(folder)
+        native=read_ipod(f.ipod)
+        self.assertEqual([len(row['items']) for row in native['mhlp'] if row['Title'] in {'First','Second'}],[1,2])
+        self.assertEqual({path:path.read_bytes() for path in audio},audio)
+        repeated=self.plan(library,[one,two],**options)
+        self.assertFalse(repeated.requires_commit)
+        self.assertFalse(repeated.copies);self.assertFalse(repeated.rewrites)
+
+    def test_shared_file_genuine_metadata_or_image_difference_still_preserves_device(self):
+        f=self.fixture;original=self.library.tracks_by_id['old']
+        image=f.base/'old.jpg';Image.new('RGB',(300,300),'red').save(image,'JPEG')
+        other=f.base/'alias.jpg';Image.new('RGB',(300,300),'blue').save(other,'JPEG')
+        playlist=Playlist('Aliases',[],['old','alias'],pid='aliases')
+        before=f._snapshot(f.ipod)
+        for title,art in ((original.name,other),('Different title',image)):
+            alias=replace(original,track_id='alias',name=title)
+            library=replace(self.library,tracks_by_id={'old':original,'alias':alias},playlists=[playlist])
+            with self.assertRaisesRegex(stock_ipod.StockIpodError,'different metadata or artwork'):
+                self.plan(library,[playlist],art_cache=fixtures._FixtureArtCache({'old':image,'alias':art}),
+                          stock_art_cache=f.stock_art_cache)
+            self.assertEqual(f._snapshot(f.ipod),before)
+
+    def test_alias_artwork_changed_after_preparation_refuses_before_device_writes(self):
+        f=self.fixture;original=self.library.tracks_by_id['old']
+        alias=replace(original,track_id='alias')
+        playlist=Playlist('Aliases',[],['old','alias'],pid='aliases')
+        library=replace(self.library,tracks_by_id={'old':original,'alias':alias},playlists=[playlist])
+        image=f.base/'old.jpg';Image.new('RGB',(300,300),'red').save(image,'JPEG')
+        other=f.base/'alias.jpg';shutil.copy2(image,other)
+        before=f._snapshot(f.ipod)
+        render=stock_ipod.render_stock_artwork
+        def change_after_render(*args,**kwargs):
+            result=render(*args,**kwargs)
+            Image.new('RGB',(300,300),'blue').save(other,'JPEG')
+            return result
+        with mock.patch.object(stock_ipod,'render_stock_artwork',change_after_render):
+            with self.assertRaisesRegex(ValueError,'artwork changed'):
+                self.plan(library,[playlist],art_cache=fixtures._FixtureArtCache({'old':image,'alias':other}),
+                          stock_art_cache=f.stock_art_cache)
+        self.assertEqual(f._snapshot(f.ipod),before)
+
+    def test_artwork_leaf_replaced_by_fifo_cannot_block_capture(self):
+        import subprocess
+        import sys
+        image=self.fixture.base/'replaced-image.jpg';image.write_bytes(b'generated image bytes')
+        program='''
+import os,sys
+from pathlib import Path
+from unittest import mock
+from soundbox.ipod_export_metadata import ArtworkAliasProofs
+image=Path(sys.argv[1]);original=Path.stat;changed=False
+def replace(path,*args,**kwargs):
+    global changed
+    observed=original(path,*args,**kwargs)
+    if path==image and not changed:
+        changed=True;image.unlink();os.mkfifo(image)
+    return observed
+with mock.patch.object(Path,'stat',replace):
+    try:ArtworkAliasProofs().digest(str(image))
+    except (OSError,ValueError):print('refused')
+    else:raise AssertionError('Nonregular artwork was admitted')
+'''
+        try:
+            result=subprocess.run([sys.executable,'-c',program,str(image)],capture_output=True,text=True,timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail('Artwork capture blocked on a replaced FIFO')
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(result.stdout.strip(),'refused')
+
     def test_distinct_red_blue_covers_stay_with_their_source_records_after_reorder(self):
         f=self.fixture;images={}
         for key,color in [('old',(230,10,10)),('alternate',(10,10,230))]:

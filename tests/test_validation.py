@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -353,3 +354,135 @@ class GateFailureLifecycle(unittest.TestCase):
                              {'broken':37, 'other':0})
             self.assertNotIn('tests', record)
             faults.assert_not_called()
+
+
+class AssertionAdmission(unittest.TestCase):
+    def child(self, code, *arguments, flags=(), optimize=None):
+        environment = dict(os.environ)
+        environment.pop('PYTHONOPTIMIZE', None)
+        if optimize is not None:
+            environment['PYTHONOPTIMIZE'] = optimize
+        return subprocess.run([sys.executable, *flags, '-c', code, *map(str, arguments)],
+            cwd=validation.ROOT, env=environment, capture_output=True, text=True, timeout=15)
+
+    def test_optimized_direct_and_programmatic_release_cannot_credit_or_replace_receipt(self):
+        code = '''
+import json,sys
+from pathlib import Path
+from types import SimpleNamespace
+from scripts import validation
+root=Path(sys.argv[1]);action=sys.argv[2]
+validation.DIRECTORY=root
+validation.RECEIPT=root/'release.json'
+validation.inputs.capture=lambda:dict(repository={},environment={})
+def forbidden(*args,**kwargs):
+    (root/'stage-ran').write_text('Forbidden stage')
+    raise RuntimeError('A validation stage ran without assertion admission')
+validation.run_stage=forbidden
+try:
+    if action=='release':validation.release(SimpleNamespace(workers=1))
+    elif action=='verify':validation.verify_current()
+    else:
+        sys.argv=['validation','--verify']
+        validation.main()
+except ValueError as error:
+    print(str(error),file=sys.stderr)
+    raise SystemExit(2)
+raise SystemExit('Optimized validation was admitted')
+'''
+        for flags, optimize in ((('-O',), None), (('-OO',), '0'), ((), '1')):
+            for action in ('release', 'verify', 'main'):
+                with self.subTest(flags=flags, optimize=optimize, action=action), tempfile.TemporaryDirectory() as area:
+                    root = Path(area)
+                    receipt = root/'release.json'
+                    original = b'{"version":1,"status":"passed","sentinel":"retained original"}'
+                    receipt.write_bytes(original)
+                    result = self.child(code, root, action, flags=flags, optimize=optimize)
+                    self.assertEqual(result.returncode, 2, result.stdout+result.stderr)
+                    self.assertIn('Python assertions must be enabled', result.stderr)
+                    self.assertFalse((root/'stage-ran').exists())
+                    self.assertEqual(receipt.read_bytes(), original)
+
+    def test_focused_entry_refuses_optimization_before_cases_but_normal_zero_runs(self):
+        code = '''
+import sys,unittest
+from pathlib import Path
+from scripts import check_tests
+root=Path(sys.argv[1])
+class GeneratedCase(unittest.TestCase):
+    def test_runs(self):
+        (root/'case-ran').write_text('Executed actual generated case')
+        self.assertEqual(2+2,4)
+check_tests.focused_cases=lambda _selectors:[GeneratedCase('test_runs')]
+sys.argv=['generated','--focus','test_generated.GeneratedCase.test_runs','--report',str(root/'report.json')]
+try:
+    raise SystemExit(check_tests.main())
+except ValueError as error:
+    print(str(error),file=sys.stderr)
+    raise SystemExit(2)
+'''
+        for flags, optimize, accepted in ((('-O',), None, False), ((), '1', False),
+                                          ((), '0', True), ((), None, True)):
+            with self.subTest(flags=flags, optimize=optimize), tempfile.TemporaryDirectory() as area:
+                root = Path(area)
+                result = self.child(code, root, flags=flags, optimize=optimize)
+                self.assertEqual(result.returncode, 0 if accepted else 2, result.stdout+result.stderr)
+                self.assertEqual((root/'case-ran').exists(), accepted)
+                self.assertEqual((root/'report.json').exists(), accepted)
+                if accepted:
+                    report = json.loads((root/'report.json').read_bytes())
+                    self.assertTrue(report['passed'])
+                    self.assertEqual(report['ran'], 1)
+                    self.assertEqual(report['executed'], report['selected'])
+                else:
+                    self.assertIn('Python assertions must be enabled', result.stderr)
+
+    def test_cli_bootstrap_and_owned_probe_construction_refuse_optimization(self):
+        for script in ('validation.py', 'check_tests.py'):
+            for flags, optimize, accepted in ((('-O',), None, False), ((), '1', False), ((), '0', True)):
+                with self.subTest(script=script, flags=flags, optimize=optimize):
+                    code = "import runpy,sys;target=sys.argv[1];sys.argv=[target,'--help'];runpy.run_path(target,run_name='__main__')"
+                    result = self.child(code, validation.ROOT/'scripts'/script, flags=flags, optimize=optimize)
+                    self.assertEqual(result.returncode == 0, accepted, result.stdout+result.stderr)
+                    self.assertIn('usage:' if accepted else 'Python assertions must be enabled',
+                                  result.stdout if accepted else result.stderr)
+        code = '''
+from scripts.check_tests import qt_test_python_command
+try:qt_test_python_command("assert False, 'This payload must retain assertions'")
+except ValueError as error:
+    print(error)
+    raise SystemExit(2)
+raise SystemExit('Optimized probe construction was admitted')
+'''
+        result = self.child(code, optimize='1')
+        self.assertEqual(result.returncode, 2, result.stdout+result.stderr)
+        self.assertIn('Python assertions must be enabled', result.stdout)
+        code = '''
+import subprocess
+from scripts.check_tests import qt_test_python_command
+command=qt_test_python_command("assert False, 'Generated assertion remains active'",platform='offscreen')
+result=subprocess.run(command,capture_output=True,text=True,timeout=5)
+print(result.stderr)
+raise SystemExit(result.returncode)
+'''
+        result = self.child(code, optimize='0')
+        self.assertEqual(result.returncode, 1, result.stdout+result.stderr)
+        self.assertIn('AssertionError: Generated assertion remains active', result.stdout)
+
+    def test_environment_fingerprint_binds_actual_and_inherited_optimization(self):
+        with mock.patch.object(validation_inputs, 'tool_inputs', return_value={}), \
+                mock.patch.object(validation_inputs.metadata, 'distributions', return_value=[]), \
+                mock.patch.dict(os.environ, {'PYTHONOPTIMIZE': '0'}):
+            baseline = validation_inputs.environment_inputs()
+            self.assertEqual(baseline['optimization'], dict(level=sys.flags.optimize, inherited='0'))
+            validation_inputs.require_assertions_enabled()
+            with mock.patch.object(validation_inputs.sys, 'flags', SimpleNamespace(optimize=1)):
+                changed = validation_inputs.environment_inputs()
+                self.assertNotEqual(changed, baseline)
+                with self.assertRaisesRegex(ValueError, 'Python assertions'):
+                    validation_inputs.require_assertions_enabled()
+            with mock.patch.dict(os.environ, {'PYTHONOPTIMIZE': '1'}):
+                changed = validation_inputs.environment_inputs()
+                self.assertNotEqual(changed, baseline)
+                with self.assertRaisesRegex(ValueError, 'Python assertions'):
+                    validation_inputs.require_assertions_enabled()

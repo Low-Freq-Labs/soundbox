@@ -159,6 +159,9 @@ QPushButton#ShortcutKey {{ background: {PANEL2}; color: {TEXT_HI}; }}
 QPushButton#ShortcutRemove {{ padding: 4px; color: {TEXT_DIM}; }}
 #SettingsSection {{ color: {TEXT_DIM}; font-size: 10px; font-weight: 700;
     letter-spacing: 1.5px; padding: 0 0 5px 0; border-bottom: 1px solid {BORDER}; }}
+QToolButton#SettingsSection {{ background: transparent; text-align: left;
+    border: none; border-bottom: 1px solid {BORDER}; padding: 6px 0; }}
+QToolButton#SettingsSection:hover {{ color: {TEXT_HI}; }}
 #SettingsTitle {{ color: {TEXT_HI}; font-size: 13px; background: transparent; }}
 #SettingsTitle:disabled {{ color: {TEXT_DIM}; }}
 #SettingsSub {{ color: {TEXT_DIM}; font-size: 11px; background: transparent; }}

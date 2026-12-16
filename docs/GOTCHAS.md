@@ -146,6 +146,11 @@ A matching digest proves captured bytes, not an arbitrary newer file's identity.
 Require stable before/opened/closed/after epochs and canonical path ownership.
 Use bounded retry, cancellation and captured local bytes for transformation.
 
+- Reject nonregular audio both at the initial stat and on the opened descriptor.
+  The canonical source opener uses nonblocking/no-follow flags so replacement by
+  a pipe cannot wait for a peer before cancellation is reachable. Keep the stable
+  four-epoch/digest proof and existing hydration retry; a changed regular file is
+  still governed by that retry rather than an invented earlier conflict.
 - Dataless placeholders are not missing files. Background preparation does not
   hydrate them just to verify a cache; playback/export/explicit reanalysis have
   their own intentional acquisition paths.
@@ -187,16 +192,42 @@ Use bounded retry, cancellation and captured local bytes for transformation.
 
 - Mount paths, display names, iTunesDB DatabaseID and remembered model facts do not
   identify hardware. Use actual volume/session/physical identity and role guards.
+- Rockbox USB serials are not Apple signing IDs. The portable identity text file
+  supplies only a candidate: full current-catalog signature verification precedes
+  writes. Apple connection enrollment runs on the owned inspection lane. It may
+  atomically fill missing display details in a recognized same-ID file under
+  byte/epoch/parent CAS; unknown fields and foreign/conflicting occupants survive.
+  Saved details remain signature-gated display facts and must never enter the Mac
+  cache as fresh observations. The immutable signing ID must not depend on
+  media export history or incomplete unrelated recovery directories.
+- `DeviceOperationCoordinator.current()` verifies the mount token, not active
+  command ownership. Device fact publication also checks the exact active worker/
+  command and freshly validates replacement library source boundaries.
 - Discovery/polling is independent of playback. Generic USB has no idle catalog
   comparison; device ownership, not player state, suppresses competing work.
 - Device tables have their own frames/layout. Never borrow library column widths,
   duplicate handling or selection tokens for a device catalog.
+- Shared audio references may have byte-identical artwork at different cache
+  filenames. Compare captured image contents, then retain image epochs/digests
+  through preparation. Preserve genuine musical/artwork conflict refusal.
+- An artwork offset identifies pixels only together with its ithmb filename.
+  Format descriptors specify pixel sizes, not a mandatory first file. Pinned
+  Clickwheel retained-art helpers assume `_1`; segmented preservation must use
+  captured filename-aware reads. Filename digit growth also changes UTF-16
+  padding and nested binary lengths. Full rendering must freeze existing output
+  entities before rendering rather than adopt a newly appeared destination.
+- Order-only plans preserve opaque native bytes. Renew comparison witnesses
+  against their final rows/playlist IDs/titles before verifying readback; a broad
+  renderer's witness hash is not the order writer's final catalog.
 - Native/source correspondence and payload existence are different. A retained
   manifest may support normal Sync without walking/hashing all media.
 - Explicit Repair may restore missing owned paths only after proving absence.
   Existing occupants, inaccessible paths and symlinks are not absence.
 - Stock, Rockbox, dual and iPod-USB capabilities are separate. Do not approximate
   a dual transaction by invoking independent exporters against the same volume.
+- Shared Apple media uses four-letter filenames. Dual exports select the verified
+  Rockbox tagged-title viewer setting with exact configuration CAS and journaled
+  readback/rollback; other firmware preferences and newer edits survive.
 - Keep managed Rockbox playlist files at the expected top-level directory and
   preserve numbered filenames/order. Unknown firmware configuration lines survive;
   unsupported keys such as `sort playlists` must not create perpetual drift.

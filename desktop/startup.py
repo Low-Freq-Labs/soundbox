@@ -151,7 +151,8 @@ class Startup(QObject):
             return
         try:
             self.window = core.MainWindow(providers=providers, startup=prepared,
-                                          runtime_errors=errors, isolated_dir=self.isolated_dir)
+                                          runtime_errors=errors, isolated_dir=self.isolated_dir,
+                                          defer_settings=True)
         except Exception:
             self.application.quit()
             raise
@@ -162,6 +163,25 @@ class Startup(QObject):
         destroyed = getattr(self.window, 'destroyed', None)
         if destroyed is not None:
             destroyed.connect(self.stop)
+        # Keep the splash responsive between complete library preparation and
+        # Settings construction. Both finish before the first desktop frame.
+        # A zero singleShot is a queued call; an actual timer lets overdue
+        # splash/heartbeat timers run before the next construction phase.
+        QTimer.singleShot(1, self, self._finish_window)
+
+    def _finish_window(self):
+        if self.stopping or self.window is None:
+            return
+        if self.window._shutting_down:
+            return
+        try:
+            self.window._finish_window_preparation()
+        except Exception as error:
+            sys.excepthook(type(error), error, error.__traceback__)
+            self.splash.hide()
+            QMessageBox.critical(None, 'SoundBox could not start', str(error))
+            self.application.quit()
+            return
         delay = max(0, 1200 - self.splash.elapsed.elapsed())
         QTimer.singleShot(delay, self, self._reveal)
 
@@ -170,6 +190,8 @@ class Startup(QObject):
             return
         if getattr(self.window, '_shutting_down', False):
             self.stop()
+            return
+        if not self.window._window_preparation_complete:
             return
         from .browser_preparation import presentation_ready
         if not presentation_ready(self.window):

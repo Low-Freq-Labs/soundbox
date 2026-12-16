@@ -73,6 +73,44 @@ FAT32 mount. Unknown devices, unsupported database histories and invalid hardwar
 identity fail closed. Support is capability-based, not inferred from a folder name
 or an unrelated serial record.
 
+Connection inspection in Apple USB mode saves a small, portable
+`.soundbox/ipod-identity.txt` from observed Classic/Video hardware. This is plain
+text containing the directly observed Apple USB ID, its provenance and available
+device details; an existing music database or playlist export is not required.
+The existing serialized inspection owns enrollment: current mount and source
+guards, FAT32/write access, the actual Apple hardware observation and descriptor readback
+must agree. Missing parent directories are created. Recognized same-ID files gain
+missing Apple-observed serial/model/firmware and model-catalog family/generation/
+DAC facts, without requiring an export. Complete records are byte/inode no-ops;
+unknown fields survive. Conflicting IDs/details, foreign files and unsupported
+occupants are preserved. Enrichment uses pinned file/parent and byte/epoch CAS,
+atomic complete-file replacement, durable readback and late owner checks. It
+cannot replace the signing ID or mutate native catalogs. Enrollment does not inspect, replay or
+modify unrelated export-recovery metadata. Startup library publication recaptures
+and validates any changed source boundary without cancelling the hardware fact.
+The exact active device worker/command, mount and lifecycle guards remain required.
+Routine polling remains read-only. Successful exports can also enroll this file,
+including an export whose media/catalogs were already up to date.
+
+The file travels with a stock iPod when it becomes dual boot. In Rockbox mode its
+ID is a candidate for header-level readiness; demanded inspection/planning must
+verify it against the complete current Apple database before any export writes.
+SysInfo and saved macOS IDs can supply candidates under the same signature check.
+Rockbox USB serials, saved model labels and the portable file grant no physical
+identity, source permissions or playback-history replacement authority. The
+immutable identity fact is independent of media/catalog transaction rollback.
+Saved display details require the portable ID to verify the exact captured native
+catalog. Current observations win; identity conflicts suppress saved fallback.
+Generation/DAC are derived from the known model rather than trusted saved labels.
+Saved provenance remains visible and never becomes a fresh hardware observation
+in the Mac cache or grants writer admission.
+
+Shared-file song aliases compare exported musical values and captured artwork
+contents. Identical pictures stored under different song IDs share one native
+audio record; a cache filename alone is not a conflicting cover. Image epochs
+and prepared image digests stay bound through planning. Genuine metadata/cover
+differences retain their explicit refusal rather than silently collapse values.
+
 The stock route validates MP3 or stereo PCM16/44.1-kHz WAV and native database
 fields before publication. Media conversion for a destination produces separate
 outputs; it does not rewrite the desktop original. Existing device-owned playback
@@ -81,6 +119,21 @@ history and unknown native fields remain intact.
 Managed media/artwork is staged and checked before `iTunesDB` publishes. Native
 artwork links, bounded format records and opaque bytes belong to that device;
 SoundBox does not clone another device's identity or artwork metadata.
+
+Artwork uses as many `F<format>_<number>.ithmb` files as needed. Each format rolls
+to the next file before a new image would exceed 256 decimal MB; this bounds a
+file, not the library's cover count. Classic's 1,251st distinct 320-pixel cover
+therefore starts `F1060_2.ithmb`. Filenames and local offsets travel together in
+native records, cache comparisons and readback, including externally segmented
+layouts without a first file. Existing referenced pixels stay intact during
+incremental export; unreferenced holes remain reusable.
+
+New segments publish exclusively, receive descriptor readback and a durable
+entity journal before catalog publication. Failure and composite rollback retire
+only the exact new entities after both original catalogs are verified. Foreign
+replacements remain untouched and require recovery. An interrupted process can
+leave unfinished recovery evidence; a later successful retry does not authorize
+deleting that evidence without the original ownership proof.
 
 Delete touches only the reviewed managed selection and proven unused owned
 assets. Files referenced by retained entries remain. No whole-device/media-tree
@@ -98,10 +151,68 @@ commit, playlists and the composite manifest publish in coordinated order. A lat
 failure retains the inner rollback material until the outer transaction finishes.
 Two independent exporters must not race over the same device.
 
+The iPod playlist page has Export, Save and Delete. Moving parents stages their
+order; further moves remain local until Save, and moving back disables Save.
+Save is enabled only for changed order; Delete requires checked playlists.
+Unrelated refreshed device facts preserve the draft, checks and selected song.
+Authoritative identity/order changes invalidate an older draft. The saved dual
+order writes matching `1. Name` native titles and Rockbox catalogue filenames;
+ordinals widen together beyond nine playlists to retain alphabetical ordering.
+SoundBox displays the clean name from explicit manifest correspondence, never
+by stripping arbitrary user-authored prefixes. Legacy clean/hyphen names migrate
+through the same captured, journaled transaction. Saving order preserves native
+track chunks, membership, opaque fields, Play Counts and Rockbox preferences;
+pending media/metadata changes require Export first.
+The optional comparison witness is renewed against the final preserved native
+bytes, playlist IDs and names, then verified against actual committed readback.
+It cannot retain the broader renderer's stale catalog digest after narrowing.
+
+The stock database receives the supported subset; Rockbox playlists include that
+shared media plus the Rockbox-only tracks. A track outside the stock profile does
+not block this coordinated export. Files outside the validated Rockbox profile
+and missing sources remain explicit omissions. Neither side changes originals.
+
+Dual exports with shared Apple media select Rockbox's `title from tags` playlist
+viewer setting so Apple's four-letter storage filenames remain internal. The
+single-setting update retains unrelated preferences, comments and line endings;
+pending `config.cfg.new` saves and `fixed.cfg` overrides are handled at their
+effective next-boot location. The exact config
+capture, minimal backup, readback and guarded rollback belong to the coordinated
+transaction. A changed configuration requires a fresh plan. Explicit tag-based
+display formats remain unchanged; stock-only and catalog-only operations do not
+change Rockbox preferences. See the [Rockbox 4.0 setting definition](https://github.com/Rockbox/rockbox/blob/v4.0-final/apps/settings_list.c).
+
 ## Recovery and status
 
-Status separates comparison, planning, execution, publication and cleanup. An
-empty or stale cache cannot announce authoritative device success. Unchanged Sync
+Stock and dual exports share one monotonic bar across the complete operation,
+independent of USB boot mode. Planning iPod uses measured planning work in 0–15%.
+Audio copies/rewrites show only `#/# original-name.ext` in 16–99%; source capture,
+cloud waits and internal copy/verification labels never replace that filename.
+Planning shows no filenames. Existing transfer/readback callbacks advance the bar
+without extra audio reads or timer-invented progress; queued jobs retain their
+remaining share through earlier catalog work. No-audio work uses Finalizing.
+Each dual export capture refreshes the native/composite catalog before its durable
+source checkpoint. A queued job therefore binds the generation just committed by
+its predecessor, while the engine still checks the exact manifest before writes.
+Refresh errors, cancellation and mount/source replacement stop that request;
+failed callbacks cannot reuse an older view or retire a successor's queue.
+The initial durable capture also reserves its device/selection for later drops.
+Scan waits retain an exact callback/target binding and the dual action/selection;
+an older scan retirement cannot consume a newer binding of the same callback.
+Only that same device's ordinary export accepts queued additions. Drops onto a
+second iPod or during an unrelated operation receive busy feedback without
+changing the active batch or creating a queue with no completion owner.
+Earlier completed jobs remain recorded when a later job stops. Adding jobs keeps
+the active filename and bar and reserves their remaining work budget.
+Failed or cancelled queued jobs still join the final dashboard and sidebar reads,
+including failures during source capture, planning or precommit saving. The
+original failure is reported after those reads, with any refresh failure retained;
+earlier committed playlists remain saved. Failure never publishes 100% or Export
+Completed. Cancellation waits for its active capture worker before final refresh.
+Finalizing retains 99% until the final dashboard/sidebar reads succeed; only then
+does 100% show Export Completed, followed by Ready after three seconds. Failures
+and attention stay actionable, and an older completion cannot clear a successor.
+An empty or stale cache cannot announce authoritative device success. Unchanged Sync
 can reuse proven current metadata without touching retained media payloads.
 
 Retain only minimal in-flight recovery and compact outcomes. Once a transaction

@@ -15,6 +15,12 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def require_assertions_enabled():
+    """Validation and inherited Python probes must retain assertion oracles."""
+    if sys.flags.optimize or os.environ.get('PYTHONOPTIMIZE') not in (None, '', '0'):
+        raise ValueError('Python assertions must be enabled for validation; remove -O/-OO and unset PYTHONOPTIMIZE')
+
+
 def repository_inputs(root=ROOT):
     """Include uncommitted/new files; excluded private fixtures have their own gate."""
     completed = subprocess.run(
@@ -45,6 +51,7 @@ def repository_inputs(root=ROOT):
 
 def environment_inputs():
     return dict(python=sys.version, executable=str(Path(sys.executable).resolve()),
+                optimization=dict(level=sys.flags.optimize,inherited=os.environ.get('PYTHONOPTIMIZE')),
                 platform=platform.platform(), machine=platform.machine(),
                 packages=sorted([d.metadata['Name'].lower(), d.version] for d in metadata.distributions()),
                 tools=tool_inputs(),

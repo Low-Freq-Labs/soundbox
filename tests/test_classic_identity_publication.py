@@ -45,7 +45,9 @@ class ClassicIdentityPublication(unittest.TestCase):
         facts.assert_called_once_with('/fixture/IPOD', cached_only=True)
 
     def test_identity_facts_are_captured_inside_owned_dashboard_worker(self):
-        owner = host()
+        owner = host(self)
+        device = owner._data_file.parent / 'generated-ipod'
+        device.mkdir()
         facts = DeviceFacts(model_number='MC297', model_source='SysInfoExtended',
                             hardware_serial='8K1134H59ZU', firmware_version='2.0.4',
                             usb_family='iPod Classic', identity_conflict=True)
@@ -54,12 +56,13 @@ class ClassicIdentityPublication(unittest.TestCase):
             mock.patch('soundbox.stock_ipod_capture.capture_stock_ipod_native', return_value=object()),
             mock.patch('soundbox.stock_ipod_info.read_stock_ipod_snapshot', return_value=Snapshot(model='')) as reader,
         ):
-            MainWindow._read_stock_device_view(owner, '/fixture/IPOD')
+            MainWindow._read_stock_device_view(owner, str(device))
             probe.assert_not_called()
             worker = owner._stock_view_worker
             try:
                 worker.run()
                 self.assertNotIsInstance(worker.result, Exception)
+                probe.assert_called_once_with(str(device), resolve_signing=True)
                 self.assertEqual(reader.call_args.kwargs['observed_model_number'], 'MC297')
                 self.assertEqual(reader.call_args.kwargs['observed_model_source'], 'SysInfoExtended')
                 self.assertTrue(reader.call_args.kwargs['identity_conflict'])
@@ -160,6 +163,42 @@ class ClassicIdentityPublication(unittest.TestCase):
         MainWindow._on_stock_device_view(owner, str(first.target), (conflict, None, None))
         self.assertEqual(owner.settings['stock_ipod_models'], {'other-ipod': 'MA446'})
         owner._schedule_settings_save.assert_any_call('stock_ipod_models')
+
+    def test_portable_display_facts_survive_publication_without_becoming_host_observations(self):
+        from soundbox.stock_ipod_signing_identity import PORTABLE_DETAIL_SOURCE
+        first = self.classic(model_source=PORTABLE_DETAIL_SOURCE, serial_source=PORTABLE_DETAIL_SOURCE,
+                             firmware_source=PORTABLE_DETAIL_SOURCE, usb_serial='ROCKBOX')
+        owner = host()
+        owner.settings = {'stock_ipod_identity': {}}
+        owner._current_device_path = '/other/device'
+        owner._stock_view_failures = {}
+        owner._finish_ipod_loading_status = mock.Mock()
+        owner._update_device_action_state = mock.Mock()
+        owner._schedule_settings_save = mock.Mock()
+        MainWindow._on_stock_device_view(owner, str(first.target), (first, None, None))
+        result = owner._stock_view_cache[str(first.target)][0]
+        self.assertEqual((result.model, result.serial_number, result.firmware_version),
+                         (first.model, first.serial_number, first.firmware_version))
+        record = owner.settings['stock_ipod_identity'][first.identity_key]
+        self.assertFalse({'model', 'serial_number', 'firmware_version'} & record.keys())
+        failed = replace(first, model='', model_source='', serial_number='', serial_source='',
+                         firmware_version='', firmware_source='', generation='Unknown generation',
+                         dac_name='', dac_source='')
+        MainWindow._on_stock_device_view(owner, str(first.target), (failed, None, None))
+        result = owner._stock_view_cache[str(first.target)][0]
+        self.assertEqual((result.model, result.serial_number, result.firmware_version), ('', '', ''))
+
+    def test_saved_serial_does_not_erase_a_genuine_host_observation(self):
+        from copy import deepcopy
+        from soundbox.stock_ipod_signing_identity import PORTABLE_DETAIL_SOURCE
+        first = self.classic()
+        records = {}
+        remember_identity(first, records)
+        before = deepcopy(records)
+        saved = replace(first, serial_number='OTHER9ZU', serial_source=PORTABLE_DETAIL_SOURCE,
+                        model_source=PORTABLE_DETAIL_SOURCE, firmware_source=PORTABLE_DETAIL_SOURCE)
+        remember_identity(saved, records)
+        self.assertEqual(records, before)
 
     def test_classic_dashboard_presents_all_supplied_identity_fields_without_window(self):
         pages = StockIpodPages()

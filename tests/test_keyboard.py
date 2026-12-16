@@ -12,6 +12,35 @@ def key(kind, code, modifiers=Qt.NoModifier, repeat=False):
 
 
 class Keymaps(unittest.TestCase):
+    def test_song_navigation_handles_cocoa_arrow_modifiers_and_shift_selection(self):
+        mapping=Keymap()
+        for code,action in ((Qt.Key_Up,'browser.up'),(Qt.Key_Down,'browser.down')):
+            for modifiers in (Qt.NoModifier,Qt.KeypadModifier,Qt.ShiftModifier,
+                              Qt.KeypadModifier|Qt.ShiftModifier):
+                with self.subTest(key=int(code),modifiers=modifiers.value):
+                    self.assertEqual(mapping.navigation_action(key(QEvent.KeyPress,code,modifiers)),action)
+
+    def test_song_navigation_remaps_and_unbinding_survive_roundtrip_without_old_arrows(self):
+        mapping=Keymap()
+        mapping.assign('browser.up','W',replace='Up')
+        mapping.assign('browser.down','S',replace='Down')
+        mapping=Keymap(mapping.dump())
+        self.assertEqual(mapping.navigation_action(key(QEvent.KeyPress,Qt.Key_W,Qt.ShiftModifier)),'browser.up')
+        self.assertEqual(mapping.navigation_action(key(QEvent.KeyPress,Qt.Key_S)),'browser.down')
+        self.assertIsNone(mapping.navigation_action(key(QEvent.KeyPress,Qt.Key_Up,Qt.KeypadModifier)))
+        self.assertIsNone(mapping.navigation_action(key(QEvent.KeyPress,Qt.Key_Down)))
+        mapping.remove('browser.up','W')
+        self.assertIsNone(Keymap(mapping.dump()).navigation_action(key(QEvent.KeyPress,Qt.Key_W)))
+
+    def test_song_navigation_defaults_preserve_explicit_player_maps_and_ambiguity(self):
+        mapping=Keymap({'bindings':{'transport.play':['Up']}})
+        self.assertEqual(mapping.bindings('browser.up'),[])
+        self.assertEqual(mapping.action('Up'),'transport.play')
+        mapping=Keymap({'bindings':{'transport.play':['Num+Up']}})
+        self.assertIsNone(mapping.navigation_action(key(QEvent.KeyPress,Qt.Key_Up,Qt.KeypadModifier)))
+        mapping=Keymap({'bindings':{'browser.up':['W'],'transport.play':['W']}})
+        self.assertIsNone(mapping.navigation_action(key(QEvent.KeyPress,Qt.Key_W)))
+
     def test_select_all_is_a_library_default_separate_from_plain_a(self):
         self.assertEqual(BY_ID['browser.select_all'].group, 'Library')
         mapping = Keymap({'bindings': {'grid.downbeat': ['A']}})

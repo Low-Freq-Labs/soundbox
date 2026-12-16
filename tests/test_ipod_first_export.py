@@ -85,8 +85,8 @@ class IpodFirstExport(unittest.TestCase):
         w._drift_cache[self.case.device] = 2
         with mock.patch('desktop.stock_catalog_sync.request_device_sync') as sync:
             w._update_device_action_state()
-            self.assertEqual(w.device_sync_btn.text(), 'Sync')
-            self.assertEqual(w.stock_ipod_pages.sync_playlist_button.text(), 'Sync')
+            self.assertEqual(w.device_sync_btn.text(), 'Export')
+            self.assertEqual(w.stock_ipod_pages.sync_playlist_button.text(), 'Export')
             self.assertTrue(w.device_sync_btn.isEnabled())
             w.device_sync_btn.click()
             w.stock_ipod_pages.sync_playlist_button.click()

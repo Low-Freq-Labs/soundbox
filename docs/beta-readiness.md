@@ -1,6 +1,7 @@
 # Current beta and developer readiness
 
-The installed baseline is [build 210](HANDOFF.md). Sonny reports that the first
+The installed baseline and its exact qualification are recorded in
+[HANDOFF](HANDOFF.md). Sonny reports that the first
 beta user uses **rekordbox 6.8.6**. That confirms the reported application version;
 it does not establish recipient hardware, source schema, native edit acceptance
 or device qualification. The distribution target remains Apple Silicon/macOS 14+
@@ -25,19 +26,19 @@ versions and unsupported schema changes retain their existing refusals.
 
 | Area | Current evidence | Remaining limit |
 | --- | --- | --- |
-| Installed baseline | Build 210 has pinned source/native/package identity, focused static/Qt/Metal checks and guarded runtime handoff; current gate results are recorded in [HANDOFF](HANDOFF.md) | Local tests do not qualify the beta recipient's account, hardware, source or device |
+| Installed baseline | Pinned source/native/package identity, complete gate results and actual guarded runtime handoff are recorded in [HANDOFF](HANDOFF.md) | Local tests do not qualify the beta recipient's account, hardware, source or device |
 | Player presentation | Progressive wide-view ticks, connected cues with bottom-marker priority, all thirteen scales and four fractional phases | These visual comparisons do not measure physical audio-output latency |
 | Data protection | Source-bound permission, physical ownership, captured predecessors, journals, native readback and durable canonical ACK | Each edit requires its own admission; browsing grants nothing |
-| Responsiveness | Prepared browser/player ownership and pinned complete-readiness measurements in the [measurement guide](player-performance.md) | Measurements remain tied to their source/workload and are not relabeled as build 210 performance guarantees |
-| Distribution | Profile/privacy/runtime-code checks and guarded app-only replacement; saved state, records, preferences and icon survived handoff | Installed 210 retains its as-built local/dirty provenance; an outgoing package requires its own provenance and verification |
+| Responsiveness | Prepared browser/player ownership and pinned complete-readiness measurements in the [measurement guide](player-performance.md) | Measurements remain tied to their source/workload and do not become guarantees for later builds |
+| Distribution | Profile/privacy/runtime-code checks and guarded app-only replacement; saved state, records, preferences and icon survived handoff | An outgoing package requires its own provenance and verification; local dirty-build identity is not a clean release tag |
 | macOS signing | Local application signing and payload verification | No Developer ID notarization is claimed |
 | Developer entry | Setup, architecture, contribution, terminology and test-selection guides | Private pinned fixtures are required for the complete gate; a fresh clone alone is insufficient |
 
 The [player guide](PLAYER.md) describes complete first frames, coordinated audio
 and waveforms, cue/grid ownership and durable prep. The [measurement guide](player-performance.md)
 retains measured inputs, medians/p95, readiness checks, allocator/cadence limits
-and source fingerprints. Earlier loading measurements remain evidence for their
-own source; the current visual hotfix does not remeasure or certify those timings.
+and source fingerprints. Loading measurements remain evidence for their exact
+source and workload; later changes do not remeasure or certify those timings.
 
 The engine remains Qt-free, with separate desktop, native and provider ownership.
 Presentation composition and lifecycle still connect substantial responsibilities;

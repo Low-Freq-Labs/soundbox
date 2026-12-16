@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import stat
 import tempfile
 import time
 from contextlib import contextmanager
@@ -52,6 +53,10 @@ def _identity(stat: os.stat_result) -> tuple[int, ...]:
             stat.st_mtime_ns, stat.st_ctime_ns)
 
 
+def _open_readonly(path: str, flags: int) -> int:
+    return os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+
 @contextmanager
 def acquire_source(
     contract: SourceContract,
@@ -77,6 +82,8 @@ def acquire_source(
             if canonical.resolve(strict=True) != canonical:
                 raise SourceAcquisitionError(f"Source identity changed: {canonical}")
             before = canonical.stat()
+            if not stat.S_ISREG(before.st_mode):
+                raise SourceAcquisitionError(f"Source is not a regular audio file: {canonical}")
             expected_size = contract.size if contract.size is not None else before.st_size
             # Leave room for the snapshot and one working derivative. Container
             # rewriting may need modest metadata headroom; disk-full still fails
@@ -89,8 +96,10 @@ def acquire_source(
             reported = time.monotonic()
             phase_progress("Acquiring source", 0, expected_size, canonical.name)
             try:
-                with canonical.open("rb") as source, local.open("wb") as destination:
+                with open(canonical, "rb", opener=_open_readonly) as source, local.open("wb") as destination:
                     opened = os.fstat(source.fileno())
+                    if not stat.S_ISREG(opened.st_mode):
+                        raise SourceAcquisitionError(f"Source is not a regular audio file: {canonical}")
                     while True:
                         if should_cancel is not None and should_cancel():
                             raise SourceAcquisitionCancelled("Source acquisition cancelled")

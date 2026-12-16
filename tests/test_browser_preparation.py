@@ -1,12 +1,13 @@
 """Large display refreshes stay detached, complete and source-owned until join."""
 from copy import deepcopy
 from dataclasses import replace
+import gc
 import threading
 import time
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import QThread, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QThread, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -243,6 +244,12 @@ class JoinedBrowserPreparation(unittest.TestCase):
         old = BrowserViews(library, 1, rows, keys, custom, sort_keys=sort_keys)
         before_catalog = deepcopy(library.source_playlist_catalog)
         updates = {identity: {**row, 'comments': 'durable native ACK'} for identity, row in rows.items()}
+        # Full discovery and preceding fixtures share this process. Finish their
+        # deferred deletion/collection after creating our inputs, before timing
+        # the detached refresh. GC remains enabled throughout the measured work.
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        gc.collect()
+        self.assertTrue(gc.isenabled())
         pulses = []
         timer = QTimer()
         timer.setInterval(1)
@@ -272,6 +279,7 @@ class JoinedBrowserPreparation(unittest.TestCase):
         self.assertIs(occurrences[0].base, occurrences[-1].base)
         self.assertEqual(occurrences[0]['comments'], 'durable native ACK')
         self.assertEqual(library.source_playlist_catalog, before_catalog)
+        self.assertTrue(gc.isenabled())
         gaps = [end-start for start, end in zip(pulses, pulses[1:])]
         self.assertTrue(gaps)
         self.assertLess(max(gaps), 0.05, 'Large detached refresh stalled GUI dispatch for 50ms')

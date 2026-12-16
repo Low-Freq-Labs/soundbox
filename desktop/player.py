@@ -226,8 +226,8 @@ class PlayerBar(QWidget):
         self.next_btn.setIconSize(QSize(20, 16))
         self.beat_back_btn = self._button("◀", "TransportBtn", "Jump backward")
         self.beat_forward_btn = self._button("▶", "TransportBtn", "Jump forward")
-        self.cue_btn = self._button("CUE", "CueBtn",
-                                    "Hold to preview session cue · Space latches · C")
+        self.cue_btn = self._button("Cue", "CueBtn",
+                                    "Hold to preview Cue · Space latches · C")
         self.play_btn = self._button("▶", "DeckPlayBtn", "Play / pause")
         self.cue_btn.setProperty("active", False)
         self.play_btn.setProperty("playing", False)
@@ -1011,6 +1011,19 @@ class PlayerBar(QWidget):
         self._session_cue_held = False
         self._release_cue_preview(("session", -1))
         self._sync_deck_button_states()
+
+    def release_input_holds(self):
+        """Retire pointer holds on application departure, preserving latched Play."""
+        self.cue_btn.setDown(False)
+        self._cue_release()
+        panel = self.cue_panel
+        for kind, slot in tuple(panel._pressed_controls):
+            button = (panel.hot_slots if kind == 'hot' else panel.memory_slots)[slot]
+            button.setDown(False)
+            panel._release(kind, slot)
+        for button in tuple(self._jump_holds):
+            button.setDown(False)
+            self._release_jump_button(button)
 
     def _marker_cue_press(self, kind: str, slot: int, target: int):
         """Hot cues preserve ordinary playback; paused cues retain hold-preview."""

@@ -52,12 +52,21 @@ media, drafts, artwork, removal, devices, providers and package boundaries. Ever
 declared selector must execute. These are scenarios, not a coverage percentage
 or a claim that every possible regression has an oracle.
 
+Complete journeys connect boundaries that component checks replace. Export
+scenarios run real writers and independent readers through first export, folder
+overlap, size/count boundaries, repetition, cancellation and interrupted commits.
+Editor scenarios deliver actual widget actions through encrypted native writes,
+durable acknowledgements and cold reopening. Disposable source captures and
+physical transport replacements remain explicit limits. A test proving safe
+refusal does not prove that a normal supported user operation succeeds; an export
+size boundary needs a successful beyond-boundary readback as well.
+
 The final stage deliberately breaks seven production behaviors in a disposable
 copy: stale-save refusal, waveform integrity, source-audio integrity, duplicate
 playlist occurrences, physical source identity, disabled write permission and
 newer-draft preservation during ACK. The corresponding behavioral tests must
-catch each fault with assertions. Survivors, import errors, crashes, exceptions,
-skips and timeouts get no detection credit. The full gate supplies unmodified
+catch each fault with assertions. Survivors, import errors, crashes, test errors,
+unhandled exceptions, skips and process timeouts get no detection credit. The full gate supplies unmodified
 controls; fault runs are separate experiments.
 
 One exclusive gate owns `build/check`. Its current `release.json` binds exact
@@ -75,6 +84,26 @@ inputs require a complete fresh gate. This avoids repeating thousands of runtime
 checks after writing handoff notes without hiding a changed test/program input.
 
 ## Oracles and fixtures
+
+Choose the smallest check that proves the behavior at risk, then connect the
+affected boundaries with a complete journey:
+
+| Question | Useful evidence |
+| --- | --- |
+| Is a calculation or format rule correct across many inputs? | Independent expected values, boundary cases or parameterized properties |
+| Does a supported action actually finish? | Real controller/writer execution, output readback and persisted values after reopening |
+| Does interruption preserve accepted work? | Failure at the affected publication/ACK boundaries, exact retained data and a real retry |
+| Does an optimization avoid extra work? | The same durable result plus observed reads, writes or worker ownership |
+| Will this test notice a broken guard? | A disposable mutation caught by its intended assertion, alongside an unmodified passing control |
+| Is a dependency or ABI boundary intact? | Explicit static/integrity checks, described as such |
+
+Keep fast rule tests, complete journeys and recovery tests for their different
+purposes. Do not copy a whole journey for every parameter when independent rule
+coverage already proves those combinations. Conversely, a mocked writer result
+cannot replace a journey through actual publication. Share fixture construction
+when it removes genuine duplication; keep expected values and critical assertions
+visible in the test. Remove a test only when its claimed behavior has equivalent
+or stronger retained evidence, not because its name or runtime is inconvenient.
 
 Assert observable values and failures at the responsible boundary. Generated
 records, malformed packets, exact PCM signals and disposable databases are useful
@@ -113,6 +142,12 @@ installed pins/dependencies; pip need not be installed. Native checks need Apple
 Silicon macOS 14+, Apple build tools, CMake, pinned Rust 1.99, FFmpeg/ffprobe and
 configured fixture encoders. Cocoa needs a logged-in GUI session. Unavailable
 backends/private inputs fail setup, never skip.
+
+Validation requires enabled Python assertions. Release, retained-receipt checks,
+focused workers and owned probe construction refuse `-O`/`-OO` or an inherited
+setting that enables optimization. The environment fingerprint records both the actual
+interpreter level and `PYTHONOPTIMIZE`; a stripped subprocess oracle cannot count
+as passing evidence.
 
 `scripts/check_fixtures.py` validates protected offline inputs. Overrides:
 

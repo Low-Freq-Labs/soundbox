@@ -2,8 +2,10 @@
 #define SOUNDBOX_CLOUD_READINESS_H
 
 #include <cerrno>
-#include <cstdio>
+#include <fcntl.h>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 // Decode-thread admission only, not an integrity proof or a durable cache.
 // Read one byte so File Provider errors retain their POSIX meaning instead of
@@ -19,12 +21,22 @@ int sbCloudReadiness(const std::string &path, Read read, Wait wait) {
 }
 
 inline int sbReadSourceByte(const std::string &path) {
-    FILE *file = std::fopen(path.c_str(), "rb");
-    if (!file) return errno;
-    errno = 0;
-    const int value = std::fgetc(file);
-    const int error = value == EOF && std::ferror(file) ? (errno ? errno : EIO) : 0;
-    std::fclose(file);
+    // A replaced source must not turn decoder admission into a blocking pipe
+    // open. Regular aliases remain supported: this is readiness, not identity.
+    const int descriptor = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (descriptor < 0) return errno;
+    struct stat info{};
+    int error = 0;
+    if (::fstat(descriptor, &info) != 0) {
+        error = errno;
+    } else if (!S_ISREG(info.st_mode)) {
+        error = S_ISDIR(info.st_mode) ? EISDIR : EINVAL;
+    } else {
+        char byte;
+        if (::read(descriptor, &byte, 1) < 0) error = errno ? errno : EIO;
+    }
+    // Retain the open/read diagnostic; close must not replace provider errno.
+    ::close(descriptor);
     return error;
 }
 

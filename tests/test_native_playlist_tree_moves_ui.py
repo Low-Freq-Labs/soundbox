@@ -189,18 +189,21 @@ class NativeTreeMoveGestures(unittest.TestCase):
         self.tree.setCurrentItem(self.source)
         point = self.tree.visualItemRect(self.nested).center()
         QTest.mousePress(self.tree.viewport(), Qt.LeftButton, Qt.NoModifier, point)
-        moved = point+QPoint(40, 0)
-        movement = QMouseEvent(QEvent.MouseMove, QPointF(moved),
-                              QPointF(self.tree.viewport().mapToGlobal(moved)),
-                              Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
-        with mock.patch('desktop.trees._start_chip_drag') as start:
-            self.tree.mouseMoveEvent(movement)
-        start.assert_called_once()
-        mime = start.call_args.args[1]
-        captured = bytes(mime.data(self.tree._native_mime)).decode()
-        self.assertIn('"id": "11"', captured)
-        self.assertNotIn('"id": "20"', captured)
-        self.assertIs(self.nested.parent(), self.genres)
+        try:
+            moved = point+QPoint(40, 0)
+            movement = QMouseEvent(QEvent.MouseMove, QPointF(moved),
+                                  QPointF(self.tree.viewport().mapToGlobal(moved)),
+                                  Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+            with mock.patch('desktop.trees._start_chip_drag') as start:
+                self.tree.mouseMoveEvent(movement)
+            start.assert_called_once()
+            mime = start.call_args.args[1]
+            captured = bytes(mime.data(self.tree._native_mime)).decode()
+            self.assertIn('"id": "11"', captured)
+            self.assertNotIn('"id": "20"', captured)
+            self.assertIs(self.nested.parent(), self.genres)
+        finally:
+            QTest.mouseRelease(self.tree.viewport(), Qt.LeftButton, Qt.NoModifier, point)
 
     def test_folder_edge_inserts_by_that_folder_and_after_its_expanded_subtree(self):
         rect = self.tree.visualItemRect(self.nested)

@@ -1,7 +1,11 @@
 """Cloud capture failure injection without cloud accounts or removable hardware."""
+import builtins
 import hashlib
 import os
+import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,6 +18,94 @@ from tests.test_rockbox_media import _tagged_mp3
 
 
 class AcquisitionTests(unittest.TestCase):
+    def _check_fifo_refusal(self, replace_during_open):
+        script = textwrap.dedent('''
+            import builtins
+            import os
+            import signal
+            import stat
+            import sys
+            import tempfile
+            import unittest
+            from pathlib import Path
+            from unittest import mock
+            from soundbox import source_acquisition
+
+            check = unittest.TestCase()
+            race = sys.argv[1] == 'race'
+            opened = []
+            reads = []
+            actual_open = os.open
+            actual_stream = builtins.open
+
+            def timed_out(*_args):
+                raise AssertionError('Source acquisition blocked on a FIFO')
+
+            signal.signal(signal.SIGALRM, timed_out)
+            signal.setitimer(signal.ITIMER_REAL, 2)
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                source = root / 'song.wav'
+                if race:
+                    source.write_bytes(b'audio')
+                else:
+                    os.mkfifo(source)
+
+                def opening(path, flags, *args, **kwargs):
+                    if Path(path) == source:
+                        check.assertTrue(flags & os.O_NONBLOCK, 'FIFO opens must not block')
+                        check.assertTrue(flags & os.O_NOFOLLOW, 'Source leaf must not follow redirects')
+                        opened.append(path)
+                        check.assertTrue(race, 'Initial FIFO must be refused before opening')
+                        source.unlink()
+                        os.mkfifo(source)
+                    return actual_open(path, flags, *args, **kwargs)
+
+                class ObservedStream:
+                    def __init__(self, handle):
+                        self.handle = handle
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *_args):
+                        self.handle.close()
+                    def fileno(self):
+                        return self.handle.fileno()
+                    def read(self, size):
+                        reads.append(size)
+                        check.assertTrue(stat.S_ISREG(os.fstat(self.fileno()).st_mode),
+                                         'Nonregular source descriptor was read')
+                        return self.handle.read(size)
+
+                def stream(path, *args, **kwargs):
+                    return ObservedStream(actual_stream(path, *args, **kwargs))
+
+                with (mock.patch.object(source_acquisition.os, 'open', opening),
+                      mock.patch.object(source_acquisition, 'open', stream, create=True)):
+                    with check.assertRaisesRegex(source_acquisition.SourceAcquisitionError,
+                                                 'not a regular audio file'):
+                        with source_acquisition.acquire_source(
+                                source_acquisition.SourceContract(source, 0), root / 'stage'):
+                            check.fail('FIFO was accepted as empty audio')
+                check.assertEqual(len(opened), 1 if race else 0)
+                check.assertEqual(reads, [])
+                check.assertTrue(stat.S_ISFIFO(source.stat().st_mode))
+                check.assertEqual(list((root / 'stage').iterdir()), [])
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        ''')
+        try:
+            result = subprocess.run([sys.executable, '-c', script,
+                                     'race' if replace_during_open else 'initial'],
+                                    capture_output=True, text=True, timeout=8)
+        except subprocess.TimeoutExpired:
+            self.fail('FIFO acquisition subprocess exceeded its finite timeout')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_initial_fifo_is_refused_before_open_or_read(self):
+        self._check_fifo_refusal(False)
+
+    def test_regular_source_replaced_by_fifo_at_open_is_refused_without_read(self):
+        self._check_fifo_refusal(True)
+
     def test_provider_wait_reports_only_actual_bounded_retries_before_sleep(self):
         from threading import Event
         from soundbox import source_read_retry
@@ -121,15 +213,18 @@ class AcquisitionTests(unittest.TestCase):
             cache = RockboxMediaCache(root / "cache")
             opened = []
             actual_open = Path.open
+            actual_stream = builtins.open
 
             def guarded(path, *args, **kwargs):
                 if path == source:
                     opened.append(path)
                     if len(opened) > 1:
                         raise OSError("cloud evicted after capture")
-                return actual_open(path, *args, **kwargs)
+                opening = actual_stream if 'opener' in kwargs else actual_open
+                return opening(path, *args, **kwargs)
 
-            with mock.patch.object(Path, "open", guarded):
+            with (mock.patch.object(Path, "open", guarded),
+                  mock.patch('soundbox.source_acquisition.open', guarded, create=True)):
                 prepared = cache.prepare(source, title="New", artist="Artist")
                 copied = root / "device.mp3"
                 copied.write_bytes(prepared.payload.read_bytes())
@@ -186,13 +281,17 @@ class AcquisitionTests(unittest.TestCase):
                 with acquire_source(SourceContract(source), root / "stage", on_bytes=change):
                     self.fail("unstable capture accepted")
             actual_open = Path.open
+            actual_stream = builtins.open
 
             def denied(path, *args, **kwargs):
                 if path == source:
                     raise PermissionError("account unavailable")
-                return actual_open(path, *args, **kwargs)
+                opening = actual_stream if 'opener' in kwargs else actual_open
+                return opening(path, *args, **kwargs)
 
-            with mock.patch.object(Path, "open", denied), self.assertRaises(SourceAcquisitionError):
+            with (mock.patch.object(Path, "open", denied),
+                  mock.patch('soundbox.source_acquisition.open', denied, create=True),
+                  self.assertRaises(SourceAcquisitionError)):
                 with acquire_source(SourceContract(source), root / "stage"):
                     self.fail("authentication failure accepted")
             self.assertFalse(list((root / "stage").iterdir()))
@@ -233,6 +332,7 @@ class AcquisitionTests(unittest.TestCase):
             payload = b'a' * (1024 * 1024 + 7)
             source.write_bytes(payload)
             original_open = Path.open
+            original_stream = builtins.open
             opens = []
 
             class WakeFailure:
@@ -256,7 +356,8 @@ class AcquisitionTests(unittest.TestCase):
                     return self.handle.read(size)
 
             def opening(path, *args, **kwargs):
-                handle = original_open(path, *args, **kwargs)
+                actual_open = original_stream if 'opener' in kwargs else original_open
+                handle = actual_open(path, *args, **kwargs)
                 if path == source:
                     opens.append(path)
                     if len(opens) == 1:
@@ -266,6 +367,7 @@ class AcquisitionTests(unittest.TestCase):
             with mock.patch('soundbox.source_read_retry.sys.platform', 'darwin'), \
                     mock.patch('soundbox.source_read_retry._CLOUD_STORAGE', root), \
                     mock.patch('soundbox.source_read_retry._wait'), \
+                    mock.patch('soundbox.source_acquisition.open', opening, create=True), \
                     mock.patch.object(Path, 'open', opening):
                 contract = SourceContract(source, len(payload), hashlib.sha256(payload).hexdigest())
                 with acquire_source(contract, root / 'stage') as snapshot:
