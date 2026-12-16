@@ -167,3 +167,6 @@ device/UI issues and the requested next-session work are recorded in
 [NEXT_SESSION](NEXT_SESSION.md); those reports are not fixed or accepted by this
 release evidence. Sonny's live folder export was still running at wrap-up and was
 left undisturbed; its completion and physical firmware acceptance remain unverified.
+The requested usable-partial Cancel behavior and same-name CDJ replacement with
+shared-song retention are also deferred in NEXT_SESSION; the installed build's
+existing cancellation/replacement behavior is not claimed to satisfy them.

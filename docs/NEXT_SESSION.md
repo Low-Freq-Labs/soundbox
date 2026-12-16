@@ -54,6 +54,35 @@ to eject after testing does not authorize interrupting this user export.
    SoundBox. Reproduce attachment while another export is active as well as idle;
    inspect mount discovery, role admission, polling suppression and deferred retry.
 
+
+7. **Cancel preserves a usable partial export:** Sonny explicitly does not want
+   Cancel tested on his running export. For both iPod and CDJ USB, stop admitting
+   new music and safely finalize playlists/catalogs containing fully completed,
+   verified media. His example: a requested 80-song playlist cancelled after 15
+   finished must exist on the device with those 15 usable songs. Do not index a
+   partial/unverified file or discard those completed songs merely to restore the
+   whole pre-export catalog. Preserve the full 80-song source intention and stable
+   bindings; cancellation must not truncate SoundBox's source playlist.
+   On iPod, durably retain Needs Sync and the missing work across disconnect/
+   reconnect so a later Sync can finish. CDJ retains its usable partial playlist
+   through Export, with no Sync feature introduced. Respect each firmware's
+   supported-media subset. Report cancellation/partial completion honestly,
+   complete the required readback/refresh, and release Cancel/Eject ownership only
+   after finalization joins. This changes current cancellation semantics; do not
+   describe it as already implemented or tested.
+8. **Same-name CDJ playlist replacement and shared-song pruning:** exporting a
+   SoundBox playlist whose name already exists on the USB replaces that device
+   playlist's membership with the current requested membership, rather than
+   appending, duplicating it or retaining removed songs in that playlist. Songs
+   removed from it are also pruned from the USB song collection only if no other
+   playlist on that USB still references them. A song used by another USB playlist
+   stays in the collection and remains usable there. Sonny completed this exception
+   explicitly; it is not an open question. Preserve unrelated playlists and existing
+   exact ownership/source protections. Distinguish collection membership from
+   physical media/artwork cleanup; neither may break retained shared references.
+   Clarify same-name identity within folder hierarchy against the actual CDJ
+   catalog before changing matching, and cover replacement during partial Cancel.
+
 ## Entry points and verification
 
 Start with [devices](DEVICES.md), [gotchas](GOTCHAS.md) and the folder READMEs.
@@ -65,6 +94,11 @@ Relevant code: `desktop/stock_device_view.py` (Time and dashboard),
 Use disposable actual-widget/writer/readback journeys and independent review,
 including dual-role contention, hot-plug while busy, retained first frames,
 selection/drafts, isolated failure/rollback, fresh final refresh and joined Eject.
+Add actual writer/readback cancellation cases before the first completed song,
+during a file, after a completed subset, and during replacement of an existing
+playlist. Reconnect/reopen must recover the exact partial result and full intended
+source membership. Shared-song pruning needs at least two device playlists,
+including overlap and a genuinely unreferenced removed song.
 Check the local Info route with device reads deliberately unavailable, and duration
 layout under Cocoa. Reuse existing fixtures and preserve meaningful oracles.
 No hardware reconnection should be required for reproducible simulation failures.
