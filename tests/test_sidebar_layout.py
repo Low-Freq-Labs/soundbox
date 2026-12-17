@@ -161,7 +161,7 @@ class SidebarLayout(unittest.TestCase):
     def test_narrow_sidebar_elides_labels_and_wider_sidebar_reveals_them(self):
         w = self.window
         playlist = 'A long readable playlist name with 212 songs'
-        device = 'SONNY · iTunes/Rockbox iPod · 1.0 TB'
+        device = 'SONNY · Custom iPod · 1.0 TB'
         QTreeWidgetItem(w.tree, [playlist])
         QTreeWidgetItem(w.device_tree, [device])
         drawn = []
@@ -211,7 +211,7 @@ class SidebarLayout(unittest.TestCase):
 
     def test_device_labels_keep_total_capacity_and_explicit_ipod_types(self):
         for kind, label in (('stock_ipod', 'iTunes iPod'), ('rockbox', 'Rockbox iPod'),
-                            ('dual_boot', 'iTunes/Rockbox iPod'), ('generic_usb', 'USB')):
+                            ('dual_boot', 'Custom iPod'), ('generic_usb', 'USB')):
             for drift in (None, 0, 3):
                 with self.subTest(kind=kind, drift=drift):
                     actual = self.window._device_label('SONNY', 10 ** 12, drift, 'msdos',

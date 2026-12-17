@@ -129,6 +129,47 @@ class EjectSessionOwnership(unittest.TestCase):
         host._retire_ejected_device.assert_called_once()
         self.assertEqual(host._eject_ready_device,'')
 
+    def test_mount_watch_removal_before_diskutil_success_confirms_once(self):
+        host = self.host
+        host._device_export_footer = mock.Mock()
+        path = host.identity.path
+        host._eject_ready_device = path
+        host._eject(path)
+        host._device_coordinator.disconnect(path)
+        with mock.patch('desktop.device_browser.mounted_volume_snapshot',
+                        return_value=(('/Volumes/OTHER', 1, 2, '/dev/disk9s1'),)):
+            self.processes[0].finished.emit(0, 0)
+            self.processes[0].finished.emit(0, 0)
+        host._flash_status.assert_called_once_with('Ejected ✓')
+        host._device_export_footer.retire_attachment.assert_called_once_with(host.identity)
+        host._retire_ejected_device.assert_not_called()
+        self.assertFalse(host._exporting)
+        self.assertEqual(host._eject_ready_device, '')
+        self.assertFalse(host._device_coordinator.eject_pending)
+        self.assertFalse(host._device_coordinator.operations)
+
+    def test_unconfirmed_process_cannot_claim_success_after_disconnect(self):
+        for code, status in ((1, 0), (0, 1)):
+            host = Host()
+            host._eject(host.identity.path)
+            host._device_coordinator.disconnect(host.identity.path)
+            with mock.patch('desktop.device_browser.mounted_volume_snapshot', return_value=()):
+                self.processes[-1].finished.emit(code, status)
+            self.assertIn('did not confirm', host._flash_status.call_args.args[0])
+            host._retire_ejected_device.assert_not_called()
+
+    def test_unavailable_table_or_unobserved_remount_is_not_confirmed_absence(self):
+        for mounts in (None, ((self.host.identity.path, 1, 2, '/dev/disk9s1'),)):
+            host = Host()
+            host._device_export_footer = mock.Mock()
+            host._eject(host.identity.path)
+            host._device_coordinator.disconnect(host.identity.path)
+            with mock.patch('desktop.device_browser.mounted_volume_snapshot', return_value=mounts):
+                self.processes[-1].finished.emit(0, 0)
+            host._retire_ejected_device.assert_not_called()
+            host._device_export_footer.retire_attachment.assert_not_called()
+            self.assertIn('changed while ejecting', host._flash_status.call_args.args[0])
+
     def test_stale_process_success_preserves_replacement_and_never_reports_ejected(self):
         host=self.host;host._eject(host.identity.path);process=self.processes[0]
         replacement=self.remount();process.finished.emit(0,0)

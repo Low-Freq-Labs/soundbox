@@ -119,7 +119,7 @@ def device_export_readiness(profile, facts: DeviceFacts, mount_token: int, *,
     if kind in {'stock_ipod', 'dual_boot'}:
         return stock_write_readiness(writable=facts.writable,
             filesystem=getattr(profile, 'filesystem', '') or getattr(stock_snapshot, 'filesystem', ''),
-            stock_format=getattr(stock_snapshot, 'stock_format', None) or getattr(profile, 'stock_format', None),
+            stock_format=getattr(stock_snapshot if stock_snapshot is not None else profile, 'stock_format', None),
             firewire_guid=facts.firewire_guid)
     if kind in {'generic_usb', 'ipod_usb'} and getattr(profile, 'cdj_export', False):
         return DeviceWriteReadiness(True, '')

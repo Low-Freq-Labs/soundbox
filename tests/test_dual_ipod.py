@@ -1401,6 +1401,26 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertIsNotNone(drift)
         self.assertIn(("dual-test", "Dual Test"), drift.changed)
 
+    def test_native_genre_change_needs_sync_and_keeps_audio(self):
+        commit_dual_ipod_sync(self._plan())
+        self.library.tracks_by_id["safe"].genre = "House"
+        drift = engine.device_drift(self.library, self.ipod)
+        self.assertIn(("dual-test", "Dual Test"), drift.changed)
+        plan = self._plan(reconcile=True)
+        self.assertTrue(plan.requires_commit)
+        self.assertFalse(plan.stock.copies)
+        commit_dual_ipod_sync(plan)
+        self.assertFalse(engine.device_drift(self.library, self.ipod).any())
+
+    def test_previous_title_only_baseline_still_detects_title_changes(self):
+        commit_dual_ipod_sync(self._plan())
+        manifest = device_manifest.load_composite(self.ipod)
+        manifest["playlists"]["dual-test"].pop("catalog_sig")
+        device_manifest.manifest_path(self.ipod).write_text(json.dumps(manifest))
+        self.assertFalse(engine.device_drift(self.library, self.ipod).any())
+        drift = engine.device_drift(self.library, self.ipod, title_overrides={"safe": "Changed"})
+        self.assertIn(("dual-test", "Dual Test"), drift.changed)
+
     def test_effective_title_change_is_drift_and_rewrites_wav_info(self):
         commit_dual_ipod_sync(self._plan())
         clean = engine.device_drift(

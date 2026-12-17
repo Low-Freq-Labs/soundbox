@@ -89,6 +89,46 @@ def _nodes(view):
             for row in view['playlists']]
 
 
+def resumed_assets(session, recovery_root, proof, manifest_bytes):
+    """Bridge a rollback proof only to its exact acknowledged partial successor."""
+    from . import cdj_transaction as tx, stock_delete
+    from .sync import DeviceSession
+
+    manifest = json.loads(manifest_bytes)
+    generation = manifest['generation']
+    path = tx._receipt_path(recovery_root, session.volume_uuid, generation).with_suffix('.partial.json')
+    local = DeviceSession(recovery_root, [], create=False)
+    try:
+        entity = stock_delete.capture(local, path)
+        if entity is None:
+            return {}
+        acknowledgement = stock_delete.capture(local, path.with_suffix('.ack.json'))
+        if acknowledgement is None:
+            return {}
+        raw = _private_receipt_bytes(local, entity)
+        ack = json.loads(_private_receipt_bytes(local, acknowledgement))
+        stock_delete.verify(local, entity)
+    except stock_delete.IndexedDeleteError:
+        return {}
+    if (ack['kind'] != 'cdj-partial-export-ack' or ack['schema'] != 1
+            or ack['volume_uuid'] != session.volume_uuid or ack['committed_generation'] != generation
+            or ack['receipt_sha256'] != tx.digest(raw) or ack['receipt_epoch'] != list(entity.epoch)
+            or ack['receipt_parent'] != list(entity.parent_identity)):
+        return {}
+    receipt = json.loads(raw)
+    if (receipt['kind'] != 'cdj-partial-export' or receipt['schema'] != 1
+            or receipt['volume_uuid'] != session.volume_uuid or receipt['target_role'] != session.target_role
+            or receipt['original_generation'] != proof['generation']
+            or receipt['partial_generation'] != generation or receipt['source_db_id'] != proof['db_id']
+            or receipt['partial_manifest_sha256'] != tx.digest(manifest_bytes)
+            or receipt['reusable_sha256'] != tx.digest(tx._json(proof))):
+        return {}
+    # Only still-unpublished assets qualify. make_plan independently hashes
+    # each unowned destination and candidate before admitting ownership.
+    published = {tx._key(name) for name in manifest['files']}
+    return {name: checksum for name, checksum in proof['files'].items() if tx._key(name) not in published}
+
+
 def _merge(root, baseline, output, nodes, tracks, *, partial=None, selected=False,
            playlist_ids=(), artwork=None):
     from .cdj_usb import run_renderer
@@ -190,7 +230,10 @@ def finalize_partial(plan, completed, *, on_progress, current):
         retained_files=retained, expected_manifest=plan.old_manifest, removed_files=removed,
         allowed_asset_changes={path for path in present if path.startswith('PIONEER/USBANLZ/')},
         should_cancel=lambda:not current())
+    proof = tx.reusable_proof(session, plan.recovery_root)
     receipt = dict(kind='cdj-partial-export', schema=1, volume_uuid=plan.volume_uuid,
+                   partial_manifest_sha256=tx.digest(tx._json(partial.manifest)),
+                   reusable_sha256=tx.digest(tx._json(proof)),
                    target_role=plan.target_role, mount_identity=list(plan.mount_identity),
                    source_db_id=plan.manifest['db_id'], original_generation=plan.manifest['generation'],
                    partial_generation=partial.manifest['generation'],

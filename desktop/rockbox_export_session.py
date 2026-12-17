@@ -7,7 +7,7 @@ from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from soundbox.export_session import ExportAsset, ExportSession
 from soundbox.operation_control import CancellationReason, OperationCancelled, request_cancel
 from soundbox.rockbox_export_stream import RockboxExportStream
-from .ipod_export_session import _intents
+from .ipod_export_session import _intents, finish_cancelled_addition
 
 
 class _InventorySignals(QObject):
@@ -56,6 +56,7 @@ class StandaloneExportSession:
         self.stopped = False
         self.finishing = False
         self.deferred = None
+        self.cancelled_addition = False
         self.last_callback = None
         self.model.accept(_intents(capture.selected_playlists), source=self.source,
                           attachment=self.model.binding.attachment, domain='ipod')
@@ -231,12 +232,16 @@ class StandaloneExportSession:
         if (not self.current() or self.deferred is None or target._device_coordinator.active is not None
                 or target._device_finalization_refreshing):
             return
+        # An accepted ticket already counts as stream work. Let the source
+        # finish admission before starting another writer for that ticket.
+        if self.pending or self.capturing or self.worker is not None:
+            return
         if self.stream.has_work:
             self.deferred = None
             target._exporting = False
             target._begin_rockbox_ipod_sync(target.path, list(self.capture.selected_playlists),
                 _export_capture=replace(self.capture, manifest_checked=False))
-        elif not self.pending and not self.capturing and self.worker is None:
+        else:
             self.finishing = True
             callback, self.deferred = self.deferred, None
             callback()
@@ -257,6 +262,7 @@ class StandaloneExportSession:
                 target.status_label.setToolTip('\n'.join(view.errors))
 
     def finish(self):
+        finish_cancelled_addition(self)
         if not self.stopped:
             seal = self.model.seal()
             if seal is not None and self.stream.finish_if_idle():

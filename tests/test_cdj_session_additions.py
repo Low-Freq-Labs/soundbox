@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 import uuid
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from desktop.cdj_exports import CdjExports
 from desktop.devices import DeviceFacts
@@ -78,6 +78,127 @@ class ExpandableCdjController(unittest.TestCase):
         self.enterContext(mock.patch.object(tx,'commit',side_effect=observed))
         return calls
 
+    def test_cue_and_grid_edit_during_copy_reaches_only_the_next_export(self):
+        from dataclasses import replace
+        import shutil
+        from desktop.tag_controller import device_blocks_library_work
+        from soundbox.rekordbox_analysis import read_beats, read_cues
+        from soundbox.rekordbox_grid import read_grid, replace_grid
+
+        case = self.case
+        dto = case.request['tracks'][0]
+        source = Path(dto['analysis_source'])
+        analysis = case.root/'mutable'/source.name
+        analysis.parent.mkdir()
+        for ext in ('.DAT', '.EXT', '.2EX'):
+            shutil.copyfile(source.with_suffix(ext), analysis.with_suffix(ext))
+        dto['analysis_source'] = str(analysis)
+        case.lib.tracks_by_id['17'].source_analysis_path = str(analysis)
+        self.host._cdj_exports = self.controller
+        self.host._device_operation_owned = self.controller.owned
+        calls = self.hold_base_commit()
+        self.enterContext(mock.patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes))
+        self.assertTrue(self.controller.enqueue(str(case.target), [self.collection]))
+        lane = self.controller.lanes[self.key]
+        self.assertTrue(device_blocks_library_work(self.host))
+        self.until(self.entered.is_set)
+        self.assertFalse(device_blocks_library_work(self.host))
+        beats = read_grid(analysis.read_bytes())
+        analysis.write_bytes(replace_grid(analysis.read_bytes(), tuple(
+            replace(beat, time_ms=beat.time_ms + 4) for beat in beats)))
+        dto['cues'][0]['time_ms'] += 7
+        extra = case.request['track_extras'][0]
+        extra['cue_update_count'] += 1
+        extra['analysis_data_update_count'] += 1
+        case.request['source_revision'] = 'edited'
+        self.release.set()
+
+        def verify(shift):
+            self.until(lambda: lane.request is None)
+            self.assertNotIsInstance(lane.result, Exception)
+            catalog = read_library(case.target, case.token, check_pair=True)
+            row = next(song for song in catalog.songs if str(song.source_id) == '17')
+            dat = case.target/row.analysis.lstrip('/')
+            self.assertEqual(read_beats(dat)[0][1], beats[0].time_ms + 4 * shift)
+            self.assertIn(12345 + 7 * shift, [cue['position_ms'] for cue in read_cues(dat)])
+            audio = case.target/row.path.lstrip('/')
+            return audio.stat().st_ino, audio.stat().st_mtime_ns
+
+        original = verify(0)
+        self.assertTrue(self.controller.enqueue(str(case.target), [self.collection]))
+        self.assertEqual(original, verify(1))
+        self.assertFalse(any(change.path.startswith('Contents/') for change in calls[1].changes))
+
+    def test_finalizing_hides_cancel_before_worker_returns(self):
+        self.host.show()
+        progress = tx.phase_progress
+
+        def held(stage, *args):
+            progress(stage, *args)
+            if stage == 'CDJ finalizing':
+                self.entered.set()
+                if not self.release.wait(10):
+                    raise AssertionError('Finalization was never released')
+
+        with mock.patch.object(tx, 'phase_progress', side_effect=held):
+            self.assertTrue(self.controller.enqueue(str(self.case.target), [self.collection]))
+            panel = self.controller.panels[self.key]
+            lane = self.controller.lanes[self.key]
+            self.until(lambda: self.entered.is_set() and lane.finalizing)
+            self.assertIsNotNone(lane.worker)
+            self.assertTrue(panel.cancel.isHidden())
+            self.assertFalse(panel.cancel.isEnabled())
+            self.assertEqual(panel.counter.text(), '3/3')
+            self.controller.cancel_selected()
+            self.assertFalse(lane.state.cancellation.is_set())
+            self.release.set()
+            self.until(lambda: lane.request is None)
+            self.assertNotIsInstance(lane.result, Exception)
+            self.assertEqual(panel.caption.text(), 'Playlist Export Completed')
+
+    def test_repeated_export_has_selection_at_confirmation_then_retires_to_idle(self):
+        path = str(self.case.target)
+        self.host.show()
+        self.assertTrue(self.controller.enqueue(path, [self.collection]))
+        lane = self.controller.lanes[self.key]
+        panel = self.controller.panels[self.key]
+        self.assertEqual(panel.counter.text(), '0/3')
+        self.assertEqual(panel.progress.text(), '0%')
+        self.assertFalse(panel.progress._timer.isActive())
+        self.until(lambda: lane.request is None)
+        self.assertNotIsInstance(lane.result, Exception)
+        footer = self.controller.footer
+        old = footer.completions[self.key]
+        cached = self.host._usb_view_cache[path]
+        observations = []
+
+        def confirm(*_args):
+            self.controller.present()
+            self.app.processEvents()
+            observations.append((panel.counter.text(), panel.progress.text(),
+                                 panel.progress._timer.isActive(), panel.cancel.isVisible()))
+            return QMessageBox.Yes
+
+        with mock.patch.object(QMessageBox, 'question', side_effect=confirm), \
+                mock.patch.object(tx, 'commit', side_effect=AssertionError('Rewrote unchanged catalog')):
+            self.assertTrue(self.controller.enqueue(path, [self.collection]))
+            footer._retire_completion(self.key, old)
+            self.assertTrue(panel.progress.isVisible())
+            self.until(lambda: lane.request is None)
+        self.assertEqual(observations, [('0/3', '0%', False, True)])
+        self.assertIs(self.host._usb_view_cache[path], cached)
+        self.assertNotIsInstance(lane.result, Exception)
+        self.assertEqual(panel.progress.session_view.counter, '3/3')
+        self.assertEqual(panel.caption.text(), 'Playlist Export Completed')
+        self.assertTrue(panel.caption.isVisible())
+        self.assertTrue(panel.cancel.isHidden())
+        self.assertTrue(panel.progress.isVisible())
+        self.assertEqual(panel.counter.text(), '3/3')
+        self.until(lambda: panel.counter.isHidden() and panel.progress.isHidden())
+        self.until(lambda: footer.stack.currentWidget() is footer.legacy)
+        self.controller.select_device(path, 'generic_usb')
+        self.assertTrue(panel.isHidden())
+
     def test_collection_overlap_and_duplicate_extend_one_session_without_old_work(self):
         plans=self.hold_base_commit();reader=cdj_export.read_library
         def reads(target,*args,**kwargs):
@@ -96,6 +217,7 @@ class ExpandableCdjController(unittest.TestCase):
         self.assertEqual(pending.operation_id,operation);self.assertIsNone(pending.total)
         self.assertEqual(pending.current_filename,before.current_filename)
         self.assertTrue(self.controller.progress.session_view.uncertain)
+        self.assertEqual(self.controller.progress.session_view.counter, '1/8')
         self.until(lambda:lane.delta_worker is None and bool(lane.ready_plans))
         prepared=lane.session.snapshot()
         self.assertEqual(prepared.total,3);self.assertEqual(prepared.completed,0)
@@ -129,6 +251,28 @@ class ExpandableCdjController(unittest.TestCase):
         native=read_library(self.case.target,self.case.token,check_pair=True)
         self.assertEqual([song.source_id for song in native.songs],['17'])
         self.assertEqual(self.collection.keys,['17','18','19'])
+
+    def test_cancel_waiting_addition_keeps_committed_playlist_and_releases_mount(self):
+        self.hold_base_commit()
+        path = str(self.case.target)
+        self.assertTrue(self.controller.enqueue(path, [self.case.playlist]))
+        self.until(self.entered.is_set)
+        lane = self.controller.lanes[self.key]
+        self.host.tag_controller.owned = True
+        self.assertTrue(self.controller.enqueue(path, [self.collection]))
+        self.assertFalse(lane.waiting_for_source)
+        self.release.set()
+        self.until(lambda: lane.waiting_for_source)
+        self.assertTrue(self.host._device_coordinator.owned(path))
+        self.assertTrue(self.controller.cancel.isEnabled())
+        self.controller.cancel.click()
+        self.until(lambda: lane.request is None)
+        self.assertFalse(self.host._device_coordinator.owned(path))
+        self.assertTrue(lane.result.committed)
+        self.assertEqual(lane.session.snapshot().phase, SessionPhase.CANCELLED)
+        native = read_library(path, self.case.token, check_pair=True)
+        self.assertEqual([song.source_id for song in native.songs], ['17'])
+        self.assertNotIn(self.collection.name, [row.title for row in native.playlists])
 
     def test_cancel_joins_active_background_addition_before_releasing_target(self):
         self.hold_base_commit();delta_entered=Event();delta_release=Event();self.addCleanup(delta_release.set)
@@ -182,3 +326,33 @@ class ExpandableCdjController(unittest.TestCase):
         self.assertEqual(lane.session.snapshot().phase,SessionPhase.COMPLETE)
         native=read_library(self.case.target,self.case.token,check_pair=True)
         self.assertEqual({song.source_id for song in native.songs},{'17','18','19'})
+
+    def test_preparation_moves_before_first_copy_without_claiming_a_song(self):
+        self.host.show()
+        path = str(self.case.target)
+        original = cdj_export.run_renderer
+
+        def hold_render(command, *args, **kwargs):
+            if command == 'render':
+                self.entered.set()
+                if not self.release.wait(10):
+                    raise AssertionError('Render was not released')
+            return original(command, *args, **kwargs)
+
+        self.enterContext(mock.patch.object(cdj_export, 'run_renderer', side_effect=hold_render))
+        self.assertTrue(self.controller.enqueue(path, [self.collection]))
+        panel = self.controller.panels[self.key]
+        lane = self.controller.lanes[self.key]
+        self.until(self.entered.is_set)
+        self.app.processEvents()
+        self.assertGreaterEqual(panel.progress.value(), 10)
+        self.assertLess(panel.progress.value(), 1000)
+        self.assertNotEqual(panel.progress.text(), '0%')
+        self.assertEqual(panel.counter.text(), '0/3')
+        self.assertFalse(panel.progress.session_view.uncertain)
+        self.assertFalse((self.case.target / 'Contents').exists())
+        self.release.set()
+        self.until(lambda: lane.request is None)
+        self.assertNotIsInstance(lane.result, Exception)
+        self.assertEqual(panel.progress.value(), 1000)
+        self.assertEqual(self.host._usb_view_cache[path].native.playlists[0].title, self.collection.name)

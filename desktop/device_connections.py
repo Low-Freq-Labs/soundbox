@@ -61,6 +61,14 @@ class DeviceConnections(QObject):
         self._refresh_pending = True
         self.schedule()
 
+    def eject_finished(self, path):
+        """Probe a replacement that arrived while its predecessor owned eject."""
+        if path not in (self._kernel_rows() or {}) or path in self.host._device_coordinator.mounts:
+            return
+        self._completed.pop(path, None)
+        self._refresh_pending = True
+        self.schedule()
+
     def _kernel_rows(self):
         snapshot = getattr(self.host, '_mount_snapshot', None)
         return None if snapshot is None else {row[0]: tuple(row[1:]) for row in snapshot}
@@ -77,7 +85,8 @@ class DeviceConnections(QObject):
     def _busy(self, path):
         host = self.host
         coordinator = host._device_coordinator
-        if (path in getattr(host, '_usb_format_volumes', ())
+        if (path in vars(host).get('_usb_orders', {})
+                or path in getattr(host, '_usb_format_volumes', ())
                 or path == coordinator.eject_pending or path in coordinator.eject_paths):
             return True
         physical = self._physical_key(path)
@@ -114,6 +123,7 @@ class DeviceConnections(QObject):
         return selected
 
     def _discover(self):
+        from .device_browser import DeviceBrowserMixin
         host = self.host
         coordinator = host._device_coordinator
         present = self._kernel_rows()
@@ -125,11 +135,11 @@ class DeviceConnections(QObject):
         self._refresh_pending = True
         for path in tuple(coordinator.mounts):
             if path not in present:
-                coordinator.disconnect(path)
+                DeviceBrowserMixin._disconnect_attachment(host, path)
         for path, previous in tuple(self._known_signatures.items()):
             if present.get(path) == previous:
                 continue
-            coordinator.disconnect(path)
+            DeviceBrowserMixin._disconnect_attachment(host, path)
             from .devices import forget_device_mount
             forget_device_mount(path)
             for values in (self._known_signatures, self._observations, self._completed,
@@ -140,7 +150,7 @@ class DeviceConnections(QObject):
             if present.get(path) != signature:
                 reason = CancellationReason.STALE if path in present else CancellationReason.DISCONNECTED
                 request_cancel(worker.cancellation, reason)
-                coordinator.disconnect(path)
+                DeviceBrowserMixin._disconnect_attachment(host, path)
                 # The old reader retains its own claim until actual join. A
                 # new occupant of the same path cannot race its unfinished I/O.
         for path in coordinator.mounts:
@@ -176,6 +186,7 @@ class DeviceConnections(QObject):
             known_mount_tokens={path: host._device_mount_tokens.get(path, 0)},
             usb_views={path: host._usb_view_cache[path]} if path in host._usb_view_cache else {},
             usb_requests=(path,) if path in host._usb_view_requests else (),
+            prepare_usb=True,
             usb_setup_known=setup.known() if setup is not None else ())
         worker.cancellation = CancellationEvent()
         if coordinator.reserve_probes((path,), worker) != frozenset((path,)):
@@ -245,6 +256,8 @@ class DeviceConnections(QObject):
                 self._known_signatures[path] = signature
             for observed_path, snapshot in worker.usb_snapshots.items():
                 if observed_path != path:
+                    continue
+                if path in vars(host).get('_usb_orders', {}):
                     continue
                 previous = host._usb_view_cache.get(path)
                 if (previous is not None and previous.mount_token == snapshot.mount_token
@@ -334,7 +347,8 @@ class DeviceConnections(QObject):
             'ipod_usb' if getattr(host._device_profiles.get(path), 'has_stock_ipod', False) else '')
         if profile is None or profile.kind not in {'generic_usb', 'ipod_usb'}:
             return
-        if coordinator.owned(path, 'cdj') or coordinator.eject_pending == path:
+        if (path in vars(host).get('_usb_orders', {})
+                or coordinator.owned(path, 'cdj') or coordinator.eject_pending == path):
             return
         facts = device_facts(path, cached_only=True)
         from .usb_device_view import read_native_usb_snapshot
@@ -351,7 +365,7 @@ class DeviceConnections(QObject):
             coordinator.finished(captured)
             if self.reads.get(path) is captured:
                 del self.reads[path]
-            if self.closed or not current:
+            if self.closed or not current or path in vars(host).get('_usb_orders', {}):
                 return
             result = captured.result
             previous = host._usb_view_cache.get(path)

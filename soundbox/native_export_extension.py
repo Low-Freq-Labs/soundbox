@@ -405,8 +405,9 @@ def extend_dual_export(base, library, playlists, *, titles=None, artists=None, a
             path, row = by_source[retained_source]
             memberships.setdefault(path, set()).add(key)
             entries[index].append(m3u.M3UEntry(path, row['artist'], row['title']))
-            metadata[identity] = b''.join(str(value).encode('utf-8') + b'\0'
-                                         for value in (identity, row['title'], row['artist']))
+            if identity not in metadata:
+                metadata[identity] = dual._metadata_bytes(
+                    library, library.tracks_by_id[identity], row['title'], row['artist'], display)
     art_copies = []
     sides = tuple(previous.get('rockbox_artwork_sides') or artencode.ROCKBOX_COVER_SIDES)
     if art_cache is not None and rockbox_art_cache is not None:

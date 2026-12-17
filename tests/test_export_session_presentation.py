@@ -22,6 +22,28 @@ class ExpandablePresentation(unittest.TestCase):
         owner.start_asset('two', 'current.wav')
         return owner
 
+    def test_first_selection_and_initial_planning_show_zero_percent_and_full_count(self):
+        owner = session()
+        accept(owner, 'first', tuple(str(i) for i in range(93)))
+        bar = SessionProgressBar()
+        self.addCleanup(bar.deleteLater)
+        self.addCleanup(bar.close)
+        bar.show()
+        def check(count):
+            bar.apply_snapshot(owner.snapshot())
+            self.app.processEvents()
+            self.assertEqual(bar.session_view.counter, f'0/{count}')
+            self.assertEqual(bar.text(), '0%')
+            self.assertEqual(bar.value(), 0)
+            self.assertTrue(bar.isTextVisible())
+            self.assertFalse(bar._timer.isActive())
+
+        check(93)
+        self.assertIsNotNone(owner.take_delta())
+        check(93)
+        accept(owner, 'second', tuple(str(i) for i in range(158)))
+        check(251)
+
     def test_pending_addition_keeps_current_counter_filename_and_lowers_real_percent_after_admission(self):
         owner = self.owner()
         display = ExportSessionPresentation()
@@ -29,7 +51,7 @@ class ExpandablePresentation(unittest.TestCase):
         self.assertEqual((display.view.counter, display.view.filename, display.view.value), ('2/2', 'current.wav', 500))
         accept(owner, 'Collection', ('one', 'two', 'three', 'four'))
         display.update(owner.snapshot())
-        self.assertEqual((display.view.counter, display.view.filename), ('2/…', 'current.wav'))
+        self.assertEqual((display.view.counter, display.view.filename), ('2/6', 'current.wav'))
         self.assertTrue(display.view.uncertain)
         self.assertIsNone(display.view.value)
         owner.resolve_delta(owner.take_delta(), (audio('three', 'three'), audio('four', 'four')))
@@ -37,14 +59,14 @@ class ExpandablePresentation(unittest.TestCase):
         self.assertEqual((display.view.counter, display.view.value), ('2/4', 250))
         self.assertFalse(display.view.uncertain)
 
-    def test_failed_delta_stops_spinner_without_claiming_total_or_cancelling_existing_work(self):
+    def test_failed_delta_returns_to_admitted_count_without_cancelling_existing_work(self):
         owner = self.owner()
         accept(owner, 'later', ('three',))
         owner.reject_delta(owner.take_delta(), 'Missing new source')
         display = ExportSessionPresentation()
         display.update(owner.snapshot())
-        self.assertEqual(display.view.counter, '2/…')
-        self.assertEqual(display.view.percent_text, '—')
+        self.assertEqual(display.view.counter, '2/2')
+        self.assertEqual(display.view.percent_text, '50%')
         self.assertFalse(display.view.uncertain)
         self.assertEqual(display.view.errors, ('Missing new source',))
 
@@ -56,7 +78,7 @@ class ExpandablePresentation(unittest.TestCase):
         display.update(owner.snapshot())
         self.assertFalse(display.update(old))
         self.assertFalse(display.update(replace(old, operation_id='another-session')))
-        self.assertEqual(display.view.counter, '2/…')
+        self.assertEqual(display.view.counter, '2/3')
 
     def test_visible_only_arc_timer_never_advances_progress_or_song_counts(self):
         owner = self.owner()
@@ -107,7 +129,7 @@ class ExpandablePresentation(unittest.TestCase):
         bar.valueChanged.connect(admit_while_progress_delivers)
         bar.apply_snapshot(owner.snapshot())
         self.assertEqual(len(snapshots), 1)
-        self.assertEqual(bar.session_view.counter, '2/…')
+        self.assertEqual(bar.session_view.counter, '2/3')
         self.assertEqual(bar.session_view.filename, 'current.wav')
         self.assertTrue(bar.session_view.uncertain)
         self.assertFalse(bar.isTextVisible())

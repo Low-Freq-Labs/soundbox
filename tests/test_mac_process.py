@@ -1,10 +1,9 @@
 """Fresh native process queries, including failure boundaries and a private child."""
 import ctypes
 from pathlib import Path
-import shutil
+import select
 import subprocess
 import tempfile
-import time
 import unittest
 from unittest import mock
 from uuid import uuid4
@@ -125,16 +124,29 @@ static int fake_sysctl(int *query, u_int count, void *out, size_t *size, void *i
         self.assertIs(mac_process.process_names_running(names), False)
         with tempfile.TemporaryDirectory(prefix='soundbox-private-process-') as area:
             binary = Path(area) / name
-            shutil.copyfile('/bin/sleep', binary)
-            binary.chmod(0o700)
-            child = subprocess.Popen([str(binary), '30'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                deadline = time.monotonic() + 2
-                while mac_process.process_names_running(names) is not True and time.monotonic() < deadline:
-                    time.sleep(.005)
-                self.assertIs(mac_process.process_names_running(names), True)
-            finally:
-                child.terminate(); child.wait(timeout=5)
+            # Build a uniquely named child without relocating a signed macOS tool.
+            source = Path(area) / 'child.c'
+            source.write_text('''#include <unistd.h>
+int main(void) {
+    char c;
+    if (read(0, &c, 1) != 1 || write(1, &c, 1) != 1) return 1;
+    return read(0, &c, 1) == 0 ? 0 : 2;
+}
+''')
+            subprocess.run(['/usr/bin/clang', str(source), '-o', str(binary)], check=True)
+            # A kernel name can be visible while macOS still checks the executable.
+            # Wait for user code and a clean exit before removing the executable.
+            with subprocess.Popen([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as child:
+                try:
+                    child.stdin.write(b'x')
+                    self.assertTrue(select.select([child.stdout], [], [], 10)[0])
+                    self.assertEqual(child.stdout.read(1), b'x')
+                    self.assertIs(mac_process.process_names_running(names), True)
+                    child.stdin.close()
+                    self.assertEqual(child.wait(timeout=5), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
         self.assertIs(mac_process.process_names_running(names), False)
 
     def test_unavailable_native_interface_retains_fallback_eligibility(self):

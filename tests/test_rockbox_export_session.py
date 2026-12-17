@@ -135,7 +135,7 @@ class StandaloneRockboxSessions(unittest.TestCase):
         self.assertIs(self.target.export_worker, worker)
         self.assertIs(self.target.native_session, session)
         self.assertTrue(self.target.progress.session_view.uncertain)
-        self.assertEqual(self.target.progress.session_view.counter, '2/…')
+        self.assertEqual(self.target.progress.session_view.counter, '2/5')
         self.assertEqual(self.target.progress.session_view.filename, filename)
         self.add([self.collection])
         self.until(lambda:session.worker is None and not session.capturing
@@ -395,4 +395,33 @@ class StandaloneRockboxSessions(unittest.TestCase):
         self.assertNotIn(1000, self.progress_values)
         self.assertTrue(self.manager.needs_sync(self.path))
         self.assertEqual(len(self.durable_pending()), 2)
+        self.assert_content({self.base.pid:['old', 'new']})
+
+    def test_cancel_after_sealed_writer_join_during_addition_artwork_wait(self):
+        from soundbox import sync
+        from soundbox.export_session import SessionPhase
+        entered, release = Event(), Event()
+        self.case.releases.append(release)
+        original = sync._verify_playlist_readback
+        def hold(*args, **kwargs):
+            entered.set()
+            if not release.wait(6):
+                raise AssertionError('Predecessor was never released')
+            return original(*args, **kwargs)
+        with mock.patch.object(sync, '_verify_playlist_readback', side_effect=hold):
+            self.start()
+            self.until(entered.is_set)
+            with mock.patch('desktop.ipod_export_capture.selected_artwork_pending', return_value=True):
+                self.add([self.addition])
+                self.until(lambda: bool(self.target._source_sync_waiting))
+                release.set()
+                self.until(lambda: self.target.native_session.deferred is not None)
+                self.manager.cancel(self.path)
+                self.until(self.finished)
+        self.assertEqual(self.target.native_session.model.snapshot().phase, SessionPhase.CANCELLED)
+        self.assertIsNone(self.target.native_session.deferred)
+        self.assertFalse(self.manager.owned(self.path))
+        self.assertNotIn(1000, self.progress_values)
+        self.assertIn('Cancelled — 1 playlist saved', self.target.status_label.text())
+        self.assertFalse(self.durable_pending())
         self.assert_content({self.base.pid:['old', 'new']})

@@ -15,6 +15,21 @@ from soundbox.export_session import ExportAsset, ExportIntent, ExportSession
 from soundbox.operation_control import CancellationReason, OperationCancelled, request_cancel
 
 
+def finish_cancelled_addition(session):
+    target = session.target
+    if not session.cancelled_addition or isinstance(target.result, Exception):
+        return
+    # Count only published intentions. The cancelled successor can already
+    # have its own durable record, even for the very same song.
+    playlists = {row.get('export_key') or row.get('pid') or row['name']
+                 for key in session.committed_ids
+                 for row in target._intention_records[key]['selection']}
+    count = len(playlists)
+    noun = 'playlist' if count == 1 else 'playlists'
+    target._cancelling = False
+    target._set_status_text(f'Cancelled — {count} {noun} saved')
+
+
 def _intents(playlists):
     output = []
     for playlist in playlists:
@@ -49,6 +64,7 @@ class NativeExportSession:
         self.pending = []
         self.prepared = None
         self.deferred = None
+        self.cancelled_addition = False
         self.last_callback = None
         self.stopped = False
         self.finishing = False
@@ -336,6 +352,7 @@ class NativeExportSession:
             target.status_label.setText(text)
 
     def finish(self):
+        finish_cancelled_addition(self)
         errors = self.model.snapshot().errors
         if errors and self.committed_ids:
             self.model.stop(error='; '.join(errors))
@@ -352,6 +369,7 @@ class NativeExportSession:
 
     def cancel(self, reason):
         self.stopped = True
+        self.deferred = None
         self.capturing = False
         self.model.stop(cancelled=reason == CancellationReason.USER_CANCEL)
         self.pending.clear()

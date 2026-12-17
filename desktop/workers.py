@@ -421,7 +421,7 @@ class DeviceScanWorker(QThread):
     def __init__(self, lib, extra=None, *, artist_overrides=None,
                  title_overrides=None, stock_shadow_store=None,
                  stock_models=None, known_paths=None,
-                 known_mount_tokens=None, usb_views=None, usb_requests=None,
+                 known_mount_tokens=None, usb_views=None, usb_requests=None, prepare_usb=False,
                  defer_playlists=False, stock_catalog_witnesses=None, stock_catalog_store=None,
                  art_cache=None, usb_setup_known=None, only_paths=None, skip_paths=()):
         super().__init__()
@@ -441,6 +441,7 @@ class DeviceScanWorker(QThread):
         }
         self.usb_views = dict(usb_views or {})
         self.usb_requests = frozenset(usb_requests or ())
+        self.prepare_usb = prepare_usb
         self.usb_snapshots = {}
         self.usb_setup_known = frozenset(usb_setup_known or ())
         self.usb_setup_results = {}
@@ -733,15 +734,15 @@ class DeviceScanWorker(QThread):
             usb_profile = (device_target_profile(profile, 'ipod_usb')
                            if getattr(profile, 'has_stock_ipod', False) else profile)
             if usb_profile is not None and (not getattr(profile, 'has_stock_ipod', False)
-                                           or requested or path in self.usb_views):
+                                           or requested or self.prepare_usb or path in self.usb_views):
                 from .usb_device_view import UsbSnapshot, read_usb_snapshot, read_native_usb_snapshot
                 cached = self.usb_views.get(path)
                 token = self.mount_tokens.get(path, 0)
-                invalid = cached is None or cached.mount_token != token or path in self.new_paths
-                # Native catalogs are read only when the user opens the USB
-                # browser or explicitly refreshes it, never for idle status.
+                # Prepare the first USB frame before publishing this attachment.
+                # The iPod dashboard may still be warming on subsequent polls.
+                invalid = cached is None or cached.mount_token != token
                 cdj_target = usb_profile.kind in {'generic_usb', 'ipod_usb'}
-                if requested or (not cdj_target and invalid):
+                if requested or (invalid and (self.prepare_usb or not cdj_target)):
                     try:
                         reader = read_native_usb_snapshot if cdj_target else read_usb_snapshot
                         cached = reader(path, token, device_facts(path, cached_only=True))

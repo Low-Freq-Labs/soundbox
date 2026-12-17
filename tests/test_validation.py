@@ -24,6 +24,16 @@ class ActualExecutionEvidence(unittest.TestCase):
                     unhandled_errors=[],
                     case_timings=[dict(id=identity, seconds=.1) for identity in ids])
 
+    def test_saved_summary_cannot_overstate_execution_or_lose_required_journeys(self):
+        reports = [self.report()]
+        rows = [dict(name='journey', selectors={'test_example': reports[0]['executed']})]
+        with mock.patch.object(validation, 'verify', return_value=2), \
+                mock.patch.object(validation, 'coverage_results', return_value=rows):
+            validation.verify_summary(dict(tests=2, coverage=deepcopy(rows)), reports)
+            for record in (dict(tests=3, coverage=rows), dict(tests=2, coverage=[]), dict(tests=2)):
+                with self.subTest(record=record), self.assertRaisesRegex(ValueError, 'executed cases'):
+                    validation.verify_summary(record, reports)
+
     def test_planned_counts_cannot_conceal_unexecuted_repeated_or_failed_cases(self):
         validation.require_phase(self.report(), 'offscreen', 'current')
         for change in (lambda r:r.pop('executed'), lambda r:r['executed'].pop(),

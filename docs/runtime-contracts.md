@@ -263,8 +263,9 @@ for concrete implementation and test traps.
   their own saves without retargeting an admitted export. Playlist additions extend
   the same target/role/attachment session through delta preparation and guarded
   successor catalogs. Reuse admitted media and bindings; do not restart full target
-  scans or old-media preparation. Pending additions show uncertain metrics until
-  planning resolves; completed counts represent verified unique requested audio.
+  scans or old-media preparation. Show initial selection size at 0%. Pending
+  additions immediately update the count while the percentage is recalculated.
+  Displayed counts include retained audio. Transfer receipts count copies separately.
   Native iPod playlist names use leaf names without folder prefixes.
 - Finalizing may hold at 100%; terminal completion waits for joined readback and
   durable request acknowledgement. Intake during acknowledgement extends the

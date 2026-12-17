@@ -180,6 +180,11 @@ class GraveyardDeleteCocoa(unittest.TestCase):
             QTest.mouseClick(tree.viewport(), Qt.LeftButton, pos=QPoint(100, tree.visualItemRect(item).center().y()))
             self.assertEqual(self.w._view_key, key)
             self.assertIn('Deleting tracks', self.w.status_label.text())
+        # Returning from Settings can leave the fixture app inactive on Cocoa.
+        # A widget can own window focus while keyboard input goes to another app.
+        self.w.raise_()
+        self.w.activateWindow()
+        self.assertTrue(QTest.qWaitForWindowActive(self.w))
         QTest.mouseClick(self.w.search, Qt.LeftButton)
         self.fixture.wait(self.w.search.hasFocus)
         QTest.keyClicks(self.w.search, 'untouched')

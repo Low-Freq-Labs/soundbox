@@ -6,6 +6,7 @@ No retained USB audio, analysis or artwork is opened during normal planning.
 from __future__ import annotations
 
 from copy import deepcopy
+from functools import cache
 import json
 import logging
 from pathlib import Path, PurePosixPath
@@ -17,11 +18,11 @@ import unicodedata
 import uuid
 
 from . import cdj_source, manifest
-from .cdj_transaction import CdjPlan, _hash_file, load_manifest, make_plan
+from .cdj_transaction import CdjPlan, _hash_file, load_manifest, make_plan, reusable_proof
 from .cdj_usb import CATALOG_RENDER_POLICY, DATABASE_FILES, digest, read_library, run_renderer
 from .library import Track
 from .source_acquisition import SourceContract, acquire_source
-from .operation_control import OperationCancelled
+from .operation_control import OperationCancelled, phase_progress
 
 LOG = logging.getLogger('soundbox')
 
@@ -285,7 +286,23 @@ def _catalog(library, playlists, previous, all_playlists, additive, standalone=(
         touched_nodes=touched_nodes)
 
 
-def _image_mapping(previous, native, partial, folder):
+def _image_mapping(previous, native, partial, folder, *, session, reusable):
+    @cache
+    def existing_variants(bucket):
+        # One directory observation per 20 artwork IDs. These hints can
+        # exclude a placement but never authorize a write.
+        parent = session.guard(bucket)
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            return ()
+        return session._directory_names(parent, info)
+
+    def occupied(identity):
+        paths = artwork_paths(identity)
+        variants = existing_variants(paths[0].rsplit('/', 1)[0])
+        return any(p not in reusable and p.rsplit('/', 1)[1].casefold() in variants for p in paths)
+
     by_digest = {}
     existing_ids = {artwork_id(s.artwork) for s in native.songs if s.artwork}
     existing_ids.update(artwork_id(t['artwork']) for t in native.catalog.get('classic_track_rows',[]) if t.get('artwork'))
@@ -301,13 +318,32 @@ def _image_mapping(previous, native, partial, folder):
         hashes = tuple(_hash_file(folder/p) for p in paths)
         target = by_digest.get(hashes)
         if target is None:
-            target = next_id;next_id += 1;by_digest[hashes] = target
+            # Deleted catalog entries can leave any of the four variants behind.
+            # Reserve the whole ID if one variant is still in use outside the catalog.
+            while occupied(next_id):
+                next_id += 1
+            target = next_id
+            next_id += 1
+            by_digest[hashes] = target
             transfers.extend((folder/p,new) for p,new in zip(paths,artwork_paths(target)))
         mapping[str(identity)] = dict(id=target,path='/'+artwork_paths(target)[0])
     return mapping,transfers
 
 
-def _placements(changed, catalog, previous, reuse=None):
+def _analysis_occupied(session, directory, reusable):
+    """Reserve unlisted companions without reading media or adopting old files."""
+    parent = directory.lstrip('/')
+    if not session.guard(parent).exists():
+        return False
+    for suffix in ('DAT', 'EXT', '2EX'):
+        path = f'{parent}/ANLZ0000.{suffix}'
+        if path not in reusable and session.guard(path).exists():
+            return True
+    return False
+
+
+def _placements(changed, catalog, previous, reuse=None, *, session=None, reusable=(),
+                contracts=None, should_cancel=lambda: False):
     # Match the pinned renderer's FAT/NFC naming and 48-character directories.
     def safe(value):
         value = ''.join('_' if c in '/\\:*?"<>|' or ord(c)<32 else c
@@ -351,6 +387,17 @@ def _placements(changed, catalog, previous, reuse=None):
             if any(not previous['files'].get(str(base.with_suffix('.'+ext)),{}).get('owned') for ext in ('DAT','EXT','2EX')):
                 analysis_unowned.add(key(str(PurePosixPath(row['analysis']).parent)))
     result = {}
+    # A missing tree needs no per-song placement probes. make_plan and
+    # publication still check every actual destination independently.
+    has_media = session is not None and bool(changed) and session.guard('Contents').exists()
+    has_analysis = session is not None and bool(changed) and session.guard('PIONEER/USBANLZ').exists()
+
+    @cache
+    def media_directories(artist, album):
+        return session.media_directories(artist, album) if has_media else (artist, album)
+
+    artists: dict[str, str] = {}
+    albums: dict[tuple[str, str], str] = {}
     for dto in changed:
         tid = int(dto['id']);device_id = catalog['by_source'][tid]
         owner=(catalog['db_id'],tid)
@@ -365,6 +412,11 @@ def _placements(changed, catalog, previous, reuse=None):
             reuse.pop(tid)
         artist = safe(dto['artist'] or 'UnknownArtist')[:48].rstrip('. ') or 'Unknown'
         album = safe(dto['album'] or 'UnknownAlbum')[:48].rstrip('. ') or 'Unknown'
+        if session is not None:
+            artist, album = media_directories(artist, album)
+            # New directories in this batch are still invisible on the target.
+            artist = artists.setdefault(key(artist), artist)
+            album = albums.setdefault((artist, key(album)), album)
         leaf = name(Path(dto['source_path']).name)
         stem,suffix = PurePosixPath(leaf).stem,PurePosixPath(leaf).suffix
         for attempt in range(4096):
@@ -373,7 +425,20 @@ def _placements(changed, catalog, previous, reuse=None):
             anlz = analysis(audio)
             if (audio_used.get(key(audio),owner)==owner and analysis_used.get(key(anlz),owner)==owner
                     and key(audio) not in audio_unowned and key(anlz) not in analysis_unowned):
-                audio_used[key(audio)] = owner;analysis_used[key(anlz)] = owner
+                if (has_analysis and key(anlz) not in analysis_used
+                        and _analysis_occupied(session, anlz, reusable)):
+                    analysis_used[key(anlz)] = None
+                    continue
+                if has_media and key(audio) not in audio_used and audio.lstrip('/') not in reusable:
+                    existing = session.guard(audio.lstrip('/'))
+                    if existing.exists():
+                        contract = (contracts or {}).get(tid)
+                        if (not contract or not existing.is_file() or existing.stat().st_size != contract['size']
+                                or _hash_file(existing, should_cancel) != contract['sha256']):
+                            audio_used[key(audio)] = None
+                            continue
+                audio_used[key(audio)] = owner
+                analysis_used[key(anlz)] = owner
                 result[tid] = (audio,anlz)
                 break
         else:
@@ -389,6 +454,8 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
     catalog = _catalog(library,playlists,previous,all_playlists,additive,standalone)
     overwritten_playlists=tuple(p['title'] for p in previous['view']['playlists']
         if not p['folder'] and int(p['id']) in catalog['touched_nodes'])
+    if not overwritten_playlists and extension is None:
+        phase_progress('CDJ preparing', 0, 1, '')
     tracks = catalog['tracks']
     if native is None:native = read_library(session.target,session.mount_identity[0],should_cancel=should_cancel)
     if native is None or any(digest(raw)!=previous['files'][path]['sha256']
@@ -492,20 +559,28 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
         known_placements={}
         for dto in changed:
             tid=int(dto['id']);row=native_rows.get(catalog['by_source'][tid],{})
-            if row.get('master_db_id')==captured['db_id'] and row.get('source_id')==tid and row.get('analysis'):
-                known_placements[tid]=(row['audio'],str(PurePosixPath(row['analysis']).parent))
-            # Native identity/counters and its media inventory are a normal
-            # export baseline, not a new integrity certificate. Do not read a
-            # rekordbox song back from USB merely to recognize it.
-            if (row.get('master_db_id')==captured['db_id'] and row.get('source_id')==tid
-                    and row.get('file_size')==dto['file_size']
-                    and dto['file_size']>0 and dto['file_size']==source_epoch(dto['source_path'])[2]
-                    and row.get('information_update_count')==extras[tid]['information_update_count']
-                    and not previous['files'].get(row.get('audio','').lstrip('/'),{}).get('owned')
-                    and row.get('analysis')):
-                reuse[tid]=(row['audio'],str(PurePosixPath(row['analysis']).parent))
-        placements = _placements(changed,catalog,previous,known_placements)
-        reuse={tid:value for tid,value in reuse.items() if tid in known_placements}
+            if (row.get('master_db_id') != captured['db_id'] or row.get('source_id') != tid
+                    or not row.get('analysis')):
+                continue
+            audio = row['audio']
+            analysis = PurePosixPath(row['analysis'])
+            placement = (audio, str(analysis.parent))
+            files = previous['files']
+            if files.get(_reference_path(audio), {}).get('owned'):
+                if all(files.get(_reference_path(str(analysis.with_suffix(ext))), {}).get('owned')
+                       for ext in ('.DAT', '.EXT', '.2EX')):
+                    known_placements[tid] = placement
+                continue
+            # A catalog binding alone cannot authorize the unowned placement.
+            # Only a proven native reuse can omit audio and refresh analysis.
+            if (row.get('file_size') == dto['file_size'] and dto['file_size'] > 0
+                    and row.get('information_update_count') == extras[tid]['information_update_count']
+                    and dto['file_size'] == source_epoch(dto['source_path'])[2]):
+                reuse[tid] = placement
+                known_placements[tid] = placement
+        reusable = {}
+        if changed and extension is None:
+            reusable = reusable_proof(session, recovery_root).get('files', {})
         if changed:
             (root/'partial').mkdir()
             request['pre_staged'] = True
@@ -518,7 +593,7 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
                 raise ValueError(f'Unsupported CDJ audio format: {dto["title"]}')
             folder = inputs/str(tid);folder.mkdir()
             with acquire_source(SourceContract(source),root,should_cancel=should_cancel) as snapshot:
-                destination = root/'partial'/placements[tid][0].lstrip('/')
+                destination = folder/'audio'/source.name
                 destination.parent.mkdir(parents=True,exist_ok=True)
                 destination.hardlink_to(snapshot.path)
                 dto['source_path'] = str(destination)
@@ -540,6 +615,15 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
             dto['device'] = dict(id=catalog['by_source'][tid],master_db_id=captured['db_id'],
                 master_content_id=tid,audio='',analysis_dir='',preserve=False,exported=True)
             on_progress(at+1,len(changed),dto['title'])
+            phase_progress('CDJ staging', at+1, len(changed), '')
+        placements = _placements(changed, catalog, previous, known_placements,
+                                 session=session, reusable=reusable, contracts=contracts, should_cancel=should_cancel)
+        reuse = {tid:value for tid,value in reuse.items() if tid in known_placements}
+        for dto in request['tracks']:
+            destination = root/'partial'/placements[int(dto['id'])][0].lstrip('/')
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            Path(dto['source_path']).replace(destination)
+            dto['source_path'] = str(destination)
         prepared = time.monotonic()
         partial = None
         if changed:
@@ -549,6 +633,8 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
             for song in partial.songs:
                 if (song.path,str(PurePosixPath(song.analysis).parent))!=placements[int(song.source_id)]:
                     raise ValueError('Native CDJ layout disagrees with the reserved placement')
+        if changed:
+            phase_progress('CDJ rendered', 1, 1, '')
         rendered = time.monotonic()
         check = cdj_source.capture_metadata(library,fresh_tracks if extension is not None else tracks,
             titles=titles,artists=artists,playlists=catalog['jobs'])
@@ -561,7 +647,7 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
                 raise ValueError('Source inputs changed during preparation')
             if tid in contracts and source_epoch(contracts[tid]['path'])!=contracts[tid]['epoch']:
                 raise ValueError('Source audio changed after capture')
-        art_map,transfers = _image_mapping(previous,native,partial,root/'partial') if partial else ({},[])
+        art_map,transfers = _image_mapping(previous, native, partial, root/'partial', session=session, reusable=reusable) if partial else ({},[])
         from .cdj_catalog import map_tags
         mapped_tags,tag_ids=map_tags(captured['my_tags'],native.catalog.get('native_tags',[]),
                                    native.tag_master_id==captured['db_id'],native.catalog.get('classic_tags',[]))
@@ -576,11 +662,12 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
                 if additive else [i for i in previous.get('foreign_playlists',[]) if i not in catalog['reverse']]))
         tag_signature = digest(json.dumps(captured['my_tags'],sort_keys=True,separators=(',',':')).encode())
         selected_repair=bool(catalog['touched_nodes'].intersection(native.catalog.get('divergent_playlists',[])))
-        if (not changed and not adopted and not selected_repair and DATABASE_FILES[2] in dict(native.files)
+        reuse_databases = (not changed and not adopted and not selected_repair and DATABASE_FILES[2] in dict(native.files)
                 and previous.get('render_policy') == CATALOG_RENDER_POLICY
                 and previous.get('tag_signature') == tag_signature
                 and _catalog_unchanged(catalog,previous['view'])
-                and extension is None and _catalog_bytes_unchanged(native,load_manifest(session))):
+                and extension is None and _catalog_bytes_unchanged(native,load_manifest(session)))
+        if reuse_databases:
             # Only pure reconstruction is skipped. The second source capture
             # above and ordinary make_plan's fresh target/recovery proofs below
             # still run, using the exact captured native catalog bytes.
@@ -639,8 +726,9 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
                         if path not in DATABASE_FILES}
             noop_manifest = dict(previous,files={**previous['files'],**profiles})
             old_manifest = plan.old_manifest
-            for relative in DATABASE_FILES:
-                shutil.copyfile(root/'baseline'/relative,root/'candidate'/relative)
+            if not reuse_databases:
+                for relative in DATABASE_FILES:
+                    shutil.copyfile(root/'baseline'/relative,root/'candidate'/relative)
             noop=CdjPlan(session.target,session.mount_identity,session.volume_uuid,root/'candidate',noop_manifest,(),
                 old_manifest,False,len(view['track_rows']),len(catalog['selection']),workspace,recovery_root,
                 session.target_role,session.ipod_control_identity,overwritten_playlists)

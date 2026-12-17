@@ -112,6 +112,23 @@ class ArtworkObservationView(unittest.TestCase):
         with self.assertRaises(StateChangedError):
             self.owner.observation_view(self.lib)
 
+    def test_new_local_import_preserves_final_read_but_cannot_rebind_an_existing_song(self):
+        from soundbox.library import Track
+        self.owner.store_ok('1', fixtures.result('red'))
+        observed = self.owner.observation_view(self.lib)
+        token = observed.selection_token(['1'])
+        selected = self.owner.selection_token(['1'])
+        tid = 'sb-0123456789ab'
+        self.lib.tracks_by_id[tid] = Track(tid, 'New', 'Artist', 'file:///generated.wav')
+        self.assertTrue(self.owner.extend_for_import(self.lib))
+        self.assertTrue(observed.selection_current(token))
+        self.assertTrue(self.owner.selection_current(selected))
+        self.owner.observation_view(self.lib)
+        self.lib.tracks_by_id['1'].source_uuid = 'replacement'
+        self.assertFalse(self.owner.extend_for_import(self.lib))
+        with self.assertRaisesRegex(ValueError, 'different source or song binding'):
+            self.owner.observation_view(self.lib)
+
     def test_different_source_or_song_binding_never_borrows_artwork(self):
         for library in (fixtures.library('B'), fixtures.library(uuid='replacement')):
             with self.subTest(source=str(library.source), uuid=library.tracks_by_id['1'].source_uuid):

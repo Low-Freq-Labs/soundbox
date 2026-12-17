@@ -26,16 +26,30 @@ from .tag_assignment_intents import TagAssignmentIntents, _VerifiedTagReadback, 
 
 
 def device_blocks_library_work(window) -> bool:
-    """iPod device ownership is independent of the shared desktop source lane."""
+    """Keep native edits behind CDJ capture, independent of frozen copies."""
     if not getattr(window, '_device_operation_owned', lambda:False)():
         return False
-    active = getattr(getattr(window, '_device_coordinator', None), 'active', None)
-    targets = set(getattr(window, '_device_finalization_mounts', {}))
-    if active is not None:
-        targets.add(active.command.target.path)
-    targets.update(row.get('dev', '') for row in getattr(window, '_source_sync_waiting', None) or ())
-    if not targets:
+    coordinator = getattr(window, '_device_coordinator', None)
+    cdj = getattr(window, '_cdj_exports', None)
+    lanes = tuple(getattr(cdj, 'lanes', {}).values())
+    if any(lane.delta_worker is not None or lane.worker is not None and lane.phase == 'planning'
+           for lane in lanes):
         return True
+    targets = set(getattr(window, '_device_finalization_mounts', {}))
+    targets.update(row.get('dev', '') for row in getattr(window, '_source_sync_waiting', None) or ())
+    operations = getattr(coordinator, 'operations', {})
+    states = tuple(operations.values())
+    if not states and getattr(coordinator, 'active', None) is not None:
+        states = (coordinator.active,)
+    for state in states:
+        if any(lane.state is state for lane in lanes):
+            continue
+        targets.add(state.command.target.path)
+    if not targets:
+        if states:
+            return False
+        # A request awaiting a prior source edit must let that edit finish.
+        return getattr(window, '_device_blocks_source_drain', lambda: True)()
     profiles = getattr(window, '_device_profiles', {})
     return any(getattr(profiles.get(target), 'kind', '') not in
                {'stock_ipod', 'dual_boot', 'rockbox'} for target in targets)

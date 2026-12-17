@@ -14,7 +14,7 @@ NATIVE_MODULES = frozenset((
     'test_prep_edit_journeys', 'test_prep_edit_stress_journey',
     'test_track_info_edit_journeys', 'test_queued_export_journeys',
     'test_stock_device_duration', 'test_device_local_info', 'test_export_session_presentation',
-    'test_splash_position',
+    'test_splash_position', 'test_footer_matrix_cocoa',
 ))
 
 

@@ -21,6 +21,7 @@ pub struct Request {
     #[serde(default)] pub selected_only:bool,
     #[serde(default)] pub selected_track_ids:BTreeSet<u32>,
     #[serde(default)] pub selected_playlist_ids:BTreeSet<u32>,
+    #[serde(default)] pub playlist_order:Option<Vec<u32>>,
     #[serde(skip)] pub retired_classic_ids:BTreeSet<u32>,
     #[serde(skip)] pub retired_plus_ids:BTreeSet<u32>,
 }
@@ -100,6 +101,41 @@ fn replace(bytes:&mut Vec<u8>, kind:u32, mut rows:Vec<Vec<u8>>, typed:bool) -> R
 fn word(row:&[u8],at:usize)->Result<u32>{Ok(u32::from_le_bytes(row.get(at..at+4).ok_or("short native row")?.try_into()?))}
 fn put(row:&mut [u8],at:usize,value:u32){row[at..at+4].copy_from_slice(&value.to_le_bytes());}
 
+// A deletion leaves holes. Untouched siblings keep their native ranks, which
+// can differ between Classic and Plus. Count-based insertion can collide.
+fn playlist_positions(request: &Request, previous: BTreeMap<u32, (u32, u32)>, base: u32)
+    -> Result<BTreeMap<u32, u32>>
+{
+    let mut next = BTreeMap::new();
+    // Full merges can also retain playlists added by rekordbox. Their
+    // siblings must not be renumbered across those fixed positions.
+    let fixed_parents = request.preserve_playlists.iter()
+        .filter_map(|id| previous.get(id).map(|&(parent, _)| parent))
+        .collect::<BTreeSet<_>>();
+    for &(parent, rank) in previous.values() {
+        if request.selected_only || fixed_parents.contains(&parent) {
+            let slot = next.entry(parent).or_insert(base);
+            *slot = (*slot).max(rank.saturating_add(1));
+        }
+    }
+    let mut positions = BTreeMap::new();
+    for node in &request.playlists {
+        if request.selected_only && !request.selected_playlist_ids.contains(&node.id) { continue; }
+        if request.selected_only || fixed_parents.contains(&node.parent) {
+            if let Some(&(parent, rank)) = previous.get(&node.id) {
+                if parent == node.parent {
+                    positions.insert(node.id, rank);
+                    continue;
+                }
+            }
+        }
+        let slot = next.entry(node.parent).or_insert(base);
+        positions.insert(node.id, *slot);
+        *slot = slot.checked_add(1).ok_or("playlist sequence overflow")?;
+    }
+    Ok(positions)
+}
+
 fn classic(request:&Request, partial:Option<&[u8]>, output:&Path) -> Result<()> {
     use rbl_pdb::rows::*;
     let mut bytes=std::fs::read(output)?;
@@ -149,8 +185,10 @@ fn classic(request:&Request, partial:Option<&[u8]>, output:&Path) -> Result<()> 
         let tracks=native_rows(&bytes,PageType::Tracks)?.into_iter().filter(|r|word(r,0x48).is_ok_and(|id|!request.retired_classic_ids.contains(&id) && (request.selected_only || request.track_ids.contains(&id)))).collect();
         replace(&mut bytes,0,tracks,true)?;
     }
-    let mut positions=BTreeMap::new();
     let old_nodes=native_rows(&bytes,PageType::PlaylistTree)?.into_iter().map(|row|Ok((word(&row,12)?,row))).collect::<Result<BTreeMap<_,_>>>()?;
+    let previous = old_nodes.iter().map(|(&id,row)| Ok((id,(word(row,0)?,word(row,8)?))))
+        .collect::<Result<BTreeMap<_,_>>>()?;
+    let positions = playlist_positions(request, previous, 0)?;
     let old_entries=entries_by_playlist(native_rows(&bytes,PageType::PlaylistEntries)?);
     let mut nodes=Vec::new();let mut entries=Vec::new();
     if request.selected_only {
@@ -162,14 +200,13 @@ fn classic(request:&Request, partial:Option<&[u8]>, output:&Path) -> Result<()> 
         }
     }
     for node in &request.playlists {
-        let seq=positions.entry(node.parent).or_insert(0u32);
-        if request.selected_only && !request.selected_playlist_ids.contains(&node.id){*seq+=1;continue;}
+        if request.selected_only && !request.selected_playlist_ids.contains(&node.id){continue;}
         if request.preserve_playlists.contains(&node.id) {
             nodes.push(old_nodes.get(&node.id).ok_or("missing external playlist")?.clone());
             if let Some(prior)=old_entries.get(&node.id) {entries.extend(prior.iter().cloned());}
-            *seq+=1;continue;
+            continue;
         }
-        nodes.push(playlist_row(node.id,node.parent,*seq,node.folder,&node.name));*seq+=1;
+        nodes.push(playlist_row(node.id,node.parent,positions[&node.id],node.folder,&node.name));
         for (position,id) in node.tracks.iter().enumerate(){
             if !request.track_ids.contains(id){return Err("playlist references missing track".into());}
             entries.push(playlist_entry_row(u32::try_from(position+1)?,*id,node.id));
@@ -240,23 +277,77 @@ fn plus(request:&Request, partial:Option<&Path>, output:&Path) -> Result<()> {
         transaction.execute("DELETE FROM myTag_content WHERE content_id=?1",[id])?;
         transaction.execute("DELETE FROM content WHERE content_id=?1",[id])?;
     }
-    let old_ids=read_rows(&transaction,"playlist")?.1.into_iter().map(|r|integer(&r[0])).collect::<Result<Vec<_>>>()?;
-    for id in old_ids {
+    let previous = read_rows(&transaction,"playlist")?.1.iter()
+        .map(|r| Ok((integer(&r[0])?,(integer(&r[5])?,integer(&r[1])?))))
+        .collect::<Result<BTreeMap<_,_>>>()?;
+    for &id in previous.keys() {
         if !request.preserve_playlists.contains(&id) && (!request.selected_only || request.selected_playlist_ids.contains(&id)) {
             transaction.execute("DELETE FROM playlist_content WHERE playlist_id=?1",[id])?;
             transaction.execute("DELETE FROM playlist WHERE playlist_id=?1",[id])?;
         }
     }
-    let mut positions=BTreeMap::new();
+    let positions = playlist_positions(request, previous, 1)?;
     for node in &request.playlists {
-        let seq=positions.entry(node.parent).or_insert(0i64);*seq+=1;
         if request.selected_only && !request.selected_playlist_ids.contains(&node.id){continue;}
         if request.preserve_playlists.contains(&node.id){continue;}
-        transaction.execute("INSERT INTO playlist VALUES (?1,?2,?3,0,?4,?5)",rusqlite::params![node.id,*seq,node.name,i64::from(node.folder),node.parent])?;
+        transaction.execute("INSERT INTO playlist VALUES (?1,?2,?3,0,?4,?5)",rusqlite::params![node.id,positions[&node.id],node.name,i64::from(node.folder),node.parent])?;
         for (position,id) in node.tracks.iter().enumerate(){transaction.execute("INSERT INTO playlist_content VALUES (?1,?2,?3)",rusqlite::params![node.id,*id,i64::try_from(position+1)?])?;}
     }
     transaction.execute("UPDATE property SET numberOfContents=(SELECT count(*) FROM content)",[])?;
     transaction.commit()?;
+    Ok(())
+}
+
+/// Change only the sibling sequence fields on copied native catalogs. Preserve
+/// playlist IDs, all unknown row fields and both sets of membership records.
+fn reorder(request:&Request, order:&[u32], before:&rbl_export::snapshot::Snapshot, dir:&Path) -> Result<()> {
+    use rbl_export::snapshot::{Library, Snapshot};
+    let (Some(classic),Some(plus))=(&before.legacy,&before.one) else {
+        return Err("playlist ordering needs both native catalogs".into());
+    };
+    let by_id=|lib:&Library| lib.playlists.iter().map(|p|(p.id,p.parent)).collect::<BTreeMap<_,_>>();
+    let parents=by_id(plus);
+    if parents!=by_id(classic) || parents.len()!=order.len() || order.is_empty()
+        || classic.playlists.len()!=order.len() || plus.playlists.len()!=order.len() {
+        return Err("playlist order does not cover both native trees".into());
+    }
+    let mut positions=BTreeMap::new();
+    let mut sequences=BTreeMap::new();
+    for &id in order {
+        let parent=parents.get(&id).ok_or("unknown playlist in requested order")?;
+        let sequence=positions.entry(*parent).or_insert(0u32);
+        if sequences.insert(id,*sequence).is_some(){return Err("duplicate playlist in requested order".into());}
+        *sequence+=1;
+    }
+    let path=dir.join("export.pdb");
+    let mut bytes=std::fs::read(&path)?;
+    let mut rows=native_rows(&bytes,PageType::PlaylistTree)?;
+    for row in &mut rows {
+        let id=word(row,12)?;
+        put(row,8,*sequences.get(&id).ok_or("unexpected classic playlist")?);
+    }
+    replace(&mut bytes,7,rows,false)?;
+    std::fs::write(path,bytes)?;
+    {
+        let mut db=rbl_onelibrary::playlists::open_read_write(&dir.join("exportLibrary.db"))?;
+        let transaction=db.transaction()?;
+        let mut update=transaction.prepare("UPDATE playlist SET sequenceNo=?1 WHERE playlist_id=?2")?;
+        for (&id,&sequence) in &sequences {
+            if update.execute([sequence+1,id])?!=1 {return Err("missing OneLibrary playlist".into());}
+        }
+        drop(update);
+        transaction.commit()?;
+    }
+    let after=Snapshot::read(&request.output)?;
+    // Snapshot normalizes both on-disk encodings to one-based sibling positions.
+    for (original,current) in [(classic,after.legacy),(plus,after.one)] {
+        let mut expected=original.clone();
+        for playlist in &mut expected.playlists {playlist.sequence=sequences[&playlist.id]+1;}
+        let mut current=current.ok_or("reordered catalog disappeared")?;
+        expected.playlists.sort_by_key(|p|p.id);
+        current.playlists.sort_by_key(|p|p.id);
+        if current!=expected {return Err("native playlist order readback failed".into());}
+    }
     Ok(())
 }
 
@@ -267,6 +358,9 @@ pub fn merge(request:&mut Request) -> Result<()> {
     (request.retired_classic_ids,request.retired_plus_ids)=retired_tracks(request,&before);
     let dir=request.output.join("PIONEER/rekordbox");std::fs::create_dir_all(&dir)?;
     for name in ["export.pdb","exportExt.pdb","exportLibrary.db"] {std::fs::copy(request.baseline.join("PIONEER/rekordbox").join(name),dir.join(name))?;}
+    if let Some(order)=&request.playlist_order {
+        return reorder(request,order,&before,&dir);
+    }
     let partial=request.partial.as_ref().map(|p|p.join("PIONEER/rekordbox"));
     let changed=partial.as_ref().map(|p|std::fs::read(p.join("export.pdb"))).transpose()?;
     classic(request,changed.as_deref(),&dir.join("export.pdb"))?;

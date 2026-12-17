@@ -205,7 +205,7 @@ from .keyboard import KeyboardRouter, Keymap, NAVIGATION, event_binding
 from .inline_drafts import add_recovery_actions, observe_inline_commit, preserve_inline_drafts
 from .usb_device_view import UsbDevicePages
 from .model import (
-    COLUMNS, TrackModel, row_matches as _row_matches,
+    COLUMNS, TrackModel, selected_track_rows, row_matches as _row_matches,
 )
 from .player import PlayerBar
 from .playback_loading import PlaybackLoadController, PreparedTrackLoad
@@ -542,6 +542,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._device_finalization_refreshing = False
         self._eject_owner = None
         self._eject_session = None
+        self._eject_detached = None
         self._stock_view_warming: set[str] = set()
         self._stock_view_failures: dict[str, str] = {}
         self._device_coordinator = DeviceOperationCoordinator()
@@ -852,6 +853,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         pages.global_load_requested.connect(self._load_global_usb_settings)
         pages.song_requested.connect(self._load_usb_song)
         pages.delete_requested.connect(self._on_usb_playlist_delete)
+        pages.playlist_order_requested.connect(self._on_usb_playlist_order)
         pages.primary_action_requested.connect(self._device_primary_action)
         pages.reformat_requested.connect(self._on_usb_reformat_requested)
         saved_views = self.settings.get('device_views', {})
@@ -1668,7 +1670,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     column=index.column() if index.isValid() else 0,
                     current_row=index.row(),
                     current_y=self.table.visualRect(index).top() if index.isValid() else None,
-                    selected={identity(rows[i.row()]) for i in selection.selectedRows()},
+                    selected={identity(rows[i]) for i in selected_track_rows(selection)},
                     top=identity(rows[top.row()]) if top.isValid() else None,
                     top_row=top.row(),scroll=self.table.verticalScrollBar().value(),
                     horizontal=self.table.horizontalScrollBar().value())
@@ -2398,7 +2400,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 self.lib, browser.view if browser is not None else ('table', getattr(self, '_view_key', None)),
                 self.model._rows, self._native_row_identity, self.search.text(),
                 self.table.currentIndex().row(),
-                [index.row() for index in self.table.selectionModel().selectedRows()], prepared=prepared)
+                selected_track_rows(self.table.selectionModel()), prepared=prepared)
         return selection_stamp(self.lib, ('device',), None, None, frozenset())
 
     def _play_relative(self, direction: int):
@@ -5161,6 +5163,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return
         if moved and self.lib is not None:
             imports.inject(self.lib, self.imported,repair_missing=False)
+            self._bind_library_artwork()
             self._build_artist_registry()
             self._refresh_custom()
             self._reload_current_view()
@@ -5342,6 +5345,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                         else:self.settings.pop(key,None)
             if not saved:return
             imports.inject(self.lib, self.imported, repair_missing=False)
+            from soundbox.artwork_identity import BoundArtCache
+            if not isinstance(self.art_cache, BoundArtCache) or not self.art_cache.extend_for_import(self.lib):
+                self._bind_library_artwork()
             self._build_artist_registry()  # imported names join the deriver
             self._refresh_custom()         # Collection count includes them now
             LOG.info("Imported %d audio files (%d skipped)", len(ids), len(skipped))
@@ -5607,6 +5613,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return None
         if self.lib is not None:
             imports.inject(self.lib,self.imported,repair_missing=False)
+            self._bind_library_artwork()
             self._refresh_custom()
             self._reload_current_view()
         self._arm_waveform_rechecks()
@@ -6034,7 +6041,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self, name: str, capacity, drift: int | None, fs: str = "",
             profile=None) -> str:
         kind = {'stock_ipod': 'iTunes iPod', 'rockbox': 'Rockbox iPod',
-                'dual_boot': 'iTunes/Rockbox iPod', 'generic_usb': 'USB'}.get(
+                'dual_boot': 'Custom iPod', 'generic_usb': 'USB'}.get(
                     getattr(profile, 'kind', ''), getattr(profile, 'label', 'USB'))
         parts = [name, kind]
         if isinstance(capacity, (int, float)) and not isinstance(capacity, bool) and capacity > 0:
@@ -6061,7 +6068,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     pages.set_export_counts(None, attachment=self._device_coordinator.mounts.get(path))
                     if str(getattr(getattr(pages, '_presented_snapshot', None), 'target', '')) == path:
                         pages._presented_snapshot = None
-                self._device_coordinator.disconnect(path)
+                DeviceBrowserMixin._disconnect_attachment(self, path)
                 from .devices import forget_device_mount
                 forget_device_mount(path)
                 for name in ('_usb_view_cache', '_stock_view_cache', '_stock_catalog_witness_cache'):
@@ -6245,13 +6252,14 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if settings is not None:
             return CdjDeviceMixin._begin_cdj_export(self, dev, playlists, settings=settings,
                 from_drop=from_drop, drop_target=drop_target, standalone=standalone, target_role=target_role)
-        controller = vars(self).get('_cdj_exports')
-        if controller is None:
-            from .cdj_exports import CdjExports
-            controller = CdjExports(self)
-            self._cdj_exports = controller
+        from .cdj_exports import cdj_controller
+        controller = cdj_controller(self)
         return controller.enqueue(dev, playlists, standalone=standalone, target_role=target_role,
                                   drop_target=drop_target)
+
+    def _device_blocks_source_drain(self):
+        """A queued import or conversion can be the prerequisite for an export."""
+        return self._device_operation_owned(domain='source-drain')
 
     def _device_operation_owned(self, target: str | None = None, *, domain=None) -> bool:
         """Whether a real device transaction still owns interactive actions.
@@ -6271,6 +6279,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         cdj = vars(self).get('_cdj_exports')
         cdj_owned = cdj is not None and cdj.owned(target or None)
         settings_owned = target and MainWindow._usb_settings_owned(self, target)
+        order_pending = vars(self).get('_usb_orders', {})
         if target:
             if domain is None:
                 profile = self._device_profiles.get(target)
@@ -6284,7 +6293,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return bool(coordinator.owned(target, domain) or coordinator.stopping
                 or domain != 'cdj' and native_owned
                 or domain in {'device', 'cdj'} and cdj_owned
-                or domain in {'device', 'cdj'} and settings_owned
+                or domain in {'device', 'cdj'} and (settings_owned or target in order_pending)
                 or coordinator.eject_pending == target
                 or MainWindow._device_format_reserved(self, target)
                 or domain == 'device' and getattr(self, '_device_finalization_refreshing', False)
@@ -6292,8 +6301,22 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 or domain != 'cdj' and (target in self._stock_view_warming
                     or target in self._stock_view_pending or target in legacy_targets and self._exporting))
         active = coordinator.primary if target == '' else coordinator.active
+        if domain == 'source-drain':
+            # Keep the attachment reserved for Eject and other writes. Only
+            # the source work an idle export depends on may pass this check.
+            if native_owned:
+                native_owned = any((item.busy or item.request is not None)
+                    and not item._source_sync_waiting for item in native.targets.values())
+            if cdj_owned:
+                waiting = {lane.state.command.operation_id for lane in cdj.lanes.values()
+                           if lane.waiting_for_source and lane.state is not None}
+                cdj_owned = any(lane.request is not None and not lane.waiting_for_source
+                                for lane in cdj.lanes.values())
+                active = next((state for key, state in coordinator.operations.items()
+                               if key not in waiting), None)
         return bool(
             native_owned
+            or order_pending
             or cdj_owned
             or
             getattr(vars(self).get('usb_settings_controller'),'busy',False)
@@ -6337,9 +6360,12 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         dev = self._current_device_path
         profile = MainWindow._current_device_profile(self)
         kind = getattr(profile, 'kind', '')
+        if kind in {'generic_usb', 'ipod_usb'}:
+            self._show_export_dialog((dev, 'ipod_usb') if kind == 'ipod_usb' else dev)
+            return
         native = vars(self).get('_ipod_exports')
         if native is not None and native.owned(dev):
-            self._show_export_dialog((dev, 'ipod_usb') if kind == 'ipod_usb' else dev)
+            self._show_export_dialog(dev)
             return
         from .ipod_order_intentions import pending as pending_order
         if pending_order(self, dev) is not None:
@@ -6352,7 +6378,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 or (kind in {'rockbox', 'dual_boot'} and self._drift_cache.get(dev))):
             self._sync_device(dev)
         else:
-            self._show_export_dialog((dev,'ipod_usb') if kind=='ipod_usb' else dev)
+            self._show_export_dialog(dev)
 
     def _current_device_profile(self):
         from .devices import device_target_profile
@@ -6445,7 +6471,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 accepting = bool(dev and dev in self._device_coordinator.mounts
                     and not self._shutting_down and not getattr(self, '_state_maintenance', False)
                     and not MainWindow._device_format_reserved(self, dev) and not unknown_activity and not settings_busy
-                    and not self._device_coordinator.eject_pending)
+                    and not self._device_coordinator.eject_pending
+                    and (kind not in {'generic_usb', 'ipod_usb'} or dev not in vars(self).get('_usb_orders', {})))
                 button.setEnabled(accepting and readiness.ready)
                 button.setToolTip(readiness.reason if not readiness.ready else '')
             if self.lib is None:
@@ -6462,7 +6489,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     button.isEnabled() and kind in {'generic_usb','ipod_usb'},button.toolTip())
             delete_gate=getattr(usb_pages,'set_playlist_deletion_available',None)
             if delete_gate is not None:
-                delete_gate(ready and kind in {'generic_usb','ipod_usb'})
+                delete_gate(bool(self._current_device_path) and kind in {'generic_usb','ipod_usb'}
+                            and not self._device_operation_owned(self._current_device_path, domain='cdj'))
             reformat_gate=getattr(usb_pages,'set_reformat_available',None)
             if reformat_gate is not None:
                 reformat_gate(ready and kind=='generic_usb' and not self._shutting_down and not self._state_maintenance
@@ -6490,6 +6518,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     for state in self._device_coordinator.operations.values())
                 and not self._exporting
                 and not export_owned
+                and physical_paths.isdisjoint(vars(self).get('_usb_orders', {}))
                 and not any(MainWindow._usb_settings_owned(self, path) for path in physical_paths)
                 and not getattr(self,'_device_finalization_refreshing',False)
                 and not self._device_coordinator.eject_pending):
@@ -6912,7 +6941,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._stock_view_warming.discard(stale)
         for stale in set(self._device_mount_tokens) - set(all_paths):
             self._device_mount_tokens.pop(stale, None)
-            self._device_coordinator.disconnect(stale)
+            DeviceBrowserMixin._disconnect_attachment(self, stale)
             self._stock_view_pending.pop(stale, None)
             self._discard_stock_view_callbacks(stale, 'The iPod disconnected before its refresh')
             self._dual_sync_queue.pop(stale, None)
@@ -6925,7 +6954,21 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         # Publish connected rows independently of library/dashboard health.
         visible_devs = MainWindow._device_sidebar_rows(self,devs)
         visible_targets=[(row[1],row[5]) for row in visible_devs]
+        # The kernel removed the mount, but diskutil still owns its result.
+        # Keep only the inert sidebar items, never a mount token or profile.
+        detached = getattr(self, '_eject_detached', None)
+        pending_path = detached.path if detached is not None and detached.path not in all_paths else ''
+        held = []
+        items = []
+        for index in range(self.device_tree.topLevelItemCount()):
+            item = self.device_tree.topLevelItem(index)
+            if pending_path and item.data(0, DEVPATH_ROLE) == pending_path:
+                item.setDisabled(True)
+                held.append((index, item))
+            else:
+                items.append(item)
         if (self._current_device_path
+                and self._current_device_path != pending_path
                 and (self._current_device_path,getattr(self,'_current_device_role','')) not in visible_targets):
             self._current_device_path = ""
             self._current_device_role = ""
@@ -6933,9 +6976,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             if self.stack.currentIndex() == 1:
                 self.stack.setCurrentIndex(0)
                 self._default_to_collection()
-        cur = [(self.device_tree.topLevelItem(i).data(0, DEVPATH_ROLE),
-                self.device_tree.topLevelItem(i).data(0, DEVROLE_ROLE) or '')
-               for i in range(self.device_tree.topLevelItemCount())]
+        cur = [(item.data(0, DEVPATH_ROLE), item.data(0, DEVROLE_ROLE) or '') for item in items]
         if visible_targets != cur and QApplication.mouseButtons() & Qt.LeftButton:
             # A device appeared/vanished DURING a drag (button held): rebuilding
             # the tree now would yank the drop target out from under the drag.
@@ -6944,7 +6985,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if visible_targets == cur:
             # Same devices — refresh label in place (don't disrupt an in-flight drag).
             for i, (name, path, free, drift, profile,_role) in enumerate(visible_devs):
-                it = self.device_tree.topLevelItem(i)
+                it = items[i]
                 if it is not None:
                     it.setDisabled(False)
                     capacity = getattr(device_facts(path, cached_only=True), 'capacity_bytes', 0)
@@ -6955,6 +6996,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._finish_ipod_loading_status()
             self._update_device_action_state()
             return
+        for index, _item in reversed(held):
+            self.device_tree.takeTopLevelItem(index)
         self.device_tree.clear()
         for name, path, free, drift, profile,role in visible_devs:
             capacity = getattr(device_facts(path, cached_only=True), 'capacity_bytes', 0)
@@ -6965,6 +7008,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             it.setToolTip(0, self._device_tip(path, free, profile,
                                            capacity=capacity, drift=drift))
             self.device_tree.addTopLevelItem(it)
+        for index, item in held:
+            self.device_tree.insertTopLevelItem(min(index, self.device_tree.topLevelItemCount()), item)
         self._finish_ipod_loading_status()
         self._update_device_action_state()
 
@@ -7060,6 +7105,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             controller = vars(self).get('_cdj_exports')
             if controller is not None:
                 controller.select_device(dev, role)
+            elif (footer := vars(self).get('_device_export_footer')) is not None:
+                footer.select(None)
             native = vars(self).get('_ipod_exports')
             if native is not None:
                 native.select_device(dev, role)
@@ -7117,8 +7164,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             from .usb_device_view import UsbSnapshot
             snapshot = UsbSnapshot(Path(dev), self._device_mount_tokens.get(dev, 0),
                 device_facts(dev, cached_only=True), notice='Waiting to read this USB library')
-        elif self._device_coordinator.owned(dev, 'cdj'):
-            snapshot = replace(snapshot, refresh_status='Export in progress · showing last loaded library')
+        else:
+            exports = vars(self).get('_cdj_exports')
+            if exports is not None and exports.exporting(dev, getattr(profile, 'kind', '')):
+                snapshot = replace(snapshot, refresh_status='Export in progress · showing last loaded library')
         controller=vars(self).get('usb_settings_controller')
         role=getattr(profile,'kind','')
         self.usb_device_pages._hold_preference_drafts=bool(controller is not None and any(
@@ -7140,8 +7189,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if (not ids or not self._current_device_path or self.stack.currentIndex()!=1
                 or self.device_content_stack.currentIndex()!=2
                 or getattr(profile,'kind','') not in {'generic_usb','ipod_usb'}
-                or self._device_operation_owned() or getattr(self,'_export_batch',None)
-                or getattr(self,'_device_finalization_refreshing',False)):
+                or self._device_operation_owned(self._current_device_path, domain='cdj')):
             return
         self._begin_cdj_delete(self._current_device_path,list(ids),
             target_role=getattr(self,'_current_device_role','') or 'generic_usb')
@@ -7176,6 +7224,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         MainWindow._sync_device_tab_header(self,index,surface=2)
         if refresh and self._current_device_path:
             path = self._current_device_path
+            if path in vars(self).get('_usb_orders', {}):
+                return
             worker = self._dev_scan_worker
             if worker is not None and path in getattr(worker, 'usb_requests', ()):
                 return  # One explicit read is already serving this browser.
@@ -8044,7 +8094,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             for title,callback in actions:
                 action=menu.addAction(title,callback)
                 action.setEnabled(self._usb_reformat_menu_current(*binding) if title=='Reformat USB…'
-                                  else not (self._device_operation_owned(dev) if title=='Export…' else busy))
+                                  else not (self._device_operation_owned(dev) if title in {'Export…','Delete playlists…'} else busy))
             exec_transient_menu(menu, self.device_tree.mapToGlobal(pos))
             return
         def browse():
@@ -8134,7 +8184,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         cached = self._stock_view_cache.get(dev)
         snapshot = cached[0] if cached is not None else None
         write_format = getattr(snapshot, 'stock_format', None)
-        if write_format is None:
+        if snapshot is None:
             write_format = getattr(profile, 'stock_format', None)
         facts = device_facts(dev, cached_only=True)
         readiness = stock_write_readiness(writable=facts.writable,
@@ -10195,8 +10245,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
 
     def _selected_ids(self) -> list[str]:
         sm = self.table.selectionModel()
-        rows = sm.selectedRows() if sm else []
-        return [i for i in (self.model._rows[r.row()].get("id") for r in rows) if i]
+        rows = selected_track_rows(sm)
+        return [i for i in (self.model._rows[r].get("id") for r in rows) if i]
 
     def _table_context(self, pos):
         """Selected-track edits, Finder, analysis, artwork and removal scopes."""
@@ -10207,9 +10257,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if not tid:
             return
         selection = self.table.selectionModel()
-        selected = selection.selectedRows() if selection else []
-        selected_rows = ([self.model._rows[index.row()] for index in selected]
-                         if any(index.row() == idx.row() for index in selected)
+        selected = selected_track_rows(selection)
+        selected_rows = ([self.model._rows[row] for row in selected]
+                         if idx.row() in selected
                          else [self.model._rows[idx.row()]])
         ids = [row['id'] for row in selected_rows if row.get('id')]
         key = COLUMNS[idx.column()][0]
@@ -11900,7 +11950,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             QTimer.singleShot(0, self, launch)
         else:
             launch(propagate_start_error=True)
-        if phase in {Phase.PLANNING, Phase.EXECUTING} and intent!='commit-usb-settings':
+        if phase in {Phase.PLANNING, Phase.EXECUTING} and intent not in {'commit-usb-settings', 'commit-cdj-order'}:
             self.cancel_btn.setVisible(True)
         self._update_device_action_state()
 
@@ -12129,7 +12179,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             state.phase = Phase.READY
             worker._device_reviewing = True
         self._finish_worker(attr, worker)
-        if current and isinstance(result, Exception):
+        if (current and isinstance(result, Exception)
+                and getattr(command, 'intent', '') != 'commit-cdj-order'):
             self._dual_sync_queue.clear()
         if owned and not current:
             drop=getattr(worker,'playlist_order_drop',None)
@@ -12411,6 +12462,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if permissions is not None and permissions.pending:
             permissions.pump()
             return 'Finishing a metadata permission change — SoundBox remains open'
+        pending = getattr(self, '_usb_order_pending', None)
+        if pending is not None and pending():
+            return 'Saving USB playlist order — SoundBox remains open'
         pages=vars(self).get('usb_device_pages')
         if pages is not None and pages._unadmitted_settings:
             return 'USB changes need Retry or Discard before closing — SoundBox remains open'

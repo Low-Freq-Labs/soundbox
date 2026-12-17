@@ -147,6 +147,33 @@ class IndependentDeviceConnections(unittest.TestCase):
         self.enterContext(mock.patch('desktop.workers.device_profile', return_value=profile))
         self.enterContext(mock.patch('desktop.workers.device_facts', return_value=DeviceFacts()))
 
+    def test_initial_catalog_precedes_first_row_and_idle_poll_reuses_it(self):
+        path = str(self.path)
+        self.host._device_coordinator.disconnect(path)
+        self.host._device_profiles.clear()
+        self._probe_services(lambda **_: [('USB', path, 100)])
+        entered, release = Event(), Event()
+        self.addCleanup(release.set)
+        snapshot = UsbSnapshot(self.path, self.identity.mount_token, DeviceFacts(volume_uuid='test'))
+
+        def read(*_args):
+            entered.set()
+            if not release.wait(3):
+                raise AssertionError('Held initial read timed out')
+            return snapshot
+
+        with mock.patch('desktop.usb_device_view.read_native_usb_snapshot', side_effect=read) as reader:
+            self.connections.refresh()
+            self.assertTrue(entered.wait(1))
+            self.assertNotIn(path, self.host._usb_device_rows)
+            release.set()
+            self.until(lambda: self.connections.tasks.pending == 0)
+            self.assertIn(path, self.host._usb_device_rows)
+            self.assertIs(self.host._usb_view_cache[path], snapshot)
+            self.connections.refresh()
+            self.until(lambda: self.connections.tasks.pending == 0)
+            reader.assert_called_once()
+
     def test_fast_mount_publishes_and_admits_its_writer_before_slow_mount_joins(self):
         second = self._second_mount()
         entered, release = Event(), Event()

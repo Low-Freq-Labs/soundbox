@@ -9,11 +9,19 @@ identity. [HANDOFF](HANDOFF.md) records the installed baseline independently.
 
 ```sh
 ./check.sh --list-suites
+./check.sh --suite concurrency --level recovery --plan
 ./check.sh --suite tags playlists --level integration --plan
 ./check.sh --suite tags playlists --level integration
 ./check.sh --focus tests/test_sidebar_layout.py
 ./check.sh --focus test_real_media_native --cocoa
 ```
+
+The concurrency suite exercises independent device starts, opposite finish orders,
+per-device cancellation, retries, playlist changes, import, playback and editing.
+The complete gate requires explicit scenario IDs in both test reports combined.
+Verification recomputes the executed count and workflow evidence from those reports.
+Generated mounts exercise the writers and native catalogs. Physical transport,
+throughput and eject still need separate hardware evidence.
 
 Select the changed responsibility and its callers. Levels are cumulative: quick,
 integration, recovery. SQL/permission/journal/receipt/ACK changes require affected
@@ -61,10 +69,11 @@ physical transport replacements remain explicit limits. A test proving safe
 refusal does not prove that a normal supported user operation succeeds; an export
 size boundary needs a successful beyond-boundary readback as well.
 
-The final stage deliberately breaks seven production behaviors in a disposable
+The final stage deliberately breaks nine production behaviors in a disposable
 copy: stale-save refusal, waveform integrity, source-audio integrity, duplicate
-playlist occurrences, physical source identity, disabled write permission and
-newer-draft preservation during ACK. The corresponding behavioral tests must
+playlist occurrences, physical source identity, disabled write permission,
+newer-draft preservation during ACK, physical disk write exclusion and artwork
+identity during concurrent import. The corresponding behavioral tests must
 catch each fault with assertions. Survivors, import errors, crashes, test errors,
 unhandled exceptions, skips and process timeouts get no detection credit. The full gate supplies unmodified
 controls; fault runs are separate experiments.

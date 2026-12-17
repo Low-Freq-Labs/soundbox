@@ -57,6 +57,77 @@ class CdjExportEdges(unittest.TestCase):
         self.assertEqual(len([row for row in native.playlists if row.folder]), 1)
         return native
 
+    def test_first_export_avoids_unlisted_analysis_and_keeps_its_alternate_path_on_retry(self):
+        f = self.fixture
+        initial = f.selected([f.playlist])
+        row, = initial.manifest['view']['track_rows']
+        orphan = f.target / row['analysis'].lstrip('/')
+        orphan.parent.mkdir(parents=True)
+        orphan.write_bytes(b'foreign analysis without a catalog')
+        original = (orphan.stat().st_ino, orphan.read_bytes())
+        plan = f.selected([f.playlist])
+        fresh, = plan.manifest['view']['track_rows']
+        self.assertNotEqual(fresh['analysis'], row['analysis'])
+        self.assertNotEqual(fresh['audio'], row['audio'])
+        self.assertNotIn(orphan.relative_to(f.target).as_posix(), plan.manifest['files'])
+
+        def interrupt(_done, _total, path):
+            if path == fresh['analysis'].lstrip('/'):
+                raise OperationCancelled('Interrupted after copying analysis')
+
+        with self.assertRaises(OperationCancelled):
+            tx.commit(plan, on_progress=interrupt)
+        self.assertFalse((f.target / tx.MANIFEST).exists())
+        self.assertFalse(any((f.target / path).exists() for path in DATABASE_FILES))
+        paths = [fresh[field].lstrip('/') for field in ('audio', 'analysis')]
+        before = {path: (f.target / path).stat().st_ino for path in paths}
+        retry = f.selected([f.playlist])
+        self.assertFalse(any(change.path in paths for change in retry.changes))
+        self.assertTrue(all(retry.manifest['files'][path]['owned'] for path in paths))
+        tx.commit(retry)
+        song, = read_library(f.target, f.token, check_pair=True).songs
+        self.assertEqual((song.path, song.analysis), (fresh['audio'], fresh['analysis']))
+        self.assertEqual({path: (f.target / path).stat().st_ino for path in paths}, before)
+        self.assertFalse(f.selected([f.playlist]).requires_commit)
+        self.assertEqual((orphan.stat().st_ino, orphan.read_bytes()), original)
+
+    def test_late_foreign_analysis_blocks_first_export_without_publishing(self):
+        f = self.fixture
+        plan = f.selected([f.playlist])
+        row, = plan.manifest['view']['track_rows']
+        destination = f.target / row['analysis'].lstrip('/')
+        destination.parent.mkdir(parents=True)
+        destination.write_bytes(b'new foreign arrival')
+        with self.assertRaisesRegex(ValueError, 'new destination is occupied'):
+            tx.commit(plan)
+        self.assertEqual(destination.read_bytes(), b'new foreign arrival')
+        self.assertFalse((f.target / row['audio'].lstrip('/')).exists())
+        self.assertFalse((f.target / tx.JOURNAL).exists())
+        self.assertFalse((f.target / tx.MANIFEST).exists())
+
+    def test_interrupted_blank_drive_keeps_both_duplicate_filename_placements(self):
+        f = self.fixture
+        f.lib.tracks_by_id['18'] = replace(f.lib.tracks_by_id['18'],
+            location_uri=f.lib.tracks_by_id['17'].location_uri)
+        f.request['tracks'][1]['source_path'] = f.request['tracks'][0]['source_path']
+        plan = f.selected([f.playlist, self.other])
+        paths = {row['audio'].lstrip('/') for row in plan.manifest['view']['track_rows']}
+        self.assertEqual(len(paths), 2)
+
+        def interrupt(_done, _total, path):
+            if path.startswith('PIONEER/USBANLZ/'):
+                raise OperationCancelled('Interrupted after both audio files were written')
+
+        with self.assertRaises(OperationCancelled):
+            tx.commit(plan, on_progress=interrupt)
+        before = {path: (f.target / path).stat().st_ino for path in paths}
+        retry = f.selected([f.playlist, self.other])
+        self.assertFalse(any(change.path.startswith('Contents/') for change in retry.changes))
+        tx.commit(retry)
+        native = self.assert_folder()
+        self.assertEqual({song.path.lstrip('/') for song in native.songs}, paths)
+        self.assertEqual({path: (f.target / path).stat().st_ino for path in paths}, before)
+
     def test_folder_over_existing_child_preserves_shared_audio_art_and_duplicate_occurrences(self):
         f = self.fixture
         # Distinct source records intentionally reference the same exact file.

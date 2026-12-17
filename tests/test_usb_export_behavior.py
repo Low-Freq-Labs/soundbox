@@ -312,7 +312,10 @@ class UsbPresentation(unittest.TestCase):
                  '_usb_view_cache', '_stock_view_cache', '_stock_catalog_witness_cache',
                  '_stock_view_failures', '_stock_view_pending',
                  '_dual_sync_queue')
-        host = SimpleNamespace(device_tree=tree, _device_coordinator=SimpleNamespace(disconnect=mock.Mock()),
+        attachment = object()
+        coordinator = SimpleNamespace(mounts={target: attachment, other: object()}, disconnect=mock.Mock())
+        host = SimpleNamespace(device_tree=tree, _device_coordinator=coordinator,
+            _device_export_footer=mock.Mock(),
             _usb_view_requests={target, other}, _stock_view_warming={target, other},
             _current_device_path=target, _stock_snapshot=object(), stack=mock.Mock(),
             _stock_view_callbacks={},
@@ -325,6 +328,8 @@ class UsbPresentation(unittest.TestCase):
                 mock.patch('desktop.device_browser.os.stat', side_effect=AssertionError('Eject stat')):
             DeviceBrowserMixin._retire_ejected_device(host, target)
         forget.assert_called_once_with(target)
+        coordinator.disconnect.assert_called_once_with(target)
+        host._device_export_footer.retire_attachment.assert_called_once_with(attachment)
         self.assertEqual(tree.topLevelItemCount(), 1)
         self.assertEqual(tree.topLevelItem(0).data(0, DEVPATH_ROLE), other)
         for name in names:

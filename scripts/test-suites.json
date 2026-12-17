@@ -60,7 +60,8 @@
         "test_browser_refresh",
         "test_browser_pending_view",
         "test_browser_startup",
-        "test_search_clear_position"
+        "test_search_clear_position",
+        "test_import_export_journeys"
       ],
       "recovery": [
         "test_locator_store",
@@ -597,7 +598,8 @@
         "test_preparation_inventory",
         "test_worker_bpm_projection",
         "test_explicit_reanalysis",
-        "test_reanalysis_controller"
+        "test_reanalysis_controller",
+        "test_import_export_journeys"
       ],
       "recovery": [
         "test_analysis_store",
@@ -764,6 +766,7 @@
         "test_ipod_usb_target_ui",
         "test_usb_target_choices",
         "test_cdj_delete_ui",
+        "test_cdj_reorder_ui",
         "test_cdj_initialize_ui",
         "test_usb_setup_discovery",
         "test_usb_setup_ui",
@@ -786,7 +789,11 @@
         "test_ipod_export_session",
         "test_ipod_order_retry",
         "test_dual_order_permutations",
-        "test_rockbox_export_session"
+        "test_rockbox_export_session",
+        "test_ipod_session_matrix",
+        "test_import_export_journeys",
+        "test_footer_matrix_cocoa",
+        "test_parallel_cdj_exports"
       ],
       "recovery": [
         "test_device_copy_cancel",
@@ -806,6 +813,7 @@
         "test_transaction_outcome",
         "test_cdj_ipod_usb",
         "test_cdj_playlist_delete",
+        "test_cdj_reorder",
         "test_cdj_setup",
         "test_cdj_unicode_paths",
         "test_cdj_guard_metadata",
@@ -815,7 +823,9 @@
         "test_ipod_partial_independent",
         "test_device_hardware_restore",
         "test_parallel_device_exports",
-        "test_rockbox_export_stream"
+        "test_parallel_export_review",
+        "test_rockbox_export_stream",
+        "test_cross_device_journeys"
       ]
     },
     "usb": {
@@ -884,6 +894,7 @@
         "test_ipod_usb_target_ui",
         "test_usb_target_choices",
         "test_cdj_delete_ui",
+        "test_cdj_reorder_ui",
         "test_cdj_initialize_ui",
         "test_usb_setup_discovery",
         "test_usb_setup_ui",
@@ -897,8 +908,12 @@
         "test_device_app_lanes",
         "test_device_connection_lanes",
         "test_cdj_replacement_membership",
+        "test_parallel_export_review",
         "test_cdj_export_delta",
-        "test_cdj_session_additions"
+        "test_cdj_session_additions",
+        "test_cdj_catalog_journey",
+        "test_footer_matrix_cocoa",
+        "test_parallel_cdj_exports"
       ],
       "recovery": [
         "test_cdj_cancellation_lifecycle",
@@ -912,10 +927,12 @@
         "test_usb_format_lifecycle",
         "test_cdj_ipod_usb",
         "test_cdj_playlist_delete",
+        "test_cdj_reorder",
         "test_cdj_setup",
         "test_cdj_unicode_paths",
         "test_cdj_guard_metadata",
-        "test_cdj_partial_export"
+        "test_cdj_partial_export",
+        "test_cross_device_journeys"
       ]
     },
     "state": {
@@ -1024,7 +1041,8 @@
         "test_track_info_preparation",
         "test_device_local_info",
         "test_device_export_footer",
-        "test_export_session_presentation"
+        "test_export_session_presentation",
+        "test_footer_matrix_cocoa"
       ],
       "recovery": [
         "test_dialog_retirement",
@@ -1081,6 +1099,34 @@
         "test_packaged_worker_hook",
         "test_build_assets",
         "test_build_notices"
+      ]
+    },
+    "concurrency": {
+      "description": "Overlapping user actions, device operations, background edits and durable recovery on isolated fixtures.",
+      "quick": [
+        "test_device_operation_lanes",
+        "test_artwork_observation_view",
+        "test_device_app_lanes"
+      ],
+      "integration": [
+        "test_footer_matrix_cocoa",
+        "test_import_export_journeys",
+        "test_ipod_session_matrix",
+        "test_cdj_catalog_journey",
+        "test_parallel_export_review",
+        "test_cdj_session_additions",
+        "test_ipod_target_integration",
+        "test_real_media_native",
+        "test_parallel_cdj_exports"
+      ],
+      "recovery": [
+        "test_cross_device_journeys",
+        "test_parallel_device_exports",
+        "test_rockbox_export_session",
+        "test_state_commit",
+        "test_cdj_reorder",
+        "test_cdj_reorder_ui",
+        "test_graveyard_delete_cocoa"
       ]
     }
   }

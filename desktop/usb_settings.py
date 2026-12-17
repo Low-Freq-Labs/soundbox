@@ -277,7 +277,8 @@ class UsbSettingsController(QObject):
         captured=self._captures.get(head['operation_id'])
         if captured is None or not self._guard(head,captured):
             self._fail(queue[:1],'USB mount or library session changed; use Retry on the original USB');return
-        if w._device_coordinator.owned(head['device']) or getattr(w,'_refresh_worker',None) is not None:
+        if (w._device_coordinator.owned(head['device']) or head['device'] in vars(w).get('_usb_orders', {})
+                or getattr(w,'_refresh_worker',None) is not None):
             self.timer.start(100);return
         if monotonic()<self._not_before:self.schedule();return
         batch=[];changes={}

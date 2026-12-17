@@ -115,3 +115,30 @@ class CdjUnicodeRenderer(unittest.TestCase):
         self.assertEqual(next((case.target/'Contents').iterdir()).name,nfd(ARTIST))
         selected=cdj_usb.prepare_playback(case.target,case.token,song)
         self.assertEqual(Path(selected[0]).read_bytes(),source.read_bytes())
+
+    def test_incremental_existing_artist_case_uses_physical_spelling_without_adopting_or_copying_audio(self):
+        case = integration.CdjIntegrationTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        tx.commit(case.selected([case.playlist]))
+        track = case.extra_track('18')
+        row = case.request['tracks'][1]
+        row.update(artist='Band x DJ', album='Live')
+        album = case.target / 'Contents' / 'Band X DJ' / 'LIVE'
+        album.mkdir(parents=True)
+        existing = album / track.path.name
+        shutil.copyfile(track.path, existing)
+        before = existing.stat()
+        case.playlist.keys.append('18')
+        plan = case.selected([case.playlist])
+        self.assertFalse(any(c.path.startswith('Contents/') for c in plan.changes))
+        relative = existing.relative_to(case.target).as_posix()
+        self.assertFalse(plan.manifest['files'][relative]['owned'])
+        tx.commit(plan)
+        native = cdj_usb.read_library(case.target, case.token, check_pair=True)
+        song, = [s for s in native.songs if s.source_id == '18']
+        self.assertEqual(song.artist, 'Band x DJ')
+        self.assertEqual(song.path, '/' + relative)
+        self.assertEqual((existing.stat().st_ino, existing.stat().st_mtime_ns),
+                         (before.st_ino, before.st_mtime_ns))
+        self.assertFalse(case.selected([case.playlist]).requires_commit)

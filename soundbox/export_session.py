@@ -107,6 +107,9 @@ class SessionSnapshot:
     planning: bool
     current_filename: str
     errors: tuple[str, ...]
+    pending_tracks: int = 0
+    has_plan: bool = False
+    retained_tracks: int = 0
 
 
 def _immutable_identity(value):
@@ -141,9 +144,11 @@ class ExportSession:
         self._filename = ''
         self._audio_total = 0
         self._audio_done = 0
+        self._retained_tracks = 0
         self._active_work = (0, 0)
         self._unresolved = 0
         self._planning_count = 0
+        self._pending_tracks = 0
         self._revision = 0
         self._events = 0
         self._sequence = 0
@@ -187,6 +192,7 @@ class ExportSession:
             self._pending_intents.extend(additions)
             for intent in additions.values():
                 self._logical_ids.update(intent.logical_ids)
+                self._pending_tracks += len(intent.logical_ids)
             self._payload_bytes += added_bytes
             self._unresolved += len(additions)
             self._planning_count += len(additions)
@@ -259,11 +265,14 @@ class ExportSession:
                 raise ValueError('Export session asset limit exceeded')
             self._assets.update(new_assets)
             self._verified.update(verified_ids)
+            self._retained_tracks += sum(asset.kind == 'audio' and not asset.requires_transfer
+                                         for asset in new_assets.values())
             self._audio_total += sum(asset.kind == 'audio' and asset.requires_transfer for asset in new_assets.values())
             self._audio_done += sum(asset.kind == 'audio' and asset.requires_transfer and key in verified_ids
                                     for key, asset in new_assets.items())
             self._unresolved -= len(ticket.intents)
             self._planning_count -= len(ticket.intents)
+            self._pending_tracks -= sum(len(intent.logical_ids) for intent in ticket.intents)
             self._ledger_sequence += 1
             for identity in selected:
                 self._logical_admissions.setdefault(identity, self._ledger_sequence)
@@ -283,6 +292,7 @@ class ExportSession:
                 self._errors[intent.key] = str(error) or 'Export addition could not be prepared'
             self._ticket = None
             self._planning_count -= len(ticket.intents)
+            self._pending_tracks -= sum(len(intent.logical_ids) for intent in ticket.intents)
             self._events += 1
 
     def retry_failed(self):
@@ -291,6 +301,7 @@ class ExportSession:
                 raise RuntimeError('This export session has stopped')
             self._planning_count += len(self._errors)
             for key in self._errors:
+                self._pending_tracks += len(self._intents[key].logical_ids)
                 self._status[key] = 'pending'
                 self._pending_intents.append(key)
             self._errors.clear()
@@ -391,4 +402,5 @@ class ExportSession:
                 self._phase, self._audio_done, ordinal, *self._active_work, self._audio_total,
                 None if self._unresolved else self._audio_total, self._unresolved,
                 self._planning_count > 0 and self._phase in {SessionPhase.OPEN, SessionPhase.PUBLISHING},
-                self._filename, tuple(dict.fromkeys(self._errors.values())))
+                self._filename, tuple(dict.fromkeys(self._errors.values())),
+                self._pending_tracks, self._ledger_sequence > 0, self._retained_tracks)

@@ -1878,6 +1878,43 @@ class StockIpodSync(unittest.TestCase):
         self.assertIn("Mac disk full", result.shadow_warning)
         self.assertEqual(len(get_ipod_tracks(read_ipod(self.ipod))), 2)
 
+    def test_numbered_device_title_does_not_mask_source_rename_or_tag_change(self):
+        from soundbox.ipod_export_metadata import freeze_display_rows
+        from soundbox.playlist_names import numbered_playlist_names
+
+        store = StockIpodShadowStore(self.base / "stock-state")
+        identity = read_stock_ipod_snapshot(self.ipod, volume_uuid="fixture").identity_key
+        self.library.source = self.sources / "fixture.xml"
+        self.playlist.name = "2. Source"
+        names = tuple(numbered_playlist_names([self.playlist.name]))
+        rows = freeze_display_rows(self.library, {
+            key: track.to_row() for key, track in self.library.tracks_by_id.items()})
+        plan = plan_stock_ipod_sync(
+            self.library, [self.playlist], self.ipod, model_number="MA446",
+            filesystem="msdos", usb_family="iPod Video", identity_key=identity,
+            playlist_names=names, shadow_store=store, display_rows=rows)
+        result = commit_stock_ipod_sync(plan)
+        witness = result.catalog_witness
+        self.assertIsNotNone(witness, result.catalog_warning)
+        self.assertEqual(witness.bindings[0].name, "1. 2. Source")
+
+        def status():
+            return inspect_stock_ipod_sync_status(
+                self.library, self.ipod, identity_key=identity, model_number="MA446",
+                serial_number="", shadow_store=store, catalog_witness=witness, display_rows=rows)
+
+        self.assertEqual(status().state, "up_to_date")
+        rows["new"]["genre"] = "Garage"
+        self.assertEqual(status().change_summary, (("song_details", 1),))
+        rows["new"]["genre"] = ""
+        self.playlist.name = "Source"
+        self.assertEqual(status().change_summary, (("playlist", 1),))
+        self.playlist.name = "2. Source"
+        shadow = store.load(identity)
+        shadow.playlists[witness.bindings[0].key]["device_name"] = "3. 2. Source"
+        store.save(shadow)
+        self.assertEqual(status().change_summary, (("playlist", 1),))
+
     def test_reconnect_shadow_status_is_read_only_and_detects_local_art(self):
         shadow_store = StockIpodShadowStore(self.base / "stock-state")
         identity = "stock-ipod-v1:fixture"

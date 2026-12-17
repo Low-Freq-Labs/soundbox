@@ -27,7 +27,7 @@ from soundbox.cdj_usb import CdjLibrary, CdjPlaylist, CdjSong, DISPLAY_FIELDS
 from .devices import DeviceFacts, human
 from .device_playlists import create_playlist_page
 from .stock_device_view import StockIpodPages
-from .trees import TrackBrowserTree
+from .cdj_order import UsbPlaylistTree
 from .choices import Menu as QMenu, exec_transient_menu
 from .usb_preferences import MySettingsEditor, OrderedChoices, BrowsePreferences, USB_TABS
 from soundbox import my_settings
@@ -206,6 +206,7 @@ class UsbDevicePages(QWidget):
     global_requested = Signal(dict)
     global_load_requested = Signal()
     delete_requested = Signal(list)
+    playlist_order_requested = Signal(object)
     primary_action_requested = Signal()
     reformat_requested = Signal(object)
 
@@ -261,6 +262,9 @@ class UsbDevicePages(QWidget):
         maintenance.addStretch()
         self.reformat_usb_button=QPushButton('Reformat USB…')
         self.reformat_usb_button.setObjectName('Ghost')
+        policy = self.reformat_usb_button.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.reformat_usb_button.setSizePolicy(policy)
         self.reformat_usb_button.setVisible(False);self.reformat_usb_button.setEnabled(False)
         self.reformat_usb_button.clicked.connect(self._request_reformat)
         maintenance.addWidget(self.reformat_usb_button)
@@ -274,12 +278,13 @@ class UsbDevicePages(QWidget):
         overview_layout.setContentsMargins(0,0,0,0);overview_layout.setSpacing(0)
         overview_layout.addWidget(scroll,1);overview_layout.addWidget(self.reformat_footer)
         self.stack.addWidget(overview_page)
-        playlist_page = create_playlist_page(TrackBrowserTree(),
+        playlist_page = create_playlist_page(UsbPlaylistTree(self),
                                              selection_mode=QAbstractItemView.ExtendedSelection)
         self.playlist_tree = playlist_page.tree
         self.playlist_tree.customContextMenuRequested.connect(self._playlist_context_menu)
         self._delete_enabled=True
         self._delete_profile=None
+        self._playlist_order_drafts = {}
         self._playlist_items={}
         self._folder_leaf_ids={}
         self._folder_descendants={}
@@ -437,7 +442,8 @@ class UsbDevicePages(QWidget):
                  and mount.path==str(snapshot.target) and mount.mount_token==snapshot.mount_token
                  and snapshot.facts.writable is True and bool(snapshot.facts.volume_uuid))
         self.reformat_usb_button.setVisible(self._reformat_profile)
-        self.reformat_footer.setVisible(self._reformat_profile)
+        self.reformat_footer.setVisible(
+            self._reformat_profile or getattr(self._delete_profile, 'kind', '') == 'ipod_usb')
         self.reformat_usb_button.setEnabled(self._reformat_profile and self._reformat_ready and current)
 
     def _request_reformat(self):
@@ -588,7 +594,12 @@ class UsbDevicePages(QWidget):
                 if playlist.entries:
                     item.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
             self._playlist_items=items
-            for playlist in native.playlists:
+            draft = self._playlist_order_drafts.get(target)
+            ordered = native.playlists
+            if (draft is not None and draft.original is snapshot
+                    and draft.request.mount == attachment and draft.request.role == profile.kind):
+                ordered = tuple(native_rows[key] for key in draft.desired)
+            for playlist in ordered:
                 parent = items.get(playlist.parent)
                 if parent is not None and parent is not items[playlist.id]:
                     parent.addChild(items[playlist.id])
@@ -759,7 +770,7 @@ class UsbDevicePages(QWidget):
         if getattr(self._snapshot, 'notice', ''):
             # The notice has no catalog rows. Retain the last real expansion
             # and selection while remembering the user's newly chosen tab.
-            state = self._states.get(self._view_key)
+            state = self._states.setdefault(self._view_key, dict(expanded=[], selected=''))
             if isinstance(state, dict):
                 state['page'] = self.stack.currentIndex()
                 self.view_changed.emit()

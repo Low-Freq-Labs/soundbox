@@ -14,7 +14,18 @@ from .cdj_transaction import CdjPlan, CdjSession, load_manifest, read_manifest, 
 from .cdj_usb import (CATALOG_RENDER_POLICY, DATABASE_FILES, DISPLAY_FIELDS, digest, default_display, patch_display,
                       read_library, read_profiles, run_renderer, setup_readiness,CdjSetupReadiness)
 from .source_acquisition import SourceContract, acquire_source
-from .operation_control import OperationCancelled
+from .operation_control import OperationCancelled, phase_progress
+
+
+def plan_playlist_reorder(target, order, *, token, volume_uuid, expected_catalog_files,
+                          recovery_root, target_role='generic_usb', sources=(),
+                          should_cancel=lambda: False):
+    """Prepare a device-only sibling order from the displayed catalog pair."""
+    from .cdj_reorder import plan_playlist_reorder as prepare
+    return prepare(target, order, token=token, volume_uuid=volume_uuid,
+                   expected_catalog_files=expected_catalog_files, recovery_root=recovery_root,
+                   target_role=target_role, sources=sources, should_cancel=should_cancel)
+
 
 def plan_playlist_delete(target,playlist_ids,*,token,volume_uuid,target_role='generic_usb',
                          sources=(),expected_catalog_files=None,recovery_root=None,
@@ -87,6 +98,37 @@ def _playlist_dto(library, jobs, tracks, previous):
     return list(nodes.values()), selection
 
 
+def _stage_first_placements(request, session, candidate, recovery_root, should_cancel):
+    """A drive without catalogs may still hold another exporter's analysis."""
+    if not request['tracks']:
+        return {}
+    from .cdj_incremental import _placements
+    from .cdj_transaction import reusable_proof
+
+    by_source = {dto['id']: dto['device']['id'] for dto in request['tracks']}
+    catalog = dict(db_id=request['db_id'], by_source=by_source)
+    empty: dict = dict(view=dict(track_rows=[]), files={})
+    reusable = set(reusable_proof(session, recovery_root).get('files', {}))
+    # Use the same allocator even on blank drives. A retry can encounter
+    # ANLZ files from a previous attempt and must retain duplicate suffixes.
+    contracts = {row['id']: contract for row, contract in zip(request['tracks'], request['source_contracts'], strict=True)}
+    placements = _placements(request['tracks'], catalog, empty, session=session, reusable=reusable,
+                             contracts=contracts, should_cancel=should_cancel)
+    candidate.mkdir()
+    for dto in request['tracks']:
+        if should_cancel():
+            raise OperationCancelled('CDJ preparation cancelled')
+        # Only the frozen input is linked. The renderer derives ANLZ from
+        # the reserved audio path and writes both native catalogs together.
+        audio, _ = placements[dto['id']]
+        destination = candidate / audio.lstrip('/')
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.hardlink_to(dto['source_path'])
+        dto['source_path'] = str(destination)
+    request['pre_staged'] = True
+    return placements
+
+
 def plan_export(library, playlists, target, *, token, volume_uuid, all_playlists=(),
                 titles=None, artists=None, art_cache=None, should_cancel=lambda:False,
                 on_progress=lambda *_:None, recovery_root=None, additive=False, global_profile=None,
@@ -124,6 +166,7 @@ def plan_export(library, playlists, target, *, token, volume_uuid, all_playlists
             on_progress=on_progress, recovery_root=recovery_root, additive=additive,native=native,
             standalone=standalone,baseline_manifest=baseline_manifest)
     jobs = _selected(library, playlists, [*library.playlists, *all_playlists], previous, allow_empty=bool(standalone))
+    phase_progress('CDJ preparing', 0, 1, '')
     by_id: dict[str, Track] = {}
     for track in standalone:
         by_id.setdefault(track.track_id, track)
@@ -213,6 +256,7 @@ def plan_export(library, playlists, target, *, token, volume_uuid, all_playlists
                     asset['artwork'] = digest(raw)
             assets.append(asset)
             on_progress(i+1, len(tracks), track.name)
+            phase_progress('CDJ staging', i+1, len(tracks), '')
         check = cdj_source.capture_metadata(library, tracks, titles=titles, artists=artists, playlists=list(jobs.values()))
         if check['source_revision'] != captured['source_revision']:
             raise ValueError('Source metadata/cues/grid changed during preparation; retry after edits finish')
@@ -246,9 +290,11 @@ def plan_export(library, playlists, target, *, token, volume_uuid, all_playlists
                 previous, (), baseline_manifest, False,
                 len(tracks), len(jobs), workspace, recovery_root,
                 session.target_role,session.ipod_control_identity)
+        placements = _stage_first_placements(request, session, root/'candidate', recovery_root, should_cancel)
         path = root/'request.json'
         path.write_text(json.dumps(request))
         result = run_renderer('render', root, path, root/'candidate', should_cancel=should_cancel)
+        phase_progress('CDJ rendered', 1, 1, '')
         by_device_id = {p['device_id']:p['id'] for p in request['playlists']}
         for playlist in result['view']['playlists']:
             playlist['source_id'] = by_device_id[int(playlist['id'])]
@@ -261,6 +307,10 @@ def plan_export(library, playlists, target, *, token, volume_uuid, all_playlists
             prior_contract = source_contracts.setdefault(audio,contract)
             if (prior_contract['size'],prior_contract['sha256']) != (contract['size'],contract['sha256']):
                 raise ValueError('Generated CDJ audio aliases different captured sources')
+        for tid, expected in placements.items():
+            row = actual[tid]
+            if (row['audio'], str(Path(row['analysis']).parent)) != expected:
+                raise ValueError('Native CDJ layout disagrees with the reserved placement')
         shutil.rmtree(inputs)
         plan = make_plan(session, root/'candidate', selection=selection,
                          db_id=request['db_id'], view=result['view'], workspace=workspace,

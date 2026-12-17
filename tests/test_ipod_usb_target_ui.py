@@ -78,6 +78,37 @@ class IpodUsbTargets(unittest.TestCase):
         self.assertEqual(w.device_sync_btn.text(),'Export')
         self.assertIs(w._device_profiles[self.dev],self.profile)
 
+    def test_usb_overview_stays_ready_during_probe_and_keeps_format_space(self):
+        w = self.w
+        w._native_device_exports().get(self.dev)
+        self.select('')
+        native = CdjLibrary((), 'Generated USB', 0, 0, (), 0, ())
+        w._usb_view_cache[self.dev] = UsbSnapshot(self.root, self.token, self.facts, native=native)
+        pages = self.select('ipod_usb')
+        footer = w._device_export_footer
+        self.assertEqual(footer.stack.visible_panels, (footer.legacy,))
+        self.assertTrue(pages.reformat_usb_button.isHidden())
+        self.assertFalse(pages.reformat_footer.isHidden())
+        self.assertTrue(pages.reformat_usb_button.sizePolicy().retainSizeWhenHidden())
+        probe = object()
+        coordinator = w._device_coordinator
+        coordinator.reserve_probes([self.dev], probe)
+        try:
+            self.assertTrue(coordinator.owned(self.dev, 'cdj'))
+            self.scan()
+            self.assertEqual(pages.detail_trees['Playlists'].topLevelItem(2).text(1), 'Ready')
+        finally:
+            coordinator.release_probes(probe)
+
+    def test_usb_export_never_retries_a_native_playlist_order_on_the_same_mount(self):
+        self.select('ipod_usb')
+        with (mock.patch('desktop.ipod_order_intentions.pending', return_value={'order': ['one']}),
+              mock.patch.object(self.w, '_sync_device') as sync,
+              mock.patch.object(self.w, '_show_export_dialog') as chooser):
+            self.w._device_primary_action()
+            chooser.assert_called_once_with((self.dev, 'ipod_usb'))
+            sync.assert_not_called()
+
     def test_primary_action_and_drop_pin_explicit_role_instead_of_current_selection(self):
         w=self.w;self.select('ipod_usb')
         with mock.patch.object(w,'_show_export_dialog') as chooser:
@@ -151,6 +182,27 @@ class IpodUsbTargets(unittest.TestCase):
         w._retire_ejected_device(self.dev)
         self.assertEqual(w.device_tree.topLevelItemCount(),0)
         self.assertNotIn(self.dev,w._device_profiles);self.assertNotIn(self.dev,w._device_coordinator.mounts)
+
+    def test_usb_delete_accepts_other_drive_export_and_rejects_same_catalog(self):
+        from soundbox.device_operations import DeviceSessionIdentity
+        w = self.w
+        pages = self.select('ipod_usb')
+        coordinator = w._device_coordinator
+        other = DeviceSessionIdentity('other', 1)
+        coordinator.observe(other)
+        for mount in (other, coordinator.mounts[self.dev]):
+            worker = object()
+            coordinator.begin(DeviceCommand(mount, 'commit-cdj', domain='cdj'), worker,
+                              Phase.EXECUTING, independent=True)
+            try:
+                with mock.patch.object(w, '_begin_cdj_delete') as remove:
+                    pages.delete_requested.emit(['42'])
+                    if mount == other:
+                        remove.assert_called_once_with(self.dev, ['42'], target_role='ipod_usb')
+                    else:
+                        remove.assert_not_called()
+            finally:
+                coordinator.finished(worker)
 
     def test_usb_delete_signal_refuses_hidden_stock_page_and_pins_visible_role(self):
         w=self.w;pages=self.select('ipod_usb')

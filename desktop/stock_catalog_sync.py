@@ -193,6 +193,17 @@ def stock_export_selection(host,device,requested):
     pending=(drift>0 if type(drift)is int else
              getattr(cached[0],'sync_state','') in {'local_changes','reconcile_required'})
     witness=_witness(host,device);snapshot=cached[0]
+    # The sidebar counts a retained first export as one pending change even
+    # when cancellation left zero managed songs and no catalog links yet.
+    if (pending and drift == 1 and witness is None
+            and getattr(snapshot, 'sync_state', '') == 'untracked'
+            and getattr(snapshot, 'sync_local_changes', None) == 0):
+        from .ipod_order_intentions import pending as pending_order
+        exports = (host.manager if getattr(host, '_ipod_target_context', False)
+                   else getattr(host, '_ipod_exports', None))
+        if (exports is not None and pending_order(host, device) is None
+                and any(row.get('profile') == 'stock' for row in exports.pending(device))):
+            pending = False
     source=(str(host.lib.source),host.lib.source_kind,host.lib.source_library_id)
     if (not isinstance(witness,StockCatalogWitness) or witness.source!=source
             or witness.device_key!=snapshot.identity_key

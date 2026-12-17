@@ -151,6 +151,13 @@ def junit(reports, destination, gate_error=None):
     ET.ElementTree(suites).write(destination, encoding='utf-8', xml_declaration=True)
 
 
+def verify_summary(record, reports):
+    if record.get('tests') != verify(reports):
+        raise ValueError('Release test count differs from executed cases')
+    if record.get('coverage') != coverage_results(reports):
+        raise ValueError('Release coverage differs from executed cases')
+
+
 def verify_current():
     inputs.require_assertions_enabled()
     record = json.loads(RECEIPT.read_text())
@@ -168,8 +175,7 @@ def verify_current():
         report = json.loads(path.read_text())
         require_phase(report, phase, record['run_id'])
         reports.append(report)
-    verify(reports)
-    coverage_results(reports)
+    verify_summary(record, reports)
     from scripts.validation_sensitivity import check_detection
     faults = record.get('faults', [])
     if len(faults) != len(FAULTS):

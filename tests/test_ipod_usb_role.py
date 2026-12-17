@@ -87,6 +87,13 @@ class IpodUsbRoleScan(unittest.TestCase):
         self.assertIs(worker.results[0][4],self.profile)
         self.assertTrue(worker.stock_detected)
 
+    def test_prepared_companion_survives_native_dashboard_warmup_without_reread(self):
+        initial = self.run_worker(lib=None, prepare_usb=True)
+        second = self.run_worker(lib=None, prepare_usb=True, usb_views=initial.usb_snapshots)
+        self.native.assert_called_once_with(self.path, self.token, self.facts)
+        self.assertIs(second.usb_snapshots[self.path], initial.usb_snapshots[self.path])
+        self.assertIs(second.results[0][4], self.profile)
+
     def test_explicit_usb_catalog_read_keeps_physical_result_and_existing_stock_drift(self):
         worker=self.run_worker(lib=object(),usb_requests={self.path})
         self.native.assert_called_once_with(self.path,self.token,self.facts)

@@ -22,11 +22,11 @@ class PartialCdjExportTests(unittest.TestCase):
         case.extra_track('18')
         case.playlist.keys=['17','18','17']
 
-    def cancel_after_ready(self, plan, *, reason=CancellationReason.USER_CANCEL):
+    def cancel_after_ready(self, plan, *, reason=CancellationReason.USER_CANCEL, first_id='17'):
         event=CancellationEvent()
         # Audio and its analysis/artwork must all finish before a song qualifies.
         from soundbox.cdj_incremental import referenced_files
-        first=next(row for row in plan.manifest['view']['track_rows'] if str(row['source_id'])=='17')
+        first=next(row for row in plan.manifest['view']['track_rows'] if str(row['source_id'])==first_id)
         wanted=referenced_files({'track_rows':[first]})
         changed={change.path for change in plan.changes}
         seen=set(plan.manifest['files'])-changed
@@ -38,6 +38,78 @@ class PartialCdjExportTests(unittest.TestCase):
             with self.assertRaises(OperationCancelled) as caught:
                 tx.commit(plan,on_progress=completed)
         return caught.exception
+
+    def partially_copied_playlist(self):
+        from soundbox.library import Playlist
+        case = self.case
+        selection = Playlist('Partial', [], ['23', '24', '25'], pid='partial')
+        for key in selection.keys:
+            case.extra_track(key)
+        case.lib.playlists.append(selection)
+        plan = case.selected([selection])
+        result = self.cancel_after_ready(plan, first_id='23')
+        self.assertIsInstance(result, PartialExportCommitted)
+        self.assertEqual((result.saved, result.total), (1, 3))
+        audio = {name for name in plan.manifest['files'] if name.startswith('Contents/')}
+        self.assertEqual(len(audio), 3)
+        self.assertTrue(all((case.target / name).is_file() for name in audio))
+        pending = audio - result.manifest['files'].keys()
+        self.assertEqual(len(pending), 2)
+        return selection, audio, pending
+
+    def test_resume_reuses_all_copied_audio_with_ownership_through_delete(self):
+        from soundbox.cdj_export import plan_playlist_delete
+        case = self.case
+        selection, audio, _ = self.partially_copied_playlist()
+        before = {name: (case.target / name).stat().st_ino for name in audio}
+        resumed = case.selected([selection])
+        self.assertFalse(any(c.path in audio for c in resumed.changes))
+        self.assertTrue(all(resumed.manifest['files'][name]['owned'] for name in audio))
+        tx.commit(resumed)
+        self.assertEqual(before, {name: (case.target / name).stat().st_ino for name in audio})
+        current = read_library(case.target, case.token, check_pair=True)
+        self.assertEqual(len(current.songs), 3)
+        delete = plan_playlist_delete(case.target, [p.id for p in current.playlists],
+            token=case.token, volume_uuid=case.volume, recovery_root=case.recovery,
+            expected_catalog_files=current.files)
+        self.addCleanup(delete.close)
+        tx.commit(delete)
+        self.assertFalse(any((case.target / name).exists() for name in audio))
+
+    def test_resume_checks_unpublished_audio_even_after_partial_ack(self):
+        import os
+        case = self.case
+        selection, _, pending = self.partially_copied_playlist()
+        path = case.target / next(iter(pending))
+        original = path.stat()
+        with path.open('r+b') as output:
+            output.write(b'foreign')
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        with self.assertRaisesRegex(ValueError, 'Unowned CDJ file conflicts'):
+            case.selected([selection])
+        with path.open('rb') as source:
+            self.assertEqual(source.read(7), b'foreign')
+
+    def test_partial_reuse_needs_original_local_proof_ack_and_exact_successor(self):
+        import json
+        case = self.case
+        selection, _, pending = self.partially_copied_playlist()
+        session = tx.CdjSession(case.target, [], token=case.token, volume_uuid=case.volume)
+        self.assertTrue(pending <= tx.reusable_proof(session, case.recovery)['files'].keys())
+        for pattern in ('*.reusable.json', '*.partial.ack.json'):
+            path, = case.recovery.rglob(pattern)
+            held = path.with_suffix('.held')
+            path.rename(held)
+            self.assertEqual(tx.reusable_proof(session, case.recovery), {})
+            held.rename(path)
+        manifest = case.target / tx.MANIFEST
+        current = json.loads(manifest.read_bytes())
+        manifest.write_bytes(tx._json(dict(current, selection=[])))
+        self.assertEqual(tx.reusable_proof(session, case.recovery), {})
+        manifest.write_bytes(tx._json(dict(current, generation='a'*32)))
+        self.assertEqual(tx.reusable_proof(session, case.recovery), {})
+        resumed = case.selected([selection])
+        self.assertFalse(any(resumed.manifest['files'][name]['owned'] for name in pending))
 
     def test_fresh_cancel_keeps_completed_song_and_source_occurrences(self):
         case=self.case

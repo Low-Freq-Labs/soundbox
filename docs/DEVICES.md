@@ -9,7 +9,7 @@ and detecting a mount grants no permission to rewrite it.
 | --- | --- | --- |
 | Generic USB / iPod USB role | Native CDJ catalogs, selected media/analysis/artwork and CDJ settings | Explicit Export, selected Delete and Eject |
 | Stock iPod | Supported native iTunesDB/signature/artwork and managed media | Firmware-specific Sync/Delete |
-| Dual iTunes/Rockbox | Stock database plus Rockbox files/playlists | One coordinated transaction |
+| Custom iPod (dual iTunes/Rockbox) | Stock database plus Rockbox files/playlists | One coordinated transaction |
 | Rockbox | Managed files, M3U playlists and SoundBox manifest | Filesystem Sync/Delete |
 
 An iPod can also appear as an independent USB/CDJ destination. Its CDJ writes stay
@@ -19,8 +19,24 @@ Eject guard through joined completion. Up to five physical iPods and USBs export
 parallel; their separate roles do not consume extra physical-device slots. Ordinary iPod exporters exclude those namespaces.
 
 Generic USB has no automatic Sync, idle source comparison or background catalog
-verification. Opening a device page may read that selected catalog; idle polling
-only observes the necessary mount identity. Eject starts no final catalog scan.
+verification. Connection reads the first USB browser snapshot on a worker before
+the sidebar publishes the USB target. Opening a page may refresh that snapshot.
+A CDJ writer reads the saved catalog before releasing its target. Its joined
+callback refreshes the matching open playlist tree without changing tabs.
+Idle polls reuse the prepared catalog. Only a matching active export can show
+export progress. Both USB roles reserve the same maintenance space. Reformat
+remains hidden and unavailable on the iPod. The USB role always opens the export
+chooser even when the native role has a pending playlist order.
+A new CDJ song whose path contains unlisted audio or analysis gets a
+different audio filename and matching analysis location before rendering. This
+checks candidate paths only. Existing catalog bindings and interrupted copies
+retain their ownership and byte checks.
+
+Eject starts no final catalog scan. If a mount disappears first, its device
+access ends immediately. Disabled sidebar rows remain until the eject result
+updates the footer and removes the rows together. When mount discovery removes a device before
+the eject command returns, a normal successful exit and a fresh mount table
+confirming absence allow the success message. A replacement stays untouched.
 
 ## Lifecycle and source capture
 
@@ -46,6 +62,10 @@ Stock, dual and Rockbox exports capture a selected durable effective-metadata
 checkpoint. They need not wait for an unrelated metadata backlog. Selected
 registration, structural, grid and physical-media transitions still settle first.
 The checkpoint retains exact source/repository/target fences through publication.
+Dual exports record native catalog metadata alongside the Rockbox title and artist
+signature. Older records retain their original comparison until the next export
+or Sync records the additional fields. A saved numbered iPod name matches only
+the same playlist key and its unchanged source name.
 
 Every export rejects overlap with the full captured source library, audio and
 analysis path set. Playback/export preserves originals; conversion and confirmed
@@ -238,10 +258,35 @@ without restarting target scans or preparing earlier media again. Native playlis
 names use only each leaf name, without a source folder prefix; supported numbered
 native/Rockbox ordering remains coordinated. CDJ retains selected folder structure.
 
-An accepted addition immediately shows a planning spinner and an uncertain total.
-The active filename and verified count remain visible while delta work resolves.
-The resulting denominator counts unique requested audio, with overlapping or
-retained media reused; a larger selection can truthfully lower the percentage.
+Source work queued before capture can finish while an export waits for it.
+Cue and grid edits remain interactive during device work. Native publication
+of those edits waits while a CDJ planner reads the source, including a playlist
+addition on another drive. Once the inputs are frozen, copying proceeds
+independently. A later export picks up newer cues and beats. Cancelling an
+addition after the earlier selection committed keeps that selection on disk.
+An unadmitted addition cannot carry into a later unrelated request.
+
+The footer shows the selected track count at 0% through initial confirmation.
+For CDJ, matching the selection starts progress at 1% when no confirmation
+is pending. Staging, rendering and destination checks account for the first
+20%. The counter advances only on reuse or transfer. The remaining progress
+tracks the songs and reserves 100% for successful completion.
+Adding playlists to an active export increases the count immediately. Only
+the percentage switches to a spinner while the added work is calculated.
+The resolved count includes reused songs and counts overlapping media once.
+The numerator identifies the current song during copying. An all-reused
+selection waits for successful completion before showing the full count.
+Each target has its own bar, stable Cancel button and space for errors after
+Cancel. Five targets fit on one line. Narrow panels show Failed with a short
+reason on hover. File paths and raw system diagnostics stay out of the footer
+and its tooltips. A failed operation clears after 12 seconds or when a new
+export starts, including an addition. Browsing does not restart the timer.
+Cancel disappears at finalization. A short visual transition to 100% follows
+verified success without delaying the worker. The completion message clears
+automatically, and its timer cannot dismiss a newer export.
+USB playlist deletions share this row. Their bars track file checks, publication
+and cleanup. Each shows its stage and has an independent Cancel button until
+finalization. The latest completion can appear alongside another device’s error.
 A rejected addition reports its own error without stopping previously accepted
 work or another target. Source capture and successor catalog publication retain
 fresh source, mount, native baseline, journal, readback and ACK guards. Internal
@@ -251,7 +296,7 @@ Pending dashboard counts use existing transfer/verification events, including
 artwork activity, without additional media reads or per-song journal writes.
 Cancellation waits for its active capture/delta worker and finalization to join.
 Finalizing may hold at 100% while joined readback and the durable request
-acknowledgement finish. Export Completed belongs to the successfully acknowledged
+acknowledgement finish. Playlist Export Completed belongs to the successfully acknowledged
 session. An addition accepted during acknowledgement extends that same session.
 Failed acknowledgement retains the full request; Sync verifies an unchanged
 catalog without copying audio again. Failures and attention

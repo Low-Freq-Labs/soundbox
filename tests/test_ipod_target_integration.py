@@ -119,6 +119,39 @@ class NativeTargetIntegration(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(self.errors, [], [(str(error[1])) for error in self.errors])
 
+    def test_failed_initial_capture_cannot_export_early_addition_on_next_request(self):
+        from clickwheel.ipod import read_ipod
+        from desktop.tag_controller import device_blocks_library_work
+        from soundbox.library import Playlist
+        window = self.window
+        path = self.paths[0]
+        target = self.manager.get(path)
+        lists = [Playlist('List ' + name, [], ['new'], pid=name) for name in 'ABC']
+        window.lib.playlists = lists
+        window._sync_playlists_cache = None
+        self.assertTrue(window._save_state(invalidate_views=False))
+        ready = []
+        self.manager.read(path, window._device_profiles[path], after_result=ready.append)
+        self.until(lambda: bool(ready))
+        with mock.patch('desktop.ipod_export_capture.selected_artwork_pending', return_value=True) as artwork:
+            window._begin_stock_ipod_sync(path, [lists[0]])
+            self.assertTrue(target._source_sync_waiting)
+            self.assertEqual(target.footer_panel.counter.text(), '0/1')
+            self.assertFalse(target.footer_panel.counter.isHidden())
+            self.assertFalse(device_blocks_library_work(window))
+            window._begin_stock_ipod_sync(path, [lists[1]])
+            self.assertTrue(target._early_additions)
+            self.assertEqual(target.footer_panel.counter.text(), '0/2')
+            artwork.side_effect = ValueError('Selected source file unavailable')
+            self.until(lambda: not target.busy and target.request is None)
+            self.assertIsInstance(target.result, Exception)
+            self.assertFalse(target._early_additions)
+        window._begin_stock_ipod_sync(path, [lists[2]])
+        self.until(lambda: not target.busy and target.request is None)
+        self.assertNotIsInstance(target.result, Exception)
+        names = {row['Title'] for row in read_ipod(path)['mhlp']}
+        self.assertEqual(names.intersection(p.name for p in lists), {'List C'})
+
     def test_two_actual_target_reads_publish_host_cache_without_borrowing_root_workers(self):
         self.window._usb_device_rows.clear()  # A demanded reader may precede completed sidebar facts.
         self.window._current_device_path = self.paths[0]
@@ -660,6 +693,46 @@ class NativeTargetIntegration(unittest.TestCase):
 
         self.enterContext(mock.patch.object(cdj_transaction, 'commit', side_effect=held))
         return entered, release
+
+    def test_collection_import_during_planning_and_copy_keeps_both_final_reads_valid(self):
+        from soundbox import stock_ipod
+        from desktop.ipod_exports import PENDING
+        w = self.window
+        reads = []
+        for path in self.paths:
+            self.manager.read(path, w._device_profiles[path], after_result=reads.append)
+        self.until(lambda: len(reads) == 2)
+        self.assertEqual(reads, [None, None])
+        entered, release = self._held_actual_native_copies()
+        first, second = self.paths
+        plan = stock_ipod.plan_stock_ipod_sync
+
+        def hold_first(*args, **kwargs):
+            result = plan(*args, **kwargs)
+            if args[2] == first:
+                entered[first].set()
+                self.assertTrue(release[first].wait(8))
+            return result
+
+        self.enterContext(mock.patch.object(stock_ipod, 'plan_stock_ipod_sync', side_effect=hold_first))
+        for path in self.paths:
+            w._begin_stock_ipod_sync(path, [self.fixture.playlist])
+        self.until(lambda: entered[first].is_set() and entered[second].is_set())
+        w._show_collection()
+        original = set(w.lib.tracks_by_id)
+        audio = self.fixture.sources / 'unrelated.wav'
+        fixture_support._wave(audio, 44100, 411)
+        w._import_files([str(audio)])
+        self.until(lambda: len(set(w.lib.tracks_by_id) - original) == 1)
+        for event in release.values():
+            event.set()
+        self.until(lambda: all(t.request is None and not t.busy for t in self.manager.targets.values()))
+        for path in self.paths:
+            target = self.manager.get(path)
+            self.assertNotIsInstance(target.result, Exception)
+            self.assertEqual(target.result.copied_tracks, 1)
+        self.assertFalse(w.settings.get(PENDING))
+        self.assertFalse(self.messages)
 
     def test_two_native_copy_streams_and_separate_usb_copy_run_concurrently(self):
         from soundbox.cdj_usb import read_library

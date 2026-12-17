@@ -122,3 +122,55 @@ class CdjGuardMetadata(unittest.TestCase):
         folder.rename(folder.with_name('held'));folder.write_bytes(b'foreign regular file')
         with self.assertRaisesRegex(ValueError,'parent is not a real directory'):self.session.guard(path)
         self.assertEqual(folder.read_bytes(),b'foreign regular file')
+
+    def test_only_generated_media_directories_can_follow_unique_case_spelling(self):
+        folder = self.target / 'Contents' / 'Band X DJ' / 'ALBUM'
+        folder.mkdir(parents=True)
+        (folder / 'Song.wav').write_bytes(b'foreign audio')
+        self.assertEqual(self.session.media_directories('Band x DJ', 'Album'), ('Band X DJ', 'ALBUM'))
+        with self.assertRaisesRegex(ValueError, 'Ambiguous FAT spelling'):
+            self.session.guard(folder / 'song.wav')
+        with self.assertRaisesRegex(ValueError, 'Ambiguous FAT spelling'):
+            self.session.guard(self.target / 'Contents' / 'Band x DJ' / 'ALBUM' / 'Song.wav')
+        self.assertEqual((folder / 'Song.wav').read_bytes(), b'foreign audio')
+
+    def test_planning_rejects_multiple_parent_aliases_and_linked_or_non_directory_names(self):
+        parent = self.target / 'Contents'
+        (parent / 'Artist').mkdir(parents=True)
+        (parent / 'LINK').symlink_to(self.outside, target_is_directory=True)
+        (parent / 'OTHER').write_bytes(b'foreign')
+        raw = Path.iterdir
+        def aliases(path):
+            if path == parent:
+                return iter((parent / 'Artist', parent / 'ARTIST'))
+            return raw(path)
+        with mock.patch.object(Path, 'iterdir', aliases):
+            with self.assertRaisesRegex(ValueError, 'Ambiguous FAT spelling'):
+                self.session.media_directories('artist', 'Album')
+        for name in ('link', 'other'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Unsafe CDJ'):
+                self.new_session().media_directories(name, 'Album')
+        self.assertFalse((self.outside / 'Album').exists())
+
+    def test_blank_placement_checks_missing_roots_once_per_selection(self):
+        from soundbox.cdj_incremental import _placements
+        rows = [dict(id=i, artist='Artist', album='Album', source_path=f'/input/song{i}.wav')
+                for i in range(1, 216)]
+        catalog = dict(db_id=1, by_source={row['id']:row['id'] for row in rows})
+        previous = dict(view=dict(track_rows=[]), files={})
+
+        def measured(selected):
+            session = self.new_session()
+            with self.metadata_counts() as counts:
+                paths = _placements(selected, catalog, previous, session=session)
+            self.assertEqual(len({audio for audio, _ in paths.values()}), len(selected))
+            self.assertEqual(len({analysis for _, analysis in paths.values()}), len(selected))
+            return counts
+
+        # Import the lazy codec outside both measurements. Its module file
+        # is on the host and unrelated to the USB directory probes.
+        import codecs
+        codecs.lookup('utf-16-le')
+        self.assertEqual(measured(rows), measured(rows[:1]))
+        self.assertFalse((self.target/'Contents').exists())
+        self.assertFalse((self.target/'PIONEER').exists())

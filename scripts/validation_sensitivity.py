@@ -36,6 +36,13 @@ FAULTS = (
     dict(name='older ACK consumes a newer draft', path='soundbox/metadata_save.py',
          before="tokens[local].get(editor) == proof['token']", after='True',
          selector='test_metadata_save.CompleteMetadataSave.test_newer_equal_text_gesture_and_unrelated_drafts_survive_older_native_ack'),
+    dict(name='second writer admitted on another partition of the same disk', path='soundbox/device_operations.py',
+         before='self.physical_devices.get(state.command.target.path, state.command.target.path) == physical',
+         after='state.command.target.path == command.target.path',
+         selector='test_device_operation_lanes.PhysicalCopyScheduling.test_distinct_partitions_share_the_cached_physical_copy_reservation'),
+    dict(name='unrelated import invalidates an active artwork observation', path='soundbox/artwork_identity.py',
+         before='self._bindings.update({tid: bindings[tid] for tid in added})', after='self._bindings = bindings',
+         selector='test_artwork_observation_view.ArtworkObservationView.test_new_local_import_preserves_final_read_but_cannot_rebind_an_existing_song'),
 )
 
 

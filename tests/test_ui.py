@@ -197,6 +197,20 @@ class PolishNavigation(unittest.TestCase):
         self.assertEqual({i.data(0,ARTIST_TRACK_ROLE) for i in view.selectedItems()},selected)
         _win._show_collection()
 
+    def test_full_row_ranges_preserve_qt_order_duplicates_and_partial_selection(self):
+        from PySide6.QtCore import QItemSelectionModel
+        from desktop.model import TrackModel, selected_track_rows
+        model = TrackModel()
+        model.set_rows([dict(id=str(i % 3), title=str(i)) for i in range(12)])
+        selection = QItemSelectionModel(model)
+        for row in (7, 8, 2, 1, 11):
+            selection.select(model.index(row, 0), QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        expected = [i.row() for i in selection.selectedRows()]
+        with mock.patch.object(selection, 'selectedRows', side_effect=AssertionError('per-cell scan')):
+            self.assertEqual(selected_track_rows(selection), expected)
+        selection.select(model.index(3, 0), QItemSelectionModel.Select)
+        self.assertEqual(selected_track_rows(selection), [i.row() for i in selection.selectedRows()])
+
     def test_queued_sort_reseat_does_not_replace_newer_multiselection(self):
         from PySide6.QtCore import QItemSelectionModel
         _win.model.set_rows([dict(id=str(i),title=f'Track {i}') for i in range(3)])
@@ -1050,7 +1064,7 @@ class DeviceLabels(unittest.TestCase):
         profile = SimpleNamespace(kind='dual_boot', label="iTunes/Rockbox")
         label = _win._device_label(
             "IPOD", 5_000_000_000, 0, "msdos", profile)
-        self.assertEqual(label, 'IPOD · iTunes/Rockbox iPod · 5.0 GB')
+        self.assertEqual(label, 'IPOD · Custom iPod · 5.0 GB')
 
     def test_rockbox_membership_persists_custom_playlist_and_refreshes(self):
         from types import SimpleNamespace
@@ -2841,7 +2855,7 @@ class StockIpodUI(unittest.TestCase):
             item = _win.device_tree.topLevelItem(0)
             self.assertEqual(item.data(0, DEVPATH_ROLE), dev)
             self.assertEqual(item.text(0),
-                             "PUBLISH-AFTER-PRELOAD · iTunes/Rockbox iPod · 256.0 GB")
+                             "PUBLISH-AFTER-PRELOAD · Custom iPod · 256.0 GB")
             self.assertIn("Sync needed", item.toolTip(0))
             self.assertIn("Capacity: 256.0 GB", item.toolTip(0))
             self.assertIn("1.0 KB free", item.toolTip(0))

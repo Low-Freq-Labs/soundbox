@@ -108,6 +108,53 @@ class CdjSession(DeviceSession):
         super().revalidate()
         self._validate_layout()
 
+    def _directory_names(self, parent, info):
+        if not stat.S_ISDIR(info.st_mode) or info.st_dev != self.mount_identity[0]:
+            raise ValueError('CDJ parent is not a real directory on the captured mount')
+        identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+        cached = self._directory_cache.get(parent)
+        if cached is None or cached[0] != identity:
+            all_names: dict[str, list[str]] = {}
+            for entry in parent.iterdir():
+                all_names.setdefault(_key(entry.name), []).append(entry.name)
+            cached = (identity, all_names)
+            self._directory_cache[parent] = cached
+        return cached[1]
+
+    def media_directories(self, artist, album):
+        """Choose spelling before rendering a new path. Never redirect a file."""
+        checkpoint()
+        parent = self.guard('Contents')
+        result = [artist, album]
+        for index, name in enumerate(result):
+            if not name or name in ('.', '..') or '/' in name or '\\' in name:
+                raise ValueError('Invalid CDJ media directory')
+            try:
+                info = parent.lstat()
+            except FileNotFoundError:
+                break
+            names = self._directory_names(parent, info).get(_key(name), [])
+            if not names:
+                break
+            if len(names) != 1:
+                raise ValueError('Ambiguous FAT spelling in CDJ path')
+            actual = parent / names[0]
+            observed = actual.lstat()
+            if not stat.S_ISDIR(observed.st_mode) or observed.st_dev != self.mount_identity[0]:
+                raise ValueError('Unsafe CDJ media directory')
+            # Unicode casefold is broader than a filesystem alias. Only use
+            # the existing name if both spellings identify the same directory.
+            if names[0] != name:
+                try:
+                    requested = (parent / name).lstat()
+                except FileNotFoundError as exc:
+                    raise ValueError('Ambiguous FAT spelling in CDJ path') from exc
+                if not os.path.samestat(requested, observed):
+                    raise ValueError('Ambiguous FAT spelling in CDJ path')
+                result[index] = unicodedata.normalize('NFC', names[0])
+            parent = actual
+        return tuple(result)
+
     def guard(self, path):
         self.revalidate()
         candidate=Path(path)
@@ -126,15 +173,7 @@ class CdjSession(DeviceSession):
         for component in relative.parts:
             try:info=parent.lstat()
             except FileNotFoundError:break
-            if not stat.S_ISDIR(info.st_mode) or info.st_dev!=self.mount_identity[0]:
-                raise ValueError('CDJ parent is not a real directory on the captured mount')
-            identity=(info.st_dev,info.st_ino,info.st_mtime_ns,info.st_ctime_ns)
-            cached=self._directory_cache.get(parent)
-            if cached is None or cached[0]!=identity:
-                all_names: dict[str,list[str]]={}
-                for entry in parent.iterdir():all_names.setdefault(_key(entry.name),[]).append(entry.name)
-                cached=(identity,all_names);self._directory_cache[parent]=cached
-            names=cached[1].get(_key(component),[])
+            names=self._directory_names(parent,info).get(_key(component),[])
             # A single canonically equivalent Unicode name preserves exactcase;
             # multiple or case-only aliases remain ambiguous on FAT.
             if names and (len(names)!=1 or unicodedata.normalize('NFD',names[0])!=unicodedata.normalize('NFD',component)):
@@ -426,7 +465,8 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
         if deferred_baseline is None and (not destination.is_file() or _hash_file(destination, should_cancel) != owner['sha256']):
             raise ValueError(f'Removed owned CDJ file changed: {path}')
         changes.append(Change(path, owner['sha256'], None))
-    for path in sorted(removed_files):
+    last_report = time.monotonic()
+    for index, path in enumerate(sorted(removed_files), 1):
         if path in inventory:
             raise ValueError('Removed media is still in the export inventory')
         if deferred_baseline is not None:
@@ -439,6 +479,10 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
             if not stat.S_ISREG(destination.lstat().st_mode):
                 raise ValueError('Removed CDJ asset is not a regular file')
             changes.append(Change(path,_hash_file(destination,should_cancel),None,retire=True))
+        now = time.monotonic()
+        if now - last_report >= 0.1 or index == len(removed_files):
+            phase_progress('CDJ checking removals', index, len(removed_files), path)
+            last_report = now
     if not source_contracts.keys() <= inventory.keys():
         raise ValueError('Captured CDJ audio is missing from the candidate')
     required = sum(c.size for c in changes if c.new_sha256)
@@ -802,6 +846,11 @@ def reusable_proof(session,recovery_root):
         receipt=_receipt_path(recovery_root,session.volume_uuid,proof['generation'])
         if json.loads(receipt.with_suffix('.reusable.json').read_bytes())!=proof:return {}
         old=session.read_optional(MANIFEST,limit=8*1024*1024)
-        if proof['old_manifest']!=(old.decode() if old else None):return {}
+        if proof['old_manifest'] != (old.decode() if old else None):
+            if not old:
+                return {}
+            from .cdj_partial_export import resumed_assets
+            files = resumed_assets(session, recovery_root, proof, old)
+            return {'files': files} if files else {}
         return dict(proof)
     except (OSError,ValueError,KeyError,TypeError):return {}

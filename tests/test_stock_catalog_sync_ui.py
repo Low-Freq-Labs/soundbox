@@ -395,6 +395,7 @@ class StockCatalogSyncUi(unittest.TestCase):
         self.case.snapshot=replace(self.case.snapshot,model='MA446',stock_format=None)
         w._stock_view_cache[self.case.device]=(self.case.snapshot,None)
         request_sync(w,(str(fixture.PLAYLIST_ID),'Favorites',2))
+        self.case.drain()
         self.case.plan_stock.assert_not_called();self.case.commit_stock.assert_not_called()
 
     def test_normalized_header_association_is_unique_and_export_selection_requires_every_source(self):

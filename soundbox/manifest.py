@@ -136,6 +136,10 @@ def parse(payload: bytes | None) -> dict:
         data = json.loads(payload.decode("utf-8"))
     except (OSError, ValueError):
         return _empty()
+    return _legacy_model(data)
+
+
+def _legacy_model(data: object) -> dict:
     if not isinstance(data, dict) or not isinstance(data.get("playlists"), dict):
         return _empty()
     # V1 playlist identity remains useful. Ownership begins empty so upgrading
@@ -182,6 +186,29 @@ def parse_composite(payload: bytes) -> dict:
         data = json.loads(payload.decode('utf-8'))
     except (UnicodeError,ValueError) as exc:
         raise ValueError("Composite SoundBox manifest is unreadable") from exc
+    return _composite_model(data)
+
+
+def parse_drift(payload: bytes) -> dict:
+    """Validate a fresh poll once, preserving the two manifest formats' error policies."""
+    try:
+        data = json.loads(payload.decode('utf-8'))
+    except ValueError:
+        # The schema probe historically recognizes BOM and UTF-16/32. A
+        # non-UTF-8 composite must fail strictly, never become a blank device.
+        try:
+            probe = json.loads(payload)
+        except ValueError:
+            return _empty()
+        if isinstance(probe, dict) and int(probe.get('schema') or 0) == COMPOSITE_SCHEMA:
+            raise ValueError("Composite SoundBox manifest is unreadable") from None
+        return _empty()
+    if isinstance(data, dict) and int(data.get('schema') or 0) == COMPOSITE_SCHEMA:
+        return _composite_model(data)
+    return _legacy_model(data)
+
+
+def _composite_model(data: object) -> dict:
     if (
         not isinstance(data, dict)
         or int(data.get("schema") or 0) != COMPOSITE_SCHEMA

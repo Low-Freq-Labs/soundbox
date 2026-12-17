@@ -595,7 +595,7 @@ def composite_device_drift(
     # playlists within this invocation, never between polls or with a writer.
     effective, _missing, _unsupported = _filtered_playlists(
         library, current, source_presence={})
-    metadata_cache: dict[str, bytes] = {}
+    metadata_cache: dict[str, tuple[bytes, bytes]] = {}
     library_count = len(library.playlists)
     filtered_library = Library(
         library.tracks_by_id,
@@ -630,7 +630,8 @@ def composite_device_drift(
             metadata_cache=metadata_cache,
             display_rows=display_rows,
         )
-        if current_entry.get("metadata_sig") != raw.get("metadata_sig"):
+        if (current_entry["metadata_sig"] != raw.get("metadata_sig")
+                or "catalog_sig" in raw and current_entry["catalog_sig"] != raw["catalog_sig"]):
             drift.changed.append((str(key), playlist.name))
             changed_keys.add(str(key))
     for key in _changed_managed_playlist_keys(root, manifest):
@@ -1306,17 +1307,29 @@ def _effective_display_metadata(
     return (title or source.stem) if library.metadata_cleanup_enabled else title, artist
 
 
-def _playlist_metadata_sig(
+def _metadata_bytes(library, track, title, artist, display_rows) -> tuple[bytes, bytes]:
+    from .stock_ipod_catalog import catalog_metadata
+
+    pair = b"".join(str(value).encode("utf-8") + b"\0"
+                    for value in (track.track_id, title, artist))
+    display = (display_rows or {}).get(track.track_id, {})
+    projection = {track.track_id: dict(display, title=title, artist=artist)}
+    fields = catalog_metadata(track, library, display_rows=projection)
+    return pair, json.dumps(fields, separators=(",", ":")).encode()
+
+
+def _playlist_metadata_signatures(
     library: Library,
     playlist: Playlist,
     *,
     artist_overrides: dict | None,
     title_overrides: dict | None,
-    metadata_cache: dict[str, bytes] | None = None,
+    metadata_cache: dict[str, tuple[bytes, bytes]] | None = None,
     display_rows: Mapping[str, Mapping] | None = None,
-) -> str:
-    """Hash effective Rockbox-visible title/artist in exact playlist order."""
+) -> tuple[str, str]:
+    """Keep the original Rockbox signature readable alongside native tag drift."""
     digest = hashlib.sha1()
+    catalog = hashlib.sha256()
     for track in library.resolve(playlist):
         encoded = metadata_cache.get(track.track_id) if metadata_cache is not None else None
         if encoded is None:
@@ -1330,13 +1343,12 @@ def _playlist_metadata_sig(
                 title_overrides=title_overrides,
                 display_rows=display_rows,
             )
-            encoded = b"".join(
-                str(value).encode("utf-8") + b"\0"
-                for value in (track.track_id, title, artist))
+            encoded = _metadata_bytes(library, track, title, artist, display_rows)
             if metadata_cache is not None:
                 metadata_cache[track.track_id] = encoded
-        digest.update(encoded)
-    return digest.hexdigest()[:16]
+        digest.update(encoded[0])
+        catalog.update(encoded[1])
+    return digest.hexdigest()[:16], catalog.hexdigest()
 
 
 def _composite_entry_for_effective_playlist(
@@ -1345,7 +1357,7 @@ def _composite_entry_for_effective_playlist(
     *,
     artist_overrides: dict | None,
     title_overrides: dict | None,
-    metadata_cache: dict[str, bytes] | None = None,
+    metadata_cache: dict[str, tuple[bytes, bytes]] | None = None,
     display_rows: Mapping[str, Mapping] | None = None,
 ) -> dict[str, Any]:
     row = legacy_manifest.entry_for(
@@ -1354,7 +1366,7 @@ def _composite_entry_for_effective_playlist(
         getattr(library, "removed_by_playlist", None),
         export_profile=DUAL_EXPORT_PROFILE,
     )
-    row["metadata_sig"] = _playlist_metadata_sig(
+    row["metadata_sig"], row["catalog_sig"] = _playlist_metadata_signatures(
         library,
         playlist,
         artist_overrides=artist_overrides,
@@ -1726,7 +1738,7 @@ def plan_dual_ipod_sync(
     # plan, and final ownership reconciliation. This remains no-target-write
     # work.
     expected_rows = expected_playlist_rows or {}
-    playlist_metadata_cache: dict[str, bytes] = {}
+    playlist_metadata_cache: dict[str, tuple[bytes, bytes]] = {}
     planning_total = max(
         1, len(unique_sources) * 2 + len(expected_rows) + 4)
     planning_done = 0
@@ -1765,6 +1777,7 @@ def plan_dual_ipod_sync(
             if any(
                 field not in expected or expected[field] != value
                 for field, value in actual.items()
+                if field != "catalog_sig" or field in expected
             ):
                 raise DualIpodError(
                     "Another managed playlist has pending changes; run Sync "

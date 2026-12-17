@@ -198,7 +198,7 @@ class SharedImportController(QObject):
         if (source_owned or w._refresh_worker is not None or w._state_maintenance
                 or getattr(w,'_analysis_worker',None) is not None
                 or getattr(getattr(w,'_import_tasks',None),'pending',0)
-                or w._device_operation_owned()):self.timer.start();return
+                or getattr(w, '_device_blocks_source_drain', w._device_operation_owned)()):self.timer.start();return
         lib=w.lib
         if not lib or not self.tags.verified or lib.source_kind!='rekordbox-db':return
         if (str(lib.source),lib.source_library_id)!=(job['source'],job['library_id']):

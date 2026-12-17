@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from PySide6.QtWidgets import QApplication,QDialog,QMessageBox
+from PySide6.QtWidgets import QApplication,QDialog,QMessageBox,QWidget,QHBoxLayout
 
 from desktop.cdj import CdjDeviceMixin,CdjDeleteChoices
 from desktop.devices import DeviceFacts
@@ -17,8 +17,10 @@ from soundbox.library import Library
 from soundbox.cdj_transaction import Change
 
 
-class Host(CdjDeviceMixin):
+class Host(QWidget, CdjDeviceMixin):
     def __init__(self,root,role):
+        super().__init__()
+        self._status_footer_layout = QHBoxLayout(self)
         self.dev=str(root/'device');self._data_file=root/'state/library.json'
         self.lib=Library({},[],root/'source/master.db',source_kind='rekordbox-db',source_library_id='42')
         self._current_device_path=self.dev;self._current_device_role='' if role=='generic_usb' else role
@@ -27,6 +29,14 @@ class Host(CdjDeviceMixin):
         self._device_mount_tokens={self.dev:7};self._usb_view_cache={};self._usb_view_requests=set()
         self._shutting_down=False;self._state_maintenance=False;self._exporting=False;self._export_batch=None
         self.started=[];self._cdj_worker=None
+        from soundbox.device_operations import DeviceOperationCoordinator, DeviceSessionIdentity
+        from desktop.cdj_exports import cdj_controller
+        self._device_coordinator = DeviceOperationCoordinator()
+        self._device_coordinator.observe(DeviceSessionIdentity(self.dev, 7))
+        def start(worker, joined):
+            self.started.append((worker, self.dev, worker.device_command.intent))
+            worker.finished.connect(lambda: joined(worker))
+        cdj_controller(self).tasks.start = start
         self._defer_device_operation_until_scan_finishes=mock.Mock(return_value=False)
         self._device_operation_owned=mock.Mock(return_value=False)
         for name in ('_release_eject_ready','_start_pulse','_stop_pulse','_set_device_progress','_sync_cue_editing',
@@ -63,6 +73,7 @@ class CdjDeleteUI(unittest.TestCase):
 
     def host(self,role='generic_usb'):
         host=Host(self.root,role)
+        self.addCleanup(host.deleteLater)
         self.snapshot=UsbSnapshot(Path(host.dev),7,self.facts,native=self.native)
         host._usb_view_cache[host.dev]=self.snapshot;self.reader.return_value=self.snapshot
         return host
@@ -91,8 +102,70 @@ class CdjDeleteUI(unittest.TestCase):
                 self.commit.assert_not_called()
                 self.deliver(host)
                 self.commit.assert_called_once_with(self.plan,should_cancel=mock.ANY,on_progress=mock.ANY)
-                self.assertEqual(host._flash_status.call_args.args[0],'Playlist delete complete ✓')
+                self.assertEqual(host._device_export_footer.stack.visible_panels[0].caption.text(),'Playlist delete complete ✓')
                 self.reader.reset_mock()
+
+    def test_failed_export_stays_separate_during_delete_progress_and_readback(self):
+        from desktop.device_export_footer import ExportPanel
+        host = self.host()
+        footer = host._device_export_footer
+        other = ('other', 'ipod_usb', 1)
+        failed = ExportPanel(host)
+        footer.register(other, 'Other · USB', failed)
+        footer.begin(other)
+        failed.caption.setText('Other device failure')
+        footer.finish(other, failed=True)
+        host._begin_cdj_delete(host.dev, ['11'])
+        panel, = footer.live.values()
+        self.assertEqual(footer.stack.visible_panels, (panel, failed))
+        self.assertEqual(panel.progress.value(), 0)
+        self.deliver(host)
+        host._current_device_path = 'other'
+        host.started[-1][0].detail_progress.emit('CDJ checking removals', 1, 2, 'file')
+        self.assertGreater(panel.progress.value(), 0)
+        self.deliver(host)
+        worker = host.started[-1][0]
+        worker.detail_progress.emit('CDJ publishing', 1, 2, 'file')
+        self.assertGreater(panel.progress.value(), 500)
+        worker.detail_progress.emit('CDJ finalizing', 0, 1, '')
+        self.assertTrue(panel.cancel.isHidden())
+        self.assertLess(panel.progress.value(), 1000)
+        after = replace(self.snapshot, native=replace(self.native, playlists=self.native.playlists[2:]))
+        self.reader.return_value = after
+        self.deliver(host)
+        self.assertIs(host._usb_view_cache[host.dev], after)
+        host._present_usb_device.assert_not_called()
+        self.assertEqual(panel.progress.value(), 1000)
+        self.assertIn(panel, footer.stack.visible_panels)
+        self.assertIn(failed, footer.stack.visible_panels)
+        self.assertFalse(host._device_coordinator.busy)
+        self.warning.assert_not_called()
+
+    def test_shutdown_while_waiting_for_physical_stream_releases_unpublished_plan(self):
+        host = self.host()
+        host._begin_cdj_delete(host.dev, ['11'])
+        self.deliver(host)
+        with mock.patch.object(host._device_coordinator, 'copy_allowed', return_value=False):
+            self.deliver(host)
+            self.assertTrue(host._cdj_exports.waiting_deletes)
+            host._shutting_down = True
+            host._cdj_exports.close()
+        self.assertFalse(host._device_coordinator.busy)
+        self.assertFalse(host._cdj_exports.waiting_deletes)
+        self.plan.close.assert_called_once()
+        self.commit.assert_not_called()
+
+    def test_cancel_button_during_planning_closes_plan_without_publishing(self):
+        host = self.host()
+        host._begin_cdj_delete(host.dev, ['11'])
+        self.deliver(host)
+        panel, = host._device_export_footer.live.values()
+        panel.cancel.click()
+        self.deliver(host)
+        self.commit.assert_not_called()
+        self.assertFalse(host._device_coordinator.busy)
+        self.assertTrue(panel.cancel.isHidden())
+        self.assertTrue(panel.progress.isHidden())
 
     def test_cancel_confirmation_never_plans_or_commits(self):
         host=self.host();self.question.return_value=QMessageBox.Cancel
@@ -182,7 +255,7 @@ class CdjDeleteUI(unittest.TestCase):
         self.deliver(host);self.deliver(host)
         worker=host.started[-1][0];self.workers.append(worker);worker.run()
         host._current_device_role='';worker.finished.emit()
-        self.assertEqual(host._flash_status.call_args.args[0],'Playlist delete complete ✓')
+        self.assertEqual(host._device_export_footer.stack.visible_panels[0].caption.text(),'Playlist delete complete ✓')
         host._present_usb_device.assert_not_called()
 
     def test_overwrite_cancel_closes_named_immutable_plan_and_starts_no_commit(self):

@@ -1,8 +1,8 @@
 # Current scope
 
-[SoundBox 231](HANDOFF.md) is installed and verified. The authorized physical
-engine checks and restoration are complete in both USB modes. No active test
-owns a device. No additional device operations, commit or push are pending.
+[SoundBox 238](HANDOFF.md) is installed and launch-verified. The full release
+gate passed. Saved curation matched the pre-install capture. No test owns a
+device. Sonny will handle any physical reformatting.
 
 Preserve the earlier partial-cancel journals and any unretired rollback payloads.
 Their original disposal evidence was never persisted. Never reconstruct disposal

@@ -4,10 +4,12 @@ from unittest import mock
 import unittest
 
 from desktop.device_browser import DeviceBrowserMixin
+from desktop.device_connections import DeviceConnections
 from desktop.devices import DeviceFacts
 from desktop.trees import COLLECTION_ROLE,DEVPATH_ROLE,DEVROLE_ROLE
 from soundbox.device_profile import DeviceProfile
 from tests import test_device_navigation_publication as navigation
+from tests.test_eject_session_ownership import Process
 
 
 class EjectNavigation(unittest.TestCase):
@@ -40,6 +42,87 @@ class EjectNavigation(unittest.TestCase):
 
     def select(self,name,role=''):
         item=self.row(name,role);self.w.device_tree.setCurrentItem(item);self.w._on_device_click(item,0)
+
+    def detach_while_ejecting(self, name, role=''):
+        window = self.w
+        path = self.paths[name]
+        self.select(name, role)
+        process = Process(window)
+        self.enterContext(mock.patch('desktop.device_browser.QProcess', return_value=process))
+        window._mount_snapshot = tuple((target, n, 1, f'/dev/disk{n}s1')
+                                       for n, target in enumerate(self.paths.values(), 20))
+        connections = window._device_connections = DeviceConnections(window)
+        connections._known_signatures = connections._kernel_rows()
+        self.enterContext(mock.patch.object(connections, '_start_probe'))
+        self.enterContext(mock.patch.object(window, '_on_volume_mount_changed', connections._discover))
+        window._eject(path)
+        self.assertEqual(process.calls, [('diskutil', ['eject', path])])
+        remaining = tuple(row for row in window._mount_snapshot if row[0] != path)
+        with mock.patch('desktop.app.mounted_volume_snapshot', return_value=remaining):
+            window._poll_mount_table()
+        self.assertNotIn(path, window._device_coordinator.mounts)
+        self.assertNotIn(path, window._device_mount_tokens)
+        self.assertNotIn(path, window._device_profiles)
+        self.assertTrue(self.row(name, role).isDisabled())
+        self.assertFalse(window.eject_btn.isEnabled())
+        self.assertFalse(window.device_sync_btn.isEnabled())
+        self.assertEqual(window._pulse_word, 'Ejecting')
+        return process
+
+    def test_kernel_removal_holds_both_roles_until_eject_status_and_navigation(self):
+        process = self.detach_while_ejecting('SONNY', 'ipod_usb')
+        self.assertTrue(self.row('SONNY').isDisabled())
+        self.assertEqual(self.w.device_tree.topLevelItemCount(), 4)
+        self.assertEqual(self.w._current_device_path, self.paths['SONNY'])
+        with mock.patch('desktop.device_browser.mounted_volume_snapshot', return_value=self.w._mount_snapshot):
+            process.finished.emit(0, 0)
+        self.assertEqual(self.w.status_label.text(), 'Ejected ✓')
+        self.assertEqual(self.w.device_tree.topLevelItemCount(), 2)
+        self.assertEqual(self.w._current_device_path, self.paths['LAST'])
+        self.assertFalse(self.w._device_coordinator.eject_pending)
+
+    def test_failed_eject_after_kernel_removal_does_not_claim_success_or_leave_ghost_row(self):
+        process = self.detach_while_ejecting('FIRST')
+        self.w._on_custom_select(self.w.sb_tree.topLevelItem(0), None)
+        # An unrelated sidebar change must still publish during the hold.
+        self.w._mount_snapshot = self.w._mount_snapshot[:1]
+        self.w._device_connections._discover()
+        self.assertEqual(self.w.device_tree.topLevelItemCount(), 3)
+        self.assertTrue(self.row('FIRST').isDisabled())
+        with mock.patch('desktop.device_browser.mounted_volume_snapshot', return_value=self.w._mount_snapshot):
+            process.finished.emit(1, 0)
+        self.assertIn('did not confirm', self.w.status_label.text())
+        self.assertEqual(self.w.device_tree.topLevelItemCount(), 2)
+        self.assertEqual(self.w.stack.currentIndex(), 0)
+
+    def test_replacement_waits_for_old_process_then_gets_its_own_probe(self):
+        process = self.detach_while_ejecting('LAST')
+        path = self.paths['LAST']
+        connections = self.w._device_connections
+        replacement = (path, 78, 2, '/dev/disk78s1')
+        self.w._mount_snapshot += (replacement,)
+        connections._discover()
+        self.assertTrue(self.row('LAST').isDisabled())
+        self.assertNotIn(path, [call.args[0] for call in connections._start_probe.call_args_list])
+        with mock.patch('desktop.device_browser.mounted_volume_snapshot', return_value=self.w._mount_snapshot):
+            process.finished.emit(0, 0)
+        self.assertIn('changed while ejecting', self.w.status_label.text())
+        connections._start_probe.assert_any_call(path, replacement[1:])
+        self.assertNotIn(path, self.w._device_coordinator.mounts)
+        self.scan()
+        self.assertFalse(self.row('LAST').isDisabled())
+
+    def test_replacement_already_published_is_not_removed_by_old_process(self):
+        process = self.detach_while_ejecting('FIRST')
+        path = self.paths['FIRST']
+        self.scan()
+        replacement = self.w._device_coordinator.mounts[path]
+        self.assertNotEqual(replacement, self.w._eject_session)
+        process.finished.emit(0, 0)
+        self.assertIn('changed while ejecting', self.w.status_label.text())
+        self.assertEqual(self.w._device_coordinator.mounts[path], replacement)
+        self.assertFalse(self.row('FIRST').isDisabled())
+        self.assertEqual(self.w.device_tree.topLevelItemCount(), 4)
 
     def test_ejecting_either_ipod_role_selects_next_usb_and_removes_both_rows(self):
         for role in ('','ipod_usb'):

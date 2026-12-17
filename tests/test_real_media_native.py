@@ -49,6 +49,72 @@ class RealMediaNative(unittest.TestCase):
             QTest.qWait(2)
         self.assertTrue(predicate(), 'Native operation did not complete')
 
+    def test_beat_jumps_and_collection_search_while_two_native_writers_copy(self):
+        from unittest import mock
+        from PySide6.QtCore import Qt
+        from tests.test_ipod_target_integration import NativeTargetIntegration
+
+        NativeTargetIntegration.setUpClass()
+        self.addCleanup(NativeTargetIntegration.tearDownClass)
+        devices = NativeTargetIntegration()
+        self.addCleanup(devices.doCleanups)
+        devices.setUp()
+        window = devices.window
+        entered, release = devices._held_actual_native_copies()
+        for event in release.values():
+            self.addCleanup(event.set)
+        for path in devices.paths:
+            devices.manager.read(path, window._device_profiles[path])
+        devices.until(lambda: all(path in window._stock_view_cache for path in devices.paths))
+        for path in devices.paths:
+            window._begin_stock_ipod_sync(path, [devices.fixture.playlist])
+        devices.until(lambda: all(event.is_set() for event in entered.values()))
+        window._show_collection()
+        audio = self.media.files['wav24']
+        original = hashlib.sha256(audio.read_bytes()).digest()
+        self.deck.setSource(QUrl.fromLocalFile(str(audio)))
+        self.wait(lambda: self.deck.duration() > 0)
+        self.deck.play()
+        self.wait(lambda: self.deck.position() > 150)
+        self.deck.pause()
+        self.deck.setPosition(1700)
+        self.wait(lambda: abs(self.deck.position() - 1700) <= 1)
+        # Use the muted test deck and a known two-beat step. The fixture's
+        # normal browser backend is silent and cannot prove actual seeking.
+        bar = window.player_bar
+        with mock.patch.object(bar, 'player', self.deck):
+            bar._deck_volume = 0.0
+            bar._playback_available = True
+            bar._waveform_ready = True
+            bar._pending_autoplay = False
+            bar._src_path = str(audio)
+            bar._dur = self.deck.duration()
+            bar._beat_grid = list(range(0, 6000, 500))
+            bar._jump_beats = 2
+            bar._on_pos(1700)
+            bar._update_transport()
+            for i in range(24):
+                button = bar.beat_back_btn if i % 2 else bar.beat_forward_btn
+                self.assertTrue(button.isEnabled())
+                QTest.mouseClick(button, Qt.LeftButton)
+                expected = 1700 if i % 2 else 2700
+                self.wait(lambda: abs(self.deck.position() - expected) <= 1)
+                window.search.setText('' if i % 2 else 'no-match')
+                self.assertTrue(all(devices.manager.get(path).busy for path in devices.paths))
+            self.deck.play()
+            self.wait(lambda: self.deck.position() > 1900)
+            bar._on_pos(self.deck.position())
+            QTest.mouseClick(bar.beat_forward_btn, Qt.LeftButton)
+            self.wait(lambda: self.deck.position() > 2850 and bar.is_playing())
+        for event in release.values():
+            event.set()
+        devices.until(lambda: all(not t.busy and t.request is None for t in devices.manager.targets.values()))
+        for path in devices.paths:
+            self.assertEqual(devices.manager.get(path).result.copied_tracks, 1)
+        self.deck.synchronize()
+        self.assertFalse(self.deck._snapshot.error_code)
+        self.assertEqual(hashlib.sha256(audio.read_bytes()).digest(), original)
+
     def test_real_codec_switch_play_pause_seek_and_eof_preserve_audio(self):
         ended = []
         self.deck.endOfMedia.connect(lambda: ended.append(True))

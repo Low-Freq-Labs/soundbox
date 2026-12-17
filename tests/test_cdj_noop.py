@@ -33,8 +33,13 @@ class CdjNoop(unittest.TestCase):
         before={p:(target/p).read_bytes() for p in paths}
         original=cdj_incremental.make_plan
         with patch.object(cdj_incremental,'run_renderer',side_effect=AssertionError('No-op rendered')), \
+                patch.object(cdj_incremental.shutil,'copyfile',wraps=cdj_incremental.shutil.copyfile) as copies, \
                 patch.object(cdj_incremental,'make_plan',wraps=original) as preflight:
             plan=self.plan()
+        for relative in DATABASE_FILES:
+            destination = plan.candidate / relative
+            self.assertEqual(sum(call.args[1] == destination for call in copies.call_args_list), 1)
+            self.assertEqual(destination.read_bytes(), before[relative])
         self.assertEqual(preflight.call_count,1)
         self.assertEqual(plan.changes,())
         self.assertFalse(plan.requires_commit)

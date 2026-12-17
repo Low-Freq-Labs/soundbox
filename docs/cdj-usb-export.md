@@ -4,6 +4,21 @@ Generic USB and the USB surface of an iPod provide explicit CDJ export. They nev
 perform automatic sync, idle catalog comparisons or background verification.
 Stock iPod and Rockbox use their separate routes in [DEVICES](DEVICES.md).
 
+## Playlist order
+
+Drag playlists or folders within their current parent in the USB Playlists tab.
+The insertion line marks the new position. The tree moves immediately and saves
+automatically after a brief pause. More moves during a save update the desired
+order. The next save uses the last verified catalogs. Revisiting a pending USB
+keeps the requested order visible. Quit waits for pending saves.
+
+Both generic and iPod USB roles use the same transaction. A complete sibling
+order and matching catalog files are required. The renderer updates sequence
+fields in Classic and Plus, then checks both trees. Track order, folder membership,
+audio, analysis, artwork, and the iPod library are preserved. A failed save
+refreshes the selected USB and reports the error. A new attachment never
+inherits an earlier attachment's pending moves.
+
 ## Target and source boundaries
 
 The writer supports recognized writable FAT32/exFAT targets and the native classic
@@ -42,9 +57,10 @@ sharing a media file retain their separate identities.
 A sole connected target is preselected; multiple targets start unchecked. Checked
 CDJ targets use independent expandable sessions. Additional playlists are
 acknowledged immediately and planned in the background against retained captures
-and reservations. A planning spinner replaces uncertain percentage/total metrics
-while the current filename and verified count remain visible. Resolved metrics
-count unique requested audio; retained and overlapping media are not recopied.
+and reservations. Initial review shows 0% and the selection count. Additions to
+a running export immediately increase the displayed total while a spinner replaces
+the percentage. The resolved count includes retained audio and counts shared
+files once. Reused files do not need another copy.
 Successor catalog publication checks the actual predecessor's readback and current
 source/mount authority. Cancel affects only that target's session and additions.
 New exports need no second prepared-plan confirmation;
@@ -63,6 +79,10 @@ Delete reviews exact native leaves and IDs. A folder checkbox explicitly capture
 subtree deletion, including empty folders; checking every leaf does not authorize
 its parent. Delete preserves shared, unselected and unowned contents and rechecks
 both catalogs and the manifest before applying the confirmed operation.
+Each delete owns its CDJ target through confirmation, planning, publication
+and readback. Another USB can export or delete independently. Writes sharing
+a physical disk wait for the current writer. Switching devices after confirmation
+keeps the original target bound and refreshes only its catalog.
 
 ## Planning, publication and recovery
 
@@ -74,8 +94,13 @@ all existing media, analysis and artwork and is not an integrity certificate.
 
 Track IDs and playlist/folder IDs must be unambiguous within each catalog. Path
 reservation compares conservative FAT/Unicode identities across both catalogs.
+For new incremental placements, an existing artist or album directory can supply
+its spelling only when both names identify the same unique on-volume directory.
+This happens before rendering audio and analysis paths. File aliases remain guarded.
 Known placement reuse requires its observed owner; a rejected reuse never grants
-permission to overwrite an unowned path. Raw retained strings stay unchanged.
+permission to overwrite an unowned path. When a native track’s size or information
+counter no longer matches, SoundBox reserves a fresh audio path and analysis
+directory if it lacks ownership of the old pair. Raw retained strings stay unchanged.
 Fresh no-follow component checks reject links, ambiguous spellings and mount
 changes. These checks do not establish exclusion from an independent concurrent
 writer: publication and recovery still have concurrent foreign-arrival gaps.
@@ -134,6 +159,10 @@ usable portion of the new requested membership. Zero usable songs preserve its
 previous version; unrelated/unstarted playlists remain. A separate versioned
 local receipt retains the full intention. Cancel reports saved/intended songs
 after readback without 100% or success. Later Export continues; CDJ has no Sync.
+When a partial generation directly succeeds a rollback, its acknowledged local
+receipt binds the prior reuse proof to the exact published manifest. An immediate
+retry can reclaim matching unpublished media after checking the bytes. Missing
+evidence or an intervening generation leaves unclaimed files protected.
 Disconnect, stale authority, ordinary failure and shutdown do not authorize a
 partial generation. Publication/readback failures keep recoverable prior state.
 

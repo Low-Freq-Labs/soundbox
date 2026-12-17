@@ -235,6 +235,106 @@
         "test_validation",
         "test_test_suites"
       ]
+    },
+    {
+      "name": "Independent device actions",
+      "proves": "Real paired catalog commits in temporary folders, including both start and finish orders and all distinct cancellation sequences.",
+      "selectors": [
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_delete_cancel_none_finish_export",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_delete_cancel_none_finish_delete",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_delete_cancel_delete_finish_export",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_delete_cancel_delete_finish_delete",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_delete_cancel_export_finish_export",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_delete_cancel_export_finish_delete",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_delete_cancel_delete_export_finish_export",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_delete_cancel_delete_export_finish_delete",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_delete_cancel_export_delete_finish_export",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_delete_cancel_export_delete_finish_delete",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_export_cancel_none_finish_export",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_export_cancel_none_finish_delete",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_export_cancel_delete_finish_export",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_export_cancel_delete_finish_delete",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_export_cancel_export_finish_export",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_export_cancel_export_finish_delete",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_export_cancel_delete_export_finish_export",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_export_cancel_delete_export_finish_delete",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_export_cancel_export_delete_finish_export",
+        "test_cross_device_journeys.CrossDeviceJourneys.test_start_export_cancel_export_delete_finish_delete"
+      ]
+    },
+    {
+      "name": "Device session boundaries",
+      "proves": "Generated stock catalogs and pending intentions across planning, copy, readback, cancellation and durable acknowledgement.",
+      "selectors": [
+        "test_ipod_session_matrix.IpodSessionMatrix.test_writer_cancel_before_release",
+        "test_ipod_session_matrix.IpodSessionMatrix.test_writer_cancel_after_release",
+        "test_ipod_session_matrix.IpodSessionMatrix.test_writer_success",
+        "test_ipod_session_matrix.IpodSessionMatrix.test_readback_cancel_before_release",
+        "test_ipod_session_matrix.IpodSessionMatrix.test_readback_cancel_after_release",
+        "test_ipod_session_matrix.IpodSessionMatrix.test_readback_success",
+        "test_ipod_session_matrix.IpodSessionMatrix.test_ack_cancel_before_release",
+        "test_ipod_session_matrix.IpodSessionMatrix.test_ack_cancel_after_release",
+        "test_ipod_session_matrix.IpodSessionMatrix.test_ack_success",
+        "test_ipod_target_integration.NativeTargetIntegration.test_collection_import_during_planning_and_copy_keeps_both_final_reads_valid",
+        "test_ipod_session_matrix.IpodSessionMatrix.test_first_export_cancel_retries_pending_via_sync",
+        "test_ipod_session_matrix.IpodSessionMatrix.test_pending_sync_still_refuses_unverified_managed_links"
+      ]
+    },
+    {
+      "name": "Five concurrent progress displays",
+      "proves": "Cocoa geometry, button routing, path-free errors, expiry and retry isolation with synthetic activity.",
+      "selectors": [
+        "test_device_export_footer.DeviceExportFooterTests.test_cloud_error_expires_without_restoring_paths_or_dismissing_retry",
+        "test_device_export_footer.DeviceExportFooterTests.test_new_export_clears_failure_on_other_drive_and_keeps_live_exports",
+        "test_footer_matrix_cocoa.FooterMatrixCocoa.test_five_measurements_keep_cancel_positions_through_selection_and_digit_changes",
+        "test_footer_matrix_cocoa.FooterMatrixCocoa.test_rendered_target_gap_matches_cancel_and_completion_at_each_density",
+        "test_footer_matrix_cocoa.FooterMatrixCocoa.test_nonselected_cancel_owns_only_its_attachment_and_role",
+        "test_footer_matrix_cocoa.FooterMatrixCocoa.test_export_delete_retry_ignores_old_completion_and_detached_callbacks",
+        "test_footer_matrix_cocoa.FooterMatrixCocoa.test_long_usb_error_survives_device_selection_and_uses_free_space"
+      ]
+    },
+    {
+      "name": "Import and editing during export",
+      "proves": "Generated media in isolated libraries, including analysis, removal and edits during active device jobs.",
+      "selectors": [
+        "test_import_export_journeys.NativeSongLifecycle.test_import_analyze_hide_and_confirm_removal",
+        "test_import_export_journeys.ConcurrentSongImport.test_import_during_plan_and_copy",
+        "test_import_export_journeys.ConcurrentSongImport.test_import_during_readback_and_copy",
+        "test_cdj_session_additions.ExpandableCdjController.test_cue_and_grid_edit_during_copy_reaches_only_the_next_export",
+        "test_real_media_native.RealMediaNative.test_beat_jumps_and_collection_search_while_two_native_writers_copy"
+      ]
+    },
+    {
+      "name": "Repeated catalog changes",
+      "proves": "Exact native order, duplicate membership, retained file identities, no-op re-export and paired readback.",
+      "selectors": [
+        "test_cdj_catalog_journey.CatalogJourney.test_repeated_reorder_remove_readd_overwrite_and_noop",
+        "test_cdj_integration.CdjIntegrationTests.test_add_and_replace_after_deleting_earlier_siblings_preserves_sparse_order",
+        "test_cdj_integration.CdjIntegrationTests.test_rekordbox_can_add_a_playlist_between_soundbox_exports",
+        "test_parallel_export_review.ParallelExportReviewTests.test_five_distinct_targets_hold_real_writers_with_default_copy_exclusion",
+        "test_cdj_catalog_journey.CatalogJourney.test_unlisted_audio_without_companions_is_never_replaced",
+        "test_cdj_catalog_journey.CatalogJourney.test_orphan_cover_variant_and_new_case_aliases_do_not_block_export",
+        "test_cdj_export_edges.CdjExportEdges.test_interrupted_blank_drive_keeps_both_duplicate_filename_placements",
+        "test_cdj_catalog_journey.CatalogJourney.test_unlisted_analysis_survives_new_export_and_repeat",
+        "test_cdj_export_edges.CdjExportEdges.test_first_export_avoids_unlisted_analysis_and_keeps_its_alternate_path_on_retry",
+        "test_cdj_export_edges.CdjExportEdges.test_late_foreign_analysis_blocks_first_export_without_publishing",
+        "test_parallel_cdj_exports.ParallelCdjExports.test_shared_sources_finish_second_target_first_and_reuse_replacements"
+      ]
+    },
+    {
+      "name": "USB preparation and eject",
+      "proves": "Bounded blank-drive placement, progress before copying, overwrite confirmation, format isolation and synchronized eject outcomes.",
+      "selectors": [
+        "test_eject_navigation.EjectNavigation.test_kernel_removal_holds_both_roles_until_eject_status_and_navigation",
+        "test_eject_navigation.EjectNavigation.test_failed_eject_after_kernel_removal_does_not_claim_success_or_leave_ghost_row",
+        "test_eject_navigation.EjectNavigation.test_replacement_already_published_is_not_removed_by_old_process",
+        "test_eject_navigation.EjectNavigation.test_replacement_waits_for_old_process_then_gets_its_own_probe",
+        "test_cdj_guard_metadata.CdjGuardMetadata.test_blank_placement_checks_missing_roots_once_per_selection",
+        "test_cdj_session_additions.ExpandableCdjController.test_preparation_moves_before_first_copy_without_claiming_a_song",
+        "test_cdj_session_additions.ExpandableCdjController.test_repeated_export_has_selection_at_confirmation_then_retires_to_idle",
+        "test_usb_format_lifecycle.FormatLifecycleTests.test_confirmation_starts_erase_and_other_usb_retains_export_lane",
+        "test_usb_format_lifecycle.FormatLifecycleTests.test_source_change_during_final_disk_capture_refuses_the_real_erase_boundary"
+      ]
     }
   ]
 }

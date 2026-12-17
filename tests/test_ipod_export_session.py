@@ -284,3 +284,93 @@ class NativeSessionIntegration(unittest.TestCase):
         self.assertEqual(target.native_session.model.snapshot().completed, 3)
         self.assertEqual(target.native_session.model.snapshot().total, 3)
         self.assertFalse(f.manager.needs_sync(path))
+
+    def test_cancel_after_writer_join_during_successor_artwork_wait(self):
+        self._cancel_after_join('artwork')
+
+    def test_cancel_after_writer_join_during_successor_admission(self):
+        self._cancel_after_join('admission')
+
+    def test_cancel_after_writer_join_during_successor_planning(self):
+        self._cancel_after_join('planning')
+
+    def test_unplug_after_join_retains_unacknowledged_predecessor(self):
+        self._cancel_after_join('artwork', detached=True)
+
+    def test_cancel_late_addition_during_ack_does_not_repeat_final_read(self):
+        self._cancel_after_join('ack')
+
+    def _cancel_after_join(self, stage, *, detached=False):
+        from clickwheel.ipod import read_ipod
+        from desktop.ipod_exports import PENDING
+        from soundbox import native_export_extension, stock_ipod_capture
+        from soundbox.export_session import SessionPhase
+        from soundbox.state_repository import read_state
+        f = self.fixture
+        w = f.window
+        path = f.paths[0]
+        target = f.manager.get(path)
+        first, second = [Playlist('List ' + name, [], ['new'], pid=name) for name in 'AB']
+        w.lib.playlists = [first, second]
+        w._sync_playlists_cache = None
+        self.assertTrue(w._save_state(invalidate_views=False))
+        ready = []
+        f.manager.read(path, w._device_profiles[path], after_result=ready.append)
+        f.until(lambda: bool(ready))
+        entered, releases = f._held_actual_native_copies()
+        w._begin_stock_ipod_sync(path, [first])
+        f.until(entered[path].is_set)
+        blocked, release = Event(), Event()
+        f.releases.append(release)
+        if stage in ('artwork', 'ack'):
+            self.enterContext(mock.patch('desktop.ipod_export_capture.selected_artwork_pending', return_value=True))
+        if stage != 'artwork':
+            owner, name = ((w._state_repository, 'commit_patch') if stage in ('admission', 'ack')
+                           else (native_export_extension, 'extend_stock_export'))
+            original = getattr(owner, name)
+            def held(*args, **kwargs):
+                blocked.set()
+                if not release.wait(6):
+                    raise AssertionError('Successor was never released')
+                return original(*args, **kwargs)
+            self.enterContext(mock.patch.object(owner, name, side_effect=held))
+        if stage == 'ack':
+            releases[path].set()
+            f.until(blocked.is_set)
+            self.assertTrue(target._pending_ack)
+        w._begin_stock_ipod_sync(path, [second])
+        if stage in ('artwork', 'ack'):
+            f.until(lambda: bool(target._source_sync_waiting))
+        else:
+            f.until(blocked.is_set)
+        releases[path].set()
+        f.until(lambda: target.native_session.deferred is not None)
+        values = []
+        target.progress.valueChanged.connect(values.append)
+        with mock.patch.object(stock_ipod_capture, 'capture_stock_ipod_native',
+                               wraps=stock_ipod_capture.capture_stock_ipod_native) as readback:
+            if detached:
+                w._device_coordinator.disconnect(path)
+                w._device_mount_tokens.pop(path)
+                f.manager.kick()
+            else:
+                f.manager.cancel(path)
+            release.set()
+            f.until(lambda: target.request is None and not target.busy)
+        self.assertEqual(readback.call_count, 0 if detached or stage == 'ack' else 1)
+        self.assertFalse(f.manager.owned(path))
+        self.assertIsNone(target.native_session.deferred)
+        self.assertNotIn(1000, values)
+        pending = read_state(w._state_repository.path)['settings'].get(PENDING, {})
+        if detached:
+            from soundbox.operation_control import OperationCancelled
+            self.assertIsInstance(target.result, OperationCancelled)
+            self.assertEqual([r['selection'][0]['name'] for r in pending.values()], [first.name])
+            return
+        self.assertEqual(target.native_session.model.snapshot().phase, SessionPhase.CANCELLED)
+        self.assertIn('Cancelled — 1 playlist saved', target.status_label.text())
+        self.assertEqual([r['selection'][0]['name'] for r in pending.values()],
+                         [] if stage in ('artwork', 'ack') else [second.name])
+        names = [row['Title'] for row in read_ipod(path)['mhlp']]
+        self.assertTrue(any(first.name in title for title in names))
+        self.assertFalse(any(second.name in title for title in names))

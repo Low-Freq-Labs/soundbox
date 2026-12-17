@@ -22,6 +22,7 @@ from soundbox.device_operations import DeviceCommand, Phase
 from .devices import (
     _external_volume_of, _in_external_product_tree, _on_external_device,
 )
+from .mount_watch import mounted_volume_snapshot
 from .workers import DeleteWorker, OneShotTask
 
 LOG = logging.getLogger("soundbox")
@@ -163,6 +164,9 @@ class DeviceBrowserMixin:
         settings=vars(self).get('usb_settings_controller')
         from .app import MainWindow
         physical_paths = MainWindow._physical_device_paths(self, dev)
+        if physical_paths.intersection(vars(self).get('_usb_orders', {})):
+            self._flash_status('Saving USB playlist order. Wait before ejecting.', 5)
+            return
         if settings is not None and any(MainWindow._usb_settings_owned(self, path) for path in physical_paths):
             identity=self._device_coordinator.mounts.get(dev)
             owner=object();self._usb_settings_eject_wait=owner
@@ -297,12 +301,37 @@ class DeviceBrowserMixin:
             if terminal:return
             terminal = True
             current = coordinator.current(command)
+            detached = getattr(self, '_eject_detached', None) == identity
             if not self._finish_eject_attempt(
                     dev, process=process, identity=identity, owner=owner):return
             if getattr(self, '_shutting_down', False):return
             if owns_status:self._stop_pulse(force=True)
-            if not current or coordinator.mounts.get(dev) != identity:
-                self._flash_status('The device changed while ejecting. Select the current device again.', 10)
+            mounted = coordinator.mounts.get(dev)
+            if mounted is None:
+                # macOS can remove the mount before diskutil finishes. Confirm
+                # absence independently and never retire a replacement by path.
+                mounts = mounted_volume_snapshot()
+                absent = mounts is not None and not any(row[0] == dev for row in mounts)
+                if detached:
+                    self._retire_ejected_device(dev, detached=True)
+                    connections = vars(self).get('_device_connections')
+                    if connections is not None and not absent:
+                        connections.eject_finished(dev)
+                if absent:
+                    footer = vars(self).get('_device_export_footer')
+                    if footer is not None and not detached:
+                        footer.retire_attachment(identity)
+                    if owns_status:
+                        if self._eject_ready_device == dev:
+                            self._eject_ready_device = ''
+                        if success:
+                            self._flash_status('Ejected ✓')
+                        else:
+                            self._flash_status('Device disconnected. macOS did not confirm eject.', 10)
+                    return
+            if not current or mounted != identity:
+                if owns_status:
+                    self._flash_status('The device changed while ejecting. Select the current device again.', 10)
                 return
             if success:
                 self._retire_ejected_device(dev)
@@ -319,12 +348,25 @@ class DeviceBrowserMixin:
         except RuntimeError:
             finish(False)
             return
-        process.finished.connect(lambda code, _status: finish(code == 0))
+        process.finished.connect(lambda code, status: finish(
+            code == 0 and getattr(status, 'value', status) == 0))
         process.errorOccurred.connect(
             lambda _error: finish(False) if process.state() == QProcess.NotRunning else None)
         process.start('diskutil', ['eject', dev])
 
-    def _retire_ejected_device(self, dev: str):
+    def _disconnect_attachment(self, path: str):
+        """Retire status for the observed attachment, including off-page eject."""
+        coordinator = self._device_coordinator
+        footer = vars(self).get('_device_export_footer')
+        identity = coordinator.mounts.get(path)
+        if (identity is not None and identity == getattr(self, '_eject_session', None)
+                and getattr(self, '_eject_proc', None) is not None):
+            self._eject_detached = identity
+        coordinator.disconnect(path)
+        if identity is not None and footer is not None:
+            footer.retire_attachment(identity)
+
+    def _retire_ejected_device(self, dev: str, *, detached=False):
         """Retire one mount, then keep a visible device page on its neighbor."""
         from .devices import forget_device_mount
         from .trees import COLLECTION_ROLE, DEVPATH_ROLE, DEVROLE_ROLE
@@ -334,8 +376,9 @@ class DeviceBrowserMixin:
                      and (item.data(0,DEVROLE_ROLE) or '')==getattr(self,'_current_device_role','')),0)
         neighbor=next((item for item in (*rows[origin+1:],*reversed(rows[:origin]))
                        if item.data(0,DEVPATH_ROLE)!=dev),None) if focused else None
-        self._device_coordinator.disconnect(dev)
-        forget_device_mount(dev)
+        if not detached:
+            DeviceBrowserMixin._disconnect_attachment(self, dev)
+            forget_device_mount(dev)
         for index in range(self.device_tree.topLevelItemCount() - 1, -1, -1):
             if self.device_tree.topLevelItem(index).data(0, DEVPATH_ROLE) == dev:
                 self.device_tree.takeTopLevelItem(index)
@@ -384,6 +427,7 @@ class DeviceBrowserMixin:
         if not owned:return False
         self._eject_owner = None
         self._eject_session = None
+        self._eject_detached = None
         if coordinator.eject_pending == dev:
             coordinator.eject_pending = ''
             coordinator.eject_paths.clear()

@@ -271,18 +271,11 @@ def verify_export(target: str | Path, *, deep: bool = False) -> dict:
 
 def capture_device_drift_manifest(target: str | Path) -> tuple[dict, bytes] | None:
     """One bounded worker observation for managed-ID capture and drift display."""
-    import json
     from .device_manifest_capture import read_device_manifest
     payload = read_device_manifest(target)
     if payload is None:
         return None
-    try:
-        data = json.loads(payload)
-    except (UnicodeError, ValueError):
-        return manifest_mod.parse(payload), payload
-    if isinstance(data, dict) and int(data.get('schema') or 0) == manifest_mod.COMPOSITE_SCHEMA:
-        return manifest_mod.parse_composite(payload), payload
-    return manifest_mod.parse(payload), payload
+    return manifest_mod.parse_drift(payload), payload
 
 
 def device_drift(

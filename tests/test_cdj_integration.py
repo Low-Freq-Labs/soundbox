@@ -509,6 +509,24 @@ class CdjIntegrationTests(unittest.TestCase):
     def test_repeated_separator_classic_owner_keeps_peer_bytes_during_changed_export(self):
         self._check_cross_catalog_path_owner_preservation(distinct_classic_id=True,repeated_classic_separator=True)
 
+    def test_add_and_replace_after_deleting_earlier_siblings_preserves_sparse_order(self):
+        a, b, c, d = [Playlist(name, [], ['17'], pid=str(51+i)) for i, name in enumerate('ABCD')]
+        cdj_transaction.commit(self.selected([c, b, a]))
+        initial = read_library(self.target, self.token, check_pair=True)
+        delete = cdj_export.plan_playlist_delete(self.target,
+            [p.id for p in initial.playlists if p.title in ('C', 'B')],
+            token=self.token, volume_uuid=self.volume, recovery_root=self.recovery,
+            expected_catalog_files=initial.files)
+        self.plans.append(delete)
+        cdj_transaction.commit(delete)
+        for selected, expected in (([b], ['A', 'B']), ([d], ['A', 'B', 'D']), ([a], ['A', 'B', 'D'])):
+            if selected == [a]:
+                a.keys.append('17')
+            cdj_transaction.commit(self.selected(selected))
+            native = read_library(self.target, self.token, check_pair=True)
+            self.assertEqual([p.title for p in native.playlists], expected)
+        self.assertEqual(len(native.playlists[0].song_ids), 2)
+
     def test_delete_preserves_classic_only_owner_using_a_repeated_separator(self):
         self._check_cross_catalog_path_owner_preservation(distinct_classic_id=True,repeated_classic_separator=True,delete=True)
 
@@ -821,6 +839,27 @@ class CdjIntegrationTests(unittest.TestCase):
         self.assertEqual(next(s for s in after.songs if s.id==native_song.id),native_song)
         self.assertTrue(all(c.path in DATABASE_FILES for c in update.changes))
         self.assertFalse(any(p.lstrip('/') in update.manifest['files'] for p in (native_song.path,native_song.analysis)))
+
+    def test_changed_native_counter_reserves_fresh_audio_and_analysis_then_reuses_them(self):
+        first = self.selected([self.playlist])
+        cdj_transaction.commit(first)
+        original = read_library(self.target, self.token).songs[0]
+        (self.target / cdj_transaction.MANIFEST).unlink()
+        audio = self.target / original.path.lstrip('/')
+        analysis = self.target / original.analysis.lstrip('/')
+        analysis.write_bytes(b'foreign analysis')
+        protected = {path: path.read_bytes() for path in (audio, *analysis.parent.iterdir())}
+        self.request['track_extras'][0]['information_update_count'] += 1
+        update = self.selected([self.playlist])
+        cdj_transaction.commit(update)
+        song, = read_library(self.target, self.token).songs
+        self.assertEqual(song.id, original.id)
+        self.assertNotEqual(song.path, original.path)
+        self.assertNotEqual(song.analysis, original.analysis)
+        self.assertEqual({path: path.read_bytes() for path in protected}, protected)
+        with mock.patch('soundbox.cdj_incremental.acquire_source', side_effect=AssertionError('recopy')):
+            repeated = self.selected([self.playlist])
+        self.assertFalse(repeated.changes)
 
     def test_native_audio_is_reused_on_first_soundbox_drop_without_a_usb_hash(self):
         first=self.plan();cdj_transaction.commit(first);first.close()

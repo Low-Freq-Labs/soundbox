@@ -1708,7 +1708,17 @@ def inspect_stock_ipod_sync_status(
                         and (not binding.uuid or current_uuids.get(binding.native_id) != [binding.uuid])
                         or (not binding.native_id or library.source_kind != 'rekordbox-db') and binding.uuid):
                     raise ValueError('Playlist comparison identity is unavailable or changed')
-                if binding.name != current_playlist.name.strip():
+                # Dual exports number native titles. Accept only the exact
+                # source/device pair saved for this key, including user digits.
+                prior = shadow.playlists.get(binding.key, {})
+                ordinal, _, leaf = binding.name.partition(". ")
+                retained_title = (
+                    ordinal.isascii() and ordinal.isdecimal() and ordinal.strip("0")
+                    and leaf == current_playlist.name.strip()
+                    and prior.get("name") == current_playlist.name
+                    and prior.get("device_name") == binding.name
+                )
+                if binding.name != current_playlist.name.strip() and not retained_title:
                     changed.add(binding.key)
                 members = {local for local, _dbid in binding.members}
                 for identity in binding.source_members:

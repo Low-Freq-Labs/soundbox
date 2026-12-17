@@ -24,6 +24,7 @@ class ExportSessionPresentation:
         self.owner = None
         self.sequence = -1
         self.view = None
+        self.preparation = 0
 
     def update(self, snapshot):
         if self.owner is not None and self.owner != (snapshot.operation_id, snapshot.binding):
@@ -32,19 +33,30 @@ class ExportSessionPresentation:
             return False
         self.owner = snapshot.operation_id, snapshot.binding
         self.sequence = snapshot.event_sequence
-        unknown = snapshot.total is None
-        total = '…' if unknown else str(snapshot.total)
-        value = None
-        if not unknown:
+        # Playlist entries are known immediately. Only a resolved plan can
+        # measure the transfers remaining after reuse and overlap.
+        total = snapshot.known_total + snapshot.retained_tracks + snapshot.pending_tracks
+        ordinal = snapshot.active_ordinal + snapshot.retained_tracks
+        recalculating = snapshot.planning and snapshot.has_plan
+        if recalculating:
+            value = None
+        elif snapshot.phase == SessionPhase.COMPLETE:
+            value = 1000
+        elif not snapshot.known_total:
+            # All-reused selections still need the catalog result.
+            ordinal = 0
+            value = 0
+        else:
             fraction = (snapshot.active_work_done / snapshot.active_work_total
                         if snapshot.active_work_total else 0)
-            value = (min(990, round(1000 * (snapshot.completed + fraction) / snapshot.total))
-                     if snapshot.total else 0)
-            if snapshot.phase == SessionPhase.COMPLETE:
-                value = 1000
-        self.view = SessionView(f'{snapshot.active_ordinal}/{total}', snapshot.current_filename,
-            value, '' if unknown and snapshot.planning else '—' if unknown else f'{value // 10}%',
-            unknown and snapshot.planning, snapshot.errors)
+            accounted = snapshot.completed + snapshot.retained_tracks + fraction
+            value = min(990, round(1000 * accounted / total))
+        # CDJ measures source staging and device checks before the first copy.
+        # These do not count as transferred tracks. Other sessions start at zero.
+        if self.preparation and value is not None and snapshot.phase != SessionPhase.COMPLETE:
+            value = min(990, self.preparation + (1000 - self.preparation) * value // 1000)
+        self.view = SessionView(f'{ordinal}/{total}', snapshot.current_filename,
+            value, '' if value is None else f'{value // 10}%', recalculating, snapshot.errors)
         return True
 
 

@@ -11,11 +11,12 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
+import logging
 from pathlib import Path
 import time
 
 from PySide6.QtCore import QObject, QTimer
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QMessageBox, QPushButton, QWidget
+from PySide6.QtWidgets import QMessageBox
 
 from soundbox.device_operations import DeviceCommand, Phase, adapter_result
 from soundbox.export_snapshot import capture_export
@@ -24,9 +25,16 @@ from soundbox.export_session import ExportSession, ExportIntent, ExportAsset
 from .cdj import CdjWorker, _source_edits_error, _source_edits_pending
 from .devices import device_facts, device_target_profile
 from .task_owner import TaskOwner
-from .export_session_presentation import SessionProgressBar
+from .export_session_presentation import ExportSessionPresentation
 from .device_progress import CopyAverage
-from .device_export_footer import get_device_export_footer
+from .device_export_footer import ExportPanel, footer_message, get_device_export_footer
+
+
+def cdj_controller(host):
+    controller = vars(host).get('_cdj_exports')
+    if controller is None:
+        controller = host._cdj_exports = CdjExports(host)
+    return controller
 
 
 def _source(host):
@@ -63,6 +71,10 @@ class CdjLane:
     copy_state: dict = field(default_factory=dict)
     maximum: int = 0
     reviewed: bool = False
+    preparation: int = 0
+    refreshed: object = None
+    wrote_catalog: bool = False
+    finalizing: bool = False
     session: object = None
     requests: dict = field(default_factory=dict)
     delta_worker: object = None
@@ -78,8 +90,25 @@ class CdjLane:
     change_positions: dict = field(default_factory=dict)
     admitted_assets: set = field(default_factory=set)
 
+    @property
+    def waiting_for_source(self):
+        if self.request is None or self.worker is not None or self.delta_worker is not None:
+            return False
+        if self.state is None:
+            return self.request.capture is None
+        return (self.phase == 'waiting-extension' and self.state.phase == Phase.READY
+                and self.delta_ticket is not None and not self.ready_plans
+                and any(self.requests[item.key].capture is None for item in self.delta_ticket.intents))
+
 
 class CdjExports(QObject):
+    def exporting(self, path, role):
+        identity = self.host._device_coordinator.mounts.get(path)
+        if identity is None:
+            return False
+        lane = self.lanes.get((path, role, identity.mount_epoch))
+        return lane is not None and lane.request is not None and lane.request.identity == identity
+
     def owned(self, path=None):
         return any((path is None or lane.path == path)
                    and (lane.request is not None or lane.worker is not None or lane.delta_worker is not None)
@@ -90,6 +119,7 @@ class CdjExports(QObject):
         self.host = host
         self.tasks = TaskOwner(self)
         self.lanes = {}
+        self.waiting_deletes = set()
         self.closed = False
         self.retry = QTimer(self)
         self.retry.setSingleShot(True)
@@ -97,26 +127,27 @@ class CdjExports(QObject):
         self.retry.timeout.connect(self.kick)
         self.footer = get_device_export_footer(host)
         self.footer.selection_changed.connect(self.present)
-        self.panel = QWidget(host)
-        layout = QHBoxLayout(self.panel)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
-        self.progress = SessionProgressBar(self.panel)
-        self.progress.setRange(0, 1000)
-        self.progress.setFixedSize(208, 18)
-        self.cancel = QPushButton('Cancel', self.panel)
-        self.cancel.setObjectName('FooterCancel')
-        self.cancel.setFixedHeight(20)
-        self.cancel.clicked.connect(self.cancel_selected)
-        self.caption = QLabel(self.panel)
-        layout.addWidget(self.progress)
-        layout.addWidget(self.cancel)
-        layout.addWidget(self.caption, 1)
-        self.panel.hide()
+        self.panel = ExportPanel(host)
+        self.panels = {}
+        self.progress = self.panel.progress
+        self.cancel = self.panel.cancel
+        self.caption = self.panel.caption
+
+    def _register_panel(self, key, path):
+        if key not in self.panels:
+            panel = ExportPanel(self.host) if self.panels else self.panel
+            panel.cancel.clicked.connect(lambda: self.cancel_target(key))
+            self.panels[key] = panel
+            self.footer.register(key, f'{Path(path).name} · USB', panel)
+        self.footer.begin(key)
+        self.panels[key].progress.show()
 
     def enqueue(self, path, playlists=(), *, standalone=(), target_role='generic_usb', drop_target=None):
         host = self.host
         if self.closed or host._shutting_down or host._state_maintenance or host.lib is None:
+            return False
+        if path in vars(host).get('_usb_orders', {}):
+            host._flash_status('Saving USB playlist order. Try exporting again in a moment.', 5)
             return False
         coordinator = host._device_coordinator
         identity = coordinator.mounts.get(path)
@@ -158,14 +189,18 @@ class CdjExports(QObject):
             lane.copy_complete=False
             lane.result=None
             lane.value=0
+            lane.preparation=0
+            lane.refreshed=None
+            lane.wrote_catalog=False
             lane.copy_state={}
             lane.reviewed=False
+            lane.finalizing = False
             lane.phase='waiting'
             lane.delta_ticket=None
             lane.asset_keys={}
             lane.change_positions={}
             lane.admitted_assets=set()
-        intents=self._intents(request)
+        intents=self._intents(request, library)
         if not intents:
             host._flash_status('Choose playlists or songs to export to this USB',15)
             return False
@@ -185,7 +220,7 @@ class CdjExports(QObject):
                     titles=host.titles,artists=host.overrides,complete=not playlists and not standalone)
             except Exception as error:
                 request.capture=error
-        self.footer.register(key, f'{Path(path).name} · USB', self.panel)
+        self._register_panel(key, path)
         self.footer.select(key)
         if lane.worker is not None or lane.latest_plan is not None:
             QTimer.singleShot(0,self,self.kick)
@@ -194,13 +229,13 @@ class CdjExports(QObject):
         return True
 
     @staticmethod
-    def _intents(request):
+    def _intents(request, library):
         from soundbox.manifest import playlist_key
         output=[]
         for playlist in request.playlists:
             payload=json.dumps(asdict(playlist),sort_keys=True,separators=(',',':')).encode()
             output.append(ExportIntent('playlist:'+playlist_key(playlist),payload,
-                tuple(dict.fromkeys(playlist.effective_keys))))
+                tuple(track.track_id for track in library.resolve(playlist))))
         for track in request.standalone:
             payload=json.dumps((track.track_id,track.native_id,track.source_uuid,str(track.path))).encode()
             output.append(ExportIntent('track:'+track.track_id,payload,(track.track_id,)))
@@ -399,7 +434,7 @@ class CdjExports(QObject):
                     else:
                         lane.session.begin_publication(seal)
                         lane.session.finish_publication(seal)
-                        self._finish_now(lane,lane.last_manifest)
+                        self._finish_now(lane, lane.last_manifest, unchanged=not lane.wrote_catalog)
 
     def _initial(self,lane,ticket,groups):
         from soundbox.cdj_export import plan_export
@@ -637,6 +672,7 @@ class CdjExports(QObject):
             self.present()
             return
         from soundbox.cdj_transaction import commit
+        lane.finalizing = False
         lane.caption = 'Exporting CDJ USB'
         if lane.session is None:
             lane.copy_state = dict(average=CopyAverage(), bytes=0, songs=0,
@@ -650,12 +686,31 @@ class CdjExports(QObject):
             lane.change_positions={change.path:index for index,change in enumerate(result.changes)}
         request = lane.request
 
+        facts = device_facts(lane.path, cached_only=True)
+        result_snapshot = None
+
         def publish(cancel, progress):
+            nonlocal result_snapshot
             if not self.current(request):
                 raise OperationCancelled('USB or source changed before publication')
-            return commit(result, should_cancel=cancel, on_progress=progress)
+            outcome = commit(result, should_cancel=cancel, on_progress=progress)
+            if self.current(request):
+                from .usb_device_view import read_native_usb_snapshot
+                try:
+                    result_snapshot = read_native_usb_snapshot(lane.path, request.identity.mount_token, facts)
+                except Exception:
+                    logging.getLogger('soundbox').exception('Failed to refresh saved USB catalog')
+            return outcome
 
-        self._start(lane, publish, Phase.EXECUTING, lambda outcome: self._finish(lane, outcome))
+        # Keep the browser read under the same device ownership. Only the
+        # joined callback may publish it, and only for the original attachment.
+        def published(outcome):
+            if not isinstance(outcome, Exception) or getattr(outcome, 'committed', False):
+                lane.wrote_catalog = True
+                lane.refreshed = result_snapshot
+            self._finish(lane, outcome)
+
+        self._start(lane, publish, Phase.EXECUTING, published)
 
     def _progress(self, lane, worker, stage, done, total, label):
         if lane.worker is not worker or self.closed:
@@ -664,8 +719,10 @@ class CdjExports(QObject):
         if state is None or not self.host._device_coordinator.current(state.command):
             return
         if lane.session is not None:
-            self._session_progress(lane,stage,done,total,label)
-            self.present()
+            if not self._session_progress(lane,stage,done,total,label):
+                return
+            key = (lane.path, lane.role, lane.request.identity.mount_epoch)
+            self._render_lane(lane, self.footer.panels[key])
             return
         if state.cancellation.is_set():
             lane.caption = 'Finalizing cancelled export'
@@ -704,6 +761,17 @@ class CdjExports(QObject):
         self.present()
 
     def _session_progress(self,lane,stage,done,total,label):
+        previous = lane.preparation, lane.finalizing, lane.caption
+        if stage == 'CDJ preparing':
+            lane.preparation = max(lane.preparation, 10)
+        elif stage == 'CDJ staging' and lane.preparation and total:
+            lane.preparation = max(lane.preparation, 10 + 90 * done // total)
+        elif stage == 'CDJ rendered' and lane.preparation:
+            lane.preparation = max(lane.preparation, 140)
+        elif stage == 'CDJ checking' and total:
+            lane.preparation = max(lane.preparation, 160 + 40 * done // total)
+        elif stage == 'CDJ finalizing':
+            lane.finalizing = True
         key=lane.asset_keys.get(label)
         if key is not None:
             if stage=='CDJ copying':
@@ -718,7 +786,11 @@ class CdjExports(QObject):
             elif stage=='CDJ publishing' and done>=lane.change_positions[label]+1:
                 lane.session.start_asset(key,Path(label).name)
                 lane.session.verify_asset(key)
-        lane.caption='Finalizing cancelled export' if lane.state.cancellation.is_set() else 'Finalizing CDJ USB'
+        if lane.state.cancellation.is_set():
+            lane.caption = 'Finalizing cancelled export'
+        elif lane.finalizing:
+            lane.caption = 'Finalizing'
+        return key is not None or previous != (lane.preparation, lane.finalizing, lane.caption)
 
     def _finish(self,lane,result,*,unchanged=False):
         if lane.session is None:
@@ -749,6 +821,7 @@ class CdjExports(QObject):
                     lane.session.verify_asset(key)
         lane.copy_complete=True
         lane.phase='waiting-extension'
+        lane.finalizing = False
         self._retire_plans(lane)
         self.kick()
 
@@ -768,6 +841,9 @@ class CdjExports(QObject):
             coordinator.publish(lane.state.worker, adapter_result(lane.state.command, result))
             coordinator.finished(lane.state.worker)
             lane.state = None
+        if isinstance(result, Exception) and not isinstance(result, OperationCancelled):
+            logging.getLogger('soundbox').error('CDJ export failed on %s during %s (%s): %s',
+                lane.path, lane.phase, type(result).__name__, result)
         lane.result = result
         lane.phase = 'terminal'
         cancelled = isinstance(result, OperationCancelled)
@@ -789,9 +865,9 @@ class CdjExports(QObject):
         elif cancelled:
             lane.caption = 'Export cancelled — previous library kept'
         elif isinstance(result, Exception):
-            lane.caption = str(result) or 'CDJ export failed'
+            lane.caption = footer_message(str(result)) or 'CDJ export failed'
         else:
-            lane.caption = 'Selected playlists already exported' if unchanged else 'Playlist export complete'
+            lane.caption = 'Playlist Export Completed' if finished_request.playlists else 'Export Completed'
             lane.value = 1000
         lane.maximum = 1000
         if lane.plan is not None:
@@ -806,58 +882,80 @@ class CdjExports(QObject):
         if committed and not unchanged and self.current(finished_request):
             from .usb_device_view import UsbSnapshot
             previous = self.host._usb_view_cache.get(lane.path)
-            message = lane.caption + ' · showing last loaded library'
-            snapshot = (replace(previous, refresh_status=message) if previous is not None else
-                UsbSnapshot(Path(lane.path), finished_request.identity.mount_token,
-                    device_facts(lane.path, cached_only=True), notice='Select a tab to load the library', refresh_status=message))
+            snapshot = lane.refreshed
+            if snapshot is None or snapshot.error or snapshot.native is None:
+                message = 'Refreshing USB library'
+                snapshot = (replace(previous, refresh_status=message) if previous is not None else
+                    UsbSnapshot(Path(lane.path), finished_request.identity.mount_token,
+                        device_facts(lane.path, cached_only=True), notice=message))
+                connections = vars(self.host).get('_device_connections')
+                if connections is not None:
+                    self.host._usb_view_requests.add(lane.path)
+                    connections.schedule()
+            lane.refreshed = None
             self.host._usb_view_cache[lane.path] = snapshot
-            if self.host._current_device_path == lane.path and self.host._current_device_role in {'', 'ipod_usb', 'generic_usb'}:
-                self.host._present_usb_device(lane.path)
+        if (self.host._current_device_path == lane.path
+                and (self.host._current_device_role or 'generic_usb') == lane.role
+                and self.current(finished_request)):
+            self.host._present_usb_device(lane.path)
         self.present()
+        key = (lane.path, lane.role, finished_request.identity.mount_epoch)
+        self.footer.finish(key, failed=isinstance(result, Exception) and not cancelled,
+                           completed=not isinstance(result, Exception))
 
     def cancel_selected(self):
-        lane = self.lanes.get(self.footer.current_key)
-        if lane is None:
+        self.cancel_target(self.footer.current_key)
+
+    def cancel_target(self, key):
+        lane = self.lanes.get(key)
+        if lane is None or lane.finalizing:
             return
         lane.queued.clear()
         if lane.state is not None:
             request_cancel(lane.state.cancellation, CancellationReason.USER_CANCEL)
             lane.caption = 'Finalizing cancelled export'
+            if lane.worker is None and lane.phase == 'waiting-extension':
+                self._finish(lane, OperationCancelled('USB playlist addition cancelled'))
         elif lane.request is not None:
             self._finish(lane, OperationCancelled('CDJ request cancelled before device writes'))
         self.present()
 
     def present(self, *_args):
-        key = self.footer.current_key
-        lane = self.lanes.get(key)
-        if lane is not None:
-            if lane.session is not None:
-                snapshot=lane.session.snapshot()
-                from .export_session_presentation import ExportSessionPresentation
-                if self.progress.presentation.owner!=(snapshot.operation_id,snapshot.binding):
-                    self.progress.presentation=ExportSessionPresentation()
-                    self.progress.setValue(lane.value)
-                self.progress.apply_snapshot(snapshot)
-                lane.value=self.progress.value()
-                view=self.progress.session_view
-                if lane.request is not None:
-                    text=(view.counter+' '+view.filename) if view.filename else lane.caption or 'Preparing CDJ export'
-                    speed=lane.copy_state.get('speed')
-                    if speed is not None:text+=f' · {speed/1024**2:.1f} MB/s'
-                else:text=lane.caption
-                self.caption.setText(text)
-                self.caption.setToolTip(text)
-                self.cancel.setEnabled(lane.request is not None)
-                self.cancel.setToolTip(f'Cancel {Path(lane.path).name} USB export')
+        for key, panel in self.footer.panels.items():
+            lane = self.lanes.get(key)
+            if lane is not None and (key == self.footer.current_key or key in self.footer.live):
+                self._render_lane(lane, panel)
+
+    def _render_lane(self, lane, panel):
+        progress = panel.progress
+        if lane.session is not None:
+            # The modal overwrite question can process paint and selection
+            # events. Keep the original selection visible until approval.
+            if lane.phase == 'reviewing' and not lane.reviewed:
                 return
-            self.caption.setText(lane.caption)
-            self.caption.setToolTip(lane.caption)
-            self.progress.setRange(0, lane.maximum)
-            self.progress.setTextVisible(False)
+            snapshot = lane.session.snapshot()
+            if progress.presentation.owner != (snapshot.operation_id, snapshot.binding):
+                progress.presentation = ExportSessionPresentation()
+                progress.setValue(lane.value)
+            progress.presentation.preparation = lane.preparation
+            progress.apply_snapshot(snapshot)
+            lane.value = progress.value()
+        else:
+            progress.setRange(0, lane.maximum)
+            progress.setTextVisible(bool(lane.maximum))
             if lane.maximum:
-                self.progress.setValue(lane.value)
-            self.cancel.setEnabled(lane.request is not None)
-            self.cancel.setToolTip(f'Cancel {Path(lane.path).name} USB export')
+                progress.setValue(lane.value)
+        panel.caption.setText(lane.caption)
+        speed = lane.copy_state.get('speed')
+        detail = f'{speed / 1024**2:.1f} MB/s' if speed and lane.request else lane.caption
+        panel.progress.setToolTip(detail)
+        cancellable = (lane.request is not None and not lane.finalizing
+                       and (lane.state is None or not lane.state.cancellation.is_set()))
+        panel.cancel.setEnabled(cancellable)
+        panel.cancel.setVisible(cancellable)
+        if panel.finalizing != lane.finalizing:
+            panel.finalizing = lane.finalizing
+            panel.arrange()
 
     def select_device(self, path, role):
         profile = device_target_profile(self.host._device_profiles.get(path), role)
@@ -869,6 +967,8 @@ class CdjExports(QObject):
     def close(self):
         self.closed = True
         self.retry.stop()
+        for deletion in tuple(self.waiting_deletes):
+            deletion.finish(OperationCancelled('USB playlist delete cancelled'))
         for lane in self.lanes.values():
             lane.queued.clear()
             if lane.worker is not None:

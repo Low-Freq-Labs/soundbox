@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from soundbox import manifest, dual_ipod
+from soundbox import engine, manifest, dual_ipod
 from soundbox.device_manifest_capture import read_device_manifest
 from soundbox.dual_ipod import _read_existing_manifest, composite_device_drift
 from soundbox.library import Library
@@ -21,6 +21,20 @@ class CompositeManifestCapture(unittest.TestCase):
         self.second={**self.first,'generation':2}
         self.before=json.dumps(self.first).encode();self.after=json.dumps(self.second).encode()
         self.path.write_bytes(self.before)
+
+    def test_drift_parses_each_fresh_observation_once_and_preserves_strict_errors(self):
+        for row in (self.first, self.second, dict(schema=2, playlists={}, files={})):
+            raw = json.dumps(row).encode()
+            self.path.write_bytes(raw)
+            with patch.object(json, 'loads', wraps=json.loads) as loads:
+                model, observed = engine.capture_device_drift_manifest(self.root)
+            self.assertEqual(loads.call_count, 1)
+            self.assertEqual(observed, raw)
+            self.assertEqual(model, row if row['schema'] == 3 else manifest.parse(raw))
+        for encoding in ('utf-8-sig', 'utf-16', 'utf-32'):
+            self.path.write_bytes(json.dumps(self.first).encode(encoding))
+            with self.assertRaisesRegex(ValueError, 'unreadable'):
+                engine.capture_device_drift_manifest(self.root)
 
     def replace_after_capture(self):
         reads=[]

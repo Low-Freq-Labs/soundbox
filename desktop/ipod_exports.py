@@ -16,14 +16,14 @@ from types import MethodType
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QTimer
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
+from PySide6.QtWidgets import QWidget
 
 from soundbox.device_operations import DeviceCommand, Phase, adapter_result
 from soundbox.export_session import SessionPhase
 from soundbox.operation_control import CancellationReason, OperationCancelled, request_cancel
 from soundbox.library import Playlist
 from .devices import device_facts
-from .export_session_presentation import SessionProgressBar
+from .device_export_footer import ExportPanel, get_device_export_footer
 
 PENDING = 'ipod_export_intentions_v1'
 
@@ -301,20 +301,14 @@ class IpodTarget(QWidget):
         self.stack = _VisibleStack(self)
         self.stock_ipod_pages = _VisibleCounts(self)
         self._pulse = QTimer(self)
-        self.footer_panel = QWidget(self.host)
-        self._status_footer_layout = QHBoxLayout(self.footer_panel)
-        self._status_footer_layout.setContentsMargins(0, 0, 0, 0)
-        self.progress = SessionProgressBar(self.footer_panel)
-        self.progress.setRange(0, 1000)
-        self.progress.setFixedSize(208, 18)
-        self.cancel_btn = QPushButton('Cancel', self.footer_panel)
-        self.cancel_btn.setObjectName('FooterCancel')
-        self.cancel_btn.setFixedHeight(20)
+        self.footer_key = (self.path, 'ipod', self.identity.mount_epoch)
+        self.footer_panel = ExportPanel(self.host)
+        self._status_footer_layout = self.footer_panel.layout()
+        self.progress = self.footer_panel.progress
+        self.cancel_btn = self.footer_panel.cancel
         self.cancel_btn.clicked.connect(self.cancel)
-        self.status_label = QLabel('Ready', self.footer_panel)
-        self._status_footer_layout.addWidget(self.progress)
-        self._status_footer_layout.addWidget(self.cancel_btn)
-        self._status_footer_layout.addWidget(self.status_label, 1)
+        self.status_label = self.footer_panel.caption
+        self.status_label.setText('Ready')
         self.progress.hide()
         self.cancel_btn.hide()
         self.hide()
@@ -390,6 +384,8 @@ class IpodTarget(QWidget):
         return None
 
     def _set_device_progress(self, value):
+        if self.native_session is not None and self.native_session.cancelled_addition:
+            value = min(value, 990)
         self.progress.setRange(0, 1000)
         self.progress.setValue(max(0, min(1000, int(value))))
         self.progress.setVisible(True)
@@ -748,6 +744,11 @@ class IpodTarget(QWidget):
             self._maybe_finish_export_target()
         def saved():
             self._pending_admission = None
+            if self.native_session is not None and self.native_session.stopped:
+                # This is a successor. Leave it pending for Sync without
+                # replacing the joined predecessor's result or ACK owner.
+                self._maybe_finish_export_target()
+                return
             self._custody_id = record['id']
             self._custody_record = record
             self._intention_records[record['id']] = record
@@ -910,10 +911,29 @@ class IpodTarget(QWidget):
         submit()
 
     def cancel(self, *, reason=CancellationReason.USER_CANCEL):
+        from .export_wait import cancel_source_syncs
+        self.cancel_btn.hide()
         self.requests.clear()
         self._early_additions.clear()
-        if self.native_session is not None:
-            self.native_session.cancel(reason)
+        session = self.native_session
+        if session is not None:
+            deferred = session.deferred
+            session.cancel(reason)
+            if deferred is not None and reason == CancellationReason.USER_CANCEL and self.current():
+                # The writer joined successfully. Cancel only its additions,
+                # keeping the ordinary final read and ACK of published work.
+                session.cancelled_addition = True
+                session.finishing = True
+                cancel_source_syncs(self)
+                if (self._exporting and self._device_coordinator.active is None
+                        and not self._device_finalization_token and not self._pending_ack):
+                    deferred()
+                self._maybe_finish_export_target()
+                return
+            if deferred is not None:
+                # A detached predecessor cannot be reread or acknowledged.
+                self._exporting = False
+                self.result = OperationCancelled('Device changed before final readback')
         if self._pending_admission is not None:
             # An admitted source save finishes before cancellation is observed;
             # its durable full intention must survive a zero-song Cancel.
@@ -921,7 +941,6 @@ class IpodTarget(QWidget):
             self._start_pulse('Saving cancelled export request')
             if self._device_coordinator.active is None:
                 return
-        from .export_wait import cancel_source_syncs
         cancel_source_syncs(self)
         self._device_coordinator.cancel(reason=reason)
         for name in _WORKERS:
@@ -977,10 +996,29 @@ class IpodExports(QObject):
         if target is None:
             target = IpodTarget(self, identity)
             self.targets[key] = target
-            from .device_export_footer import get_device_export_footer
             footer = get_device_export_footer(self.host)
             footer.register((path, 'ipod', identity.mount_epoch), f'{Path(path).name} · iPod', target.footer_panel)
         return target
+
+    @staticmethod
+    def _show_pending_selection(target, playlists):
+        """Count the initial selection and additions under one pre-capture owner."""
+        from soundbox.export_session import ExportSession
+        from .export_session_presentation import ExportSessionPresentation
+        from .ipod_export_session import _intents
+
+        if not playlists or not all(isinstance(item, Playlist) for item in playlists):
+            return
+        request = target.request
+        pending = request.get('preview')
+        if pending is None:
+            pending = ExportSession(request['source'], (target.path, target.identity.mount_epoch), 'ipod')
+            request['preview'] = pending
+            target.progress.presentation = ExportSessionPresentation()
+        pending.accept(_intents(playlists), source=request['source'],
+                       attachment=pending.binding.attachment, domain='ipod')
+        target.progress.apply_snapshot(pending.snapshot())
+        target.progress.show()
 
     def dispatch(self, method, path, *args, **kwargs):
         if self.closed or self.host._shutting_down or self.host._state_maintenance:
@@ -1015,25 +1053,25 @@ class IpodExports(QObject):
                 and active_options.get('expected_playlist_rows') is None)
             if ordinary and active_ordinary and same_kind and args and args[0]:
                 if target.native_session is not None and target.native_session.add(list(args[0])):
+                    get_device_export_footer(self.host).dismiss_failures()
                     self.select_device(path, 'ipod')
                     return True
                 if target.native_session is None:
                     target._early_additions.extend(deepcopy(args[0]))
-                    from soundbox.export_session import ExportSession
-                    from .ipod_export_session import _intents
-                    pending = ExportSession(source, (path, target.identity.mount_epoch), 'ipod')
-                    pending.accept(_intents(target._early_additions), source=source,
-                        attachment=pending.binding.attachment, domain='ipod')
-                    target.progress.apply_snapshot(pending.snapshot())
-                    target.progress.show()
+                    self._show_pending_selection(target, args[0])
+                    get_device_export_footer(self.host).dismiss_failures()
                     self.select_device(path, 'ipod')
                     return True
             if (method == '_start_confirmed_dual_jobs' and target._dual_active_action == 'sync'
                     and args and target._dual_active_device == path):
-                return target._queue_dual_ipod_playlists(path, list(args[0]))
+                accepted = target._queue_dual_ipod_playlists(path, list(args[0]))
+                if accepted:
+                    get_device_export_footer(self.host).dismiss_failures()
+                return accepted
             target.requests.append(request)
         else:
             target.requests.append(request)
+        get_device_export_footer(self.host).dismiss_failures()
         self.select_device(path, 'ipod')
         self.kick()
         return True
@@ -1067,6 +1105,7 @@ class IpodExports(QObject):
                 target.requests.clear()
                 continue
             target.request = request
+            get_device_export_footer(self.host).begin(target.footer_key)
             target.result = None
             target._custody_id = None
             target._custody_record = None
@@ -1075,6 +1114,8 @@ class IpodExports(QObject):
             target._deferred_completion = None
             target._device_coordinator.session_operation_id = None
             try:
+                if request['args'] and request['kwargs'].get('action', 'sync') == 'sync':
+                    self._show_pending_selection(target, request['args'][0])
                 getattr(target, request['method'])(target.path, *request['args'], **request['kwargs'])
                 target._maybe_finish_export_target()
             except Exception as error:
@@ -1089,6 +1130,9 @@ class IpodExports(QObject):
             QTimer.singleShot(0, self, self.kick)
 
     def finished(self, target):
+        # Additions accepted before capture belong only to this request, even
+        # if it fails before construction of its native export session.
+        target._early_additions.clear()
         if target.native_session is not None:
             target.native_session.finish()
         completion = target._deferred_completion
@@ -1100,6 +1144,9 @@ class IpodExports(QObject):
             if getattr(self.host, '_playlist_order_drop', None) == drop:
                 self.host._playlist_order_drop = None
         target.request = None
+        failed = isinstance(target.result, Exception) and not isinstance(target.result, OperationCancelled)
+        if target.native_session is not None:
+            failed |= bool(target.native_session.model.snapshot().errors)
         target._custody_id = None
         target._custody_record = None
         if (completion is not None and target.native_session is not None
@@ -1109,6 +1156,13 @@ class IpodExports(QObject):
             presentation, generation, attention = completion
             MainWindow._complete_ipod_export_presentation(target, presentation,
                 expected_generation=generation, attention=attention)
+        completed = (target.native_session is not None
+                     and target.native_session.model.snapshot().phase == SessionPhase.COMPLETE
+                     and target.status_label.text() == 'Export Completed'
+                     and not failed and not getattr(target.result, 'cancelled', False))
+        if completed:
+            target.status_label.setText('Playlist Export Completed')
+        get_device_export_footer(self.host).finish(target.footer_key, failed=failed, completed=completed)
         if isinstance(target.result, Exception) or getattr(target.result, 'cancelled', False):
             target.requests.clear()
         self.changed(target)
@@ -1126,7 +1180,6 @@ class IpodExports(QObject):
             return
         identity = self.host._device_coordinator.mounts.get(path)
         if identity is not None and (path, identity.mount_epoch) in self.targets:
-            from .device_export_footer import get_device_export_footer
             get_device_export_footer(self.host).select((path, 'ipod', identity.mount_epoch))
             target = self.targets[(path, identity.mount_epoch)]
             state = target._device_coordinator.active

@@ -95,6 +95,37 @@ class BoundArtCache(ArtCache):
         return current
 
     @_art_read
+    def extend_for_import(self, library) -> bool:
+        """Keep selected owners live only for strictly additive local imports."""
+        if (self.read_only or self._retired or getattr(self, '_writing', False)
+                or self._generation != self._area.generation
+                or self._revision != self._area.art_revision
+                or source_identity(library) != self.source_identity):
+            return False
+        bindings = _bindings(library)
+        if not self._bindings.items() <= bindings.items():
+            return False
+        added = bindings.keys() - self._bindings.keys()
+        if not added:
+            return True
+        if not all(_stable_local_id(tid) for tid in added):
+            return False
+        keys = {tid: _digest((bindings[tid], tid)) for tid in added}
+        # A previously saved cover or fallback assignment needs the complete
+        # rebinding path. Fresh imports have neither and require no new index.
+        if any(key in self._stored_entries for key in keys.values()):
+            return False
+        if self._defaults['photos']:
+            assignments = ArtCache._load_defaults(self)['assignments']
+            if any(f'{self.source_key}:{key}' in assignments for key in keys.values()):
+                return False
+        # Read-only observations share these maps. Keep their ownership valid
+        # while adding only empty slots under the same artwork lock.
+        self._keys.update(keys)
+        self._bindings.update({tid: bindings[tid] for tid in added})
+        return True
+
+    @_art_read
     def observation_view(self, library=None):
         if library is not None and (source_identity(library) != self.source_identity
                 or _bindings(library) != self._bindings):

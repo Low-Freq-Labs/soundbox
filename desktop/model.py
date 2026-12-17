@@ -645,3 +645,16 @@ class TrackModel(QAbstractTableModel):
         md = QMimeData()
         md.setText("trk\t" + ",".join(i for i in ids if i))
         return md
+
+def selected_track_rows(selection) -> list[int]:
+    """Read complete row ranges without asking Qt for every cell's flags."""
+    if selection is None:
+        return []
+    if type(getattr(selection, "model", lambda: None)()) is TrackModel:
+        # All TrackModel cells are selectable. Qt exposes non-overlapping
+        # ranges in selection order, including distinct rows of the same song.
+        spans = selection.selection()
+        last = selection.model().columnCount() - 1
+        if all(span.isValid() and span.left() == 0 and span.right() == last for span in spans):
+            return [row for span in spans for row in range(span.top(), span.bottom() + 1)]
+    return [index.row() for index in selection.selectedRows()]

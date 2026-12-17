@@ -291,6 +291,42 @@ class CdjInitializeRequest:
 
 
 class CdjDeviceMixin:
+    def _usb_order_pending(self, path=None):
+        orders = vars(self).get('_usb_orders', {})
+        return path in orders if path else bool(orders)
+
+    def _on_usb_playlist_order(self, drop):
+        from .cdj_order import OrderSave
+        dev = self._current_device_path
+        snapshot = drop.snapshot
+        if (not dev or self.lib is None or self._shutting_down
+                or self.stack.currentIndex() != 1 or self.device_content_stack.currentIndex() != 2
+                or (self._current_device_role or 'generic_usb') != drop.role
+                or str(snapshot.target) != dev or self._usb_view_cache.get(dev) is not snapshot
+                or self._device_coordinator.mounts.get(dev) != drop.attachment
+                or self._device_coordinator.eject_pending or _format_paths_owned(self)):
+            return
+        orders = vars(self).setdefault('_usb_orders', {})
+        save = orders.get(dev)
+        if save is None:
+            exports = vars(self).get('_cdj_exports')
+            settings = vars(self).get('usb_settings_controller')
+            if ((exports is not None and exports.owned(dev))
+                    or (settings is not None and settings.owned(dev))
+                    or getattr(self, '_usb_format_device', '')
+                    or getattr(self, '_cdj_worker', None) is not None):
+                self._flash_status('Wait for this USB to finish before moving playlists.', 10)
+                return
+            request = CdjInitializeRequest(dev, snapshot.mount_token, snapshot.facts.volume_uuid,
+                                           drop.role, drop.attachment, _initialize_scope(self))
+            if not request.current(self):
+                self._flash_status('USB or library changed. Refresh the USB and try again.', 15)
+                return
+            save = orders[dev] = OrderSave(self, request, drop)
+            self._flash_status('Saving USB playlist order…')
+        save.submit(drop)
+        self._update_device_action_state()
+
     def _begin_cdj_initialize(self,dev,*,target_role='generic_usb',expected_setup):
         """Configure an explicitly accepted empty CDJ library; never format."""
         if self._shutting_down or self.lib is None:return
@@ -346,15 +382,29 @@ class CdjDeviceMixin:
                 return
             self._begin_cdj_delete(dev,selected,target_role=target_role)
         if self._defer_device_operation_until_scan_finishes(deferred,target=dev):return
-        if self._device_operation_owned(dev):
+        if self._device_operation_owned(dev, domain='cdj'):
             QMessageBox.information(self,'Device busy','Wait for the current device operation.');return
         cached=self._usb_view_cache.get(dev)
         expected=(dict(cached.native.files) if selected is not None and cached is not None
                   and getattr(cached,'native',None) is not None and not getattr(cached,'error','')
                   and not getattr(cached,'notice','') and cached.mount_token==token
                   and str(cached.target)==dev and cached.facts.volume_uuid==facts.volume_uuid else None)
-        def finish(result=None,**options):self._finish_cdj(dev,result,intent='delete',**options)
-        def current():return request.current(self)
+        from .cdj_delete import PlaylistDelete
+        from .cdj_exports import cdj_controller
+        controller = cdj_controller(self)
+        mount = self._device_coordinator.mounts.get(dev)
+        if not mount or mount.mount_token != token:
+            self._flash_status('USB changed. Select the current device again.', 10)
+            return
+        deletion = PlaylistDelete(self, request, controller)
+        finish = deletion.finish
+        start = deletion.start
+        confirmed = False
+        detached = replace(request, selection=None)
+        def current():
+            if confirmed and self._current_device_path != dev:
+                return detached.current(self)
+            return request.current(self)
         def stale():return OperationCancelled('USB, source or selected device role changed; choose the playlists again')
         def read(cancel,_progress):
             from .usb_device_view import read_native_usb_snapshot
@@ -362,7 +412,16 @@ class CdjDeviceMixin:
             result=read_native_usb_snapshot(dev,token,facts)
             if cancel() or not current():raise stale()
             return result
+        def readback():
+            from .usb_device_view import read_native_usb_snapshot
+            if not detached.current(self):
+                raise stale()
+            snapshot = read_native_usb_snapshot(dev, token, facts)
+            if not detached.current(self) or snapshot.error:
+                raise ValueError(snapshot.error or 'USB changed during readback')
+            return snapshot
         def reviewed(snapshot):
+            nonlocal confirmed
             if isinstance(snapshot,Exception):finish(snapshot);return
             if not current():finish(stale());return
             try:
@@ -393,6 +452,7 @@ class CdjDeviceMixin:
                     QMessageBox.Yes|QMessageBox.Cancel,QMessageBox.Cancel)
                 if answer!=QMessageBox.Yes:finish(OperationCancelled('USB playlist delete cancelled'));return
                 if not current():finish(stale());return
+                confirmed = True
                 from soundbox import cdj_export
                 recovery=self._data_file.parent/'cdj-recovery'
                 def prepare(cancel,_progress):
@@ -400,18 +460,13 @@ class CdjDeviceMixin:
                     return cdj_export.plan_playlist_delete(dev,ids,token=token,volume_uuid=facts.volume_uuid,
                         target_role=target_role,sources=tuple(request.source[1]),expected_catalog_files=files,
                         recovery_root=recovery,should_cancel=cancel)
-                start(prepare,lambda value,cancelled:self._review_cdj_plan(dev,value,cancelled,
-                    intent='delete',request_current=current),'Preparing playlist delete','plan-cdj-delete')
-            except Exception as exc:finish(exc)
-        def start(operation,complete,label,intent):
-            worker=CdjWorker(operation);self._cdj_worker=worker
-            worker.finished.connect(lambda w=worker:self._finish_device_result_worker('_cdj_worker',w,
-                lambda value:complete(value,w.stop.is_set())))
-            self._start_pulse(label);self._start_device_worker(worker,dev,intent)
-        self._release_eject_ready();self._exporting=True;self._cdj_plan=None
-        _cdj_progress_bar(self);self.progress.setVisible(True);self.cancel_btn.setVisible(True)
-        start(read,lambda value,cancelled:finish(OperationCancelled('USB playlist delete cancelled'))
-              if cancelled else reviewed(value),'Reading USB playlists','inspect-cdj-delete')
+                start(prepare, lambda value, cancelled: deletion.publish(value, cancelled, current, readback),
+                      'Preparing', 'plan-cdj-delete')
+            except Exception as exc:
+                finish(exc)
+        self._release_eject_ready()
+        start(read, lambda value, cancelled: finish(OperationCancelled('USB playlist delete cancelled'))
+              if cancelled else reviewed(value), 'Reading', 'inspect-cdj-delete')
         self._sync_cue_editing()
 
     def _begin_cdj_export(self, dev, playlists=(), *, settings=None, from_drop=False, drop_target=None,
@@ -550,7 +605,7 @@ class CdjDeviceMixin:
             return
         if cancelled or request_current is not None and not request_current():
             result.close()
-            finish(OperationCancelled('USB playlist delete cancelled' if intent=='delete' else 'CDJ preparation cancelled'))
+            finish(OperationCancelled('CDJ preparation cancelled'))
             return
         plan = result
         overwrite=tuple(getattr(plan,'overwritten_playlists',()))
@@ -600,11 +655,9 @@ class CdjDeviceMixin:
                 # replacement. Also retire that unexecuted capture exactly once.
                 close_plan()
         worker.finished.connect(finished)
-        self._start_pulse('Deleting USB playlists' if intent=='delete' else
-                          'Configuring CDJ USB' if intent=='initialize' else 'Exporting CDJ USB')
+        self._start_pulse('Configuring CDJ USB' if intent=='initialize' else 'Exporting CDJ USB')
         _cdj_progress_bar(self)
-        self._start_device_worker(worker, dev, 'commit-cdj-delete' if intent=='delete' else
-                                  'commit-cdj-initialize' if intent=='initialize' else 'commit-cdj')
+        self._start_device_worker(worker, dev, 'commit-cdj-initialize' if intent=='initialize' else 'commit-cdj')
 
     def _finish_cdj(self, dev, result, *, cancelled=False, unchanged=False, intent='export'):
         from soundbox.cdj_transaction import CommittedCleanupPending
@@ -626,24 +679,19 @@ class CdjDeviceMixin:
         if getattr(self,'_export_batch',None):self._export_target_result(dev,result)
         if saved_warning:
             if not cleanup_cancelled and not getattr(self,'_export_batch',None):
-                QMessageBox.warning(self, 'Playlist delete saved — cleanup pending' if intent=='delete' else
-                                    'USB configured — cleanup pending' if intent=='initialize' else 'CDJ export saved — cleanup pending', str(result))
-            self._flash_status('Playlist delete saved — space cleanup pending' if intent=='delete' else
-                               'USB configured — space cleanup pending' if intent=='initialize' else 'Playlist export saved — space cleanup pending', 15)
+                QMessageBox.warning(self, 'USB configured — cleanup pending' if intent=='initialize' else 'CDJ export saved — cleanup pending', str(result))
+            self._flash_status('USB configured — space cleanup pending' if intent=='initialize' else 'Playlist export saved — space cleanup pending', 15)
         elif partial:
             self._flash_status(str(result), 15)
         elif cancelled:
             from .export_wait import retain_source_cancellation
             if not retain_source_cancellation(self):
-                self._flash_status('Playlist delete cancelled — previous library kept' if intent=='delete' else
-                                   'USB configuration cancelled' if intent=='initialize' else 'CDJ export cancelled — previous library kept', 15)
+                self._flash_status('USB configuration cancelled' if intent=='initialize' else 'CDJ export cancelled — previous library kept', 15)
         elif isinstance(result, Exception):
             if not getattr(self,'_export_batch',None):QMessageBox.warning(self, 'CDJ USB operation stopped', str(result))
             self._flash_status('CDJ USB operation stopped', 15)
         else:
-            self._flash_status(('No USB playlist changes needed' if unchanged else 'Playlist delete complete ✓')
-                               if intent=='delete' else
-                               ('USB already configured' if unchanged else 'USB configured for CDJ export ✓')
+            self._flash_status(('USB already configured' if unchanged else 'USB configured for CDJ export ✓')
                                if intent=='initialize' else
                                ('Selected playlists already exported' if unchanged else 'Playlist export complete ✓'), 15)
         # The committed export is the result. Invalidate displayed catalog

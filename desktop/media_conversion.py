@@ -393,7 +393,7 @@ class MediaConversionController(QObject):
         if (not lib or not self.tags.verified or w._state_maintenance or w._refresh_worker is not None
                 or getattr(w,'_state_publication',False) or self.tags.state_commit_owned
                 or getattr(getattr(w,'_state_committer',None),'pending',False)
-                or self.tags.source_job_owned or w._device_operation_owned()):
+                or self.tags.source_job_owned or getattr(w, '_device_blocks_source_drain', w._device_operation_owned)()):
             self.schedule();return
         from .source_jobs import foreign_conversion_paths,conversion_paths,scope
         try:foreign=foreign_conversion_paths(w.settings,scope(w.lib))
