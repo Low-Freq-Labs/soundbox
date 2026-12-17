@@ -45,8 +45,11 @@ class DefaultBrowserColumns(unittest.TestCase):
     def assert_default_frame(self, view, header):
         self.assertEqual([header.logicalIndex(i) for i in range(header.count())
                           if not header.isSectionHidden(header.logicalIndex(i))], list(range(7)))
-        self.assertEqual([header.sectionSize(i) for i in range(1, 7)], [170, 46, 62, 46, 60, 104])
-        self.assertEqual(header.sectionSize(0), view.viewport().width() - 488)
+        time_width = header.sectionSize(5)
+        clock_text = header.fontMetrics().horizontalAdvance('00:00:00')
+        self.assertGreater(time_width, clock_text)
+        self.assertEqual([header.sectionSize(i) for i in (1, 2, 3, 4, 6)], [170, 46, 62, 46, 104])
+        self.assertEqual(header.sectionSize(0), view.viewport().width() - 428 - time_width)
         self.assertEqual(header.length(), view.viewport().width())
         self.assertEqual(header.sectionViewportPosition(6) + header.sectionSize(6), view.viewport().width())
         self.assertFalse(view.horizontalScrollBar().isVisible())

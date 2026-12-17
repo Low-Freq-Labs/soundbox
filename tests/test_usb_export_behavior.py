@@ -66,7 +66,7 @@ class SimpleEject(unittest.TestCase):
     def test_eject_cancels_idle_discovery_then_runs_macos_eject_without_a_final_read(self):
         from desktop.app import MainWindow
         from desktop.device_browser import DeviceBrowserMixin
-        from soundbox.device_operations import DeviceOperationCoordinator, DeviceSessionIdentity
+        from soundbox.device_operations import DeviceCommand,DeviceOperationCoordinator,DeviceSessionIdentity,Phase
         class Signal:
             def __init__(self): self.callbacks = []
             def connect(self, callback): self.callbacks.append(callback)
@@ -74,10 +74,14 @@ class SimpleEject(unittest.TestCase):
                 for callback in self.callbacks: callback()
         scan = SimpleNamespace(finished=Signal(), cancel=mock.Mock(), deleteLater=mock.Mock())
         coordinator = DeviceOperationCoordinator()
-        coordinator.observe(DeviceSessionIdentity('/synthetic/USB', 1))
+        identity=DeviceSessionIdentity('/synthetic/USB',1)
+        coordinator.observe(identity)
+        command=DeviceCommand(identity,'discover')
+        coordinator.begin(command,scan,Phase.DISCOVERING)
+        scan.device_command=command
         host = SimpleNamespace(_dev_scan_worker=scan,
             _EJECT_BLOCKING_WORKERS=DeviceBrowserMixin._EJECT_BLOCKING_WORKERS,
-            _device_coordinator=coordinator, _stock_view_pending=set(), _exporting=False,
+            _device_coordinator=coordinator, _stock_view_pending={}, _exporting=False,
             _shutting_down=False, _update_device_action_state=mock.Mock(),
             _pending_device_operation=None, _start_pulse=mock.Mock(), _begin_macos_eject=mock.Mock())
         host._eject = lambda target: DeviceBrowserMixin._eject(host, target)
@@ -87,6 +91,7 @@ class SimpleEject(unittest.TestCase):
             host._eject('/synthetic/USB')
             scan.cancel.assert_called_once()
             host._begin_macos_eject.assert_not_called()
+            self.assertIs(coordinator.state_for(scan).worker,scan)
             self.assertEqual(scan.finished.callbacks, [])
             MainWindow._finish_worker(host, '_dev_scan_worker', scan)
         host._begin_macos_eject.assert_called_once_with('/synthetic/USB')
@@ -155,16 +160,22 @@ class UsbPresentation(unittest.TestCase):
             name='USB', profile=profile, free=400, drift=None)
         return host
 
-    def test_export_completion_invalidates_visible_rows_without_a_usb_read_and_keeps_drafts(self):
+    def test_export_completion_retains_complete_last_good_rows_and_drafts_without_a_usb_read(self):
         from desktop.cdj import CdjDeviceMixin
-        from soundbox.cdj_usb import CdjLibrary, CdjPlaylist
+        from soundbox.cdj_usb import CdjLibrary,CdjPlaylist,CdjSong
         target = '/synthetic/USB'
-        native = CdjLibrary((CdjPlaylist('1', '0', 'Old playlist', False, (('Old', '/Contents/old.wav'),)),),
-                            'Before export', 0, 0, (), 0, ())
+        song=CdjSong('17','/Contents/old.wav','Old')
+        native = CdjLibrary((CdjPlaylist('1', '0', 'Old playlist', False, (('Old', song.path),)),),
+                            'Before export', 0, 0, (), 0, (),songs=(song,))
         snapshot = UsbSnapshot(Path(target), 1, DeviceFacts(volume_uuid='fixture'), native=native)
         host = self.completion_host(target, snapshot)
         edit = host.usb_device_pages.controls['device_name']
         edit.setText('Newer unsaved name')
+        tree=host.usb_device_pages.playlist_tree
+        previous_item=tree.topLevelItem(0)
+        previous_item.setExpanded(True)
+        tree.setCurrentItem(previous_item.child(0))
+        previous_selection=tree.currentItem()
         with mock.patch('desktop.cdj.device_facts', side_effect=AssertionError('Unrequested facts read')), \
                 mock.patch.object(host.usb_device_pages.my_settings, 'set_profile',
                                   side_effect=AssertionError('Drafts reset')):
@@ -174,11 +185,15 @@ class UsbPresentation(unittest.TestCase):
         self.assertNotIn(target, host._usb_view_requests)
         self.assertIs(host.usb_device_pages.controls['device_name'], edit)
         self.assertEqual(edit.text(), 'Newer unsaved name')
-        tree = host.usb_device_pages.playlist_tree
         self.assertEqual(tree.topLevelItemCount(), 1)
-        self.assertIn('Select a tab', tree.topLevelItem(0).text(0))
+        self.assertIs(tree.topLevelItem(0),previous_item)
+        self.assertEqual(previous_item.text(0),'Old playlist')
+        self.assertTrue(previous_item.isExpanded())
+        self.assertIs(tree.currentItem(),previous_selection)
         self.assertNotIn('Reading', tree.topLevelItem(0).text(0))
-        self.assertEqual(host.usb_device_pages._songs, {})
+        self.assertEqual(host.usb_device_pages._songs,{song.path:song})
+        self.assertIs(host._usb_view_cache[target].native,native)
+        self.assertIn('USB updated',host._usb_view_cache[target].notice)
         host._refresh_devices.assert_not_called()
 
     def test_notice_keeps_real_catalog_view_state_until_explicit_browsing_reloads_rows(self):
@@ -222,19 +237,45 @@ class UsbPresentation(unittest.TestCase):
 
     def test_source_only_refresh_skips_known_usb_but_user_requests_mounts_and_retries_proceed(self):
         from desktop.app import MainWindow
-        host = SimpleNamespace(_device_profiles={'/synthetic/USB': SimpleNamespace(kind='generic_usb')},
-            _usb_view_requests=set(), _device_retry_at=float('inf'),
-            _device_coordinator=SimpleNamespace(polling_allowed=False))
+        from desktop.device_connections import DeviceConnections
+        from PySide6.QtWidgets import QWidget
+        from soundbox.device_operations import DeviceCommand,DeviceOperationCoordinator,DeviceSessionIdentity,Phase
+        root=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        target=str(root);identity=DeviceSessionIdentity(target,root.stat().st_dev)
+        host=QWidget();self.addCleanup(host.deleteLater)
+        host._device_profiles={target:SimpleNamespace(kind='generic_usb')}
+        host._usb_view_requests=set();host._device_retry_at=float('inf')
+        host._device_coordinator=DeviceOperationCoordinator();host._device_coordinator.observe(identity)
+        writer=object();host._device_coordinator.begin(DeviceCommand(identity,'commit-cdj',domain='cdj'),
+                                                     writer,Phase.EXECUTING)
+        host._device_mount_tokens={target:identity.mount_token}
+        host._usb_device_rows={};host._usb_view_cache={};host._drift_cache={};host._shutting_down=False
+        host._state_maintenance=False;host._device_mount_refresh_pending=False;host._eject_ready_device=''
+        host._mount_snapshot=((target,identity.mount_token,root.stat().st_ino,'generated'),)
+        host._current_device_path=target
+        connections=DeviceConnections(host);host._device_connections=connections
+        self.addCleanup(connections.close)
+        self.addCleanup(host._device_coordinator.finished,writer)
+        host._schedule_device_connections=connections.schedule
+        host._release_eject_ready=lambda:setattr(host,'_eject_ready_device','')
+        host._update_device_action_state=mock.Mock()
+        host._on_devices_scanned=mock.Mock()
         # A skipped source refresh never even consults operation/discovery state.
-        with mock.patch('desktop.app.DeviceScanWorker', side_effect=AssertionError('Source event scanned USB')):
+        with mock.patch('desktop.device_connections.DeviceScanWorker', side_effect=AssertionError('Busy USB was probed')), \
+                mock.patch.object(connections,'refresh',wraps=connections.refresh) as refresh:
             MainWindow._refresh_devices(host)
-        host._usb_view_requests.add('/synthetic/USB')
-        MainWindow._refresh_devices(host)  # reaches the lane guard without admission
-        host._usb_view_requests.clear()
-        host._device_retry_at = 0
-        MainWindow._refresh_devices(host)
-        host._device_retry_at = float('inf')
-        MainWindow._refresh_devices(host, force=True)
+            refresh.assert_not_called()
+            host._usb_view_requests.add(target)
+            MainWindow._refresh_devices(host)
+            self.assertEqual(refresh.call_count,1)
+            host._usb_view_requests.clear();host._device_retry_at=0
+            MainWindow._refresh_devices(host)
+            self.assertEqual(refresh.call_count,2)
+            host._device_retry_at=float('inf')
+            MainWindow._refresh_devices(host,force=True)
+            self.assertEqual(refresh.call_count,3)
+        self.assertIs(host._device_coordinator.state_for(writer).worker,writer)
+        self.assertFalse(connections.discovery);self.assertFalse(connections.reads)
 
     def test_explicit_usb_tabs_refresh_even_cached_errors_but_internal_restoration_does_not(self):
         from desktop.app import MainWindow

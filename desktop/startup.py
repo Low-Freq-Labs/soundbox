@@ -28,6 +28,10 @@ class StartupSplash(QWidget):
         screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
         if screen is not None:
             self.setScreen(screen)
+            # Materialize Cocoa's hidden window before assigning its origin.
+            # Applying the position to an existing native surface avoids its
+            # initial geometry adjustment moving the first painted frame.
+            self.winId()
             self.move(screen.geometry().center() - self.rect().center())
         self.elapsed = QElapsedTimer()
 
@@ -35,12 +39,6 @@ class StartupSplash(QWidget):
         if not self.elapsed.isValid():
             self.elapsed.start()
         super().showEvent(event)
-        # Cocoa adjusts a splash's initial origin during native mapping.
-        # Center again on the next turn, after that adjustment has finished.
-        QTimer.singleShot(0, self, self._center)
-
-    def _center(self):
-        self.move(self.screen().geometry().center() - self.rect().center())
 
     def paintEvent(self, event):
         painter = QPainter(self)

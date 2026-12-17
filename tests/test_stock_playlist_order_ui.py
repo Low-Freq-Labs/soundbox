@@ -83,8 +83,17 @@ class StockPlaylistOrderUi(unittest.TestCase):
         self.assertEqual(self.pages._managed_playlist_order(),self.pages._committed_playlist_order)
         self.assertIsNot(token,self.pages.playlist_order_token)
 
+    def assert_attempt_retained(self, token):
+        self.assertIsNone(self.pages.playlist_order_token)
+        self.assertIsNone(self.pages._pending_playlist_order)
+        self.assertEqual(self.pages._managed_playlist_order(), self.order)
+        self.assertEqual(self.pages._draft_playlist_order, self.order)
+        self.assertTrue(self.pages.save_playlist_button.isEnabled())
+        self.assertIsNot(token, self.pages.playlist_order_token)
+
     def test_app_dispatches_stock_order_exact_ids_without_source_playlist_or_media_sync(self):
         self.w._apply_composite_playlist_order(self.order)
+        self.wait(lambda: self.plan.called)
         self.case.drain()
         self.plan.assert_called_once()
         self.assertEqual(self.plan.call_args.args, (self.case.device, (77, fixture.PLAYLIST_ID)))
@@ -127,14 +136,14 @@ class StockPlaylistOrderUi(unittest.TestCase):
         request_order(self.w, self.order)
         self.plan.assert_not_called()
 
-    def test_plan_failure_restores_the_exact_pending_drop(self):
+    def test_plan_failure_retains_the_exact_pending_order_for_retry(self):
         token = self.pending_drop()
         self.plan.side_effect = OSError('Generated catalog refusal')
-        restored = self.enterContext(mock.patch.object(self.pages, 'restore_playlist_order', wraps=self.pages.restore_playlist_order))
+        restored = self.enterContext(mock.patch.object(self.pages, 'retain_playlist_order', wraps=self.pages.retain_playlist_order))
         request_order(self.w, self.order); self.case.drain()
         restored.assert_called_with(token)
         self.commit.assert_not_called(); self.case.warning.assert_called_once()
-        self.assert_drop_restored(token)
+        self.assert_attempt_retained(token)
 
     def test_cancel_finished_plan_before_gui_delivery_never_starts_commit(self):
         token=self.pending_drop()
@@ -144,7 +153,7 @@ class StockPlaylistOrderUi(unittest.TestCase):
         self.assertIsNotNone(worker.result)
         worker.cancel()
         self.case.drain()
-        self.assert_drop_restored(token)
+        self.assert_attempt_retained(token)
         self.commit.assert_not_called();self.case.warning.assert_not_called()
         self.assertEqual(self.finalized,[])
         self.assertIsNone(self.w._stock_plan_worker);self.assertIsNone(self.w._stock_commit_worker)
@@ -198,7 +207,7 @@ class StockPlaylistOrderUi(unittest.TestCase):
                 error=OperationCancelled('Generated dual order cancellation')
                 if stage=='plan':self.w._on_dual_ipod_plan(self.case.device,error)
                 else:self.w._on_dual_ipod_commit(self.case.device,error)
-                self.assert_drop_restored(token)
+                self.assert_attempt_retained(token)
                 self.assertIsNone(self.w._playlist_order_drop)
         token=self.pending_drop()
         self.w._playlist_order_drop=(self.case.device,object())
@@ -216,7 +225,7 @@ class StockPlaylistOrderUi(unittest.TestCase):
         callbacks[0](ValueError('Old generated capture failed'),{'batch':None,'batch_target':None})
         self.assertIs(self.pages.playlist_order_token,newer)
         callbacks[1](ValueError('Current generated capture failed'),{'batch':None,'batch_target':None})
-        self.assert_drop_restored(newer)
+        self.assert_attempt_retained(newer)
         self.plan.assert_not_called();self.commit.assert_not_called()
 
     def test_committed_failure_refreshes_actual_catalog_and_keeps_error_visible(self):

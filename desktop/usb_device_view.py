@@ -57,6 +57,7 @@ class UsbSnapshot:
     native: CdjLibrary | None = None
     native_stamp: tuple = ()
     notice: str = ""
+    refresh_status: str = ""
 
 
 def _media_path(folder: str, text: str) -> str:
@@ -453,7 +454,14 @@ class UsbDevicePages(QWidget):
             QTreeWidgetItem(tree, row)
 
     def set_snapshot(self, snapshot, *, name, profile, free, drift, attachment=None):
-        if snapshot is not self._snapshot:self.flush_auto_settings()
+        previous = self._snapshot
+        same_catalog = bool(isinstance(previous, UsbSnapshot) and snapshot is not None
+            and previous.native is not None and snapshot.native is previous.native
+            and snapshot.target == previous.target and snapshot.mount_token == previous.mount_token
+            and snapshot.playlists == previous.playlists and not snapshot.error
+            and attachment == self._presentation_attachment
+            and getattr(profile,'kind','') == getattr(self._delete_profile,'kind',''))
+        if snapshot is not previous and not same_catalog:self.flush_auto_settings()
         target_changed=(getattr(snapshot,'target',None)!=getattr(self._snapshot,'target',None)
                         or getattr(snapshot,'mount_token',None)!=getattr(self._snapshot,'mount_token',None)
                         or attachment!=self._presentation_attachment
@@ -481,18 +489,19 @@ class UsbDevicePages(QWidget):
                     if snapshot is not None and (facts.device_identifier or facts.filesystem_name)
                     else 'Unknown')))
         notice = snapshot.notice if snapshot else ''
-        available = snapshot is not None and not snapshot.error and not notice
+        available = snapshot is not None and not snapshot.error and (not notice or snapshot.native is not None)
         playlists = snapshot.playlists if available else ()
         native = snapshot.native if snapshot else None
         same_device = not target_changed and self._view_key == (facts.volume_uuid or target)
-        preserve_drafts = bool(same_device and (notice or getattr(self,'_hold_preference_drafts',False)))
+        preserve_drafts = bool(same_device and (same_catalog or notice or getattr(snapshot,'refresh_status','')
+                                               or getattr(self,'_hold_preference_drafts',False)))
         self.general.setVisible(getattr(profile, 'kind', '') in {'generic_usb','ipod_usb'})
         if not preserve_drafts:
             self._set_general(native, reset=not same_device)
         count = len([p for p in native.playlists if not p.folder]) if native else len(playlists)
         self._rows('Playlists', (('Playlists', str(count) if available else 'Not loaded' if notice else 'Unavailable'),
                    ('Location', '/PIONEER/rekordbox' if native or getattr(profile, 'kind', '') in {'generic_usb','ipod_usb'} else '/Playlists'),
-                   ('Status', notice or (snapshot.error if snapshot and snapshot.error
+                   ('Status', getattr(snapshot,'refresh_status','') or notice or (snapshot.error if snapshot and snapshot.error
                     else ('Ready' if available else 'Reading device…')))))
         if getattr(profile, 'kind', '') in {'generic_usb','ipod_usb'}:
             supported = getattr(profile, 'cdj_export', False)
@@ -504,7 +513,8 @@ class UsbDevicePages(QWidget):
                         ('Up to date' if drift == 0 else 'Sync needed')),
                        ('Pending changes', str(drift) if drift is not None else 'Unknown'),
                        ('Playlist export', 'FAT32 supported' if getattr(profile, 'rockbox_export', False) else 'FAT32 required')))
-        if snapshot is self._snapshot:
+        if snapshot is self._snapshot or same_catalog:
+            self._snapshot = snapshot
             self._update_reformat_button()
             self._update_delete_playlist_button()
             return
@@ -856,7 +866,7 @@ class UsbDevicePages(QWidget):
             seconds = max(0,song.duration)
             hours,remainder = divmod(seconds,3600)
             minutes,seconds = divmod(remainder,60)
-            time = f'{hours}:{minutes:02d}:{seconds:02d}' if hours else f'{minutes}:{seconds:02d}'
+            time = f'{hours:02d}:{minutes:02d}:{seconds:02d}' if hours else f'{minutes}:{seconds:02d}'
             row = dict(id=song.id,title=song.title,artist=song.artist,bpm=f'{song.bpm/100:.2f}' if song.bpm else '',
                 key=song.key,time=time if song.duration else '',format=PurePosixPath(song.path).suffix.lstrip('.').upper(),
                 bitrate=str(song.bitrate) if song.bitrate else '',genre=song.genre,dateAdded=song.date_added,

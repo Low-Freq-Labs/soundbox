@@ -170,30 +170,41 @@ def _catalog(library, playlists, previous, all_playlists, additive, standalone=(
             by_source.pop(int(row['source_id']),None)
     candidates_by_name: dict[tuple, set[int]] = {}
     for identity, existing in nodes.items():
-        if identity in foreign_playlists:
-            candidates_by_name.setdefault((existing['name'], existing['parent'], existing['folder']), set()).add(identity)
+        candidates_by_name.setdefault((existing['name'], existing['parent'], existing['folder']), set()).add(identity)
     next_track = int(previous['next_track_id'])
     tracks: dict[int, Track] = {}
     used_sources = set()
     # Existing source->device bindings are exact manifest identities, not titles.
     touched_nodes=set()
+    claimed_nodes: dict[int, int] = {}
     prunable_ancestors=set()
     old_nodes={int(row['id']):row for row in old['playlists']}
     def node(source_id, name, parent, folder):
-        nonlocal next_playlist
+        nonlocal next_playlist, selection
         if source_id not in bindings:
             candidates=list(candidates_by_name.get((name,parent,folder),()))
-            if len(candidates)==1:bindings[source_id]=candidates[0]
+            if len(candidates)>1:
+                raise ValueError('Ambiguous same-name CDJ playlist in the destination folder')
+            if len(candidates)==1:
+                target=candidates[0]
+                previous_sources={key for key,value in bindings.items() if value==target}
+                for key in previous_sources:bindings.pop(key)
+                if not folder:
+                    selection={key:value for key,value in selection.items()
+                               if _stable_id('playlist:'+key) not in previous_sources}
+                bindings[source_id]=target
             else:bindings[source_id] = next_playlist;next_playlist += 1
         identity = bindings[source_id]
+        if identity in claimed_nodes and claimed_nodes[identity]!=source_id:
+            raise ValueError('Selected CDJ playlists claim the same destination')
+        claimed_nodes[identity]=source_id
         touched_nodes.add(identity)
         existing = nodes.get(identity)
         if existing and existing['folder'] != folder:
             raise ValueError('CDJ playlist identity collision')
-        if identity in foreign_playlists:
-            if existing:
-                candidates_by_name[(existing['name'],existing['parent'],existing['folder'])].discard(identity)
-            candidates_by_name.setdefault((name,parent,folder),set()).add(identity)
+        if existing:
+            candidates_by_name[(existing['name'],existing['parent'],existing['folder'])].discard(identity)
+        candidates_by_name.setdefault((name,parent,folder),set()).add(identity)
         nodes[identity] = dict(id=identity,parent=parent,name=name,folder=folder,
                               tracks=existing['tracks'] if existing and folder else [])
         return identity
@@ -373,7 +384,7 @@ def _placements(changed, catalog, previous, reuse=None):
 def plan_incremental(library, playlists, session, previous, *, all_playlists=(), titles=None,
                      artists=None, art_cache=None, should_cancel=lambda:False,
                      on_progress=lambda *_:None, recovery_root=None, additive=False,native=None,
-                     standalone=(),baseline_manifest=None):
+                     standalone=(),baseline_manifest=None,extension=None):
     started = time.monotonic()
     catalog = _catalog(library,playlists,previous,all_playlists,additive,standalone)
     overwritten_playlists=tuple(p['title'] for p in previous['view']['playlists']
@@ -383,14 +394,49 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
     if native is None or any(digest(raw)!=previous['files'][path]['sha256']
             for path,raw in native.files if path in DATABASE_FILES):
         raise ValueError('USB library changed while preparing; retry after rekordbox finishes exporting')
-    captured = cdj_source.capture_metadata(library,tracks,titles=titles,artists=artists,playlists=catalog['jobs'])
+    known=(extension or {}).get('metadata',{}).get('tracks',{})
+    if extension is not None:
+        from .cdj_export import _capture_binding
+        for track in tracks:
+            tid=int(track.native_id)
+            if tid in known and extension['bindings'].get(tid)!=_capture_binding(track):
+                raise ValueError('An already admitted CDJ source identity changed')
+    fresh_tracks=[track for track in tracks if int(track.native_id) not in known]
+    fresh=cdj_source.capture_metadata(library,fresh_tracks if extension is not None else tracks,
+        titles=titles,artists=artists,playlists=catalog['jobs'])
+    captured=fresh
+    if extension is not None:
+        if fresh['db_id']!=extension['metadata']['db_id']:
+            raise ValueError('Source library changed before preparing export additions')
+        new_rows={int(row['id']):row for row in fresh['tracks']}
+        new_extras={int(row['source_id']):row for row in fresh['track_extras']}
+        tags={int(row['id']):row for row in extension['metadata']['my_tags']}
+        for row in fresh['my_tags']:
+            key=int(row['id'])
+            if key in tags and tags[key]!=row:
+                raise ValueError('Admitted My Tag definitions changed; finish this export before replacing them')
+            tags[key]=row
+        captured=dict(fresh,
+            tracks=[known[int(track.native_id)] if int(track.native_id) in known else new_rows[int(track.native_id)]
+                    for track in tracks],
+            track_extras=[extension['metadata']['track_extras'][int(track.native_id)]
+                if int(track.native_id) in known else new_extras[int(track.native_id)] for track in tracks],
+            my_tags=list(tags.values()))
     extras = {int(e['source_id']):e for e in captured['track_extras']}
     cached = previous.get('track_inputs',{})
-    images, signatures, changed = {}, {}, []
+    images: dict[int, bytes | None] = {}
+    signatures, changed = {}, []
     native_rows={int(t['id']):t for t in previous['view']['track_rows']}
     adopted=set()
     for track,dto in zip(tracks,captured['tracks']):
         tid = int(dto['id'])
+        if tid in known:
+            record=cached.get(str(tid),{})
+            if not record.get('signature'):
+                raise ValueError('An admitted CDJ source lost its captured signature')
+            images[tid]=None
+            signatures[tid]=record['signature']
+            continue
         images[tid] = art_cache.export_image_snapshot(track.track_id) if art_cache is not None else None
         signatures[tid] = input_signature(dto,extras[tid],digest(images[tid]) if images[tid] is not None else '')
         native_id=catalog['by_source'][tid]
@@ -504,11 +550,13 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
                 if (song.path,str(PurePosixPath(song.analysis).parent))!=placements[int(song.source_id)]:
                     raise ValueError('Native CDJ layout disagrees with the reserved placement')
         rendered = time.monotonic()
-        check = cdj_source.capture_metadata(library,tracks,titles=titles,artists=artists,playlists=catalog['jobs'])
-        if captured['source_revision']!=check['source_revision']:
+        check = cdj_source.capture_metadata(library,fresh_tracks if extension is not None else tracks,
+            titles=titles,artists=artists,playlists=catalog['jobs'])
+        if fresh['source_revision']!=check['source_revision']:
             raise ValueError('Source metadata/cues/grid changed during preparation; retry after edits finish')
         for dto in captured['tracks']:
             tid = int(dto['id'])
+            if tid in known:continue
             if input_signature(dto,extras[tid],digest(images[tid]) if images[tid] is not None else '')!=signatures[tid]:
                 raise ValueError('Source inputs changed during preparation')
             if tid in contracts and source_epoch(contracts[tid]['path'])!=contracts[tid]['epoch']:
@@ -532,7 +580,7 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
                 and previous.get('render_policy') == CATALOG_RENDER_POLICY
                 and previous.get('tag_signature') == tag_signature
                 and _catalog_unchanged(catalog,previous['view'])
-                and _catalog_bytes_unchanged(native,load_manifest(session))):
+                and extension is None and _catalog_bytes_unchanged(native,load_manifest(session))):
             # Only pure reconstruction is skipped. The second source capture
             # above and ordinary make_plan's fresh target/recovery proofs below
             # still run, using the exact captured native catalog bytes.
@@ -562,6 +610,7 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
         # Profiles stay byte-identical and are carried by committed inventory.
         needed = referenced_files(view)|referenced_files({'track_rows':view.get('classic_track_rows',[])})|{p for p,_ in native.files if p not in DATABASE_FILES}
         removed = unreferenced_files({'track_rows':view.pop('removed_track_rows',[])},needed)
+        removed = {path for path in removed if previous['files'].get(path,{}).get('owned')}
         present = {p.relative_to(root/'candidate').as_posix() for p in (root/'candidate').rglob('*') if p.is_file()}
         retained = (needed|previous['files'].keys())-present-removed
         retained &= previous['files'].keys()
@@ -571,8 +620,12 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
             view=view,workspace=workspace,should_cancel=should_cancel,recovery_root=recovery_root,retained_files=retained,
             source_contracts={placements[tid][0].lstrip('/'):contract for tid,contract in contracts.items() if tid not in reuse},catalog_baseline=previous,
             allowed_asset_changes={str(PurePosixPath(path.lstrip('/'))/('ANLZ0000.'+ext)) for _audio,path in reuse.values() for ext in ('DAT','EXT','2EX')},
-            expected_manifest=baseline_manifest,removed_files=removed)
+            expected_manifest=baseline_manifest,removed_files=removed,
+            deferred_baseline=extension['base_manifest'] if extension is not None else None)
         plan.overwritten_playlists=overwritten_playlists
+        plan.partial_track_ids=tuple(catalog['by_source'][int(dto['id'])] for dto in captured['tracks'])
+        plan.partial_playlist_ids=tuple(sorted(catalog['touched_nodes']))
+        plan.partial_nodes=tuple(catalog['nodes'])
         # An unchanged song/playlist catalog never rewrites native databases.
         old_nodes = [(p['id'],p['parent'],p['title'],p['folder'],p['entries']) for p in previous['view']['playlists']]
         new_nodes = [(p['id'],p['parent'],p['title'],p['folder'],p['entries']) for p in view['playlists']]
@@ -586,11 +639,19 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
                         if path not in DATABASE_FILES}
             noop_manifest = dict(previous,files={**previous['files'],**profiles})
             old_manifest = plan.old_manifest
-            plan.close()
-            noop=CdjPlan(session.target,session.mount_identity,session.volume_uuid,root,noop_manifest,(),
-                old_manifest,False,len(view['track_rows']),len(catalog['selection']),None,recovery_root,
+            for relative in DATABASE_FILES:
+                shutil.copyfile(root/'baseline'/relative,root/'candidate'/relative)
+            noop=CdjPlan(session.target,session.mount_identity,session.volume_uuid,root/'candidate',noop_manifest,(),
+                old_manifest,False,len(view['track_rows']),len(catalog['selection']),workspace,recovery_root,
                 session.target_role,session.ipod_control_identity,overwritten_playlists)
             if noop.requires_commit:noop.manifest=dict(noop_manifest,generation=uuid.uuid4().hex)
+            from .cdj_export import remember_capture
+            if extension is not None:noop.captured_bindings=dict(extension['bindings'])
+            remember_capture(noop,captured,tracks,
+                source=(str(library.source),library.source_kind,library.source_library_id),
+                base=extension['metadata'] if extension is not None else None,
+                fresh_ids={int(track.native_id) for track in fresh_tracks} if extension is not None else None)
+            noop.deferred_predecessor=extension is not None
             return noop
         from .cdj_export import remember_standalone
         remember_standalone(plan.manifest, previous, library, standalone)
@@ -618,6 +679,12 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
         hints.update({manifest.playlist_key(p):selection_hint(library,[p],titles=titles,artists=artists) for p in catalog['jobs']})
         plan.manifest['playlist_hints'] = {p['key']:hints[p['key']] for p in catalog['selection'] if p['key'] in hints}
         plan.manifest['selection_hint'] = selection_hint(library,tracked,titles=titles,artists=artists)
+        from .cdj_export import remember_capture
+        if extension is not None:plan.captured_bindings=dict(extension['bindings'])
+        remember_capture(plan,captured,tracks,
+            source=(str(library.source),library.source_kind,library.source_library_id),
+            base=extension['metadata'] if extension is not None else None,
+            fresh_ids={int(track.native_id) for track in fresh_tracks} if extension is not None else None)
         LOG.info('CDJ incremental: requested=%d prepared=%d retained=%d writes=%d prep=%.3fs render=%.3fs total=%.3fs',
             len(tracks),len(changed),len(view['track_rows'])-len(changed),len(plan.changes),prepared-started,rendered-prepared,time.monotonic()-started)
         return plan

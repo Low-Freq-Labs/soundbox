@@ -23,16 +23,22 @@ with tempfile.TemporaryDirectory(prefix='soundbox-export-standby-') as area:
     win = MainWindow(isolated_dir=area)
     app.processEvents()
     win._isolated = False
+    win._mount_snapshot = ()
     loop = QEventLoop()
-    with mock.patch('desktop.workers.list_devices', return_value=[]), \\
+    with mock.patch('desktop.workers.list_devices', side_effect=AssertionError('Empty mount table started a scan')), \\
+         mock.patch('desktop.devices.list_devices', side_effect=AssertionError('Empty mount table probed devices')), \\
          mock.patch.object(win, '_sync_playlists', side_effect=AssertionError('Empty scan captured exports')):
         win._refresh_devices()
-        worker = win._dev_scan_worker
-        worker.finished.connect(loop.quit)
+        controller = win._device_connections
+        controller.tasks.drained.connect(loop.quit)
         QTimer.singleShot(2000, loop.quit)
-        if worker.isRunning():
+        if controller.tasks.pending:
             loop.exec()
         app.processEvents()
+        assert controller.tasks.pending == 0
+        assert not controller.discovery and not controller.reads
+        assert not win._device_coordinator.operations
+        assert not win._device_coordinator.probe_claims
         assert win._dev_scan_worker is None
     backends = ('soundbox.stock_ipod', 'soundbox.dual_ipod',
                 'soundbox.cdj_export', 'soundbox.cdj_transaction',

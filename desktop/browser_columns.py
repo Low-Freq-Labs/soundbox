@@ -14,6 +14,7 @@ from PySide6.QtGui import QStandardItemModel
 from PySide6.QtWidgets import QHeaderView
 
 from .model import COLUMNS
+from .device_playlists import duration_column_width
 
 KEY='browser_column_layouts'
 
@@ -214,7 +215,9 @@ class BrowserColumns(QObject):
             indexes={key:i for i,(key,_label,_hidden) in enumerate(COLUMNS)}
             for key,width,hidden in rows:
                 if key in indexes:
-                    logical=indexes[key];header.resizeSection(logical,width);header.setSectionHidden(logical,hidden)
+                    logical=indexes[key]
+                    if key == "time":width=max(width,duration_column_width(header))
+                    header.resizeSection(logical,width);header.setSectionHidden(logical,hidden)
             known={key for key,_width,_hidden in rows}
             for logical,(key,_label,hidden) in enumerate(COLUMNS):
                 if key not in known:header.setSectionHidden(logical,hidden)

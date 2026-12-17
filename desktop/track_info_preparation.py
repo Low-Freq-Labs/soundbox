@@ -79,6 +79,7 @@ class TrackInfoPreparation(QObject):
         self.presenting = False
         self._visible = None
         self.closed = False
+        self._devices = []
         requests = getattr(window, '_art_requests', None)
         if requests is not None:
             requests.changed.connect(self.schedule)
@@ -224,8 +225,17 @@ class TrackInfoPreparation(QObject):
             self.presenting = False
             self.schedule()
 
+    def attach_device(self, pages):
+        """Device pages are lazy; retain only their selected-cover worker."""
+        from .device_track_info import DeviceInfoPreparation
+        preparation = DeviceInfoPreparation(self.window, pages)
+        pages._info_preparation = preparation
+        self._devices.append(preparation)
+
     def close(self):
         self.closed = True
+        for preparation in self._devices:
+            preparation.close()
         self.suspend()
 
     def suspend(self):

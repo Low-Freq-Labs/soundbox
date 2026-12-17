@@ -119,17 +119,27 @@ class RockboxPrepareCancel(unittest.TestCase):
         self.assertEqual(self.cache_files(), {})
 
     def test_cancelled_warm_verification_preserves_complete_cached_bytes(self):
-        self.cache.prepare(self.source, title='Title', artist='Artist')
+        prepared = self.cache.prepare(self.source, title='Title', artist='Artist')
+        self.addCleanup(self.cache.discard, prepared)
         before = self.cache_files()
         self.assertTrue(before)
         event = Event()
-        original = media._sha256
-        def stop(path):
-            event.set()
-            return original(path)
-        with mock.patch.object(media, '_sha256', side_effect=stop), operation_scope(event):
+        real_open = open
+        readers = []
+        source = self.source.resolve(strict=True)
+        def opened(path, *args, **kwargs):
+            handle = real_open(path, *args, **kwargs)
+            if Path(path) == source:
+                reader = _CancelReader(handle, event)
+                readers.append(reader)
+                return reader
+            return handle
+        with mock.patch('builtins.open', side_effect=opened), operation_scope(event):
             with self.assertRaises(OperationCancelled):
                 self.cache.prepare(self.source, title='Title', artist='Artist')
+        self.assertEqual(len(readers), 1)
+        self.assertGreater(readers[0].bytes_read, 0)
+        self.assertLessEqual(readers[0].bytes_read, 1024 * 1024)
         self.assertEqual(self.cache_files(), before)
 
     def test_uncancelled_cold_and_warm_payloads_and_profile_stay_exact(self):

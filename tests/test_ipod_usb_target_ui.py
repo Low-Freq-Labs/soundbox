@@ -130,9 +130,17 @@ class IpodUsbTargets(unittest.TestCase):
 
     def test_shared_busy_eject_and_remount_retire_both_logical_rows(self):
         w=self.w;self.select('ipod_usb');mount=w._device_coordinator.mounts[self.dev]
+        native=CdjLibrary((CdjPlaylist('checked','0','Checked',False,()),),'Generated USB',0,0,(),0,())
+        w._usb_view_cache[self.dev]=UsbSnapshot(self.root,self.token,self.facts,native=native)
+        w._present_usb_device(self.dev)
+        w.usb_device_pages._playlist_items['checked'].setCheckState(0,Qt.Checked)
+        w._update_device_action_state()
+        self.assertTrue(w.usb_device_pages.delete_playlist_button.isEnabled())
         worker=object();w._device_coordinator.begin(DeviceCommand(mount,'commit-cdj'),worker,Phase.EXECUTING)
         try:
-            w._update_device_action_state();self.assertFalse(w.device_sync_btn.isEnabled())
+            w._update_device_action_state();self.assertTrue(w.device_sync_btn.isEnabled())
+            self.assertFalse(w.eject_btn.isEnabled())
+            self.assertFalse(w.usb_device_pages.delete_playlist_button.isEnabled())
             with mock.patch('desktop.device_browser.QMessageBox.warning') as warning:w._eject(self.dev)
             warning.assert_called_once();self.assertFalse(w._device_coordinator.eject_pending)
         finally:w._device_coordinator.finished(worker)

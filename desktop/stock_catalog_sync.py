@@ -13,6 +13,7 @@ from soundbox import alias_intents
 from soundbox.export_snapshot import capture_export, source_paths
 from soundbox.manifest import playlist_key
 from soundbox.operation_control import OperationCancelled
+from soundbox.device_operations import Phase
 from soundbox.stock_ipod_catalog import (CATALOG_METADATA_FIELDS, catalog_match_labels,
                                         catalog_source_playlist, compare_stock_catalog)
 from soundbox.stock_ipod_playlist_binding import PlaylistBinding,normalize_playlist_name
@@ -473,7 +474,10 @@ class CatalogRequest:
 
 def request_sync(host, selected, *, device=None, confirmed=False, source_playlists=None):
     if host._shutting_down or host._state_maintenance or host.lib is None:return
-    if device is None and host.stack.currentIndex()!=1:return
+    if device is None:
+        if host.stack.currentIndex()!=1:return
+        body=getattr(host,'body_stack',None)
+        if body is not None and body.currentIndex()!=0:return
     device=device or host._current_device_path
     profile=host._device_profiles.get(device);cached=host._stock_view_cache.get(device)
     if profile is None or profile.kind not in {'stock_ipod','dual_boot'} or cached is None:return
@@ -627,6 +631,7 @@ def _prepare(host, request):
 def _start(host, request, operation, attribute, intent, complete, label):
     worker:OneShotTask
     worker=OneShotTask(lambda:operation(worker.cancellation.is_set));setattr(host,attribute,worker)
+    worker.catalog_sync_request=request
     host._exporting=True;host._set_device_progress(0 if intent.startswith('plan') else 150);host._start_pulse(label)
     def finished(result):
         if (intent.startswith('plan') and worker.cancellation.is_set()
@@ -671,7 +676,12 @@ def _failed(host, request, error, *, committed=False):
             from soundbox.operation_control import CommittedOperationError
             failure=CommittedOperationError(message)
         host._export_target_result(request.device,failure)
-    if host._device_coordinator.active is not None:return
+    active=host._device_coordinator.active
+    if active is not None and not (
+            active.phase==Phase.READY
+            and getattr(active.worker,'_device_reviewing',False)
+            and getattr(active.worker,'catalog_sync_request',None) is request):
+        return
     host._exporting=False;host._cancelling=False;host._stop_pulse(force=True)
     host.progress.setVisible(False);host.cancel_btn.setVisible(False);host._update_device_action_state()
     if request.batch is None:

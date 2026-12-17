@@ -99,14 +99,17 @@ class ArtworkWorker(QThread):
 
 class TrackInfoDialog(QDialog):
     def __init__(self, row, *, artwork=None, pick_art=None, save=None, parent=None, desktop_artwork=True,
-                 artwork_current=None, artwork_cache=None,native_choices=None,native_values=None):
+                 artwork_current=None, artwork_cache=None,native_choices=None,native_values=None,
+                 prepared_image=None, artwork_unavailable="No artwork"):
         super().__init__(parent)
         self.setWindowTitle('Track information')
         self.row=dict(row);self.controls={};self.save_callback=save
         self._native_choices=deepcopy(native_choices or {});self._native_values=dict(native_values or {})
         self._native_editors=({'lyricist'}|({'key'} if self._native_choices.get('key') else set())
                               if native_values is not None else set())
-        self._artwork=artwork;self._pick_art=pick_art;self._image=QImage()
+        self._artwork=artwork;self._pick_art=pick_art
+        self._image=QImage(prepared_image) if prepared_image is not None else QImage()
+        self._artwork_unavailable=artwork_unavailable
         self._desktop_artwork=desktop_artwork
         self._artwork_current=artwork_current
         self._artwork_cache=artwork_cache
@@ -190,7 +193,7 @@ class TrackInfoDialog(QDialog):
 
     def _paint_artwork(self):
         for cover in self._covers:
-            if self._image.isNull():cover.setText('No artwork')
+            if self._image.isNull():cover.setText(self._artwork_unavailable)
             else:
                 ratio=cover.devicePixelRatioF()
                 image=QPixmap.fromImage(self._image).scaled(round(cover.width()*ratio),round(cover.height()*ratio),Qt.KeepAspectRatio,Qt.SmoothTransformation)
@@ -309,27 +312,27 @@ def _exec_info(dialog):
 
 
 class TrackInfoMixin:
-    def _open_usb_track_info(self,snapshot,song,row):
-        if snapshot is None or snapshot.error or snapshot.notice:
+    def _open_device_track_info(self):
+        from .device_track_info import selection, current
+        captured = selection(self)
+        if captured is None:
+            self._flash_status('Select a device track to view its information')
             return
-        defer=getattr(self,'_defer_device_operation_until_scan_finishes',None)
-        if defer and defer(lambda:self._open_usb_track_info(snapshot,song,row)):
-            return
-        busy=getattr(self,'_device_operation_owned',None)
-        if busy and busy():
-            self._flash_status('Wait for the current device operation');return
-        from soundbox.cdj_usb import read_artwork
-        dialog=TrackInfoDialog(dict(row,location=str(snapshot.target)+song.path),
-            artwork=lambda:read_artwork(snapshot.target,snapshot.mount_token,song),parent=self,desktop_artwork=False)
-        # Keep timer-driven discovery out of this selected read while its
-        # TaskOwner dispatches Qt events and joins the finished decoder.
-        exporting=getattr(self,'_exporting',False)
-        self._exporting=True
-        try:
-            dialog.prepare_artwork()
-        finally:
-            self._exporting=exporting
+        pages, _snapshot, _song, row, scope = captured
+        warmer = getattr(pages, '_info_preparation', None)
+        image = warmer.prepared_image(scope) if warmer is not None else None
+        dialog = TrackInfoDialog(row, parent=self, desktop_artwork=False,
+            artwork_current=lambda: current(self, scope), prepared_image=image,
+            artwork_unavailable='Artwork not cached')
         _exec_info(dialog)
+
+    def _open_usb_track_info(self, snapshot, song, row):
+        # Retained callers must still name the currently selected occurrence.
+        from .device_track_info import selection
+        captured = selection(self)
+        if captured is None or captured[1] is not snapshot or captured[2] != song:
+            return
+        self._open_device_track_info()
 
     def _refresh_info_artwork(self,track_ids):
         ids=set(track_ids)
@@ -344,17 +347,9 @@ class TrackInfoMixin:
         if preparation is not None:preparation.schedule()
 
     def _open_track_info(self):
-        from .usb_device_view import CdjSong
-        if self.stack.currentIndex()==1 and self.device_content_stack.currentIndex()==1:
-            self._flash_status('iPod track details are shown in the device view');return
-        if self.stack.currentIndex()==1 and self.device_content_stack.currentIndex()==2:
-            item=self.usb_device_pages.playlist_tree.currentItem()
-            song=item.data(0,Qt.UserRole) if item else None
-            if isinstance(song,CdjSong):
-                row=dict(self.usb_device_pages._display_rows.get(song.id,{}))
-                self._open_usb_track_info(self.usb_device_pages._snapshot,song,row)
-                return
-            self._flash_status('Select a USB track to view its information');return
+        if self.stack.currentIndex() == 1 and self.device_content_stack.currentIndex() in {1, 2}:
+            self._open_device_track_info()
+            return
         grave=getattr(self,'_grave',None)
         if grave is not None and grave.isVisible():
             from .settings_page import _GRAVE_ROLE

@@ -366,7 +366,11 @@ class IpodArtworkAdmission(unittest.TestCase):
 
     def test_hidden_device_action_cannot_admit_from_settings(self):
         self.window._open_settings()
+        self.assertEqual(self.window.body_stack.currentIndex(), 1)
         self.request()
+        self.assertIsNone(self.window._stock_plan_worker)
+        self.assertFalse(self.window._device_coordinator.operations)
+        self.app.processEvents()
         self.plan_stock.assert_not_called()
         self.commit_stock.assert_not_called()
         self.assertEqual(self.refreshes, [])

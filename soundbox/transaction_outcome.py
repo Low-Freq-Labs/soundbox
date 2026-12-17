@@ -18,6 +18,7 @@ LOG = logging.getLogger("soundbox")
 _RETIREMENT = 'soundbox-device-payload-retirement-v1'
 _PENDING = 'soundbox-device-pending-retirement-v1'
 _METADATA = frozenset(('plan.json', 'artwork-ranges.json', '._plan.json', '._artwork-ranges.json'))
+_PARTIAL_RECEIPT = 'partial-export.json'
 _legacy_limit_logged = False
 
 
@@ -57,6 +58,154 @@ def _read_metadata(session: Any, path: Path, limit: int) -> dict:
 
 def _read_plan(session: Any, directory: Path) -> dict:
     return _read_metadata(session, directory / 'plan.json', 16 * 1024**2)
+
+
+def _intention_bytes(rows: dict) -> bytes:
+    clean = {key: {field: value for field, value in row.items()
+                   if field not in {'partial_export_receipt', 'partial_export_receipts'}}
+             for key, row in rows.items()}
+    return json.dumps(clean, sort_keys=True, separators=(',', ':')).encode('utf-8')
+
+
+def write_partial_export_receipt(session: Any, directory: Path, receipt: dict) -> dict:
+    """Seal a separately versioned intention to this exact transaction entity."""
+    expected_kind = ('soundbox-dual-partial-export' if directory.parent.name == 'dual-recovery'
+                     else 'soundbox-ipod-partial-export')
+    if receipt.get('kind') != expected_kind or (type(receipt.get('version')) is not int or receipt.get('version') != 1):
+        raise RuntimeError('Unknown partial export receipt')
+    row = dict(receipt, operation_id=directory.name)
+    raw = json.dumps(row, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    plan = _read_plan(session, directory)
+    if 'partial_export_receipt' in plan:
+        raise RuntimeError('A partial export receipt already occupies this operation')
+    descriptor = dict(kind=expected_kind, version=1, operation_id=directory.name,
+                      sha256=hashlib.sha256(raw).hexdigest(),
+                      intended_playlist_keys=sorted(row['intended_playlists']),
+                      intended_playlists_sha256=hashlib.sha256(_intention_bytes(row['intended_playlists'])).hexdigest())
+    plan['partial_export_receipt'] = descriptor
+    session.atomic_write(directory / 'plan.json', json.dumps(plan, sort_keys=True).encode('utf-8'))
+    path = directory / _PARTIAL_RECEIPT
+    if stock_delete.capture(session, path) is not None:
+        raise RuntimeError('An unknown partial receipt appeared; preserve recovery')
+    session.atomic_write(path, raw)
+    entity = stock_delete.capture(session, path)
+    if entity is None:
+        raise RuntimeError('Partial receipt disappeared before acknowledgement')
+    parsed = _read_metadata(session, path, 16 * 1024**2)
+    stock_delete.verify(session, entity)
+    if parsed != row:
+        raise RuntimeError('Partial receipt failed readback')
+    descriptor['epoch'] = list(entity.epoch)
+    descriptor['parent'] = list(entity.parent_identity)
+    session.atomic_write(directory / 'plan.json', json.dumps(plan, sort_keys=True).encode('utf-8'))
+    return dict(kind='soundbox-partial-export-reference', version=1,
+                directory=directory.as_posix(), seal=descriptor)
+
+
+def _partial_receipt_entity(session: Any, directory: Path, plan: dict):
+    descriptor = plan.get('partial_export_receipt')
+    path = directory / _PARTIAL_RECEIPT
+    entity = stock_delete.capture(session, path)
+    if descriptor is None and entity is None:
+        return None
+    expected_kind = ('soundbox-dual-partial-export' if directory.parent.name == 'dual-recovery'
+                     else 'soundbox-ipod-partial-export')
+    retired = plan.get('partial_export_receipt_retired')
+    if (entity is None and isinstance(descriptor, dict) and descriptor.get('kind') == expected_kind
+            and type(descriptor.get('version')) is int and descriptor.get('version') == 1 and descriptor.get('operation_id') == directory.name
+            and isinstance(retired, dict) and retired.get('kind') == 'soundbox-partial-export-ack'
+            and type(retired.get('version')) is int and retired.get('version') == 1 and retired.get('receipt_sha256') == descriptor.get('sha256')
+            and isinstance(retired.get('catalog_sha256'), str) and len(retired['catalog_sha256']) == 64
+            and plan.get('payload_retirement', {}).get('complete') is True):
+        return None
+    if (not isinstance(descriptor, dict) or descriptor.get('kind') != expected_kind
+            or (type(descriptor.get('version')) is not int or descriptor.get('version') != 1) or descriptor.get('operation_id') != directory.name
+            or entity is None or tuple(descriptor.get('epoch') or ()) != entity.epoch
+            or tuple(descriptor.get('parent') or ()) != entity.parent_identity):
+        raise RuntimeError('Unknown or replaced partial intention is preserved')
+    row = _read_metadata(session, path, 16 * 1024**2)
+    stock_delete.verify(session, entity)
+    raw = json.dumps(row, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    if (row.get('kind') != expected_kind or (type(row.get('version')) is not int or row.get('version') != 1)
+            or row.get('operation_id') != directory.name
+            or hashlib.sha256(raw).hexdigest() != descriptor.get('sha256')):
+        raise RuntimeError('Unrecognized partial intention is preserved')
+    return entity
+
+
+def retire_satisfied_partial_exports(session: Any, previous_playlists: dict,
+                                     current_playlists: dict, *, catalog_sha256: str,
+                                     require_current, native_playlists: dict | None = None) -> set[str]:
+    """Retire exact completed intentions after full source/canonical readback.
+
+    The already captured shadow supplies references; no recovery directory scan
+    or additional normal-export metadata read is required.
+    """
+    references = {}
+    for row in previous_playlists.values():
+        raw_pending = row.get('partial_export_receipts', ())
+        if not isinstance(raw_pending, (list, tuple)):
+            raise RuntimeError('Unknown partial intention collection is preserved')
+        pending = list(raw_pending)
+        if row.get('partial_export_receipt') is not None:
+            pending.append(row['partial_export_receipt'])
+        for reference in pending:
+            if (not isinstance(reference, dict) or reference.get('kind') != 'soundbox-partial-export-reference'
+                    or (type(reference.get('version')) is not int or reference.get('version') != 1) or not isinstance(reference.get('directory'), str)):
+                raise RuntimeError('Unknown partial source intention reference is preserved')
+            references[reference['directory']] = reference
+    retired = set()
+    for name, reference in references.items():
+        directory = Path(name)
+        if (directory.is_absolute() or len(directory.parts) != 3 or directory.parts[0] != '.soundbox'
+                or directory.parts[1] not in {'stock-ipod-recovery', 'dual-recovery'}
+                or '..' in directory.parts or '\\' in name):
+            raise RuntimeError('Partial source intention escaped its transaction')
+        plan = _read_plan(session, directory)
+        if (plan.get('partial_export_receipt') != reference.get('seal')
+                or plan.get('transaction_state') not in {'committed', 'rolled back'}):
+            raise RuntimeError('Unfinished or foreign partial receipt remains protected')
+        entity = _partial_receipt_entity(session, directory, plan)
+        if entity is None:
+            seal = reference['seal']
+            keys = seal.get('intended_playlist_keys')
+            matching = (native_playlists if seal.get('kind') == 'soundbox-ipod-partial-export'
+                        and native_playlists is not None else current_playlists)
+            if (not isinstance(keys, list) or any(type(key) is not str for key in keys)
+                    or len(set(keys)) != len(keys)):
+                raise RuntimeError('Retired partial intention lost its exact source binding')
+            if all(key in matching for key in keys) and hashlib.sha256(_intention_bytes(
+                    {key: matching[key] for key in keys})).hexdigest() == seal.get('intended_playlists_sha256'):
+                require_current()
+                retired.add(name)
+            continue
+        receipt = _read_metadata(session, entity.relative_path, 16 * 1024**2)
+        wanted = receipt.get('intended_playlists')
+        if not isinstance(wanted, dict):
+            raise RuntimeError('Partial receipt lost its source intention')
+        def clean(row):
+            return {key: value for key, value in row.items()
+                    if key not in {'partial_export_receipt', 'partial_export_receipts'}}
+        matching = (native_playlists if receipt.get('kind') == 'soundbox-ipod-partial-export'
+                    and native_playlists is not None else current_playlists)
+        if (wanted and all(type(key) is str and key for key in wanted)
+                and all(key not in matching for key in wanted)):
+            # Deleted intentions cannot be satisfied. Preserve their exact
+            # receipt and rollback payloads; no fresh capture grants custody.
+            require_current()
+            continue
+        if plan.get('payload_retirement', {}).get('complete') is not True:
+            raise RuntimeError('Unfinished or foreign partial receipt remains protected')
+        if any(key not in matching or clean(row) != clean(matching[key])
+               for key, row in wanted.items()):
+            continue
+        require_current()
+        plan['partial_export_receipt_retired'] = dict(kind='soundbox-partial-export-ack', version=1,
+            receipt_sha256=reference['seal']['sha256'], catalog_sha256=catalog_sha256)
+        session.atomic_write(directory / 'plan.json', json.dumps(plan, sort_keys=True).encode('utf-8'))
+        stock_delete.retire(session, entity, directory / '.partial-export.pending', before_unlink=require_current)
+        retired.add(name)
+    return retired
 
 
 def _pending(session: Any, root: Path) -> dict:
@@ -210,6 +359,7 @@ class RecoveryPayloads:
                 or plan.get('target') != str(session.target)
                 or tuple(plan.get('mount_identity') or ()) != self.mount_identity):
             raise RuntimeError('Unfinished recovery payloads must be preserved')
+        partial_receipt = _partial_receipt_entity(session, self.directory, plan)
         present, directories = self._inventory(session)
         # FAT spelling is NFD/case-insensitive even when the captured plan used
         # NFC. Matching a spelling never replaces the exact entity guards below.
@@ -222,6 +372,11 @@ class RecoveryPayloads:
                 or len(known_directories) != len(self.directories)):
             raise RuntimeError('Recovery required: ambiguous filesystem spellings are preserved')
         metadata = {self.directory / name for name in _METADATA}
+        if partial_receipt is not None:
+            metadata.add(partial_receipt.relative_path)
+        # A successful receipt check also admits its acknowledged sealed state.
+        if plan.get('partial_export_receipt') is not None:
+            metadata.add(self.directory / ('._' + _PARTIAL_RECEIPT))
         metadata_keys = {stock_delete.path_key(path) for path in metadata}
         for key in metadata_keys & observed.keys():
             path = observed[key]
@@ -260,6 +415,8 @@ class RecoveryPayloads:
                           if stock_delete.path_key(item.relative_path) in observed),
                          key=lambda item: not item.relative_path.name.startswith('._'))
         for index, item in enumerate(ordered):
+            if partial_receipt is not None:
+                stock_delete.verify(session, partial_receipt)
             if stock_delete.capture(session, item.relative_path) is not None:
                 stock_delete.retire(session, item, claims / f'{index:08d}.pending')
         remaining, directories = current._inventory(session)
@@ -306,8 +463,20 @@ def resume_completed_payload_retirement(session: Any, family: str) -> tuple[str,
     for name, identity in entries.items():
         directory = root / name
         try:
-            if _directory_identity(session, directory) != tuple(identity):raise RuntimeError('Pending recovery directory was replaced')
+            observed = _directory_identity(session, directory)
+            if observed[1] != identity[1]:
+                raise RuntimeError('Pending recovery directory was replaced')
             plan = _read_plan(session, directory);row = plan.get('payload_retirement') or {}
+            if observed != tuple(identity):
+                # A remount can change st_dev. A completed transaction without
+                # a retirement record has no disposal work we can resume.
+                if ('payload_retirement' not in plan
+                        and plan.get('transaction_state') == 'committed'
+                        and plan.get('target') == str(session.target)
+                        and plan.get('mount_identity') == [identity[0], session.mount_identity[1]]
+                        and observed[0] == session.mount_identity[0]):
+                    continue
+                raise RuntimeError('Pending recovery directory identity changed across mounts')
             if row.get('format') != _RETIREMENT:continue
             if row.get('complete') is True:
                 _forget_pending(session, directory, tuple(identity));continue

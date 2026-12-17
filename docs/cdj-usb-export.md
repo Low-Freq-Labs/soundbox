@@ -10,8 +10,10 @@ The writer supports recognized writable FAT32/exFAT targets and the native class
 `export.pdb` and Plus `exportLibrary.db` catalogs. Plus uses the supported schema
 version 1000. Classic pages/indexes and both catalogs are validated from private
 copies. Stable DB/WAL capture is separate from live SQL; unknown layouts and active
-or unreconciled companions refuse writes. Device ownership is shared with every
-other operation on the physical mount, including an iPod's separate USB role.
+or unreconciled companions refuse writes. Separate physical devices export in
+parallel. The CDJ role and the disjoint iPod transaction have independent planning
+and outcomes, with one copy stream on their shared physical device. Physical Eject
+still requires all affected owners to join.
 
 CDJ export owns the selected changes beneath `PIONEER`, `Contents` and
 `.soundbox-cdj`; it does not claim exclusive ownership of the drive. Configure may
@@ -38,14 +40,23 @@ synthetic playlist. Authored duplicate occurrences and distinct native records
 sharing a media file retain their separate identities.
 
 A sole connected target is preselected; multiple targets start unchecked. Checked
-targets run serially with fresh source and mount checks for each. Cancel clears
-the remaining targets. New exports need no second prepared-plan confirmation;
+CDJ targets use independent expandable sessions. Additional playlists are
+acknowledged immediately and planned in the background against retained captures
+and reservations. A planning spinner replaces uncertain percentage/total metrics
+while the current filename and verified count remain visible. Resolved metrics
+count unique requested audio; retained and overlapping media are not recopied.
+Successor catalog publication checks the actual predecessor's readback and current
+source/mount authority. Cancel affects only that target's session and additions.
+New exports need no second prepared-plan confirmation;
 replacement of named existing playlists keeps its overwrite confirmation.
 
 Export is additive. Only selected playlists are reconciled; unrelated native
 playlists, collection-only songs and differences between classic and Plus remain.
-A selected replacement removes its old memberships, but shared assets survive
-while either catalog references them. There is no whole-drive orphan sweep.
+A same-name replacement matches within the resolved destination folder, retaining
+exact known source bindings and refusing ambiguity. It replaces old memberships;
+removed songs stay in the collection while any surviving playlist references them.
+Shared assets survive while either catalog references them, and physical cleanup
+requires exact ownership. There is no whole-drive orphan sweep.
 Unchanged explicit exports can finish without rewriting data.
 
 Delete reviews exact native leaves and IDs. A folder checkbox explicitly captures
@@ -103,16 +114,28 @@ bytes remain device-local. Playlist exports preserve player/mixer files exactly.
 rekordbox desktop global Quantize is never read or changed.
 
 Selected USB songs load their own audio and analysis, without substituting Mac
-media or desktop cue overlays. USB Track Info is read-only. Its selected native
-cover is captured through pinned no-follow descriptors, bounded at 8 MiB and
-decoded off-thread before the first visible frame. It never substitutes the Mac
-artwork cache. Hierarchy, selection, scroll and settings drafts survive navigation.
+media or desktop cue overlays. USB Track Info is read-only and opens from the
+presented local snapshot during exports. Selected native cover preparation uses
+pinned no-follow descriptors, bounded at 8 MiB, on an owned worker before opening.
+The Info gesture performs no device reads or decoding; uncached artwork is
+explicitly unavailable. It never substitutes the Mac artwork cache. Hierarchy,
+selection, scroll and settings drafts survive navigation and deferred refresh.
 
 Progress separates checking, copying, library writing and finalization. Copying
 uses actual bytes and unique completed songs; other phases avoid guessed totals.
-Completion requires the joined successful result. A successful write invalidates
-visible song rows without starting a final device scan; a deliberate visit reads
-current metadata. Failed, cancelled and unchanged actions retain the previous view.
+Completion requires the joined successful result and bounded destination-catalog
+readback before manifest acknowledgement. Last-loaded songs/settings remain
+visible with an accurate refresh status until a deliberate visit reads current
+metadata; ordinary exports start no final catalog scan.
+
+Explicit Cancel stops new songs and finalizes usable verified media and its
+required analysis/artwork in both catalogs. Replacing a playlist publishes the
+usable portion of the new requested membership. Zero usable songs preserve its
+previous version; unrelated/unstarted playlists remain. A separate versioned
+local receipt retains the full intention. Cancel reports saved/intended songs
+after readback without 100% or success. Later Export continues; CDJ has no Sync.
+Disconnect, stale authority, ordinary failure and shutdown do not authorize a
+partial generation. Publication/readback failures keep recoverable prior state.
 
 ## Reformat and Eject
 

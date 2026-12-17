@@ -26,6 +26,7 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
+from .cache_locks import cache_lock, source_index_rows
 from .preparation_inventory import PreparationInventory, signature
 from .operation_control import checkpoint
 from .stock_artwork_links import NativeArtworkReference, NativeArtworkReferences
@@ -360,6 +361,17 @@ class RenderedStockArtwork:
         return len(self.artwork_db) + sum(item.size for item in self.ithmb_files)
 
 
+@dataclass(frozen=True)
+class StockArtworkPlanningBaseline:
+    """Virtual predecessor metadata, never a current device observation.
+
+    A successor appends prepared pixels; it cannot reuse unobserved holes.
+    Actual predecessor file epochs must bind after its joined publication.
+    """
+    database: bytes
+    files: dict[str, tuple[int, int]]
+
+
 class StockArtworkCache:
     """Disposable content-addressed derivatives, isolated by pixel profile."""
 
@@ -382,6 +394,7 @@ class StockArtworkCache:
         except (OSError, ValueError):
             self._source_index = {}
         self._source_index_dirty = False
+        self._source_updates: dict[str, dict] = {}
         self._preparation = PreparationInventory(self.root / self.profile / 'preparation-index.json')
 
     def for_profile(self, profile: str) -> StockArtworkCache:
@@ -413,15 +426,16 @@ class StockArtworkCache:
         self._preparation.remember(str(image_path), before, self.preparation_signature(image_path))
 
     def _save_source_index(self) -> None:
-        if not self._source_index_dirty:
-            return
-        _atomic_write(
-            self._source_index_path,
-            json.dumps(
-                self._source_index, indent=2, sort_keys=True,
-            ).encode("utf-8") + b"\n",
-        )
-        self._source_index_dirty = False
+        with cache_lock(self._source_index_path):
+            if not self._source_index_dirty:
+                return
+            current=source_index_rows(self._source_index_path)
+            current.update(self._source_updates)
+            _atomic_write(self._source_index_path,
+                json.dumps(current,indent=2,sort_keys=True).encode('utf-8')+b'\n')
+            self._source_index=current
+            self._source_updates.clear()
+            self._source_index_dirty=False
 
     def flush_source_index(self) -> None:
         """Persist pending source-stat lookups after a preparation batch."""
@@ -438,9 +452,11 @@ class StockArtworkCache:
             "ctime_ns": stat.st_ctime_ns,
             "source_sha256": sha256,
         }
-        if self._source_index.get(key) != row:
-            self._source_index[key] = row
-            self._source_index_dirty = True
+        with cache_lock(self._source_index_path):
+            if self._source_index.get(key) != row:
+                self._source_index[key] = row
+                self._source_updates[key] = row
+                self._source_index_dirty = True
 
     def _entry(self, cache_key: str) -> Path:
         return self.root / self.profile / cache_key[:2] / cache_key
@@ -571,6 +587,12 @@ class StockArtworkCache:
         source_size = len(data)
         checkpoint()
         cache_key = self._cache_key(source_sha256)
+        with cache_lock(self._entry(cache_key) / '.encoding'):
+            return self._prepare_captured(path,canonical,data,stat,source_sha256,source_size,
+                cache_key,verify_cache=verify_cache,save_index=save_index)
+
+    def _prepare_captured(self,path,canonical,data,stat,source_sha256,source_size,cache_key,
+                          *,verify_cache,save_index) -> PreparedStockArtwork:
         ready = self._load(
             cache_key,
             source_sha256=source_sha256,
@@ -1356,6 +1378,7 @@ def render_incremental_stock_artwork(
     known_artwork: dict[str, dict[str, Any]] | None = None,
     expected_artwork_database: bytes | None = None,
     native_references: NativeArtworkReferences | None = None,
+    planning_baseline: StockArtworkPlanningBaseline | None = None,
 ) -> RenderedStockArtwork | None:
     """Render an ArtworkDB while touching only currently unreferenced slots.
 
@@ -1369,7 +1392,12 @@ def render_incremental_stock_artwork(
     )
 
     artwork_dir = Path(existing_artwork_dir)
-    reference, existing, file_state = read_stock_artwork_slots(artwork_dir)
+    if planning_baseline is None:
+        reference, existing, file_state = read_stock_artwork_slots(artwork_dir)
+    else:
+        reference = planning_baseline.database
+        existing = parse_stock_artwork_slots(reference)
+        file_state = planning_baseline.files
     if expected_artwork_database is not None and reference != expected_artwork_database:
         raise StockArtworkError("ArtworkDB changed before incremental rendering")
     if not reference:
@@ -1396,7 +1424,7 @@ def render_incremental_stock_artwork(
             referenced[slot.filename(fid)].add(offset)
     free = {}
     final_sizes = {name: row[0] for name,row in file_state.items()}
-    for name in file_state:
+    for name in (() if planning_baseline is not None else file_state):
         fid, _ordinal = artwork_file_identity(name)
         size = _pixel_size(formats, fid)
         free[name] = _FreeArtworkSlots([offset for offset in

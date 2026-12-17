@@ -284,6 +284,14 @@ def plan_export(library, playlists, target, *, token, volume_uuid, all_playlists
             signature=input_signature(dto,extras[str(dto['id'])],assets[i].get('artwork','')),
             source=contracts[i]) for i,dto in enumerate(captured['tracks'])}
         remember_standalone(plan.manifest, previous, library, standalone)
+        plan.partial_track_ids=tuple(int(dto['device']['id']) for dto in request['tracks'])
+        plan.partial_playlist_ids=tuple(int(dto['device_id']) for dto in request['playlists'])
+        device_playlists={dto['id']:int(dto['device_id']) for dto in request['playlists']}
+        plan.partial_nodes=tuple(dict(id=int(dto['device_id']), parent=device_playlists.get(dto['parent_id'],0),
+            name=dto['name'], folder=dto['folder'],
+            tracks=[int(request['tracks'][index]['device']['id']) for index in dto['track_indices']])
+            for dto in request['playlists'])
+        remember_capture(plan,captured,tracks,source=(str(library.source),library.source_kind,library.source_library_id))
         return plan
     except Exception:
         workspace.cleanup()
@@ -466,3 +474,89 @@ def verify(target, *, token, volume_uuid, deep=False, should_cancel=lambda:False
             result['advisories' if profile else 'managed_issues'].append(
                 path+(': profile changed; current settings will be preserved' if profile else ': bytes changed'))
     return result
+
+
+def _capture_binding(track):
+    return (track.track_id,track.native_id,track.source_uuid,str(track.path),str(track.native_path))
+
+
+def remember_capture(plan, captured, tracks, *, source, base=None, fresh_ids=None):
+    """Retain frozen source rows for additions; this RAM cache grants no source write."""
+    records=dict((base or {}).get('tracks',{}))
+    extras=dict((base or {}).get('track_extras',{}))
+    for row in captured['tracks']:
+        key=int(row['id'])
+        if fresh_ids is None or key in fresh_ids:records[key]=row
+    for row in captured['track_extras']:
+        key=int(row['source_id'])
+        if fresh_ids is None or key in fresh_ids:extras[key]=row
+    plan.captured_metadata=dict(db_id=captured['db_id'],source=source,tracks=records,track_extras=extras,
+                               my_tags=captured['my_tags'])
+    plan.captured_bindings.update({int(track.native_id):_capture_binding(track) for track in tracks})
+
+
+def _candidate_library(plan):
+    """Reuse the verified local renderer view without opening the USB catalogs."""
+    from .cdj_usb import CdjLibrary,CdjPlaylist,CdjSong,PROFILE_FILES,display_values,CdjReadSession
+    view=plan.manifest['view']
+    files=[]
+    reader=CdjReadSession(plan.candidate,plan.candidate.stat().st_dev)
+    try:
+        for path in (*DATABASE_FILES,*('PIONEER/'+name for name in PROFILE_FILES)):
+            expected=plan.manifest['files'].get(path)
+            if expected is None:continue
+            if expected['size']>64*1024*1024:
+                raise ValueError('Export candidate metadata exceeds its bound')
+            raw=reader.read(path,limit=expected['size'])
+            if len(raw)!=expected['size'] or digest(raw)!=expected['sha256']:
+                raise ValueError('Export candidate changed before admission of its additions')
+            files.append((path,raw))
+    finally:
+        reader.close()
+    if not set(DATABASE_FILES)<=dict(files).keys():
+        raise ValueError('An export addition requires both prepared native catalogs')
+    display={}
+    raw_display=dict(files).get('PIONEER/DEVSETTING.DAT')
+    if raw_display is not None:
+        try:display=display_values(raw_display)
+        except ValueError:display=dict.fromkeys(DISPLAY_FIELDS,'Unsupported')
+    playlists=tuple(CdjPlaylist(str(row['id']),str(row['parent']),row['title'],row['folder'],
+        tuple(tuple(entry) for entry in row['entries'])) for row in view['playlists'])
+    songs=tuple(CdjSong(str(row['id']),row['audio'],row['title'],row['artist'],int(row['bpm']),row['key'],
+        int(row['duration']),int(row['bitrate']),row['genre'],row['date_added'],row['analysis'],row['artwork'],
+        str(row['source_id']),str(row['master_db_id']),row.get('info',{})) for row in view['track_rows'])
+    preferences=view.get('preferences',{})
+    return CdjLibrary(playlists,view['name'],view['background_plus'],view['background_classic'],
+        tuple(display.items()),view.get('tag_master_id',0),tuple(files),
+        digest(json.dumps(preferences,sort_keys=True,separators=(',',':')).encode()),True,
+        tuple(sorted({int(row['master_db_id']) for row in view['track_rows']})),songs,preferences,view)
+
+
+def extend_export(base_plan, library, playlists, *, titles=None, artists=None, art_cache=None,
+                  standalone=(), should_cancel=lambda:False, on_progress=lambda *_:None):
+    """Stage only a session's new source IDs against its exact predicted predecessor.
+
+    Planning can overlap the predecessor's copies. Publication still requires
+    its successful manifest and affected catalog bytes through normal fresh CAS.
+    The caller retains the base workspace until this function has returned.
+    """
+    if base_plan.captured_metadata is None:
+        raise ValueError('This export has no captured source rows for safe extension')
+    if (int(library.source_library_id)!=base_plan.manifest['db_id']
+            or base_plan.captured_metadata.get('source')!=(str(library.source),library.source_kind,library.source_library_id)):
+        raise ValueError('An export addition belongs to another source library')
+    from .export_snapshot import source_paths
+    from .cdj_incremental import plan_incremental
+    from .cdj_transaction import _json
+    session=CdjSession(base_plan.target,list(source_paths(library,standalone)),
+        token=base_plan.mount_identity[0],volume_uuid=base_plan.volume_uuid,target_role=base_plan.target_role)
+    if session.mount_identity!=base_plan.mount_identity or session.ipod_control_identity!=base_plan.ipod_control_identity:
+        raise ValueError('Connected USB changed before its export addition')
+    native=_candidate_library(base_plan)
+    context=dict(metadata=base_plan.captured_metadata,bindings=base_plan.captured_bindings,
+                 base_manifest=base_plan.manifest)
+    return plan_incremental(library,playlists,session,base_plan.manifest,
+        titles=titles,artists=artists,art_cache=art_cache,should_cancel=should_cancel,
+        on_progress=on_progress,recovery_root=base_plan.recovery_root,additive=True,native=native,
+        standalone=standalone,baseline_manifest=_json(base_plan.manifest),
+        extension=context)

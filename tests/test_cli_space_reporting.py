@@ -56,18 +56,19 @@ class CliConflictReporting(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as output:result=cli._cmd_sync(self.args)
         return result,output.getvalue()
 
-    def test_audio_conflict_preserves_equal_size_foreign_file_and_omits_its_playlist_reference(self):
+    def test_audio_conflict_preserves_equal_size_foreign_file_without_partial_playlist_publication(self):
         self.audio.parent.mkdir(parents=True);self.audio.write_bytes(b'ZZZZ');entity=self.audio.stat().st_ino
         with mock.patch.object(cli.sync_mod,'clean_applefiles') as clean:code,text=self.run_cli()
         self.assertEqual(code,1);clean.assert_not_called()
         self.assertEqual(self.audio.read_bytes(),b'ZZZZ');self.assertEqual(self.audio.stat().st_ino,entity)
-        lines=self.playlist.read_text().splitlines()
-        self.assertNotIn('/Music/Artist/First/First.wav',lines)
-        self.assertIn('/Music/Artist/Second/Second.wav',lines)
-        self.assertIn('# INCOMPLETE:',self.playlist.read_text())
+        self.assertFalse(self.playlist.exists())
+        self.assertIn('Conflicts (skipped)  : 1',text)
         self.assertIn('Export incomplete',text)
-        self.assertNotIn('/Music/Artist/First/First.wav',manifest.load(self.target)['files'])
+        saved=manifest.load(self.target)
+        self.assertNotIn('/Music/Artist/First/First.wav',saved['files'])
+        self.assertEqual(saved['playlists'],{})
         self.assertEqual(self.first.read_bytes(),b'AAAA')
+        self.assertEqual(self.second.read_bytes(),b'BBBBBB')
 
     def test_unowned_playlist_conflict_returns_failure_without_claiming_it_was_written(self):
         self.playlist.parent.mkdir(parents=True);self.playlist.write_bytes(b'user playlist')

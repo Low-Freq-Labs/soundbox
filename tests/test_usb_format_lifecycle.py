@@ -13,6 +13,8 @@ from desktop.cdj import CdjDeviceMixin
 from desktop.device_browser import DeviceBrowserMixin
 from soundbox.device_operations import DeviceOperationCoordinator, DeviceCommand, DeviceSessionIdentity, Phase
 from soundbox.library import Library
+from soundbox.device_profile import DeviceProfile
+from desktop.devices import DeviceFacts
 from soundbox.usb_format import FormatTarget
 
 
@@ -357,7 +359,12 @@ class FormatLifecycleTests(unittest.TestCase):
         self.host._usb_format_device='/fixture/USB'
         self.host._usb_format_volumes=('/fixture/USB',)
         self.host._usb_format_started=True
-        self.host._device_profiles['/fixture/OTHER']=SimpleNamespace(kind='generic_usb')
+        profile=DeviceProfile('generic_usb','USB','exfat',False,False,False,False,False)
+        self.host._device_profiles.update({'/fixture/USB':profile,'/fixture/OTHER':profile})
+        self.host._device_mount_tokens['/fixture/OTHER']=92
+        for path,token in self.host._device_mount_tokens.items():
+            self.host._device_coordinator.observe(DeviceSessionIdentity(path,token))
+        self.enterContext(mock.patch('desktop.app.device_facts', return_value=DeviceFacts(volume_uuid='fixture',writable=True)))
         self.host.device_sync_btn=QPushButton(self.host)
         self.host.eject_btn=QPushButton(self.host)
         self.host._current_device_path='/fixture/OTHER'

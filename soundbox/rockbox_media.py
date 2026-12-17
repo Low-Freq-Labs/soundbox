@@ -11,24 +11,32 @@ plus a dimensionless fallback for other themes.
 from __future__ import annotations
 
 import hashlib
+import fcntl
 import json
 import logging
 import os
-import shutil
 import stat as stat_mod
 import struct
 import tempfile
+from contextlib import ExitStack, contextmanager
+from threading import Lock, RLock
+from weakref import WeakValueDictionary
 from dataclasses import asdict, dataclass, replace, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from .sync import DeviceSession
 
 import mutagen
 from mutagen.flac import FLAC
 from mutagen.id3 import ID3, TIT2, TPE1
 from mutagen.mp4 import MP4
+from mutagen.mp3 import MP3
 
 from .operation_control import OperationCancelled, checkpoint, phase_progress, record_metric
 from . import artencode
+from .cache_locks import cache_lock, source_index_rows
 
 
 MEDIA_PROFILE = "rockbox-no-embedded-art-v1"
@@ -129,7 +137,7 @@ class InterruptedFileVerifier:
                 and stat_mod.S_ISREG(after.st_mode))
 
 
-def _embedded_picture_count(path: Path) -> int:
+def _inspect_audio(path: Path):
     try:
         audio = mutagen.File(path)
     except Exception as exc:
@@ -137,6 +145,14 @@ def _embedded_picture_count(path: Path) -> int:
             f"Could not inspect embedded artwork in {path}: {exc}") from exc
     if audio is None:
         raise RockboxMediaError(f"Could not identify audio container: {path}")
+    return audio
+
+
+def _embedded_picture_count(path: Path) -> int:
+    return _picture_count(_inspect_audio(path))
+
+
+def _picture_count(audio) -> int:
     count = len(getattr(audio, "pictures", ()) or ())
     tags = getattr(audio, "tags", None)
     if isinstance(tags, ID3):
@@ -151,7 +167,14 @@ def _embedded_picture_count(path: Path) -> int:
 
 def _technical_signature(path: Path) -> tuple[Any, ...]:
     try:
-        audio = mutagen.File(path)
+        return _technical_signature_from_audio(path, mutagen.File(path))
+    except Exception as exc:
+        raise RockboxMediaError(
+            f"Could not verify audio properties in {path}: {exc}") from exc
+
+
+def _technical_signature_from_audio(path: Path, audio) -> tuple[Any, ...]:
+    try:
         info = getattr(audio, "info", None)
         if audio is None or info is None:
             raise ValueError("no audio information")
@@ -177,6 +200,20 @@ def _technical_signature(path: Path) -> tuple[Any, ...]:
     except Exception as exc:
         raise RockboxMediaError(
             f"Could not verify audio properties in {path}: {exc}") from exc
+
+
+def _audio_properties(audio, path: Path) -> tuple[float, int, int, int, int] | None:
+    """Carry only scalar decoder facts from the verified final local payload."""
+    if path.suffix.lower() == ".mp3" and not isinstance(audio, MP3):
+        return None
+    try:
+        info = audio.info
+        return (float(info.length), int(info.sample_rate),
+                int(getattr(info, "channels", 0) or 0),
+                int(getattr(info, "bitrate", 0) or 0),
+                int(getattr(info, "layer", 0) or 0))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
 
 
 def _hash_ranges(path: Path, ranges: list[tuple[int, int]]) -> str:
@@ -332,7 +369,7 @@ def _strip_embedded_pictures(path: Path) -> int:
     audio = mutagen.File(path)
     if audio is None:
         raise RockboxMediaError(f"Could not identify audio container: {path}")
-    count = _embedded_picture_count(path)
+    count = _picture_count(audio)
     if not count:
         return 0
     tags = getattr(audio, "tags", None)
@@ -587,6 +624,206 @@ class PreparedRockboxMedia:
     source_ctime_ns: int = 0
     source_device: int = 0
     source_inode: int = 0
+    _lease: Any = field(default=None, repr=False, compare=False)
+    _audio_properties: tuple[float, int, int, int, int] | None = field(
+        default=None, repr=False, compare=False)
+
+
+class _MediaEntry:
+    def __init__(self):
+        self.lock = RLock()
+        self.references: set[object] = set()
+        self.prepared: PreparedRockboxMedia | None = None
+        self.entities: tuple = ()
+        self.session: _CacheRoot | None = None
+        self.directory: _EntryDirectorySession | None = None
+
+    def close_directory(self) -> None:
+        directory = self.directory
+        self.directory = None
+        if directory is not None:
+            directory.close()
+
+    def __del__(self):
+        self.close_directory()
+
+
+@dataclass(frozen=True)
+class _CacheRoot:
+    """Captured private staging root; no device or source-write authority."""
+    target: Path
+    mount_identity: tuple[int, int]
+
+    @classmethod
+    def capture(cls, target: Path) -> _CacheRoot:
+        details = target.stat()
+        if not stat_mod.S_ISDIR(details.st_mode):
+            raise RockboxMediaError('Rockbox staging root is not a directory')
+        return cls(target, (details.st_dev, details.st_ino))
+
+    def revalidate(self) -> None:
+        current = self.target.resolve(strict=True)
+        details = current.stat()
+        if (current != self.target
+                or (details.st_dev, details.st_ino) != self.mount_identity):
+            raise RockboxMediaError('Rockbox staging root changed after admission')
+
+
+class _EntryDirectorySession:
+    """Pinned sibling directories with fresh guards at every metadata phase.
+
+    Bounded plan/materialize consumers may retain these three directory FDs
+    through the last lease. Eager multi-song preparation uses short phases.
+    Leaf claims still use stock_delete's exclusive move and open-file proof.
+    """
+    def __init__(self, base: _CacheRoot, entry: Path, root: int, profile: int, directory: int):
+        self.base = base
+        self.target = base.target
+        self.mount_identity = base.mount_identity
+        self.entry = entry
+        self.root = root
+        self.profile = profile
+        self.directory = directory
+        self.profile_name = entry.parent.name
+        self.entry_name = entry.name
+        self.profile_identity = self._identity(os.fstat(profile))
+        self.entry_identity = self._identity(os.fstat(directory))
+        self.root_path = self._descriptor_path()
+        self._descriptors: ExitStack | None = None
+
+    def close(self) -> None:
+        descriptors = self._descriptors
+        self._descriptors = None
+        if descriptors is not None:
+            descriptors.close()
+
+    def _descriptor_path(self) -> bytes | None:
+        command = getattr(fcntl, 'F_GETPATH', None)
+        if command is None:
+            return None
+        # macOS sys/fcntl.h returns the current full FD path into MAXPATHLEN
+        # (1024) bytes. Renaming an ancestor changes this even when a symlink
+        # makes the old spelling resolve to the very same open directory.
+        result = fcntl.fcntl(self.root, command, bytes(1024))
+        path, separator, _ = result.partition(b'\0')
+        if not path or not separator:
+            raise RockboxMediaError('Rockbox staging descriptor path is unavailable')
+        return path
+
+    def _require_root_path(self) -> None:
+        if self.root_path is not None and self._descriptor_path() != self.root_path:
+            raise RockboxMediaError('Rockbox staging root alias changed during its owned metadata phase')
+
+    @staticmethod
+    def _identity(details):
+        return details.st_dev, details.st_ino
+
+    def _namespace_current(self):
+        root = self.target.lstat()
+        profile = os.stat(self.profile_name, dir_fd=self.root, follow_symlinks=False)
+        entry = os.stat(self.entry_name, dir_fd=self.profile, follow_symlinks=False)
+        if (not all(stat_mod.S_ISDIR(row.st_mode) for row in (root, profile, entry))
+                or self._identity(root) != self.mount_identity
+                or self._identity(profile) != self.profile_identity
+                or self._identity(entry) != self.entry_identity):
+            raise RockboxMediaError('Rockbox staging directory changed during its owned metadata phase')
+
+    def revalidate(self) -> None:
+        if self.root_path is None:
+            self.base.revalidate()
+        else:
+            self._require_root_path()
+        self._namespace_current()
+
+    def validate_phase(self) -> None:
+        self.base.revalidate()
+        self._require_root_path()
+        self._namespace_current()
+
+    @contextmanager
+    def parent_fd(self, path: Path, *, create: bool = False) -> Iterator[tuple[int, str]]:
+        candidate = path if path.is_absolute() else self.target / path
+        if candidate.parent != self.entry or candidate.name in {'', '.', '..'}:
+            raise RockboxMediaError('Rockbox staging operation escaped its exact entry')
+        # This access itself reads only already pinned descriptors. Claiming
+        # and unlinking call revalidate(); read-only batches revalidate on exit.
+        yield self.directory, candidate.name
+
+
+def _open_entry_directory(base: _CacheRoot, entry: Path) -> _EntryDirectorySession:
+    relative = entry.relative_to(base.target)
+    if len(relative.parts) != 2:
+        raise RockboxMediaError('Unexpected Rockbox staging directory scope')
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    with ExitStack() as descriptors:
+        root = os.open(base.target, flags)
+        descriptors.callback(os.close, root)
+        if (os.fstat(root).st_dev, os.fstat(root).st_ino) != base.mount_identity:
+            raise RockboxMediaError('Rockbox staging root changed before metadata admission')
+        profile = os.open(relative.parts[0], flags, dir_fd=root)
+        descriptors.callback(os.close, profile)
+        directory = os.open(relative.parts[1], flags, dir_fd=profile)
+        descriptors.callback(os.close, directory)
+        session = _EntryDirectorySession(base, entry, root, profile, directory)
+        session._descriptors = descriptors.pop_all()
+        return session
+
+
+@contextmanager
+def _entry_directory(base: _CacheRoot, entry: Path, *,
+                     retained: _EntryDirectorySession | None = None) -> Iterator[DeviceSession]:
+    session = retained if retained is not None else _open_entry_directory(base, entry)
+    try:
+        if session.base != base or session.entry != entry or session._descriptors is None:
+            raise RockboxMediaError('Rockbox directory proof belongs to another entry')
+        session.validate_phase()
+        yield cast('DeviceSession', session)
+        # Admission bound the full canonical path. The pinned FD path and all
+        # named directory identities prove the same namespace on exit; systems
+        # without F_GETPATH retain the full path-resolution fallback.
+        session.revalidate()
+    finally:
+        if retained is None:
+            session.close()
+
+
+_MEDIA_ENTRIES: WeakValueDictionary = WeakValueDictionary()
+_MEDIA_ENTRIES_LOCK = Lock()
+
+
+def _media_entry(path: Path, *, canonical: bool = False) -> _MediaEntry:
+    # A registry key coordinates leases only; it grants no file authority.
+    key = str(path if canonical else path.resolve(strict=False))
+    with _MEDIA_ENTRIES_LOCK:
+        entry = _MEDIA_ENTRIES.get(key)
+        if entry is None:
+            entry = _MediaEntry()
+            _MEDIA_ENTRIES[key] = entry
+        return entry
+
+
+class _MediaLease:
+    def __init__(self, cache, entry):
+        self.cache = cache
+        self.entry = entry
+        self.token = object()
+        self.closed = False
+        entry.references.add(self.token)
+
+    def close(self):
+        with self.entry.lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.entry.references.discard(self.token)
+            if not self.entry.references:
+                self.cache._discard_entry(self.entry)
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass  # Explicit discard reports failures; abandoned ownership preserves foreign occupants.
 
 
 @dataclass(frozen=True)
@@ -635,17 +872,24 @@ class RockboxMediaCache:
             self, source: str | Path, *, title: str | None = None,
             artist: str | None = None, expected_sha256: str | None = None,
             expected_size: int | None = None,
+            _retain_directory: bool = False,
     ) -> PreparedRockboxMedia:
         original = Path(source).expanduser().resolve(strict=True)
+        staging_root = self.root.resolve(strict=False)
+        acquisition_owner=_media_entry(staging_root / '.acquisition-owner', canonical=True)
+        acquisition_token=object()
+        with acquisition_owner.lock:
+            acquisition_owner.references.add(acquisition_token)
         try:
             checkpoint()
             with acquire_source(
                 SourceContract(original, expected_size, expected_sha256),
-                self.root / "acquisition",
+                staging_root / "acquisition",
             ) as snapshot:
                 prepared = self._prepare_local(
                     snapshot.path, title=title, artist=artist,
-                    source_hash=snapshot.sha256)
+                    source_hash=snapshot.sha256,
+                    retain_directory=_retain_directory, staging_root=staging_root)
                 return replace(
                     prepared, source=original,
                     source_sha256=snapshot.sha256, source_size=snapshot.size,
@@ -658,11 +902,14 @@ class RockboxMediaCache:
         except SourceAcquisitionError as exc:
             raise RockboxMediaError(str(exc)) from exc
         finally:
-            try:
-                (self.root / "acquisition").rmdir()
-                self.root.rmdir()
-            except OSError:
-                pass
+            with acquisition_owner.lock:
+                acquisition_owner.references.discard(acquisition_token)
+                if not acquisition_owner.references:
+                    try:
+                        (self.root / "acquisition").rmdir()
+                        self.root.rmdir()
+                    except OSError:
+                        pass
 
     def _prepare_local(
             self,
@@ -671,19 +918,72 @@ class RockboxMediaCache:
             title: str | None = None,
             artist: str | None = None,
             source_hash: str,
+            retain_directory: bool,
+            staging_root: Path,
     ) -> PreparedRockboxMedia:
         original = Path(source).expanduser().resolve(strict=True)
         checkpoint()
         phase_progress("Preparing audio", 0, original.stat().st_size, original.name)
-        count = _embedded_picture_count(original)
+        source_audio = _inspect_audio(original)
+        count = _picture_count(source_audio)
         checkpoint()
         normalize_tags = title is not None or artist is not None
         if normalize_tags and (title is None or artist is None):
             raise RockboxMediaError(
                 "Rockbox display metadata requires both title and artist")
         profile = NORMALIZED_MEDIA_PROFILE if normalize_tags else MEDIA_PROFILE
+        key = source_hash if not count and not normalize_tags else hashlib.sha256(json.dumps(
+            [profile, source_hash, title or "", artist or ""], ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8")).hexdigest()
+        entry = staging_root / profile / key
+        if any(path.is_symlink() for path in
+               (self.root,self.root/profile,entry,entry/original.name,entry/'manifest.json')):
+            raise RockboxMediaError('Refusing linked Rockbox staging')
+        owner = _media_entry(entry, canonical=True)
+        with owner.lock:
+            try:
+                if owner.references and owner.prepared is not None:
+                    if retain_directory and owner.directory is None:
+                        assert owner.session is not None
+                        owner.directory = _open_entry_directory(owner.session, entry)
+                    repair_metadata=self._verify_entry(owner, allow_metadata_repair=True)
+                    if repair_metadata:
+                        ready=owner.prepared
+                        row=dict(profile=profile,source_sha256=source_hash,
+                            source_size=original.stat().st_size,payload_sha256=ready.payload_sha256,
+                            payload_size=ready.payload_size,removed_images=count,
+                            title=title or '',artist=artist or '')
+                        self._repair_entry_metadata(
+                            owner, json.dumps(row, indent=2, sort_keys=True).encode() + b'\n')
+                    return replace(owner.prepared, _lease=_MediaLease(self, owner))
+                prepared = self._prepare_entry(original, title=title, artist=artist,
+                    source_hash=source_hash, count=count, profile=profile, entry=entry,
+                    source_audio=source_audio)
+                from .stock_delete import capture
+                root_session = _CacheRoot.capture(entry.parent.parent)
+                directory = _open_entry_directory(root_session, entry) if retain_directory else None
+                try:
+                    with _entry_directory(root_session, entry, retained=directory) as directory_session:
+                        entities = tuple(capture(directory_session, path) for path in
+                            (prepared.payload, prepared.payload.parent / 'manifest.json') if path.exists())
+                    if not entities or any(entity is None for entity in entities):
+                        raise RockboxMediaError('Prepared Rockbox staging lost its file ownership')
+                    owner.prepared = prepared
+                    owner.entities = entities
+                    owner.session = root_session
+                    owner.directory = directory
+                    return replace(prepared, _lease=_MediaLease(self, owner))
+                except BaseException:
+                    if directory is not None:
+                        directory.close()
+                    raise
+            except BaseException:
+                owner.close_directory()
+                raise
+
+    def _prepare_entry(self, original, *, title, artist, source_hash, count, profile, entry, source_audio) -> PreparedRockboxMedia:
+        normalize_tags = title is not None or artist is not None
         if not count and not normalize_tags:
-            entry = self.root / profile / source_hash
             entry.mkdir(parents=True, exist_ok=True)
             payload = entry / original.name
             size = original.stat().st_size
@@ -691,12 +991,6 @@ class RockboxMediaCache:
             os.replace(original, payload)
             return PreparedRockboxMedia(
                 original, payload, False, 0, size, source_hash, profile)
-        key = hashlib.sha256(json.dumps(
-            [profile, source_hash, title or "", artist or ""],
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")).hexdigest()
-        entry = self.root / profile / key
         payload = entry / original.name
         manifest_path = entry / "manifest.json"
         try:
@@ -727,61 +1021,58 @@ class RockboxMediaCache:
 
         record_metric("transformations")
         entry.mkdir(parents=True, exist_ok=True)
-        fd, temp_name = tempfile.mkstemp(
-            prefix=f".{original.stem}.", suffix=original.suffix, dir=entry)
-        os.close(fd)
-        temp = Path(temp_name)
-        try:
+        # Acquisition already owns this unique disposable file. Transform it
+        # in place instead of creating and renaming another empty working file.
+        temp = original
+        checkpoint()
+        before_technical = _technical_signature_from_audio(original, source_audio)
+        checkpoint()
+        before_essence = _audio_essence(original)
+        checkpoint()
+        original_size = original.stat().st_size
+        # The acquired snapshot was just counted and remains unchanged.
+        # A zero count needs no stripping parse; the independently parsed
+        # post-normalization check below still proves no pictures remain.
+        removed = _strip_embedded_pictures(temp) if count else 0
+        checkpoint()
+        if normalize_tags:
+            assert title is not None and artist is not None
+            _normalize_display_tags(temp, title, artist)
             checkpoint()
-            before_technical = _technical_signature(original)
-            checkpoint()
-            before_essence = _audio_essence(original)
-            checkpoint()
-            original_size = original.stat().st_size
-            # The snapshot is disposable. Move it into the working derivative
-            # once its verification facts are captured, so RIFF rewriting never
-            # retains a third whole-track copy.
-            os.replace(original, temp)
-            removed = _strip_embedded_pictures(temp)
-            checkpoint()
-            if normalize_tags:
-                assert title is not None and artist is not None
-                _normalize_display_tags(temp, title, artist)
-                checkpoint()
-            if removed != count or _embedded_picture_count(temp):
-                raise RockboxMediaError(
-                    f"Embedded artwork remained after preparing {original}")
-            if _technical_signature(temp) != before_technical:
-                raise RockboxMediaError(
-                    f"Audio properties changed while preparing {original}")
-            if _audio_essence(temp) != before_essence:
-                raise RockboxMediaError(
-                    f"Audio payload changed while preparing {original}")
-            if normalize_tags and _display_tags(temp) != (title, artist):
-                raise RockboxMediaError(
-                    f"Rockbox display tags failed verification for {original}")
-            payload_hash = _sha256(temp)
-            checkpoint()
-            os.replace(temp, payload)
-            row = {
-                "profile": profile,
-                "source_sha256": source_hash,
-                "source_size": original_size,
-                "payload_sha256": payload_hash,
-                "payload_size": payload.stat().st_size,
-                "removed_images": removed,
-                "title": title or "",
-                "artist": artist or "",
-            }
-            _atomic_write(
-                manifest_path,
-                json.dumps(row, indent=2, sort_keys=True).encode("utf-8") + b"\n",
-            )
-            return PreparedRockboxMedia(
-                original, payload, True, removed, payload.stat().st_size,
-                payload_hash, profile)
-        finally:
-            temp.unlink(missing_ok=True)
+        final_audio = _inspect_audio(temp)
+        if removed != count or _picture_count(final_audio):
+            raise RockboxMediaError(
+                f"Embedded artwork remained after preparing {original}")
+        if _technical_signature_from_audio(temp, final_audio) != before_technical:
+            raise RockboxMediaError(
+                f"Audio properties changed while preparing {original}")
+        if _audio_essence(temp) != before_essence:
+            raise RockboxMediaError(
+                f"Audio payload changed while preparing {original}")
+        if normalize_tags and _display_tags(temp) != (title, artist):
+            raise RockboxMediaError(
+                f"Rockbox display tags failed verification for {original}")
+        payload_hash = _sha256(temp)
+        checkpoint()
+        os.replace(temp, payload)
+        row = {
+            "profile": profile,
+            "source_sha256": source_hash,
+            "source_size": original_size,
+            "payload_sha256": payload_hash,
+            "payload_size": payload.stat().st_size,
+            "removed_images": removed,
+            "title": title or "",
+            "artist": artist or "",
+        }
+        _atomic_write(
+            manifest_path,
+            json.dumps(row, indent=2, sort_keys=True).encode("utf-8") + b"\n",
+        )
+        return PreparedRockboxMedia(
+            original, payload, True, removed, payload.stat().st_size,
+            payload_hash, profile,
+            _audio_properties=_audio_properties(final_audio, payload))
 
     def _receipt_path(self, source: Path, title: str | None, artist: str | None) -> Path:
         key = hashlib.sha256(json.dumps(
@@ -846,15 +1137,17 @@ class RockboxMediaCache:
         receipt = self._read_receipt(original, title, artist)
         if receipt is not None:
             return receipt
-        prepared = self.prepare(original, title=title, artist=artist)
+        prepared = self.prepare(original, title=title, artist=artist, _retain_directory=True)
         try:
             source_hash = prepared.source_sha256
             payload_hash = prepared.payload_sha256 or source_hash
             # Validate stock policy against the same captured local bytes.
             # The stock adapter owns its allowlist; no cloud re-open is needed.
             from .stock_ipod import _stock_media_omission, _technical_audio
-            omission = _stock_media_omission(prepared.payload)
-            technical = None if omission else _technical_audio(prepared.payload)
+            omission = _stock_media_omission(
+                prepared.payload, audio_properties=prepared._audio_properties)
+            technical = None if omission else _technical_audio(
+                prepared.payload, audio_properties=prepared._audio_properties)
             planned = PlannedRockboxMedia(
                 source=prepared.source,
                 source_size=prepared.source_size,
@@ -1050,7 +1343,7 @@ class RockboxMediaCache:
             planned.source, title=planned.title, artist=planned.artist,
             expected_sha256=(planned.source_sha256
                              if planned.source_sha256_verified else None),
-            expected_size=planned.source_size)
+            expected_size=planned.source_size, _retain_directory=True)
         payload_hash = prepared.payload_sha256 or planned.payload_sha256
         if (
             prepared.source != planned.source
@@ -1069,7 +1362,7 @@ class RockboxMediaCache:
         """Discard one exact transformed entry without sweeping the cache."""
         if prepared.payload == prepared.source:
             return
-        profile_root = self.root / prepared.profile
+        profile_root = self.root.resolve(strict=False) / prepared.profile
         entry = prepared.payload.parent
         manifest_path = entry / "manifest.json"
         if (
@@ -1084,6 +1377,18 @@ class RockboxMediaCache:
         ):
             raise RockboxMediaError(
                 f"Refusing to discard unexpected Rockbox staging: {entry}")
+        if prepared._lease is not None:
+            owner=prepared._lease.entry
+            if owner.prepared is None or owner.prepared.payload!=prepared.payload:
+                raise RockboxMediaError('Rockbox staging lease belongs to another entry')
+            prepared._lease.close()
+            return
+        with _MEDIA_ENTRIES_LOCK:
+            owner=_MEDIA_ENTRIES.get(str(entry.resolve(strict=False)))
+        if owner is not None:
+            with owner.lock:
+                if owner.references:
+                    return  # A legacy unleased handle cannot retire another writer's payload.
         prepared.payload.unlink(missing_ok=True)
         manifest_path.unlink(missing_ok=True)
         try:
@@ -1094,8 +1399,151 @@ class RockboxMediaCache:
             # Another exact entry may be active in a concurrent small export.
             pass
 
+    def _verify_entry(self, owner, *, allow_metadata_repair=False, session=None):
+        from .stock_delete import capture, verify
+        if session is None:
+            if owner.session is None or owner.prepared is None:
+                raise RockboxMediaError('Rockbox staging lost its captured root ownership')
+            if (self.root != owner.session.target
+                    and self.root.resolve(strict=True) != owner.session.target):
+                raise RockboxMediaError('Rockbox staging root alias changed')
+            try:
+                with _entry_directory(owner.session, owner.prepared.payload.parent,
+                                      retained=owner.directory) as directory_session:
+                    return self._verify_entry(owner, allow_metadata_repair=allow_metadata_repair,
+                                              session=directory_session)
+            except BaseException:
+                owner.close_directory()
+                raise
+        repair=False
+        for entity in owner.entities:
+            if allow_metadata_repair and entity.relative_path.name=='manifest.json':
+                current=capture(session,entity.relative_path)
+                if current!=entity:
+                    if (current is None or current.epoch[:2]!=entity.epoch[:2]
+                            or current.epoch[5:]!=entity.epoch[5:]
+                            or current.parent_identity!=entity.parent_identity):
+                        raise RockboxMediaError('Active Rockbox staging metadata was replaced')
+                    repair=True
+            else:
+                verify(session,entity)
+        return repair
+
+    def _repair_entry_metadata(self, owner, data: bytes) -> None:
+        """Replace only our changed metadata; retain every original audio proof."""
+        from . import stock_delete
+        from .device_staging import _owned
+        import secrets
+
+        assert owner.session is not None and owner.prepared is not None
+        metadata = next(entity for entity in owner.entities
+                        if entity.relative_path.name == 'manifest.json')
+        media = tuple(entity for entity in owner.entities if entity is not metadata)
+        with _entry_directory(owner.session, owner.prepared.payload.parent,
+                              retained=owner.directory) as session:
+            before = stock_delete.capture(session, metadata.relative_path)
+            if (before is None or before.epoch[:2] != metadata.epoch[:2]
+                    or before.epoch[5:] != metadata.epoch[5:]
+                    or before.parent_identity != metadata.parent_identity):
+                raise RockboxMediaError('Active Rockbox staging metadata was replaced')
+            for entity in media:
+                stock_delete.verify(session, entity)
+            staged = metadata.relative_path.with_name('.repair-' + secrets.token_hex(12))
+            previous = staged.with_name(staged.name + '.before')
+            with session.parent_fd(staged) as (parent, name):
+                descriptor = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                     0o600, dir_fd=parent)
+                replacement = None
+                try:
+                    with os.fdopen(descriptor, 'w+b', closefd=False) as handle:
+                        handle.write(data)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    written = os.fstat(descriptor)
+                    candidate = stock_delete.capture(session, staged)
+                    if candidate is None or candidate.epoch != stock_delete._epoch(written):
+                        raise RockboxMediaError('Rockbox metadata temporary changed')
+
+                    def verify_written(path):
+                        details = os.fstat(descriptor)
+                        if (not _owned(parent, path.name, descriptor)
+                                or details.st_size != written.st_size
+                                or details.st_mtime_ns != written.st_mtime_ns
+                                or details.st_mode != written.st_mode):
+                            raise RockboxMediaError('Rockbox metadata publication was replaced')
+                        entity = stock_delete.capture(session, path)
+                        if entity is None or entity.epoch != stock_delete._epoch(details):
+                            raise RockboxMediaError('Rockbox metadata publication changed')
+                        return entity
+
+                    def publish_replacement():
+                        nonlocal replacement
+                        for entity in media:
+                            stock_delete.verify(session, entity)
+                        stock_delete.verify(session, candidate)
+                        session.revalidate()
+                        stock_delete._exclusive_move(parent, name, parent, metadata.relative_path.name)
+                        try:
+                            replacement = verify_written(metadata.relative_path)
+                            for entity in media:
+                                stock_delete.verify(session, entity)
+                        except BaseException:
+                            # Restore the predecessor only after retiring our
+                            # exact new entity. A foreign occupant survives.
+                            if _owned(parent, metadata.relative_path.name, descriptor):
+                                current = verify_written(metadata.relative_path)
+                                stock_delete.retire(session, current,
+                                    staged.with_name(staged.name + '.rejected'))
+                            raise
+
+                    stock_delete.retire(session, before, previous,
+                                        before_unlink=publish_replacement)
+                    assert replacement is not None
+                    stock_delete.verify(session, replacement)
+                    for entity in media:
+                        stock_delete.verify(session, entity)
+                    # Never recapture audio: same-byte foreign replacements do
+                    # not inherit the original staged payload's ownership.
+                    owner.entities = tuple(replacement if entity is metadata else entity
+                                           for entity in owner.entities)
+                finally:
+                    try:
+                        if _owned(parent, name, descriptor):
+                            current = stock_delete.capture(session, staged)
+                            if current is not None and current.epoch == stock_delete._epoch(os.fstat(descriptor)):
+                                stock_delete.retire(session, current,
+                                    staged.with_name(staged.name + '.unused'))
+                    finally:
+                        os.close(descriptor)
+
+    def _discard_entry(self, owner):
+        from .stock_delete import retire
+        import secrets
+        prepared=owner.prepared
+        if prepared is None:
+            return
+        try:
+            if (owner.session is None
+                    or (self.root != owner.session.target
+                        and self.root.resolve(strict=True) != owner.session.target)):
+                raise RockboxMediaError('Rockbox staging lost its captured root ownership')
+            with _entry_directory(owner.session, prepared.payload.parent,
+                                  retained=owner.directory) as session:
+                self._verify_entry(owner, session=session)
+                for entity in owner.entities:
+                    claim=entity.relative_path.with_name('.discard-'+secrets.token_hex(12))
+                    retire(session,entity,claim)
+        finally:
+            owner.close_directory()
+        owner.prepared=None
+        owner.entities=()
+        owner.session=None
+        for path in (prepared.payload.parent,prepared.payload.parent.parent,self.root):
+            try:path.rmdir()
+            except OSError:pass
+
     def clear(self) -> None:
-        """Discard only this known disposable profile; never touch other state."""
+        """Retire unleased known entries; active derivatives and foreign files survive."""
         for profile in (
             MEDIA_PROFILE,
             NORMALIZED_MEDIA_PROFILE,
@@ -1106,7 +1554,18 @@ class RockboxMediaCache:
                 raise RockboxMediaError(
                     f"Refusing to clear symlinked Rockbox staging: {profile_root}")
             if profile_root.is_dir():
-                shutil.rmtree(profile_root)
+                try:
+                    children=list(profile_root.iterdir())
+                except FileNotFoundError:
+                    continue
+                for path in children:
+                    with _MEDIA_ENTRIES_LOCK:
+                        owner=_MEDIA_ENTRIES.get(str(path.resolve(strict=False)))
+                    if owner is None:
+                        continue
+                    with owner.lock:
+                        if not owner.references:
+                            self._discard_entry(owner)
         try:
             self.root.rmdir()
         except OSError:
@@ -1144,10 +1603,11 @@ class RockboxArtworkCache:
         except (OSError, ValueError):
             self._source_index = {}
         self._source_index_dirty = False
+        self._source_updates: dict[str, dict[str, int | str]] = {}
 
     def _remember_source(
             self, source: Path, stat: os.stat_result, sha256: str) -> None:
-        row = {
+        row: dict[str, int | str] = {
             "dev": stat.st_dev,
             "ino": stat.st_ino,
             "size": stat.st_size,
@@ -1155,20 +1615,23 @@ class RockboxArtworkCache:
             "ctime_ns": stat.st_ctime_ns,
             "source_sha256": sha256,
         }
-        if self._source_index.get(str(source)) != row:
-            self._source_index[str(source)] = row
-            self._source_index_dirty = True
+        with cache_lock(self._source_index_path):
+            if self._source_index.get(str(source)) != row:
+                self._source_index[str(source)] = row
+                self._source_updates[str(source)] = row
+                self._source_index_dirty = True
 
     def flush_source_index(self) -> None:
-        if not self._source_index_dirty:
-            return
-        _atomic_write(
-            self._source_index_path,
-            json.dumps(
-                self._source_index, indent=2, sort_keys=True,
-            ).encode("utf-8") + b"\n",
-        )
-        self._source_index_dirty = False
+        with cache_lock(self._source_index_path):
+            if not self._source_index_dirty:
+                return
+            current=source_index_rows(self._source_index_path)
+            current.update(self._source_updates)
+            _atomic_write(self._source_index_path,
+                json.dumps(current,indent=2,sort_keys=True).encode('utf-8')+b'\n')
+            self._source_index=current
+            self._source_updates.clear()
+            self._source_index_dirty=False
 
     @staticmethod
     def _epoch(stat: os.stat_result) -> tuple[int, ...]:
@@ -1265,6 +1728,10 @@ class RockboxArtworkCache:
         data, stat = self._capture_source(original)
         source_hash = hashlib.sha256(data).hexdigest()
         self._remember_source(original, stat, source_hash)
+        with cache_lock(self._entry(source_hash,side) / '.encoding'):
+            return self._prepare_captured(original,source_hash,side,verify_cache,data)
+
+    def _prepare_captured(self,original,source_hash,side,verify_cache,data) -> PreparedRockboxArtwork:
         ready = self._load(original, source_hash, side, verify_cache)
         if ready is not None:
             return ready

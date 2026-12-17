@@ -102,6 +102,19 @@ class EjectSessionOwnership(unittest.TestCase):
         host._retire_ejected_device.assert_not_called()
         self.assertIn('device changed',host._flash_status.call_args.args[0])
 
+    def test_retired_process_reference_is_cleared_even_after_request_owner_changes(self):
+        host=self.host;process=Process(host);original_owner=object()
+        host._eject_owner=object();host._eject_session=host.identity;host._eject_proc=process
+        current_owner=host._eject_owner
+        host._device_coordinator.begin(DeviceCommand(host.identity,'eject'),process,Phase.EJECTING)
+        self.assertFalse(host._finish_eject_attempt(host.identity.path,process=process,
+            identity=host.identity,owner=original_owner))
+        self.assertIsNone(host._eject_proc)
+        self.assertEqual(process.deleted,1)
+        self.assertIs(host._eject_owner,current_owner)
+        self.assertIsNone(host._device_coordinator.state_for(process))
+        host._retire_ejected_device.assert_not_called()
+
     def test_terminal_refresh_blocks_eject_but_completed_refresh_can_eject_normally(self):
         host=self.host;reader=SimpleNamespace(cancel=mock.Mock())
         host._stock_view_worker=reader
@@ -152,6 +165,25 @@ class EjectSessionOwnership(unittest.TestCase):
         host._eject(host.identity.path)
         self.assertEqual(self.processes,[]);self.assertEqual(host._device_coordinator.mounts,{})
         self.assertEqual(host._device_coordinator.eject_pending,'');self.assertIsNone(host._eject_owner)
+
+    def test_accepted_source_preparation_blocks_only_its_physical_device(self):
+        host = self.host
+        other = DeviceSessionIdentity('/synthetic/OTHER', 8, 'other-library')
+        host._device_coordinator.observe(other)
+        for name in ('_ipod_exports', '_cdj_exports'):
+            with self.subTest(controller=name):
+                setattr(host, name, SimpleNamespace(owned=lambda path: path == host.identity.path))
+                host._eject(host.identity.path)
+                self.assertEqual(self.processes, [])
+                self.assertIsNone(host._eject_owner)
+                self.assertEqual(host._device_coordinator.eject_pending, '')
+                delattr(host, name)
+        self.assertEqual(self.warning.call_count, 2)
+        host._ipod_exports = SimpleNamespace(owned=lambda path: path == host.identity.path)
+        host._eject(other.path)
+        self.assertEqual(self.processes[0].calls, [('diskutil', ['eject', other.path])])
+        self.processes[0].finished.emit(0, 0)
+        host._retire_ejected_device.assert_called_once_with(other.path)
 
     def test_shutdown_retires_running_process_once_and_refuses_new_terminal_ui(self):
         host=self.host;host._eject(host.identity.path);process=self.processes[0]

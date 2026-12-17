@@ -75,6 +75,56 @@ def _wave24(path: Path, frames: int) -> None:
         out.writeframes(b"\x00\x01\x00\x00\x01\x00" * frames)
 
 
+class CapturedStockAudioProperties(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.mp3 = self.root / 'captured.mp3'
+        from tests.test_rockbox_media import _tagged_mp3
+        _tagged_mp3(self.mp3)
+        audio = stock_ipod.MP3(str(self.mp3))
+        info = audio.info
+        self.properties = (float(info.length), int(info.sample_rate), int(info.channels),
+                           int(info.bitrate), int(info.layer))
+        self.before = self.mp3.read_bytes()
+
+    def test_verified_mp3_facts_match_fresh_policy_and_properties_without_reopening(self):
+        technical = stock_ipod._technical_audio(self.mp3)
+        self.assertEqual(stock_ipod._stock_media_omission(self.mp3), '')
+        with mock.patch.object(stock_ipod, 'MP3', side_effect=AssertionError('Repeated MP3 parse')), \
+                mock.patch.object(stock_ipod.mutagen, 'File', side_effect=AssertionError('Repeated audio parse')):
+            self.assertEqual(stock_ipod._stock_media_omission(self.mp3,
+                audio_properties=self.properties), '')
+            self.assertEqual(stock_ipod._technical_audio(self.mp3,
+                audio_properties=self.properties), technical)
+        self.assertEqual(self.mp3.read_bytes(), self.before)
+
+    def test_captured_mp3_properties_retain_every_stock_format_boundary(self):
+        for field, value, expected in ((1, 96000, 'Hz MP3'), (2, 3, 'channel MP3'),
+                                       (3, 1000, 'kbps MP3'), (4, 2, 'Layer 2')):
+            with self.subTest(field=field):
+                properties = list(self.properties)
+                properties[field] = value
+                self.assertIn(expected, stock_ipod._stock_media_omission(self.mp3,
+                    audio_properties=tuple(properties)))
+
+    def test_wav_admission_still_reads_independent_format_and_rejects_24_bit(self):
+        valid = self.root / 'valid.wav'
+        unsupported = self.root / 'unsupported.wav'
+        _wave(valid, 441, 100)
+        _wave24(unsupported, 441)
+        self.assertEqual(stock_ipod._stock_media_omission(valid,
+            audio_properties=self.properties), '')
+        self.assertIn('PCM_24', stock_ipod._stock_media_omission(unsupported,
+            audio_properties=self.properties))
+
+    def test_invalid_captured_facts_cannot_acquire_technical_admission(self):
+        for properties in ((), (1.0, 44100), (float('nan'), 44100, 2, 128000, 3),
+                           (float('inf'), 44100, 2, 128000, 3), (0.0, 44100, 2, 128000, 3),
+                           (1.0, 0, 2, 128000, 3), (1.0, True, 2, 128000, 3)):
+            with self.subTest(properties=properties), self.assertRaises(StockIpodError):
+                stock_ipod._technical_audio(self.mp3, audio_properties=properties)
+
+
 class StockPlaylistCapacity(unittest.TestCase):
     def test_pinned_renderer_serializes_ten_thousand_playlist_entries(self):
         payload = write_mhyp("Ten Thousand", list(range(1, 10_001)))

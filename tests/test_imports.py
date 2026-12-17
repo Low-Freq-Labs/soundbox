@@ -112,7 +112,7 @@ class MakeTrack(unittest.TestCase):
         self.assertEqual(t.name, p.stem)  # title = filename stem
         self.assertTrue(t.imported)
         self.assertEqual(t.total_time, 5400)
-        self.assertEqual(t.duration_str, "1:30:00")
+        self.assertEqual(t.duration_str, "01:30:00")
         self.assertEqual(t.date_added, "2026-07-06")
 
     def test_never_swept_as_untracked(self):

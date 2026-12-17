@@ -42,6 +42,7 @@ QPlainTextEdit#TrackComments {{ background: {BG}; border: 1px solid {CONTROL_BOR
 
 /* top + bottom bars */
 #TopBar, #BottomBar {{ background: {PANEL2}; border: none; }}
+QWidget#DeviceExportPanel, QStackedWidget#DeviceExportStack {{ background: transparent; border: none; }}
 #TopBar {{ border-bottom: 1px solid {BORDER}; }}
 #InfoPlaceholder, #InfoPlaceholder:disabled {{ background: {BG};
     border: 1px solid {BORDER}; border-radius: 3px; padding: 0; }}

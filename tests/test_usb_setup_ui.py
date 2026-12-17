@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication,QMessageBox,QWidget
 from desktop.devices import DeviceFacts
 from desktop.usb_setup import UsbSetupController
 from soundbox.cdj_usb import CdjSetupReadiness
-from soundbox.device_operations import DeviceOperationCoordinator,DeviceSessionIdentity
+from soundbox.device_operations import DeviceCommand,DeviceOperationCoordinator,DeviceSessionIdentity,Phase
 from soundbox.device_profile import DeviceProfile
 
 
@@ -27,6 +27,8 @@ class UsbSetupUi(unittest.TestCase):
         self.enterContext(mock.patch.object(w,'isVisible',return_value=True))
         w._shutting_down=False;w._device_coordinator=DeviceOperationCoordinator()
         w._device_coordinator.observe(DeviceSessionIdentity(self.path,self.token))
+        self.owners=[]
+        self.addCleanup(self.retire_owners)
         w._device_mount_tokens={self.path:self.token}
         w._device_profiles={self.path:DeviceProfile('generic_usb','USB','fat32',False,False,False,False,False)}
         w._device_operation_owned=lambda:False
@@ -42,6 +44,20 @@ class UsbSetupUi(unittest.TestCase):
                                    self.facts.volume_uuid,'generic_usb')
         self.observation=(self.path,self.token,self.facts.volume_uuid,'generic_usb',self.proof)
         self.dialogs=[]
+
+    def begin_owner(self):
+        coordinator=self.host._device_coordinator
+        worker=object()
+        coordinator.begin(DeviceCommand(coordinator.mounts[self.path],'plan-cdj',domain='cdj'),
+                          worker,Phase.PLANNING)
+        self.owners.append(worker)
+        self.assertTrue(coordinator.owned(self.path,'cdj'))
+        return worker
+
+    def retire_owners(self):
+        for worker in self.owners:
+            self.host._device_coordinator.finished(worker)
+        self.owners.clear()
 
     def queue(self,observation=None):
         self.controller.consume({self.path:observation or self.observation});self.controller.timer.stop()
@@ -115,8 +131,10 @@ class UsbSetupUi(unittest.TestCase):
                 setattr(self.host,name,value);self.controller.poll();self.controller.timer.stop()
                 self.assertIsNone(self.controller.dialog);self.assertEqual(len(self.controller.pending),1)
                 setattr(self.host,name,None)
-        self.host._device_coordinator.active=object();self.controller.poll();self.controller.timer.stop()
-        self.assertEqual(len(self.controller.pending),1);self.host._device_coordinator.active=None
+        worker=self.begin_owner();self.controller.poll();self.controller.timer.stop()
+        self.assertIs(self.host._device_coordinator.active.worker,worker)
+        self.assertIsNone(self.controller.dialog);self.assertEqual(len(self.controller.pending),1)
+        self.retire_owners();self.assertIsNone(self.host._device_coordinator.active)
         with mock.patch('desktop.usb_setup.QApplication.activeModalWidget',return_value=object()):
             self.controller.poll();self.controller.timer.stop();self.assertEqual(len(self.controller.pending),1)
         self.answer();self.assertEqual(len(self.dialogs),1)
@@ -136,13 +154,13 @@ class UsbSetupUi(unittest.TestCase):
                ('uuid',lambda:setattr(self,'facts',replace(self.facts,volume_uuid='different'))),
                ('source',lambda:setattr(self.host.lib,'source','/changed/source.db')),
                ('restore',lambda:setattr(self.host._state_repository.area,'generation',3)),
-               ('busy',lambda:setattr(self.host._device_coordinator,'active',object())))
+               ('busy',self.begin_owner))
         for name,change in cases:
             with self.subTest(change=name):
                 self.controller.seen.clear();self.controller.pending.clear()
                 self.host._current_device_role='';self.facts=replace(self.facts,volume_uuid='fixture-volume')
                 self.host.lib.source='/generated/source.db';self.host._state_repository.area.generation=2
-                self.host._device_coordinator.active=None
+                self.retire_owners()
                 self.queue();self.answer(True,during=change)
                 self.host._begin_cdj_initialize.assert_not_called()
 
@@ -211,22 +229,42 @@ class UsbSetupScanPublication(unittest.TestCase):
         self.assertFalse(setup.seen);self.assertFalse(setup.pending)
 
     def test_actual_window_defers_routine_scan_while_setup_dialog_is_open_but_allows_forced_mount_scan(self):
+        from threading import Event
+        from time import monotonic
+        from PySide6.QtTest import QTest
         from desktop.app import MainWindow
+        from desktop.workers import DeviceScanWorker
         from tests.test_device_navigation_publication import DeviceNavigationPublication
         refresh=MainWindow._refresh_devices
         case=DeviceNavigationPublication();case.setUp();self.addCleanup(case.doCleanups)
         w=case.window
         for timer in w.findChildren(QTimer):timer.stop()
         w._isolated=False;w.usb_setup_controller.showing=True
-        worker=mock.Mock()
-        with (mock.patch('desktop.app.DeviceScanWorker',return_value=worker) as create,
-              mock.patch.object(w,'_start_device_worker') as start):
+        root=w._data_file.parent/'FORCED-USB';root.mkdir();path=str(root)
+        w._mount_snapshot=((path,root.stat().st_dev,root.stat().st_ino,'generated-device'),)
+        entered=Event();release=Event();self.addCleanup(release.set)
+        def discover(*,only_paths,skip_paths=()):
+            self.assertEqual(tuple(only_paths),(path,));self.assertNotIn(path,skip_paths)
+            entered.set()
+            if not release.wait(3):raise AssertionError('Generated USB probe was not released')
+            return []
+        with (mock.patch('desktop.devices.list_devices',side_effect=discover) as read,
+              mock.patch('desktop.devices.discovery_needs_retry',return_value=False)):
             try:
                 refresh(w)
-                create.assert_not_called();start.assert_not_called()
+                read.assert_not_called();self.assertFalse(w._device_coordinator.probe_claims)
                 self.assertIsNone(w._dev_scan_worker)
                 refresh(w,force=True)
-                create.assert_called_once();start.assert_called_once_with(worker,'','discover')
-                self.assertIs(w._dev_scan_worker,worker)
+                self.assertTrue(entered.wait(1));read.assert_called_once()
+                connections=w._device_connections
+                worker=connections.discovery[path]
+                self.assertIsInstance(worker,DeviceScanWorker)
+                self.assertIs(w._device_coordinator.probe_claims[path],worker)
+                self.assertIsNone(w._dev_scan_worker)
             finally:
-                w._dev_scan_worker=None;w.usb_setup_controller.showing=False
+                release.set();w.usb_setup_controller.showing=False
+                connections=vars(w).get('_device_connections')
+                deadline=monotonic()+3
+                while connections is not None and connections.tasks.pending:
+                    self.assertLess(monotonic(),deadline);QTest.qWait(1)
+            self.assertFalse(w._device_coordinator.probe_claims)

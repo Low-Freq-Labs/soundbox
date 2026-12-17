@@ -200,3 +200,28 @@ class IdleDiscoveryRetries(unittest.TestCase):
                     self.assertEqual(devices.list_devices(), [])
                     self.assertFalse(devices.discovery_needs_retry())
                 probe.assert_not_called()
+
+class MountedDiscoveryLimit(unittest.TestCase):
+    def test_external_discovery_retains_the_accepted_five_device_limit(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as td:
+            volume = Path(td)
+            children = [volume / f'USB-{index}' for index in range(8)]
+            for child in children:
+                child.mkdir()
+            original = Path.stat
+            parent_device = volume.stat().st_dev
+            remote = {child: SimpleNamespace(st_mode=child.stat().st_mode,
+                        st_dev=parent_device + index + 1) for index, child in enumerate(children)}
+            def observed(path, **kwargs):
+                return remote[path] if path in remote else original(path, **kwargs)
+            with mock.patch.object(Path, 'stat', observed), \
+                    mock.patch.object(devices, 'Path', return_value=volume), \
+                    mock.patch.multiple(devices, _EXTERNAL_CACHE={}, _FS_CACHE={}, _PROFILE_CACHE={},
+                        _INFO_CACHE={str(child): {'MediaType': 'Generic'} for child in children},
+                        _IPOD_FACTS_CACHE={}), \
+                    mock.patch.object(devices, '_is_external', return_value=True):
+                result = devices.list_devices()
+                self.assertEqual([row[1] for row in result], [str(child) for child in children[:5]])
+                self.assertEqual(len(result), 5)
+                self.assertFalse(devices.discovery_needs_retry())

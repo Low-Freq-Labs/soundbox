@@ -776,7 +776,17 @@
         "test_stock_artwork_segments",
         "test_stock_artwork_observation_segments",
         "test_export_scenario_matrix",
-        "test_stock_empty_artwork"
+        "test_stock_empty_artwork",
+        "test_stock_device_duration",
+        "test_ipod_pending_counts",
+        "test_ipod_export_lanes",
+        "test_ipod_target_integration",
+        "test_ipod_service_concurrency",
+        "test_ipod_export_extension",
+        "test_ipod_export_session",
+        "test_ipod_order_retry",
+        "test_dual_order_permutations",
+        "test_rockbox_export_session"
       ],
       "recovery": [
         "test_device_copy_cancel",
@@ -800,7 +810,12 @@
         "test_cdj_unicode_paths",
         "test_cdj_guard_metadata",
         "test_stock_ithmb_transaction",
-        "test_queued_export_journeys"
+        "test_queued_export_journeys",
+        "test_ipod_partial_export",
+        "test_ipod_partial_independent",
+        "test_device_hardware_restore",
+        "test_parallel_device_exports",
+        "test_rockbox_export_stream"
       ]
     },
     "usb": {
@@ -877,7 +892,13 @@
         "test_usb_auto_settings",
         "test_eject_navigation",
         "test_cdj_progress",
-        "test_export_scenario_matrix"
+        "test_export_scenario_matrix",
+        "test_cdj_export_lanes",
+        "test_device_app_lanes",
+        "test_device_connection_lanes",
+        "test_cdj_replacement_membership",
+        "test_cdj_export_delta",
+        "test_cdj_session_additions"
       ],
       "recovery": [
         "test_cdj_cancellation_lifecycle",
@@ -893,7 +914,8 @@
         "test_cdj_playlist_delete",
         "test_cdj_setup",
         "test_cdj_unicode_paths",
-        "test_cdj_guard_metadata"
+        "test_cdj_guard_metadata",
+        "test_cdj_partial_export"
       ]
     },
     "state": {
@@ -934,7 +956,11 @@
         "test_temporal_capture",
         "test_worker_process",
         "test_worker_protocol",
-        "test_prep_expected_body"
+        "test_prep_expected_body",
+        "test_device_operation_lanes",
+        "test_device_stop_reasons",
+        "test_export_session",
+        "test_ipod_order_retry"
       ],
       "recovery": [
         "test_cancel_ownership_edges",
@@ -995,7 +1021,10 @@
         "test_onboarding_recovery",
         "test_inline_metadata_editing",
         "test_track_info_layout",
-        "test_track_info_preparation"
+        "test_track_info_preparation",
+        "test_device_local_info",
+        "test_device_export_footer",
+        "test_export_session_presentation"
       ],
       "recovery": [
         "test_dialog_retirement",
@@ -1041,7 +1070,8 @@
         "test_responsiveness_probe",
         "test_task_owner_start",
         "test_prep_responsiveness_probe",
-        "test_validation"
+        "test_validation",
+        "test_splash_position"
       ],
       "recovery": [
         "test_package_runtime_code",

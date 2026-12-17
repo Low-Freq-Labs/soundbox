@@ -16,7 +16,8 @@ from soundbox.device_operations import (DeviceCommand, DeviceOperationCoordinato
                                        DeviceSessionIdentity, Phase)
 from soundbox.device_staging import copy_stream
 from soundbox.library import Library, Playlist, Track
-from soundbox.operation_control import checkpoint
+from soundbox.operation_control import (CancellationEvent, CancellationReason, OperationCancelled,
+                                       checkpoint, request_cancel)
 from soundbox.report import SyncReport
 
 
@@ -80,7 +81,7 @@ class ExportCancelIO(unittest.TestCase):
         self.assertEqual({path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                           for path in self.source.iterdir()}, self.source_before)
 
-    def prepare(self, worker_class, suffix):
+    def prepare(self, worker_class, suffix, *, bind_coordinator=True):
         target = self.root / suffix
         target.mkdir()
         tracks = {identity: Track(identity, path.stem, 'Artist', path.as_uri())
@@ -104,10 +105,13 @@ class ExportCancelIO(unittest.TestCase):
         identity = DeviceSessionIdentity(str(target), target.stat().st_dev)
         coordinator.observe(identity)
         command = DeviceCommand(identity, 'export' if worker_class is ExportWorker else 'sync')
-        state = coordinator.begin(command, worker, Phase.EXECUTING)
-        worker.device_command = command
-        worker.cancellation = state.cancellation
-        self.assertIs(worker.cancellation, state.cancellation)
+        if bind_coordinator:
+            state = coordinator.begin(command, worker, Phase.EXECUTING)
+            worker.device_command = command
+            worker.cancellation = state.cancellation
+            self.assertIs(worker.cancellation, state.cancellation)
+        else:
+            self.assertIsInstance(worker.cancellation, CancellationEvent)
         return target, library, playlist, worker, coordinator
 
     def report(self, worker):
@@ -121,12 +125,13 @@ class ExportCancelIO(unittest.TestCase):
 
     def test_copy_stream_cancellation_preserves_honest_partial_exports(self):
         for worker_class in (ExportWorker, ResyncWorker):
-            for via_coordinator in (False, True):
-                with self.subTest(worker=worker_class.__name__, coordinator=via_coordinator):
+            for cancellation in ('worker-unbound','worker-bound','coordinator'):
+                with self.subTest(worker=worker_class.__name__, cancellation=cancellation):
                     self.entered.clear()
                     self.release.clear()
                     target, library, playlist, worker, coordinator = self.prepare(
-                        worker_class, f'{worker_class.__name__}-{via_coordinator}')
+                        worker_class, f'{worker_class.__name__}-{cancellation}',
+                        bind_coordinator=cancellation!='worker-unbound')
                     copies = []
                     readers = []
                     def held_copy(source, output):
@@ -140,12 +145,13 @@ class ExportCancelIO(unittest.TestCase):
                         worker.start()
                         try:
                             self.assertTrue(self.entered.wait(3), 'Copy did not use the cancellable stream')
-                            if via_coordinator:
+                            if cancellation=='coordinator':
                                 coordinator.cancel()
                                 self.assertFalse(worker._stop)
                             else:
                                 worker.cancel()
                             self.assertTrue(worker.cancellation.is_set())
+                            self.assertEqual(worker.cancellation.reason,CancellationReason.USER_CANCEL)
                             self.release.set()
                             self.assertTrue(worker.wait(5000))
                         finally:
@@ -238,6 +244,52 @@ class ExportCancelIO(unittest.TestCase):
                 worker.start()
                 self.assertTrue(worker.wait(3000))
                 self.assertTrue(self.report(worker).cancelled)
+
+    def test_typed_reason_survives_event_binding_and_user_cancel_cannot_restore_revoked_authority(self):
+        for worker_class in (ExportWorker,ResyncWorker):
+            for reason in CancellationReason:
+                with self.subTest(worker=worker_class.__name__,reason=reason):
+                    _target,_library,_playlist,worker,_coordinator=self.prepare(worker_class,
+                        f'reason-{worker_class.__name__}-{reason}',bind_coordinator=False)
+                    worker.cancel(reason)
+                    accepted=CancellationEvent()
+                    worker.cancellation=accepted
+                    self.assertEqual(accepted.reason,reason)
+                    self.assertTrue(accepted.is_set())
+                    worker.cancel()
+                    self.assertEqual(accepted.reason,reason)
+        _target,_library,_playlist,worker,_coordinator=self.prepare(ExportWorker,'already-revoked',
+            bind_coordinator=False)
+        worker.cancel()
+        revoked=CancellationEvent()
+        request_cancel(revoked,CancellationReason.DISCONNECTED)
+        worker.cancellation=revoked
+        self.assertEqual(worker.cancellation.reason,CancellationReason.DISCONNECTED)
+
+    def test_engine_failures_and_unrequested_operation_cancel_do_not_become_user_cancel(self):
+        for worker_class,function in ((ExportWorker,'export_playlists'),(ResyncWorker,'resync_device')):
+            for failure in (OSError('generated source read failure'),OperationCancelled('generated stale read')):
+                with self.subTest(worker=worker_class.__name__,failure=type(failure).__name__):
+                    target,_library,_playlist,worker,_coordinator=self.prepare(worker_class,
+                        f'failure-{worker_class.__name__}-{type(failure).__name__}',bind_coordinator=False)
+                    before={path.relative_to(target):path.read_bytes() for path in target.rglob('*') if path.is_file()}
+                    with mock.patch.object(engine,function,side_effect=failure):
+                        worker.start();self.assertTrue(worker.wait(3000))
+                    self.assertEqual(worker.cancellation.reason,CancellationReason.FAILURE)
+                    self.assertEqual({path.relative_to(target):path.read_bytes() for path in target.rglob('*')
+                                      if path.is_file()},before)
+                    if isinstance(failure,OSError):
+                        result=worker.result[0][1] if worker_class is ExportWorker else worker.result
+                        self.assertIn('generated source read failure',result)
+
+    def test_untyped_prior_stop_is_not_promoted_to_user_publication_authority(self):
+        for worker_class in (ExportWorker,ResyncWorker):
+            with self.subTest(worker=worker_class.__name__):
+                _target,_library,_playlist,worker,_coordinator=self.prepare(worker_class,
+                    f'untyped-{worker_class.__name__}',bind_coordinator=False)
+                worker.cancellation.set()
+                worker.cancel()
+                self.assertEqual(worker.cancellation.reason,CancellationReason.FAILURE)
 
     def test_cancelled_growable_queue_reports_all_admitted_targets_without_io(self):
         target, library, playlist, worker, _coordinator = self.prepare(ExportWorker, 'queued-first')

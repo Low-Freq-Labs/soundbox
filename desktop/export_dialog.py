@@ -6,7 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox,
-    QHBoxLayout, QLabel, QMessageBox, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+    QHBoxLayout, QLabel, QMainWindow, QMessageBox, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from soundbox.manifest import playlist_key
 from soundbox.device_operations import Phase
@@ -54,7 +54,7 @@ def _retire_dual_capture_queue(host,device,owner,presentation,*,keep_presentatio
 
 
 def queue_failure_guidance(host):
-    text='Remaining queued jobs were cancelled.'
+    text='Remaining playlists were stopped.'
     refresh_error=getattr(host,'_device_finalization_error',None)
     if refresh_error is not None:
         text+='\n\nFinal device refresh also failed:\n'+device_attention_text((str(refresh_error),))
@@ -336,7 +336,8 @@ class ExportSelectionMixin:
         return list({playlist_key(p):p for p in [*self.lib.playlists,*extras]}.values())
 
     def _show_export_dialog(self, preferred=''):
-        if self.lib is None or self._device_operation_owned('') or getattr(self,'_export_batch',None):return
+        if (self.lib is None or getattr(self, '_shutting_down', False)
+                or getattr(self, '_state_maintenance', False)):return
         binding=(str(self.lib.source),str(self.lib.source_library_id))
         targets=[]
         for path,physical in self._device_profiles.items():
@@ -357,6 +358,7 @@ class ExportSelectionMixin:
                 targets.append(dict(path=path,name=name,role=role,
                     label=profile.label,free=row[1] if row else facts.free_bytes,
                     token=token,uuid=facts.volume_uuid,kind=profile.kind,
+                    attachment=getattr(getattr(self,'_device_coordinator',None),'mounts',{}).get(path),
                     selectable=readiness.selectable,reason=readiness.reason))
         if not targets:
             self._flash_status('Connected devices are being formatted; wait for completion'
@@ -371,6 +373,45 @@ class ExportSelectionMixin:
             dialog.deleteLater()
         targets=[target for target in targets if target.get('selectable', True)]
         if not keys or not targets:return
+        available = {playlist_key(playlist): playlist for playlist in self._export_playlists()}
+        if any(key not in available for key in keys):
+            self._flash_status('A selected playlist changed; choose its current row again', 15)
+            return
+        selected = [available[key] for key in keys]
+        ipods = []
+        for target in targets:
+            attachment = target.get('attachment')
+            if (attachment is not None and self._device_coordinator.mounts.get(target['path']) != attachment):
+                self._flash_status('A selected device changed; choose its current row again', 15)
+                continue
+            if isinstance(self, QMainWindow) and target['kind'] in {'generic_usb', 'ipod_usb'}:
+                self._begin_cdj_export(target['path'], selected, from_drop=True,
+                    drop_target=(target['token'],target['uuid']), target_role=target.get('role') or 'generic_usb')
+            else:
+                ipods.append(target)
+        if not ipods:
+            return
+        if isinstance(self, QMainWindow):
+            for target in ipods:
+                identity = self._device_coordinator.mounts.get(target['path'])
+                facts = device_facts(target['path'], cached_only=True)
+                if (identity != target.get('attachment')
+                        or (self._device_mount_tokens.get(target['path'], 0), facts.volume_uuid)
+                        != (target['token'], target['uuid'])):
+                    self._flash_status('A selected iPod changed; choose the connected target again', 15)
+                    continue
+                if target['kind'] == 'stock_ipod':
+                    self._begin_stock_ipod_sync(target['path'], selected)
+                elif target['kind'] == 'dual_boot':
+                    self._start_confirmed_dual_jobs(target['path'], selected)
+                else:
+                    self._begin_rockbox_ipod_sync(target['path'], selected)
+            return
+        if getattr(self, '_export_batch', None) or self._device_operation_owned(''):
+            for target in ipods:
+                self._queue_dual_ipod_playlists(target['path'], selected)
+            return
+        targets = ipods
         self._export_batch=dict(binding=binding,keys=keys,pending=list(targets),active=None,
             results=[],outcomes=[],cancelled=False,error='',started=False)
         self._update_device_action_state()
@@ -510,6 +551,10 @@ class ExportSelectionMixin:
     def _export_target_result(self,dev,result):
         batch=getattr(self,'_export_batch',None)
         if not (batch and batch['active'] and batch['active']['path']==dev):return
+        if getattr(result, 'cancelled', False) and hasattr(result, 'saved_tracks'):
+            batch['outcome'] = 'cancelled'
+            batch['note'] = f'Cancelled — {result.saved_tracks} of {result.intended_tracks} songs saved'
+            return
         from soundbox.report import SyncReport
         if isinstance(result,SyncReport):
             self._export_target_result(dev,[(dev,result)])
@@ -610,7 +655,7 @@ class ExportSelectionMixin:
                     else:
                         notice=self._flash_status if retired else getattr(self,'_background_notice',self._flash_status)
                         if isinstance(error,OperationCancelled) and not getattr(self,'_device_finalization_error',None):
-                            notice('iPod queue cancelled — earlier exports saved' if earlier_saved
+                            notice('iPod export cancelled — earlier exports saved' if earlier_saved
                                 else 'iPod request cancelled — no export was started',15)
                             return
                         brief=device_failure_text(error,phase='plan',earlier_exports_saved=earlier_saved).splitlines()[0]

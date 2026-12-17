@@ -46,7 +46,7 @@ class IpodExportCaptureTests(unittest.TestCase):
         w._state_repository=StateRepository(self.root/'state/library.json');w._state_repository.load()
         w._shutting_down=False;w._state_maintenance=False;w._state_publication=False
         w._source_sync_waiting=None;w._export_batch=None;w._device_mount_tokens={'/generated/ipod':9}
-        w._device_operation_owned=lambda:False;w._stock_view_cache={};w._stock_catalog_witness_cache={}
+        w._device_operation_owned=lambda _target=None, *, domain=None:False;w._stock_view_cache={};w._stock_catalog_witness_cache={}
         w._device_profiles={'/generated/ipod':SimpleNamespace(kind='dual_boot')}
         def read_view(dev,profile,*,after_result):
             if dev not in w._stock_view_cache:
@@ -766,7 +766,7 @@ class IpodExportCaptureTests(unittest.TestCase):
         self.assertIsNone(w._cancelled_source_syncs)
         self.assertIsNone(w._source_sync_waiting)
         w._finalize_ipod_operation.call_args.args[1]()
-        self.assertIn('queue cancelled — earlier exports saved',w._flash_status.call_args.args[0])
+        self.assertIn('export cancelled — earlier exports saved',w._flash_status.call_args.args[0])
         self.assertIsNone(w._dual_batch_generation)
         self.assertIsNone(w._ipod_export_progress)
         self.assertEqual(w._dual_sync_queue,{})

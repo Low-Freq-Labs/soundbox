@@ -396,8 +396,16 @@ class IpodExportEntries(unittest.TestCase):
                 owner._dual_commit_worker = None
                 owner._set_status_count = mock.Mock()
                 owner._start_device_worker = mock.Mock()
-                worker = SimpleNamespace(result=plan, device_command=None,
+                owner._device_coordinator = DeviceOperationCoordinator()
+                owner._stock_view_pending = {}
+                owner._stock_view_worker = None
+                identity = DeviceSessionIdentity(dev, owner._device_mount_tokens[dev])
+                owner._device_coordinator.observe(identity)
+                command = DeviceCommand(identity, 'plan-dual', domain='ipod')
+                worker = SimpleNamespace(result=plan, device_command=command,
                     export_batch_context=(batch, target))
+                state = owner._device_coordinator.begin(command, worker, Phase.PLANNING)
+                worker.cancellation = state.cancellation
                 owner._dual_plan_worker = worker
                 owner._finish_worker = mock.Mock(side_effect=lambda attr, _worker:setattr(owner, attr, None))
                 with mock.patch('desktop.export_dialog.device_facts', side_effect=lambda dev, **_:
@@ -471,6 +479,11 @@ class IpodExportEntries(unittest.TestCase):
                 self.assertFalse(first.cancelled)
                 self.assertFalse([error for row in first.playlists for error in row.errors])
                 baseline = manifest.load(target)
+                protected = [manifest.manifest_path(target), *(
+                    target/path.lstrip('/') for path,row in baseline['files'].items()
+                    if row.get('kind') == 'playlist')]
+                protected_before = {path:(path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns)
+                                    for path in protected}
                 before = {path: path.read_bytes() for path in (target / 'Music').rglob('*') if path.is_file()}
                 art.store_ok('selected', cover('blue'))
                 selected = art.selection_token(['selected']); stop = Event(); prepared = []
@@ -494,11 +507,12 @@ class IpodExportEntries(unittest.TestCase):
                 self.assertEqual(len(prepared), 1)
                 self.assertEqual(source.read_bytes(), original_audio)
                 self.assertEqual({path: path.read_bytes() for path in before}, before)
-                saved.assert_called_once()  # run's honest partial receipt; no resync cleanup save.
+                saved.assert_not_called()
+                self.assertEqual({path:(path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns)
+                                  for path in protected}, protected_before)
                 current = manifest.load(target)
-                self.assertEqual(current['playlists']['favorites']['sig'],
-                    baseline['playlists']['favorites']['sig'] if cancelled else 'partial')
-                self.assertNotEqual(current['generation'], current['completed_generation'])
+                self.assertEqual(current, baseline)
+                self.assertEqual(current['generation'], current['completed_generation'])
                 target_row = {'path': str(target), 'name': 'Rockbox'}
                 batch = dict(active=target_row, started=True, error='', outcome='', note='')
                 host = SimpleNamespace(_export_batch=batch, _exporting=True, _cancelling=False,

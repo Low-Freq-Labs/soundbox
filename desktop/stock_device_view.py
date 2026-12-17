@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 from soundbox.manifest import composite_library_counts
 
 from .devices import human
-from .device_playlists import create_playlist_page
+from .device_playlists import create_playlist_page, duration_column_width
 from .trees import BrowserDetailTree, TrackBrowserTree, _start_chip_drag
 from . import theme
 
@@ -176,11 +176,13 @@ class DevicePlaylistTree(TrackBrowserTree):
             painter.end()
 
 
-def _duration(milliseconds: int) -> str:
+def _duration(milliseconds: int | None) -> str:
+    if milliseconds is None:
+        return "Unknown"
     seconds = max(0, int(milliseconds)) // 1000
     hours, remainder = divmod(seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
-    return (f"{hours}:{minutes:02d}:{seconds:02d}"
+    return (f"{hours:02d}:{minutes:02d}:{seconds:02d}"
             if hours else f"{minutes}:{seconds:02d}")
 
 
@@ -239,12 +241,13 @@ class DeviceSongRow:
     artist: str
     filetype: str
     size: int
-    length_ms: int
+    length_ms: int | None
     play_count: int
     skip_count: int
     location: str
     dbid: int
     availability: str
+    info: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -277,6 +280,10 @@ def _stock_song(track, availability: str = "iTunes") -> DeviceSongRow:
         _stock_device_path(track.location),
         track.dbid,
         availability,
+        tuple((key, str(value or '')) for key, value in (
+            ('album', track.album), ('genre', track.genre), ('year', track.year),
+            ('bpm', track.bpm), ('bitrate', track.bitrate_kbps), ('sampleRate', track.sample_rate),
+            ('comments', track.comments), ('rating', track.rating // 20))),
     )
 
 
@@ -309,7 +316,7 @@ def _composite_song_rows(
             str(raw.get("artist") or ""),
             suffix,
             int(raw.get("size") or 0),
-            0,
+            (raw["length_ms"] if type(raw.get("length_ms")) is int and raw["length_ms"] >= 0 else None),
             0,
             0,
             str(device_path),
@@ -429,9 +436,15 @@ class StockMusicModel(QAbstractTableModel):
     def set_playback(self, snapshot: StockIpodSnapshot) -> bool:
         """Patch observed play/skip totals without resetting selection or scroll."""
         rows = _composite_song_rows(snapshot, None)
+        def same_song(old, new):
+            # Rating belongs to the native playback-history refresh too. Other
+            # cached metadata must still match before retaining the row seat.
+            before = tuple(pair for pair in old.info if pair[0] != 'rating')
+            after = tuple(pair for pair in new.info if pair[0] != 'rating')
+            return before == after and replace(new, play_count=old.play_count,
+                skip_count=old.skip_count, info=old.info) == old
         if len(rows) != len(self.tracks) or any(
-                replace(new, play_count=old.play_count, skip_count=old.skip_count) != old
-                for old, new in zip(self.tracks, rows)):
+                not same_song(old, new) for old, new in zip(self.tracks, rows)):
             return False
         changed = [index for index, (old, new) in enumerate(zip(self.tracks, rows)) if old != new]
         self.tracks = rows
@@ -536,6 +549,9 @@ class StockIpodPages(QWidget):
         music_header.setSectionResizeMode(0, QHeaderView.Stretch)
         for column, width in enumerate(self.MUSIC_FIXED_COLUMN_WIDTHS, 1):
             self.music_table.setColumnWidth(column, width)
+        self._minimum_time_width = duration_column_width(music_header)
+        music_header.resizeSection(4, max(music_header.sectionSize(4), self._minimum_time_width))
+        music_header.sectionResized.connect(self._keep_time_width)
         self._music_widths_applied = False
         self.stack.addWidget(self.music_table)
 
@@ -581,7 +597,7 @@ class StockIpodPages(QWidget):
             # Qt can replace section sizes calculated while a stacked page is
             # hidden.  Apply the defaults once the music table has a real
             # viewport, then leave subsequent user resizing alone.
-            QTimer.singleShot(0, self._apply_music_column_widths)
+            QTimer.singleShot(0, self, self._apply_music_column_widths)
 
     def _apply_music_column_widths(self):
         if self.stack.currentIndex() != 1:
@@ -590,8 +606,13 @@ class StockIpodPages(QWidget):
         header.setSectionResizeMode(QHeaderView.Interactive)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         for column, width in enumerate(self.MUSIC_FIXED_COLUMN_WIDTHS, 1):
-            header.resizeSection(column, width)
+            header.resizeSection(column, max(header.sectionSize(column), width,
+                self._minimum_time_width if column == 4 else 0))
         self._music_widths_applied = True
+
+    def _keep_time_width(self, column, _old, width):
+        if column == 4 and width < self._minimum_time_width:
+            self.music_table.horizontalHeader().resizeSection(column, self._minimum_time_width)
 
     @staticmethod
     def _detail_tree(title: str) -> QTreeWidget:
@@ -619,6 +640,38 @@ class StockIpodPages(QWidget):
             # Do not mirror visible cell text into a hover bubble. Tooltips are
             # reserved for information the UI is not already showing.
             QTreeWidgetItem(tree, [label, shown])
+
+    def set_export_counts(self, counts, *, attachment):
+        """Patch only tagged pending dashboard rows under the captured mount owner."""
+        previous = getattr(self, '_export_counts_attachment', None)
+        if counts is None:
+            if previous is not None and previous != attachment:
+                return False
+        else:
+            snapshot = self._presented_snapshot
+            if (snapshot is None or str(snapshot.target) != counts.target
+                    or attachment is None or attachment.path != counts.target
+                    or attachment.mount_token != counts.mount_identity[0]
+                    or previous is not None and previous != attachment
+                    or counts.identity_key and snapshot.identity_key != counts.identity_key):
+                return False
+        tree = self.detail_trees['Database']
+        tagged = {tree.topLevelItem(index).text(0):tree.topLevelItem(index)
+                  for index in range(tree.topLevelItemCount())
+                  if tree.topLevelItem(index).data(0, Qt.UserRole + 20) == 'pending-export'}
+        rows = dict(counts.rows()) if counts is not None else {}
+        for caption, item in tagged.items():
+            if caption not in rows:
+                tree.takeTopLevelItem(tree.indexOfTopLevelItem(item))
+        for caption, value in rows.items():
+            item = tagged.get(caption)
+            if item is None:
+                item = QTreeWidgetItem(tree, [caption, value])
+                item.setData(0, Qt.UserRole + 20, 'pending-export')
+            elif item.text(1) != value:
+                item.setText(1, value)
+        self._export_counts_attachment = attachment if counts is not None else None
+        return True
 
     def set_sync_status(self, state: str, detail: str, changes: int, committed_at: str):
         """Refresh prepared status scalars without replacing the loaded views."""
@@ -699,7 +752,7 @@ class StockIpodPages(QWidget):
     def set_error(self, message: str, *, preserve_snapshot: bool = False):
         self._presented_snapshot = None
         if preserve_snapshot and self._has_snapshot:
-            self.restore_playlist_order()
+            self.retain_playlist_order()
             return
         self._has_snapshot = False
         self._playlist_sync_available = False
@@ -901,6 +954,7 @@ class StockIpodPages(QWidget):
                 )
                 child.setFlags(child.flags() & ~Qt.ItemIsDragEnabled & ~Qt.ItemIsDropEnabled)
                 child.setData(0, Qt.UserRole + 4, (entry.dbid, entry.location))
+                child.setData(0, Qt.UserRole + 5, entry)
             parents.append(parent)
         self.playlist_tree.addTopLevelItems(parents)
         self._playlist_order_available = readiness.ready
@@ -1008,7 +1062,9 @@ class StockIpodPages(QWidget):
 
     def _playlist_order_ready(self):
         order = self._managed_playlist_order()
+        owned = getattr(self, '_playlist_order_owned', None)
         return bool(self._playlist_order_available and self._playlist_action_ready()
+                    and not (owned is not None and owned())
                     and self._pending_playlist_order is None and len(order) > 1
                     and len(set(order)) == len(order))
 
@@ -1069,6 +1125,21 @@ class StockIpodPages(QWidget):
         self._pending_playlist_order = None
         self._pending_playlist_order_token = None
         self._draft_playlist_order = None
+        self._update_playlist_drag_state()
+
+    def retain_playlist_order(self, token=None):
+        """A failed Save releases its worker token, keeping the exact user draft."""
+        if token is not None and token is not self._pending_playlist_order_token:
+            return
+        order = self._pending_playlist_order or self._draft_playlist_order
+        if order is None:
+            return
+        if self._set_playlist_order(order):
+            self._draft_playlist_order = tuple(order)
+            self._draft_order_scope = self._authoritative_order_scope
+        self._pending_playlist_order = None
+        self._pending_playlist_order_token = None
+        self._sync_revision += 1
         self._update_playlist_drag_state()
 
     @staticmethod

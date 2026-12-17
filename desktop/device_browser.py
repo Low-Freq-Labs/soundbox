@@ -161,7 +161,9 @@ class DeviceBrowserMixin:
         pages=vars(self).get('usb_device_pages')
         if pages is not None:pages.flush_auto_settings()
         settings=vars(self).get('usb_settings_controller')
-        if settings is not None and settings.busy:
+        from .app import MainWindow
+        physical_paths = MainWindow._physical_device_paths(self, dev)
+        if settings is not None and any(MainWindow._usb_settings_owned(self, path) for path in physical_paths):
             identity=self._device_coordinator.mounts.get(dev)
             owner=object();self._usb_settings_eject_wait=owner
             def resume():
@@ -169,19 +171,30 @@ class DeviceBrowserMixin:
                         or getattr(self,'_shutting_down',False)):return
                 if self._device_coordinator.mounts.get(dev)!=identity:
                     self._usb_settings_eject_wait=None;return
-                if settings.busy:
+                if any(MainWindow._usb_settings_owned(self, path) for path in physical_paths):
                     QTimer.singleShot(50,self,resume);return
                 self._usb_settings_eject_wait=None;self._eject(dev)
             QTimer.singleShot(50,self,resume)
             return
-        if getattr(self,'_export_batch',None):return
+        for name in ('_ipod_exports', '_cdj_exports'):
+            controller = vars(self).get(name)
+            if controller is not None and any(controller.owned(path) for path in physical_paths):
+                QMessageBox.warning(self, 'Device busy',
+                    'Wait for this device export and its accepted additions to finish.')
+                return
+        batch = getattr(self, '_export_batch', None)
+        if batch and (batch.get('active') or {}).get('path') in physical_paths:return
         if self._device_coordinator.eject_pending:return
         if (getattr(self, '_usb_format_device', '') and
                 dev in getattr(self, '_usb_format_volumes', (self._usb_format_device,))):
             QMessageBox.warning(self, 'USB is formatting', 'Wait for macOS to finish formatting this USB.')
             return
-        if (getattr(self, '_exporting', False)
-                or getattr(self, '_device_finalization_refreshing', False)):
+        refreshing = getattr(self, '_device_finalization_refreshing', False)
+        finalizing = set(getattr(self, '_device_finalization_mounts', {})) if refreshing else set()
+        bound_writers = any(state.phase not in {Phase.DISCOVERING, Phase.INSPECTING}
+                            for state in self._device_coordinator.operations.values())
+        unknown_writer = getattr(self, '_exporting', False) and not bound_writers
+        if (finalizing & physical_paths or refreshing and not finalizing or unknown_writer):
             QMessageBox.warning(
                 self, "Device busy",
                 "Wait for the current SoundBox device operation to finish.")
@@ -189,17 +202,25 @@ class DeviceBrowserMixin:
         # Never race device work. Finalization owns and finishes its dashboard
         # scan before success; Eject does not cancel or complete that work.
         readers = ("_dev_scan_worker", "_stock_view_worker", "_device_verify_worker")
-        scan = next((getattr(self, name, None) for name in readers
-                     if getattr(self, name, None) is not None), None)
+        scan = None
+        for name in readers:
+            candidate = getattr(self, name, None)
+            if candidate is None:
+                continue
+            state = self._device_coordinator.state_for(candidate)
+            command = state.command if state is not None else getattr(candidate, 'device_command', None)
+            if command is not None and command.target.path in physical_paths | {''}:
+                scan = candidate
+                break
         other_blockers = tuple(
             name for name in self._EJECT_BLOCKING_WORKERS
             if name not in readers
         )
-        if (any(getattr(self, name, None) is not None for name in other_blockers)
-                or getattr(self, '_pending_device_operation', None) is not None
-                or getattr(self, '_eject_verify_worker', None) is not None
-                or self._device_coordinator.active is not None
-                and self._device_coordinator.active.worker is not scan):
+        if (any(getattr(self, name, None) is not None
+                and getattr(getattr(self, name), 'device_command', None) is None for name in other_blockers)
+                or any(path in self._device_coordinator.probe_claims for path in physical_paths)
+                or any(state.command.target.path in physical_paths | {''} and state.worker is not scan
+                       for state in self._device_coordinator.operations.values())):
             QMessageBox.warning(
                 self, "Device busy",
                 "Wait for the current SoundBox device operation to finish.")
@@ -211,7 +232,9 @@ class DeviceBrowserMixin:
         owner = object()
         self._eject_owner = owner
         self._eject_session = identity
+        self._eject_owns_status = not getattr(self, '_exporting', False)
         self._device_coordinator.eject_pending = dev
+        self._device_coordinator.eject_paths = set(physical_paths)
         if scan is not None:
             # A recurring read-only health poll is not a user operation. Queue
             # Eject behind its actual QThread.finished boundary and suppress a
@@ -220,9 +243,10 @@ class DeviceBrowserMixin:
             # starts no verification, catalog refresh or source comparison.
             if scan is getattr(self, '_dev_scan_worker', None) and hasattr(scan, 'cancel'):
                 scan.cancel()
-            self._stock_view_pending.clear()
-            self._exporting = True
-            self._start_pulse("Waiting to eject")
+            for path in physical_paths:self._stock_view_pending.pop(path, None)
+            if self._eject_owns_status:
+                self._exporting = True
+                self._start_pulse("Waiting to eject")
 
             resumed = False
             def resume():
@@ -245,7 +269,7 @@ class DeviceBrowserMixin:
                 scan._eject_resume_callbacks = callbacks
             callbacks.append(resume)
             return
-        self._exporting = True  # suppress every new periodic poll until outcome
+        if self._eject_owns_status:self._exporting = True
         # macOS eject flushes the filesystem. Library integrity is independent
         # of whether an idle mount can be released.
         self._begin_macos_eject(dev)
@@ -260,8 +284,10 @@ class DeviceBrowserMixin:
                 self._stop_pulse(force=True)
                 self._flash_status('The device changed. Select the current device before ejecting.', 10)
             return
-        self.fs_view.setRootIndex(self.fs_model.setRootPath(""))
-        self._start_pulse("Ejecting")
+        owns_status = getattr(self, '_eject_owns_status', True)
+        if owns_status:
+            self.fs_view.setRootIndex(self.fs_model.setRootPath(""))
+            self._start_pulse("Ejecting")
         process = QProcess(self)
         self._eject_proc = process
         command = DeviceCommand(identity, 'eject')
@@ -274,13 +300,13 @@ class DeviceBrowserMixin:
             if not self._finish_eject_attempt(
                     dev, process=process, identity=identity, owner=owner):return
             if getattr(self, '_shutting_down', False):return
-            self._stop_pulse(force=True)
+            if owns_status:self._stop_pulse(force=True)
             if not current or coordinator.mounts.get(dev) != identity:
                 self._flash_status('The device changed while ejecting. Select the current device again.', 10)
                 return
             if success:
                 self._retire_ejected_device(dev)
-                self._flash_status('Ejected ✓')
+                if owns_status:self._flash_status('Ejected ✓')
             else:
                 error = bytes(process.readAllStandardError()).decode(errors='replace')
                 QMessageBox.warning(self, 'Eject failed',
@@ -289,7 +315,7 @@ class DeviceBrowserMixin:
                         and not self._exporting and not getattr(self, '_device_finalization_refreshing', False)):
                     self._set_status_text('Ready')
         try:
-            coordinator.begin(command, process, Phase.EJECTING)
+            coordinator.begin(command, process, Phase.EJECTING, independent=not owns_status)
         except RuntimeError:
             finish(False)
             return
@@ -347,23 +373,26 @@ class DeviceBrowserMixin:
         if owner is None:owner = getattr(self, '_eject_owner', None)
         coordinator = self._device_coordinator
         active = coordinator.active
-        controls_owned = active is None or active.worker is process
+        controls_owned = getattr(self, '_eject_owns_status', True) and (active is None or active.worker is process)
         if process is not None:coordinator.finished(process)
         owned = (owner is not None and getattr(self, '_eject_owner', None) is owner
                  and getattr(self, '_eject_session', None) == identity
                  and (process is None or getattr(self, '_eject_proc', None) is process))
-        if process is not None:process.deleteLater()
+        if process is not None:
+            if getattr(self, '_eject_proc', None) is process:self._eject_proc = None
+            process.deleteLater()
         if not owned:return False
         self._eject_owner = None
         self._eject_session = None
-        if coordinator.eject_pending == dev:coordinator.eject_pending = ''
-        if getattr(self, '_eject_proc', None) is process:self._eject_proc = None
+        if coordinator.eject_pending == dev:
+            coordinator.eject_pending = ''
+            coordinator.eject_paths.clear()
         if (controls_owned and identity is not None and coordinator.mounts.get(dev) == identity
                 and getattr(self, '_eject_ready_device', '') == dev):
             self._eject_ready_device = ""
         if controls_owned:self._exporting = False
         self._update_device_action_state()
-        return controls_owned
+        return True
 
     # ---------- device browser management ----------
     def _browser_menu(self, pos):

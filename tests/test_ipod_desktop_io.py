@@ -14,6 +14,7 @@ from desktop.track_info import TrackInfoMixin
 from soundbox.library import Library, Playlist, Track
 from soundbox.export_snapshot import capture_export
 from soundbox.stock_ipod_info import StockIpodPlaylistSnapshot
+from soundbox.device_operations import DeviceOperationCoordinator
 
 
 @dataclass(frozen=True)
@@ -38,14 +39,14 @@ def host(test_case=None):
         _stock_view_callbacks={}, _stock_view_pending={},
         _stock_view_worker=None, _dev_scan_worker=None,
         _stock_view_warming=set(), _stock_view_cache={}, _stock_catalog_witness_cache={},
-        _device_coordinator=SimpleNamespace(eject_pending=False, busy=False),
+        _device_coordinator=DeviceOperationCoordinator(),
         _device_profiles={}, _device_mount_tokens={}, _dual_batch_total_tracks=0,
         tag_controller=SimpleNamespace(owned=False,pending=[]),
         _stored_stock_model=lambda *args: "MA446",
         _stock_write_access=lambda *args: object(),
         _stock_device_key=lambda *args: "identity",
         _sync_playlists=lambda: [Playlist('custom', [], [], 'custom')],
-        _device_operation_owned=lambda: False,
+        _device_operation_owned=lambda _target=None, *, domain=None: False,
         _defer_device_operation_until_scan_finishes=mock.Mock(return_value=False),
         _release_eject_ready=mock.Mock(), _validate_export_target=mock.Mock(),
         _set_device_progress=mock.Mock(), _start_pulse=mock.Mock(),
@@ -246,7 +247,7 @@ class IpodDesktopIOTests(unittest.TestCase):
         owner._stock_view_warming = {"/fixture/second"}
         owner._stock_view_pending = {"/fixture/second": profile}
         owner._EJECT_BLOCKING_WORKERS = ()
-        owner._device_coordinator.active = None
+        self.assertIsNone(owner._device_coordinator.active)
         owner._device_coordinator.stopping = False
         owner._pending_device_operation = None
         owner._deleting = False
@@ -303,13 +304,15 @@ class IpodDesktopIOTests(unittest.TestCase):
         owner = SimpleNamespace(
             stack=SimpleNamespace(currentIndex=lambda: 1),
             device_content_stack=SimpleNamespace(currentIndex=lambda: 1),
+            _open_device_track_info=mock.Mock(),
             _flash_status=mock.Mock(),
             _selected_track=mock.Mock(side_effect=AssertionError("stale desktop selection")))
         with mock.patch("desktop.track_info._exec_info") as show:
             TrackInfoMixin._open_track_info(owner)
             show.assert_not_called()
         owner._selected_track.assert_not_called()
-        owner._flash_status.assert_called_once()
+        owner._open_device_track_info.assert_called_once_with()
+        owner._flash_status.assert_not_called()
 
     def test_dashboard_write_access_uses_observed_format_without_model_or_recovery(self):
         from soundbox.stock_ipod_format import DATABASE_PROFILE, StockWriteFormat

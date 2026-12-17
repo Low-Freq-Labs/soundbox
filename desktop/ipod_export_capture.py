@@ -115,7 +115,7 @@ def _resolve(host,request):
 
 def _projection_selection(host,request,selected):
     output={manifest.playlist_key(row):row for row in selected};baseline=None
-    if request['kind']=='dual':
+    if request['kind']=='dual' and not request.get('background_native'):
         cached=request.get('dual_view') or getattr(host,'_stock_view_cache',{}).get(request['dev'])
         if cached is None:raise SelectedExportWait('Waiting for managed iPod playlist details')
         if cached and cached[1] is not None:
@@ -170,7 +170,7 @@ class IpodExportCapture:
     def materialize(self):return self.snapshot.materialize()
 
     def verify_worker(self):
-        if self.manifest_profile=='rockbox':
+        if self.manifest_profile=='rockbox' and self.manifest_checked:
             from soundbox.device_manifest_capture import read_device_manifest
             if read_device_manifest(self.device)!=self.manifest_read_payload:
                 raise SelectedExportError('The managed Rockbox catalog changed before export')
@@ -321,7 +321,7 @@ def _build(host,request):
         host.art_cache.selection_token(ids),
         json.dumps(baseline,sort_keys=True,allow_nan=False).encode() if baseline is not None else None,
         request['selection'] is None)
-    capture=replace(capture,manifest_checked=request['kind'] in {'dual','rockbox'},manifest_profile=request['kind'],
+    capture=replace(capture,manifest_checked=request['kind'] in {'dual','rockbox'} and not request.get('background_native'),manifest_profile=request['kind'],
         manifest_read_payload=(request['managed_manifest'][1]
             if request['kind']=='rockbox' and request.get('managed_manifest') is not None else None),
         artwork_by_id=MappingProxyType(host.art_cache.split_selection(capture.artwork)))
@@ -329,11 +329,14 @@ def _build(host,request):
     return capture,expected,missing
 
 
-def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed,cancelled=None):
+def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed,cancelled=None,
+                        allow_background_native=False):
     """Prepare one durable selected generation; bulk migration may stay paused."""
     if kind not in {'stock','dual','rockbox'}:raise ValueError('Unknown iPod export kind')
     batch=getattr(host,'_export_batch',None);target=batch.get('active') if batch else None
     if target is None or target.get('path')!=dev:batch=None;target=None
+    if allow_background_native and not host.can_prepare_native_successor(dev,kind):
+        raise SelectedExportError('The native successor has no exact active export owner')
     nodes=_native_nodes(host)
     pins=None if playlists is None else tuple((manifest.playlist_key(p),str(p.pid),nodes[str(p.pid)].get('UUID',''))
         if p.pid and host.lib.source_kind=='rekordbox-db' and str(p.pid) in nodes
@@ -360,7 +363,7 @@ def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed,canc
         pins=tuple((key,'','') if key in device_selection else (key,native,uuid) for key,native,uuid in pins)
     request=dict(kind=kind,dev=dev,source=_source(host),repository=_repository(host),target=_mount(host,dev),
         selection=pins,options=deepcopy(options or {}),batch=batch,batch_target=target,cancelled=False,
-        checkpoint=None,terminal=False,device_selection=device_selection,
+        checkpoint=None,terminal=False,device_selection=device_selection,background_native=allow_background_native,
         export_folders={manifest.playlist_key(p):dict(folder_path=list(p.folder_path),
             export_folder_path=list(p.destination_folder_path))
             for p in (playlists or ()) if p.export_folder_path is not None})
@@ -376,7 +379,9 @@ def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed,canc
             and _source(host)==request['source'] and _repository(host)==request['repository']
             and (not request.get('view_started') or
                  getattr(host,'_device_finalization_token',None) is request['view_owner'])
-            and _mount(host,dev)==request['target'] and (batch is None or
+            and _mount(host,dev)==request['target']
+            and (not allow_background_native or host.can_prepare_native_successor(dev,kind))
+            and (batch is None or
                 getattr(host,'_export_batch',None) is batch and batch.get('active') is target and not batch.get('cancelled',False)))
     def remove():
         if request in waiting:waiting.remove(request)
@@ -410,7 +415,8 @@ def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed,canc
     def poll():
         if request['terminal'] or request['cancelled']:return
         if not current():reject(SelectedExportError('Library or connected iPod changed before export'));return
-        if waiting[0] is not request or host._state_maintenance or host._device_operation_owned():
+        if (waiting[0] is not request or host._state_maintenance
+                or host._device_operation_owned(dev, domain='ipod') and not allow_background_native):
             QTimer.singleShot(100,poll);return
         if not request.get('presentation_started'):
             request['presentation_started'] = True
@@ -419,7 +425,7 @@ def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed,canc
             if callable(set_progress):set_progress(presentation.value if presentation is not None else 0)
             present_planning()
             host.cancel_btn.setVisible(True)
-        if request['kind']=='rockbox' and not request.get('manifest_ready'):
+        if request['kind']=='rockbox' and not allow_background_native and not request.get('manifest_ready'):
             if not request.get('manifest_worker'):
                 from .workers import OneShotTask
                 def observed(task):
@@ -436,7 +442,7 @@ def request_ipod_export(host,kind,dev,playlists,*,options=None,ready,failed,canc
                 request['manifest_worker']=worker;committer.owner.adopt(worker,observed);worker.start()
             present_planning();host.cancel_btn.setVisible(True)
             return
-        if request['kind']=='dual' and not request.get('view_ready'):
+        if request['kind']=='dual' and not allow_background_native and not request.get('view_ready'):
             if not request.get('view_started'):
                 request['view_started']=True
                 request['view_pending']=True

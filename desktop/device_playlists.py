@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QHeaderView, QHBoxLayout, QPushButton, QTreeWidget,
-    QVBoxLayout, QWidget,
+    QVBoxLayout, QWidget, QStyle,
 )
 
 
@@ -52,3 +52,12 @@ def create_playlist_page(tree: QTreeWidget, *, selection_mode=QAbstractItemView.
     actions.addStretch(1)
     layout.addLayout(actions)
     return DevicePlaylistPage(page, tree, primary, delete, save)
+
+
+def duration_column_width(header, text='00:00:00'):
+    """Reserve complete clock text, cell padding and a possible sort arrow."""
+    metrics = header.fontMetrics()
+    style = header.style()
+    margin = style.pixelMetric(QStyle.PM_HeaderMargin, None, header)
+    arrow = style.pixelMetric(QStyle.PM_HeaderMarkSize, None, header)
+    return metrics.horizontalAdvance(text) + 2 * margin + arrow + 12

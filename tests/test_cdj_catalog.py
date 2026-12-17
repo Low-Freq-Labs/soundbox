@@ -51,9 +51,8 @@ class CdjCatalogTests(unittest.TestCase):
             dict(id=11,parent=10,name='Set',folder=False,tracks=[2,1,2])])
         self.assertEqual(result['next_playlist'],100)
 
-    def test_ambiguous_names_get_new_ids_but_unique_selected_name_replaces_old_members(self):
-        jobs=[Playlist('Ambiguous',[],keys=['1'],pid='a'),
-              Playlist('Foreign recording',[],keys=['2'],pid='b')]
+    def test_unique_selected_name_replaces_old_members_without_touching_ambiguous_peers(self):
+        jobs=[Playlist('Foreign recording',[],keys=['2'],pid='b')]
         previous=baseline([playlist(10,'Ambiguous',[1]),playlist(11,'Ambiguous',[1]),
                            playlist(12,'Foreign recording',[3])],[song(1,1),song(3,2,master=77)])
         result=self.catalog(jobs,previous)
@@ -61,9 +60,17 @@ class CdjCatalogTests(unittest.TestCase):
         self.assertEqual(nodes[10]['tracks'],[1])
         self.assertEqual(nodes[11]['tracks'],[1])
         self.assertEqual(nodes[12]['tracks'],[100])
-        self.assertEqual(nodes[100]['name'],'Ambiguous')
+        self.assertNotIn(100,nodes)
         self.assertNotIn(101,nodes)
-        self.assertEqual(result['touched_nodes'],{100,12})
+        self.assertEqual(result['touched_nodes'],{12})
+
+    def test_ambiguous_same_folder_names_refuse_without_allocating_or_changing_prior_catalog(self):
+        jobs=[Playlist('Ambiguous',[],keys=['1'],pid='a')]
+        previous=baseline([playlist(10,'Ambiguous',[1]),playlist(11,'Ambiguous',[1])],[song(1,1)])
+        before=deepcopy(previous)
+        with self.assertRaisesRegex(ValueError,'Ambiguous same-name CDJ playlist in the destination folder'):
+            self.catalog(jobs,previous)
+        self.assertEqual(previous,before)
 
     def test_moved_binding_is_removed_from_old_name_candidates(self):
         renamed=Playlist('Renamed',[],keys=['1'],pid='renamed')

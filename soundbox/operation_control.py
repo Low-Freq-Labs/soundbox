@@ -2,6 +2,7 @@
 import logging
 from contextlib import contextmanager
 from contextvars import Context, ContextVar, copy_context
+from enum import StrEnum
 from threading import Event, Lock
 from typing import Callable, Iterator
 
@@ -16,6 +17,43 @@ class CommittedOperationError(RuntimeError):
 
 class OperationCancelled(RuntimeError):
     pass
+
+
+class CancellationReason(StrEnum):
+    USER_CANCEL = 'user_cancel'
+    DISCONNECTED = 'disconnected'
+    STALE = 'stale'
+    SHUTDOWN = 'shutdown'
+    FAILURE = 'failure'
+
+
+class CancellationEvent(Event):
+    """A stop request whose cause cannot accidentally grant partial publication."""
+
+    def __init__(self):
+        super().__init__()
+        self.reason: CancellationReason | None = None
+        self._reason_lock = Lock()
+
+    def request(self, reason: CancellationReason) -> None:
+        with self._reason_lock:
+            # Loss of authority always supersedes an earlier user request.
+            if self.reason is None or reason != CancellationReason.USER_CANCEL:
+                self.reason = reason
+            self.set()
+
+
+def request_cancel(event: Event, reason: CancellationReason) -> None:
+    if isinstance(event, CancellationEvent):
+        event.request(reason)
+    else:
+        event.set()  # Old untyped callers stop safely without partial authority.
+
+
+def user_cancelled() -> bool:
+    event = _stop.get()
+    return bool(isinstance(event, CancellationEvent) and event.is_set()
+                and event.reason == CancellationReason.USER_CANCEL)
 
 
 _progress: ContextVar[Callable[[str, int, int, str], None] | None] = ContextVar("device_progress", default=None)

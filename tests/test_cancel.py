@@ -75,12 +75,14 @@ class TestCancelSemantics(unittest.TestCase):
         self.assertFalse(engine.device_drift(lib, self.dev).any())
 
     def test_completed_playlist_before_cancel_stays_complete(self):
-        # Job 1 exports fully; job 2 is cancelled immediately (the ExportWorker
-        # queue model: one playlist per run). P1 must remain complete + clean.
+        # A fully saved selection survives Cancel before any requested song
+        # in a later selection is usable. No empty replacement is published.
         p1 = Playlist(name="DONE", folder_path=[], keys=["a"], pid="1")
         p2 = Playlist(name="CUT", folder_path=[], keys=["b", "c"], pid="2")
         lib = self._lib(p1, p2)
         engine.export_playlists(lib, [p1], self.dev)
+        manifest_path = self.dev / '.soundbox/manifest.json'
+        before = manifest_path.read_bytes(), manifest_path.stat().st_ino, manifest_path.stat().st_mtime_ns
         rep = engine.export_playlists(lib, [p2], self.dev,
                                       should_cancel=lambda: True)
         self.assertTrue(rep.cancelled)
@@ -88,10 +90,13 @@ class TestCancelSemantics(unittest.TestCase):
         self.assertIn("/Music/Artist/A/A.wav", self._m3u8("DONE.m3u8"))
         m = manifest.load(self.dev)
         self.assertEqual(m["playlists"]["1"]["sig"], manifest.playlist_sig(p1))
-        self.assertEqual(m["playlists"]["2"]["sig"], "partial")
-        # Only the cut playlist drifts; DONE stays clean.
-        dr = engine.device_drift(lib, self.dev)
-        self.assertEqual([k for k, _ in dr.changed], ["2"])
+        self.assertNotIn("2", m["playlists"])
+        self.assertFalse((self.dev / 'Playlists/CUT.m3u8').exists())
+        self.assertEqual((manifest_path.read_bytes(), manifest_path.stat().st_ino,
+                          manifest_path.stat().st_mtime_ns), before)
+        self.assertEqual(p2.keys, ['b', 'c'])
+        # Unstarted source intention is complete; no new managed binding was saved.
+        self.assertFalse(engine.device_drift(lib, self.dev).any())
 
     def test_cancel_with_everything_already_present_is_clean(self):
         # Cancelling a RE-export (all files already on device) loses nothing:

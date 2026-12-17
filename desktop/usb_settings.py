@@ -123,6 +123,17 @@ class UsbSettingsController(QObject):
         return bool(self._active or self._completed or self.admission_pending
                     or isinstance(queue,list) and any(not isinstance(row,dict) or not row.get('error') for row in queue))
 
+    def owned(self, path):
+        """Accepted saves retain only their target through canonical ACK."""
+        if self._active is not None and any(row['device']==path for row in self._active[1]):
+            return True
+        if self._completed is not None and any(row['device']==path for row in self._completed[0]):
+            return True
+        queue=self.window.settings.get(QUEUE, [])
+        rows=queue if isinstance(queue,list) else ()
+        return any(isinstance(row,dict) and row.get('device')==path and not row.get('error')
+                   for row in (*rows, *self.admission.rows))
+
     def flush_admission(self):return self.ack.flush() and self.admission.flush()
 
     def queue_error(self):
@@ -171,7 +182,7 @@ class UsbSettingsController(QObject):
             mount=w._device_coordinator.mounts.get(job['device'])
             profile=device_target_profile(w._device_profiles.get(job['device']),'' if job['role']=='generic_usb' else job['role'])
             facts=self.facts(job['device'])
-            active=w._device_coordinator.active
+            active=w._device_coordinator.state_for(getattr(w,'_usb_settings_worker',None))
             return bool(self._owner() and not self.closing and not w._shutting_down and not w._state_maintenance
                 and not _format_paths_owned(w) and self._scope()==captured['scope']
                 and (job['source'],job['source_kind'],job['library_id'])==captured['scope'][0]
@@ -184,7 +195,9 @@ class UsbSettingsController(QObject):
                 and facts.writable is True and facts.volume_uuid==job['uuid']
                 and not (active is not None and active.worker is getattr(w,'_usb_settings_worker',None)
                          and active.cancellation.is_set())
-                and not w._device_coordinator.stopping and not w._device_coordinator.eject_pending
+                and not w._device_coordinator.stopping
+                and w._device_coordinator.eject_pending!=job['device']
+                and job['device'] not in w._device_coordinator.eject_paths
                 and job['device'] not in getattr(w,'_usb_format_volumes',()))
         except (AttributeError,TypeError,ValueError,OSError,RuntimeError):return False
 
@@ -264,7 +277,7 @@ class UsbSettingsController(QObject):
         captured=self._captures.get(head['operation_id'])
         if captured is None or not self._guard(head,captured):
             self._fail(queue[:1],'USB mount or library session changed; use Retry on the original USB');return
-        if w._device_coordinator.busy or getattr(w,'_refresh_worker',None) is not None:
+        if w._device_coordinator.owned(head['device']) or getattr(w,'_refresh_worker',None) is not None:
             self.timer.start(100);return
         if monotonic()<self._not_before:self.schedule();return
         batch=[];changes={}

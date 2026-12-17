@@ -60,7 +60,7 @@ class StockExportSyncBatch(unittest.TestCase):
         self.host._export_playlists=lambda **_options:list(self.f.library.playlists)
         self.host._sync_playlists=lambda:[];self.host._custom_playlists=lambda:[]
         self.host._row_for=lambda track:self.rows()[track.track_id]
-        self.host._device_operation_owned=lambda:False
+        self.host._device_operation_owned=lambda _target=None, *, domain=None:False
         self.host._defer_device_operation_until_scan_finishes=lambda _callback:False
         self.host._stock_write_access=lambda *_args:initial.stock_format
         self.host._stock_device_key=lambda *_args:self.case.key

@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 from desktop.app import MainWindow
+from soundbox.device_operations import DeviceOperationCoordinator, DeviceSessionIdentity
 from desktop.stock_catalog_sync import has_sync_source,request_device_sync,request_sync
 from soundbox.library import Library,Playlist
 from soundbox.stock_ipod_catalog_state import StockCatalogWitness
@@ -161,9 +162,10 @@ class StockSyncHeader(unittest.TestCase):
         self.remember(self.binding)
         host._current_device_path = self.device
         host._stock_has_sync_source = lambda dev:has_sync_source(host, dev)
-        host._device_operation_owned = lambda:False
+        host._device_operation_owned = lambda _target=None, *, domain=None:False
         host._device_mount_tokens = {self.device:1}
-        host._device_coordinator = SimpleNamespace(active=None)
+        host._device_coordinator = DeviceOperationCoordinator()
+        host._device_coordinator.observe(DeviceSessionIdentity(self.device, 1))
         host._exporting = False
         host.device_sync_btn = mock.Mock()
         host.device_sync_btn.text.return_value = 'Previous label'

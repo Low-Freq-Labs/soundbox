@@ -441,6 +441,18 @@ def device_fs(path) -> str:
     return _FS_CACHE.get(str(path), "")
 
 
+def physical_device_key(path, mount_snapshot=()):
+    """Cached kernel/probe grouping for copy exclusion, not write admission."""
+    import re
+    sources = [row[3] for row in mount_snapshot or () if row[0] == str(path)]
+    sources.append(device_facts(path, cached_only=True).device_identifier)
+    for source in sources:
+        match = re.fullmatch(r'(?:/dev/)?(disk\d+)(?:s\d+)*', source)
+        if match:
+            return match[1]
+    return str(path)
+
+
 def device_profile(path) -> DeviceProfile:
     """Return the current read-only profile for a previously probed volume."""
     key = str(path)
@@ -571,17 +583,21 @@ def _in_external_product_tree(p) -> bool:
 
 
 _DISCOVERY_RETRY = False
+_DISCOVERY_STATUS = threading.local()
 
 
 def discovery_needs_retry() -> bool:
-    return _DISCOVERY_RETRY
+    return getattr(_DISCOVERY_STATUS, 'retry', _DISCOVERY_RETRY)
 
 
-def list_devices() -> list[tuple[str, str, int | None]]:
+def list_devices(*, skip_paths=(), only_paths=None) -> list[tuple[str, str, int | None]]:
     global _DISCOVERY_RETRY
     _DISCOVERY_RETRY = True  # exceptions remain retryable
+    _DISCOVERY_STATUS.retry = True
     retry = False
     out = []
+    excluded = frozenset(map(str, skip_paths))
+    included = None if only_paths is None else frozenset(map(str, only_paths))
     vol = Path("/Volumes")
     if vol.is_dir():
         parent_device = vol.stat().st_dev
@@ -589,7 +605,8 @@ def list_devices() -> list[tuple[str, str, int | None]]:
         present = {str(d) for d in children}
         # Forget cache entries for volumes no longer mounted, so a re-plugged stick
         # (same name) is probed fresh instead of trusting a stale answer.
-        for stale in [k for k in _EXTERNAL_CACHE if k not in present]:
+        for stale in [k for k in _EXTERNAL_CACHE if k not in present and k not in excluded
+                      and (included is None or k in included)]:
             _EXTERNAL_CACHE.pop(stale, None)
             _FS_CACHE.pop(stale, None)
             _PROFILE_CACHE.pop(stale, None)
@@ -599,7 +616,8 @@ def list_devices() -> list[tuple[str, str, int | None]]:
                 _USB_IDENTITY_CACHE.pop(stale,None);_USB_IDENTITY_RETRY.pop(stale,None)
                 _IPOD_FACTS_OWNERS.pop(stale,None)
         for d in sorted(children):
-            if d.name.startswith("."):
+            if (d.name.startswith(".") or str(d) in excluded
+                    or included is not None and str(d) not in included):
                 continue
             try:
                 identity = d.stat()
@@ -636,4 +654,5 @@ def list_devices() -> list[tuple[str, str, int | None]]:
     else:
         retry = True
     _DISCOVERY_RETRY = retry
+    _DISCOVERY_STATUS.retry = retry
     return out[:MAX_DEVICES]

@@ -27,6 +27,27 @@ class RecoveryPayloadRetirement(unittest.TestCase):
     def complete(self,state='committed'):
         outcome.record_outcome(self.session,self.directory,state)
 
+    def test_remount_without_retirement_preserves_committed_evidence(self):
+        self.complete()
+        index = self.root / self.directory.parent / 'pending-retirement.json'
+        journal = self.root / self.directory / 'plan.json'
+        pending = json.loads(index.read_bytes())
+        plan = json.loads(journal.read_bytes())
+        pending['directories'][self.directory.name][0] += 1
+        plan['mount_identity'][0] += 1
+        index.write_text(json.dumps(pending))
+        journal.write_text(json.dumps(plan))
+        paths = [index, journal, *(self.root / path for path in self.paths)]
+        before = [path.read_bytes() for path in paths]
+        resume = outcome.resume_completed_payload_retirement
+        self.assertEqual(resume(self.session, 'stock-ipod-recovery'), ())
+        self.assertEqual([path.read_bytes() for path in paths], before)
+        plan['payload_retirement'] = dict(format=outcome._RETIREMENT, complete=True)
+        journal.write_text(json.dumps(plan))
+        self.assertTrue(resume(self.session, 'stock-ipod-recovery'))
+        self.assertEqual(index.read_bytes(), before[0])
+        self.assertTrue(all(path.exists() for path in paths))
+
     def seal_retirement(self, *, files=None, directories=None):
         self.complete()
         plan=json.loads((self.root/self.directory/'plan.json').read_bytes())
@@ -238,3 +259,163 @@ class RecoveryPayloadRetirement(unittest.TestCase):
         directory.rmdir();directory.symlink_to(moved,target_is_directory=True)
         with self.assertRaises((OSError,RuntimeError)):self.evidence.retire(self.session)
         self.assertTrue((moved/'iTunesDB.before').exists())
+
+
+class PartialReceiptAppleDoubleRetirement(unittest.TestCase):
+    """Generated FAT companion entities never confer broad cleanup authority."""
+
+    def fixture(self, family, *, sealed=True):
+        root=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        session=DeviceSession(root,[],create=False)
+        directory=Path('.soundbox')/family/'generated-partial-companion'
+        evidence=outcome.begin_recovery(session,directory)
+        session.atomic_write(directory/'plan.json',b'{"transaction_state":"executing"}')
+        payload=directory/'iTunesDB.before'
+        session.atomic_write(payload,b'generated original catalog bytes')
+        evidence=evidence.remember(session,(payload,))
+        wanted={key:dict(name='Generated fixture',tracks=['logical-fixture'])
+                for key in ('native-fixture','native-other')}
+        reference=None
+        if sealed:
+            kind=('soundbox-dual-partial-export' if family=='dual-recovery'
+                  else 'soundbox-ipod-partial-export')
+            reference=outcome.write_partial_export_receipt(session,directory,
+                dict(kind=kind,version=1,intended_playlists=wanted))
+        outcome.record_outcome(session,directory,'committed')
+        return root,session,directory,evidence,payload,wanted,reference
+
+    def companion(self,session,directory,*,valid=True):
+        path=directory/'._partial-export.json'
+        raw=(struct.pack('>II16sHIII',0x00051607,0x00020000,b'Mac OS X        ',1,9,38,32)+b'\0'*32
+             if valid else b'foreign data with an AppleDouble-like filename')
+        session.atomic_write(path,raw)
+        return path,raw,stock_delete.capture(session,path)
+
+    def assert_retires(self,evidence,session):
+        failure=None
+        try:evidence.retire(session)
+        except RuntimeError as error:failure=str(error)
+        self.assertIsNone(failure,'A sealed partial receipt companion must not block cleanup: '+str(failure))
+
+    def acknowledge(self,session,directory,wanted,reference):
+        previous={key:dict(row,partial_export_receipts=[reference]) for key,row in wanted.items()}
+        retired=outcome.retire_satisfied_partial_exports(session,previous,wanted,
+            catalog_sha256='a'*64,require_current=session.revalidate,native_playlists=wanted)
+        self.assertEqual(retired,{directory.as_posix()})
+
+    def test_sealed_partial_companion_preserves_receipt_and_retires_payloads(self):
+        for family in ('stock-ipod-recovery','dual-recovery'):
+            with self.subTest(family=family):
+                root,session,directory,evidence,payload,_wanted,_reference=self.fixture(family)
+                path,raw,captured=self.companion(session,directory)
+                receipt=stock_delete.capture(session,directory/'partial-export.json')
+                receipt_bytes=(root/directory/'partial-export.json').read_bytes()
+                self.assert_retires(evidence,session)
+                self.assertFalse((root/payload).exists())
+                self.assertEqual((root/path).read_bytes(),raw)
+                self.assertEqual(stock_delete.capture(session,path),captured)
+                self.assertEqual(stock_delete.capture(session,directory/'partial-export.json'),receipt)
+                self.assertEqual((root/directory/'partial-export.json').read_bytes(),receipt_bytes)
+                plan=json.loads((root/directory/'plan.json').read_bytes())
+                self.assertTrue(plan['payload_retirement']['complete'])
+                self.assertEqual({row.name for row in (root/directory).iterdir()},
+                    {'plan.json','partial-export.json','._partial-export.json'})
+
+    def test_companion_after_actual_receipt_ack_remains_bound_metadata(self):
+        for family in ('stock-ipod-recovery','dual-recovery'):
+            with self.subTest(family=family):
+                root,session,directory,evidence,_payload,wanted,reference=self.fixture(family)
+                evidence.retire(session)
+                path,raw,captured=self.companion(session,directory)
+                self.acknowledge(session,directory,wanted,reference)
+                self.assertFalse((root/directory/'partial-export.json').exists())
+                self.assert_retires(evidence,session)
+                self.assertEqual((root/path).read_bytes(),raw)
+                self.assertEqual(stock_delete.capture(session,path),captured)
+                plan=json.loads((root/directory/'plan.json').read_bytes())
+                self.assertEqual(plan['partial_export_receipt_retired']['receipt_sha256'],reference['seal']['sha256'])
+                self.assertTrue(plan['payload_retirement']['complete'])
+
+    def test_unbound_or_malformed_partial_companion_preserves_all_payloads(self):
+        for family in ('stock-ipod-recovery','dual-recovery'):
+            for sealed in (False,True):
+                with self.subTest(family=family,sealed=sealed):
+                    root,session,directory,evidence,payload,_wanted,_reference=self.fixture(family,sealed=sealed)
+                    path,raw,captured=self.companion(session,directory,valid=not sealed)
+                    before=stock_delete.capture(session,payload)
+                    with mock.patch.object(stock_delete,'retire',wraps=stock_delete.retire) as retirement:
+                        with self.assertRaisesRegex(RuntimeError,'[Uu]nknown|unrecognized'):
+                            evidence.retire(session)
+                    retirement.assert_not_called()
+                    self.assertEqual(stock_delete.capture(session,payload),before)
+                    self.assertEqual((root/payload).read_bytes(),b'generated original catalog bytes')
+                    self.assertEqual((root/path).read_bytes(),raw)
+                    self.assertEqual(stock_delete.capture(session,path),captured)
+
+    def test_stale_partial_receipt_does_not_adopt_valid_companion(self):
+        root,session,directory,evidence,payload,_wanted,_reference=self.fixture('stock-ipod-recovery')
+        path,raw,captured=self.companion(session,directory)
+        receipt=root/directory/'partial-export.json'
+        replacement=root/'replacement-receipt';replacement.write_bytes(receipt.read_bytes());replacement.replace(receipt)
+        before=stock_delete.capture(session,payload)
+        with mock.patch.object(stock_delete,'retire',wraps=stock_delete.retire) as retirement:
+            with self.assertRaisesRegex(RuntimeError,'Unknown or replaced partial intention'):
+                evidence.retire(session)
+        retirement.assert_not_called()
+        self.assertEqual(stock_delete.capture(session,payload),before)
+        self.assertEqual((root/path).read_bytes(),raw)
+        self.assertEqual(stock_delete.capture(session,path),captured)
+
+    def test_invalid_retired_receipt_ack_cannot_adopt_companion(self):
+        for mutation in ('receipt_sha256','kind','version'):
+            with self.subTest(mutation=mutation):
+                root,session,directory,evidence,_payload,wanted,reference=self.fixture('dual-recovery')
+                evidence.retire(session)
+                self.acknowledge(session,directory,wanted,reference)
+                path,raw,captured=self.companion(session,directory)
+                plan=json.loads((root/directory/'plan.json').read_bytes())
+                plan['partial_export_receipt_retired'][mutation]={'receipt_sha256':'b'*64,'kind':'foreign-ack','version':2}[mutation]
+                session.atomic_write(directory/'plan.json',json.dumps(plan).encode())
+                with mock.patch.object(stock_delete,'retire',wraps=stock_delete.retire) as retirement:
+                    with self.assertRaisesRegex(RuntimeError,'Unknown or replaced partial intention'):
+                        evidence.retire(session)
+                retirement.assert_not_called()
+                self.assertEqual((root/path).read_bytes(),raw)
+                self.assertEqual(stock_delete.capture(session,path),captured)
+
+    def test_deleted_intention_preserves_unretired_receipt_payload_and_journal(self):
+        for family in ('stock-ipod-recovery','dual-recovery'):
+            with self.subTest(family=family):
+                root,session,directory,_evidence,payload,wanted,reference=self.fixture(family)
+                companion,_,_=self.companion(session,directory)
+                paths=(directory/'plan.json',directory/'partial-export.json',payload,companion)
+                before={path:((root/path).read_bytes(),stock_delete.capture(session,path)) for path in paths}
+                previous={key:dict(row,partial_export_receipts=[reference]) for key,row in wanted.items()}
+                current=mock.Mock(wraps=session.revalidate)
+                with (mock.patch.object(DeviceSession,'atomic_write',side_effect=AssertionError('Deleted intention must not be acknowledged')),
+                      mock.patch.object(stock_delete,'retire',side_effect=AssertionError('Unretired payloads must remain exact'))):
+                    retired=outcome.retire_satisfied_partial_exports(session,previous,{},catalog_sha256='a'*64,
+                        require_current=current,native_playlists={})
+                self.assertEqual(retired,set())
+                current.assert_called_once_with()
+                self.assertEqual({path:((root/path).read_bytes(),stock_delete.capture(session,path)) for path in paths},before)
+
+    def test_incomplete_or_foreign_intention_is_never_acknowledged(self):
+        for family in ('stock-ipod-recovery','dual-recovery'):
+            for case in ('present','mixed','stale'):
+                with self.subTest(family=family,case=case):
+                    root,session,directory,_evidence,payload,wanted,reference=self.fixture(family)
+                    if case=='stale':
+                        receipt=root/directory/'partial-export.json'
+                        replacement=root/'replacement-receipt';replacement.write_bytes(receipt.read_bytes());replacement.replace(receipt)
+                    paths=(directory/'plan.json',directory/'partial-export.json',payload)
+                    before={path:((root/path).read_bytes(),stock_delete.capture(session,path)) for path in paths}
+                    previous={key:dict(row,partial_export_receipts=[reference]) for key,row in wanted.items()}
+                    current=({} if case=='stale' else
+                             dict(list(wanted.items())[:1]) if case=='mixed' else wanted)
+                    with (mock.patch.object(DeviceSession,'atomic_write',side_effect=AssertionError('Incomplete intention must not be acknowledged')),
+                          mock.patch.object(stock_delete,'retire',side_effect=AssertionError('Unretired payloads must remain exact'))):
+                        with self.assertRaisesRegex(RuntimeError,'Unfinished|Unknown or replaced'):
+                            outcome.retire_satisfied_partial_exports(session,previous,current,catalog_sha256='a'*64,
+                                require_current=session.revalidate,native_playlists=current)
+                    self.assertEqual({path:((root/path).read_bytes(),stock_delete.capture(session,path)) for path in paths},before)

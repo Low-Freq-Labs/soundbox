@@ -13,8 +13,10 @@ and detecting a mount grants no permission to rewrite it.
 | Rockbox | Managed files, M3U playlists and SoundBox manifest | Filesystem Sync/Delete |
 
 An iPod can also appear as an independent USB/CDJ destination. Its CDJ writes stay
-inside the dedicated namespaces and share the physical device's busy/Eject guard.
-Ordinary iPod exporters exclude those namespaces.
+inside the dedicated namespaces. Its export lane is independent of the coordinated
+iPod lane. They share one physical copy stream and retain the physical device's
+Eject guard through joined completion. Up to five physical iPods and USBs export in
+parallel; their separate roles do not consume extra physical-device slots. Ordinary iPod exporters exclude those namespaces.
 
 Generic USB has no automatic Sync, idle source comparison or background catalog
 verification. Opening a device page may read that selected catalog; idle polling
@@ -22,7 +24,14 @@ only observes the necessary mount identity. Eject starts no final catalog scan.
 
 ## Lifecycle and source capture
 
-`DeviceOperationCoordinator` serializes device IO through joined completion.
+`DeviceOperationCoordinator` serializes conflicting device roles through joined
+completion. Each target/role/attachment has its own expandable export session,
+progress, cancellation and result; stock plus Rockbox remain one iPod transaction.
+Different physical devices copy concurrently, while roles on the same physical
+disk plan independently and take turns copying. Each discovery/status worker claims only its idle target before
+probing and skips active physical devices. Healthy targets publish and refresh
+without waiting for a blocked sibling; callbacks do not repeatedly probe them. Cached kernel attachment changes still revoke
+disconnected or replaced owners without opening their filesystems.
 Captured volume identity, mount path, attachment epoch and filesystem capabilities
 must still match before mutation. A remembered serial/model is a hint, never write
 authority. Disconnect, mount replacement, source departure and cancellation retain
@@ -52,7 +61,11 @@ Unsupported schemas or layouts remain readable only where supported.
 Export is additive to the existing native library. It reconciles selected
 playlists and retains unrelated native contents. Duplicate occurrences, selected
 folder ancestry, external media ownership and exact analysis references survive.
-Named replacement and recursive deletion use their own explicit confirmation.
+Same-name replacement matches the same resolved destination folder; ambiguous
+matches refuse. Exact source bindings retain precedence. Replacement prunes removed
+members from the collection only when no surviving playlist uses them. Physical
+cleanup separately requires exact ownership and no retained references. Foreign
+named replacement and recursive deletion retain their explicit confirmation.
 
 Transactions retain an affected-file journal on the USB and a matching compact
 Mac receipt. The manifest publishes last. Recovery restores only owned affected
@@ -154,6 +167,15 @@ Two independent exporters must not race over the same device.
 The iPod playlist page has Export, Save and Delete. Moving parents stages their
 order; further moves remain local until Save, and moving back disables Save.
 Save is enabled only for changed order; Delete requires checked playlists.
+Save durably records the exact device/source-bound order before planning. A failed
+attempt retains the visible arrangement for retry, and Needs Sync survives restart
+and reconnect. Repeated moves and fixed positions do not change the final order
+contract. Retained destination projections survive order-only recapture; required
+pending export changes can continue through guarded Sync in the saved sequence.
+Only matching native/composite readback retires the order intention. Save remains
+disabled while its device operation or durable acknowledgement owns the order.
+A newer saved arrangement survives an older writer; an intervening capture refresh
+cannot acknowledge it before that writer's joined final readback.
 Unrelated refreshed device facts preserve the draft, checks and selected song.
 Authoritative identity/order changes invalidate an older draft. The saved dual
 order writes matching `1. Name` native titles and Rockbox catalogue filenames;
@@ -184,36 +206,58 @@ change Rockbox preferences. See the [Rockbox 4.0 setting definition](https://git
 
 ## Recovery and status
 
-Stock and dual exports share one monotonic bar across the complete operation,
-independent of USB boot mode. Planning iPod uses measured planning work in 0–15%.
-Audio copies/rewrites show only `#/# original-name.ext` in 16–99%; source capture,
-cloud waits and internal copy/verification labels never replace that filename.
-Planning shows no filenames. Existing transfer/readback callbacks advance the bar
-without extra audio reads or timer-invented progress; queued jobs retain their
-remaining share through earlier catalog work. No-audio work uses Finalizing.
-Each dual export capture refreshes the native/composite catalog before its durable
-source checkpoint. A queued job therefore binds the generation just committed by
-its predecessor, while the engine still checks the exact manifest before writes.
-Refresh errors, cancellation and mount/source replacement stop that request;
-failed callbacks cannot reuse an older view or retire a successor's queue.
-The initial durable capture also reserves its device/selection for later drops.
-Scan waits retain an exact callback/target binding and the dual action/selection;
-an older scan retirement cannot consume a newer binding of the same callback.
-Only that same device's ordinary export accepts queued additions. Drops onto a
-second iPod or during an unrelated operation receive busy feedback without
-changing the active batch or creating a queue with no completion owner.
-Earlier completed jobs remain recorded when a later job stops. Adding jobs keeps
-the active filename and bar and reserves their remaining work budget.
-Failed or cancelled queued jobs still join the final dashboard and sidebar reads,
-including failures during source capture, planning or precommit saving. The
-original failure is reported after those reads, with any refresh failure retained;
-earlier committed playlists remain saved. Failure never publishes 100% or Export
-Completed. Cancellation waits for its active capture worker before final refresh.
-Finalizing retains 99% until the final dashboard/sidebar reads succeed; only then
-does 100% show Export Completed, followed by Ready after three seconds. Failures
-and attention stay actionable, and an older completion cannot clear a successor.
-An empty or stale cache cannot announce authoritative device success. Unchanged Sync
-can reuse proven current metadata without touching retained media payloads.
+Explicit Cancel stops new song admission and finalizes fully verified/reusable
+requested songs in authored occurrence order. A replacement publishes this usable
+new subset; an affected playlist with no usable requested songs retains its prior
+version. With no usable requested songs, the existing catalogs and unrelated
+playlist signatures remain unchanged; retained songs outside the request do not
+count as usable new work. Unstarted requests do not erase existing playlists. Stock and dual
+results retain the full source intention, Needs Sync and a versioned recovery
+receipt across reconnect/restart; CDJ uses Export again. Source playlists remain
+complete. Incomplete files never enter a catalog. Errors, disconnect, stale source
+or shutdown retain their own rollback/recovery behavior. Partial cancellation
+reports saved/intended songs after readback and refresh, never Export Completed.
+
+On FAT volumes, cleanup preserves a validated AppleDouble companion beside a
+sealed partial receipt, including after acknowledgement. A stray or malformed
+companion still blocks cleanup. If all playlists in a verified receipt have
+been deleted, the writer preserves the receipt and any remaining rollback files
+without acknowledging the unfinished export. Surviving intentions still require
+completed payload cleanup before acknowledgement.
+
+Dashboard committed counts retain their last readback. Separate pending rows use
+existing worker verification events for new/updated songs and artwork activity;
+they perform no additional device scans. Device Info uses the exact presented
+snapshot and locally prepared artwork without opening device/source files on the
+Info gesture. Unknown duration is distinct from zero, and long Time cells retain
+full HH:MM:SS with measured minimum widths.
+
+Stock, dual, Rockbox and CDJ sessions accept additional playlists while exporting.
+Folder leaves exported one by one and larger selections extend the same session,
+without restarting target scans or preparing earlier media again. Native playlist
+names use only each leaf name, without a source folder prefix; supported numbered
+native/Rockbox ordering remains coordinated. CDJ retains selected folder structure.
+
+An accepted addition immediately shows a planning spinner and an uncertain total.
+The active filename and verified count remain visible while delta work resolves.
+The resulting denominator counts unique requested audio, with overlapping or
+retained media reused; a larger selection can truthfully lower the percentage.
+A rejected addition reports its own error without stopping previously accepted
+work or another target. Source capture and successor catalog publication retain
+fresh source, mount, native baseline, journal, readback and ACK guards. Internal
+catalog boundaries do not announce completion or reset the continuous session.
+
+Pending dashboard counts use existing transfer/verification events, including
+artwork activity, without additional media reads or per-song journal writes.
+Cancellation waits for its active capture/delta worker and finalization to join.
+Finalizing may hold at 100% while joined readback and the durable request
+acknowledgement finish. Export Completed belongs to the successfully acknowledged
+session. An addition accepted during acknowledgement extends that same session.
+Failed acknowledgement retains the full request; Sync verifies an unchanged
+catalog without copying audio again. Failures and attention
+stay actionable, and an older completion cannot clear a successor. An empty or
+stale cache cannot announce authoritative device success. Unchanged Sync can
+reuse proven current metadata without touching retained media payloads.
 
 Retain only minimal in-flight recovery and compact outcomes. Once a transaction
 is verified complete, retire its copied catalog/art/media rollback payloads.

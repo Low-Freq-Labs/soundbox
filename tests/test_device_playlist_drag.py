@@ -219,7 +219,9 @@ class DevicePlaylistDrag(unittest.TestCase):
         first, second = self.tree.topLevelItem(0), self.tree.topLevelItem(1)
         self.drop(first, second, after=True)
         self.pages.set_error('Rejected', preserve_snapshot=True)
-        self.assertEqual(self.pages._managed_playlist_order(), (str(2**63 + 17), '22', '33'))
+        self.assertEqual(self.pages._managed_playlist_order(), ('22', str(2**63 + 17), '33'))
+        self.assertEqual(self.pages._draft_playlist_order, ('22', str(2**63 + 17), '33'))
+        self.assertTrue(self.pages.save_playlist_button.isEnabled())
         self.pages.set_loading(); self.assertFalse(self.pages._playlist_order_ready())
 
     def test_late_refusal_cannot_restore_a_newer_order_gesture(self):

@@ -449,7 +449,7 @@ class EffectiveDualExport(unittest.TestCase):
         self.assertFalse(noop.playlists)
         once.assert_called_once_with()
 
-    def test_changed_cover_after_prepare_stops_honestly_partial_before_cover_copy(self):
+    def test_changed_cover_after_prepare_retains_completed_media_without_publishing_a_playlist(self):
         f = self.fixture; rows = _rows(('safe', 'unsafe'))
         target = f.base / 'RockboxArtRace'; target.mkdir(); (target / '.rockbox').mkdir()
         sources = {path: path.read_bytes() for path in (f.safe, f.unsafe)}
@@ -475,16 +475,18 @@ class EffectiveDualExport(unittest.TestCase):
                             for row in result.playlists for error in row.errors))
         self.assertFalse(list(target.rglob('cover*')))
         current = manifest.load(target)
-        self.assertEqual(current['playlists']['dual-test']['sig'], 'partial')
+        self.assertNotIn('dual-test', current['playlists'])
+        self.assertFalse(any((target / 'Playlists').rglob('*.m3u8')))
         self.assertNotEqual(current['completed_generation'], current['generation'])
         owned = [row for row in current['files'].values() if row['kind'] == 'track']
         self.assertEqual(len(owned), 1)
         self.assertEqual(owned[0]['title'], 'safe captured')
-        repaired = engine.resync_device(f.library, target,
+        repaired = engine.export_playlists(f.library, [f.playlist], target,
             rockbox_media_cache=f.media_cache, rockbox_art_cache=f.rockbox_art_cache,
             art_cache=f.art_cache, display_rows=rows)
         self.assertFalse([error for row in repaired.playlists for error in row.errors])
-        self.assertNotEqual(manifest.load(target)['playlists']['dual-test']['sig'], 'partial')
+        self.assertEqual(manifest.load(target)['playlists']['dual-test']['sig'],
+                         manifest.playlist_sig(f.playlist))
         self.assertEqual({path: path.read_bytes() for path in sources}, sources)
 
     def test_rockbox_changed_or_appeared_manifest_refuses_before_source_plan(self):

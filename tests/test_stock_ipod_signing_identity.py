@@ -553,6 +553,7 @@ class ConnectedIdentityWorker(unittest.TestCase):
                            stale_command=False, existing_identity=False):
         from desktop.app import MainWindow
         from desktop.devices import DeviceFacts
+        from PySide6.QtTest import QTest
         from soundbox.device_operations import DeviceSessionIdentity
         from soundbox.device_profile import inspect_device
         from tests import test_device_navigation_publication as navigation
@@ -574,6 +575,7 @@ class ConnectedIdentityWorker(unittest.TestCase):
         window._device_profiles[device] = profile
         window._device_mount_tokens[device] = row.st_dev
         window._device_coordinator.observe(DeviceSessionIdentity(device, row.st_dev))
+        owner = window._native_device_exports().get(device)
         facts = DeviceFacts(volume_uuid='generated-classic', writable=True,
             filesystem_name='MS-DOS FAT32', protocol='USB', device_identifier='generated-disk',
             usb_serial=GUID, firewire_guid=GUID, usb_family='iPod Classic',
@@ -606,8 +608,8 @@ class ConnectedIdentityWorker(unittest.TestCase):
                                 window.lib = replacement
                             if stale_command:
                                 from soundbox.device_operations import DeviceCommand
-                                active = window._device_coordinator.active
-                                active.command = DeviceCommand(active.command.target, 'successor-inspect')
+                                active = owner._device_coordinator.active
+                                active.command = DeviceCommand(active.command.target, 'successor-inspect', domain='ipod')
                     contexts.enter_context(mock.patch.object(device_staging, '_rename_new', publish_library_after_rename))
                 else:
                     original_output = identity.new_file_output
@@ -618,14 +620,15 @@ class ConnectedIdentityWorker(unittest.TestCase):
                             yield publication
                     contexts.enter_context(mock.patch.object(identity, 'new_file_output', publish_source_before_rename))
             MainWindow._read_stock_device_view(window, device, profile)
-            worker = window._stock_view_worker
+            worker = owner._stock_view_worker
             self.assertIsNotNone(worker)
+            self.assertIsNone(window._stock_view_worker)
             self.assertTrue(worker.wait(5000))
             if missing_catalog or stale_command:
                 self.assertIsInstance(worker.result, Exception)
                 if stale_command:
                     self.assertEqual(worker.result.recovery_status, 'recovery required')
-                    window._device_coordinator.active.command = worker.device_command
+                    owner._device_coordinator.active.command = worker.device_command
             elif not overlapping_source:
                 self.assertNotIsInstance(worker.result, Exception)
             if overlapping_source:
@@ -636,6 +639,13 @@ class ConnectedIdentityWorker(unittest.TestCase):
             creation_event = any('identity saved from connected Apple USB observation' in str(call) for call in info.mock_calls)
             self.assertEqual(creation_event, not (overlapping_source or stale_command))
             self.app.processEvents()
+            for _ in range(500):
+                if owner._stock_view_worker is None:
+                    break
+                QTest.qWait(1)
+            self.assertIsNone(owner._stock_view_worker)
+            self.assertEqual(owner.tasks.pending, 0)
+            self.assertFalse(window._device_coordinator.owned(device))
         if overlapping_source:
             self.assertEqual(fixture.db.read_bytes(), before)
             return

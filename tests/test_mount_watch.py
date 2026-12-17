@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from desktop import mount_watch
+from soundbox.device_operations import DeviceOperationCoordinator
 
 
 class MountWatch(unittest.TestCase):
@@ -46,6 +47,7 @@ class MountWatch(unittest.TestCase):
 
         calls = []
         host = SimpleNamespace(_mount_snapshot=(),
+                               _device_coordinator=DeviceOperationCoordinator(),
                                _on_volume_mount_changed=lambda: calls.append('discover'))
         mounted = (('/Volumes/IPOD', 9, 0, '/dev/disk9s2'),)
         remounted = (('/Volumes/IPOD', 11, 0, '/dev/disk10s2'),)

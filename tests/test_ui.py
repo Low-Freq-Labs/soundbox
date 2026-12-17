@@ -63,6 +63,8 @@ def setUpModule():
     # background scans synthetic; device-worker tests override this locally.
     unittest.enterModuleContext(mock.patch(
         "desktop.workers.list_devices", return_value=[]))
+    unittest.enterModuleContext(mock.patch(
+        "desktop.devices.list_devices", return_value=[]))
     # Editing a synthetic title can schedule per-track discovery. Keep that
     # provider offline too; isolated AppData alone does not isolate the network.
     unittest.enterModuleContext(mock.patch(
@@ -1127,6 +1129,57 @@ class StockIpodUI(unittest.TestCase):
         self.addCleanup(restore)
         return item
 
+    def mounted_target(self, dev, *, kind='dual_boot', mount_token=1):
+        """Give routing fixtures the same attachment/target owner as production."""
+        from desktop.devices import DeviceFacts
+        from desktop.device_export_footer import get_device_export_footer
+        from soundbox.device_operations import DeviceOperationCoordinator
+        from soundbox.device_profile import DeviceProfile
+        coordinator = DeviceOperationCoordinator()
+        identity = DeviceSessionIdentity(dev, mount_token)
+        coordinator.observe(identity)
+        self.enterContext(mock.patch.object(_win, '_device_coordinator', coordinator))
+        self.enterContext(mock.patch.object(_win, '_ipod_exports', None, create=True))
+        self.enterContext(mock.patch.dict(_win._device_mount_tokens, {dev: identity.mount_token}))
+        profile = DeviceProfile(kind, 'Generated device', 'msdos', kind in {'dual_boot', 'rockbox'},
+            kind in {'stock_ipod', 'dual_boot'}, kind in {'dual_boot', 'rockbox'},
+            kind in {'stock_ipod', 'dual_boot'}, kind in {'stock_ipod', 'dual_boot'}, model='MA446')
+        self.enterContext(mock.patch.dict(_win._device_profiles, {dev: profile}))
+        facts = DeviceFacts(volume_uuid='generated-ui-target', writable=True, filesystem_name='msdos')
+        self.enterContext(mock.patch('desktop.app.device_facts', return_value=facts))
+        self.enterContext(mock.patch('desktop.ipod_exports.device_facts', return_value=facts))
+        manager = _win._native_device_exports()
+        target = manager.get(dev)
+        def retire():
+            manager.close()
+            manager.drain()
+            footer = get_device_export_footer(_win)
+            for owner in manager.targets.values():
+                footer.remove((owner.path, 'ipod', owner.identity.mount_epoch))
+                owner.footer_panel.deleteLater()
+                owner.deleteLater()
+            manager.deleteLater()
+        self.addCleanup(retire)
+        return target, identity
+
+    def owned_operation(self, worker, intent, phase, *, dev='/fixture/iPod'):
+        from soundbox.device_operations import DeviceCommand, DeviceOperationCoordinator
+        coordinator = DeviceOperationCoordinator()
+        identity = DeviceSessionIdentity(dev, 1)
+        coordinator.observe(identity)
+        self.enterContext(mock.patch.object(_win, '_device_coordinator', coordinator))
+        state = coordinator.begin(DeviceCommand(identity, intent), worker, phase)
+        self.addCleanup(lambda:coordinator.finished(worker))
+        return state
+
+    def wait_for(self, predicate):
+        from time import monotonic
+        from PySide6.QtTest import QTest
+        deadline = monotonic() + 5
+        while not predicate():
+            self.assertLess(monotonic(), deadline, 'The captured UI owner did not finish')
+            QTest.qWait(1)
+
     def test_device_poll_backs_off_only_while_no_mount_exists(self):
         from desktop.app import (
             _DEVICE_POLL_ACTIVE_MS,
@@ -1597,17 +1650,17 @@ class StockIpodUI(unittest.TestCase):
                 button.hide()
 
     def test_device_header_export_opens_selector_for_current_device(self):
-        from types import SimpleNamespace
+        self.mounted_target("/Volumes/IPOD", kind="generic_usb")
         old_sync = _win._show_export_dialog
         old_current = _win._current_device_path
         old_profiles = _win._device_profiles
         calls = []
         try:
             _win._current_device_path = "/Volumes/IPOD"
-            _win._device_profiles = {"/Volumes/IPOD":SimpleNamespace(kind='generic_usb')}
             _win._show_export_dialog = calls.append
             _win._update_device_action_state()
             self.assertEqual(_win.device_sync_btn.text(),'Export')
+            self.assertTrue(_win.device_sync_btn.isEnabled(), _win.device_sync_btn.toolTip())
             _win.device_sync_btn.click()
         finally:
             _win._show_export_dialog = old_sync
@@ -1693,55 +1746,50 @@ class StockIpodUI(unittest.TestCase):
             _win.setVisible(visible)
 
     def test_file_phases_do_not_replace_or_resize_overall_sync_status(self):
-        from soundbox.device_operations import DeviceCommand, DeviceOperationState, Phase
+        from soundbox.device_operations import Phase
 
         worker = object()
-        active = DeviceOperationState(
-            DeviceCommand(DeviceSessionIdentity('/fixture/iPod', 1), 'commit-dual'),
-            Phase.EXECUTING, worker)
+        active = self.owned_operation(worker, 'commit-dual', Phase.EXECUTING)
         try:
             _win._on_dual_ipod_progress(9, 37, "track.wav")
             _win._pulse_tick()
             text = _win.status_label.text()
             widths = (_win.status_label.width(), _win.status_count_label.width())
             value = _win.progress.value()
-            with mock.patch.object(_win._device_coordinator, "active", active):
-                for stage, done, total in [
-                        ("Acquiring source", 0, 9_000_000_000),
-                        ("Copying to device", 0, 14_500),
-                        ("Verifying device copy", 14_500, 14_500)] * 10:
-                    _win._on_device_phase_progress(
-                        worker, stage, done, total, "fixture.wav")
-                    self.assertEqual(_win.status_label.text(), text)
-                    self.assertEqual(_win.status_count_label.text(), "9/37")
-                    self.assertEqual(
-                        (_win.status_label.width(), _win.status_count_label.width()),
-                        widths)
-                    self.assertEqual(_win.progress.value(), value)
-                    self.assertTrue(_win._pulse_timer.isActive())
-                self.assertIn("Verifying device copy", _win.status_label.toolTip())
-                self.assertIn("14.5 KB", _win.status_label.toolTip())
-                active.cancellation.set()
-                _win._start_pulse("Cancelling")
-                _win._on_device_phase_progress(worker, "Copying to device", 0, 1, "late")
-                self.assertEqual(_win.status_label.text(), "Cancelling")
-                self.assertNotIn("late", _win.status_label.toolTip())
+            self.assertIs(_win._device_coordinator.state_for(worker), active)
+            for stage, done, total in [
+                    ("Acquiring source", 0, 9_000_000_000),
+                    ("Copying to device", 0, 14_500),
+                    ("Verifying device copy", 14_500, 14_500)] * 10:
+                _win._on_device_phase_progress(
+                    worker, stage, done, total, "fixture.wav")
+                self.assertEqual(_win.status_label.text(), text)
+                self.assertEqual(_win.status_count_label.text(), "9/37")
+                self.assertEqual(
+                    (_win.status_label.width(), _win.status_count_label.width()),
+                    widths)
+                self.assertEqual(_win.progress.value(), value)
+                self.assertTrue(_win._pulse_timer.isActive())
+            self.assertIn("Verifying device copy", _win.status_label.toolTip())
+            self.assertIn("14.5 KB", _win.status_label.toolTip())
+            active.cancellation.set()
+            _win._start_pulse("Cancelling")
+            _win._on_device_phase_progress(worker, "Copying to device", 0, 1, "late")
+            self.assertEqual(_win.status_label.text(), "Cancelling")
+            self.assertNotIn("late", _win.status_label.toolTip())
         finally:
             _win._stop_pulse()
             _win._set_status_text("Ready")
             _win.progress.setVisible(False)
 
     def test_source_acquisition_shows_song_without_resetting_file_byte_counter(self):
-        from soundbox.device_operations import DeviceCommand, DeviceOperationState, Phase
+        from soundbox.device_operations import Phase
         worker = object()
-        active = DeviceOperationState(
-            DeviceCommand(DeviceSessionIdentity('/fixture/iPod', 1), 'commit-dual'),
-            Phase.EXECUTING, worker)
+        self.owned_operation(worker, 'commit-dual', Phase.EXECUTING)
         try:
             _win._set_device_progress(321)
             _win._set_status_count(9, 37)
-            with mock.patch.object(_win, '_dual_commit_worker', worker), mock.patch.object(
-                    _win._device_coordinator, 'active', active):
+            with mock.patch.object(_win, '_dual_commit_worker', worker):
                 for song, done in [('First song.wav', 0), ('First song.wav', 30_000_000),
                                    ('Second song.wav', 0)]:
                     _win._on_device_phase_progress(worker, 'Acquiring source', done, 31_000_000, song)
@@ -1785,20 +1833,21 @@ class StockIpodUI(unittest.TestCase):
         self.assertEqual(_win.status_label.text(), "Ready")
 
     def test_verify_owns_status_and_idle_restores_analysis_pause(self):
-        from types import SimpleNamespace
         from soundbox.device_operations import Phase
 
         try:
             _win._on_analysis_tasks_ready(3)
             _win._start_pulse("Verifying")
-            with mock.patch.object(_win._device_coordinator, "active",
-                                   SimpleNamespace(phase=Phase.INSPECTING)):
-                _win._on_analysis_storage_paused(
-                    True, 19 * 1024 ** 3, 25 * 1024 ** 3)
-                _win._on_analysis_power_policy("battery")
-                _win._on_art_progress(1, 20)
-                self.assertEqual(_win.status_label.text(), "Verifying")
-                self.assertTrue(_win._pulse_timer.isActive())
+            worker = object()
+            self.owned_operation(worker, 'verify', Phase.INSPECTING)
+            self.assertIsNotNone(_win._device_coordinator.state_for(worker))
+            _win._on_analysis_storage_paused(
+                True, 19 * 1024 ** 3, 25 * 1024 ** 3)
+            _win._on_analysis_power_policy("battery")
+            _win._on_art_progress(1, 20)
+            self.assertEqual(_win.status_label.text(), "Verifying")
+            self.assertTrue(_win._pulse_timer.isActive())
+            _win._device_coordinator.finished(worker)
             _win._set_status_text("Ready")
             self.assertIn("Low disk space", _win.status_label.text())
             self.assertIn("25 GiB", _win.status_label.toolTip())
@@ -2222,11 +2271,16 @@ class StockIpodUI(unittest.TestCase):
     def test_mount_notification_retains_retry_when_lane_is_busy(self):
         from types import SimpleNamespace
         from desktop.app import MainWindow
+        refresh = mock.Mock()
         stub = SimpleNamespace(
-            _device_coordinator=SimpleNamespace(polling_allowed=False))
+            _device_coordinator=SimpleNamespace(polling_allowed=False),
+            _eject_ready_device='', _release_eject_ready=lambda:None,
+            _schedule_device_connections=lambda:None,
+            _device_connections=SimpleNamespace(refresh=refresh))
         stub._refresh_devices = lambda **kw: MainWindow._refresh_devices(stub, **kw)
         MainWindow._on_volume_mount_changed(stub)
         self.assertTrue(stub._device_mount_refresh_pending)
+        refresh.assert_called_once()
 
     def test_missed_mount_event_overrides_eject_hold(self):
         from types import SimpleNamespace
@@ -2241,34 +2295,77 @@ class StockIpodUI(unittest.TestCase):
         self.assertTrue(stub._device_mount_refresh_pending)
 
     def test_mount_scan_bypasses_playback_and_eject_hold(self):
+        from pathlib import Path
+        from threading import Event
+        from time import monotonic, sleep
         from types import SimpleNamespace
+        import tempfile
         from desktop.app import MainWindow
-        started = []
-        stub = SimpleNamespace(
-            _device_mount_refresh_pending=True,
-            _device_coordinator=SimpleNamespace(polling_allowed=True),
-            _eject_ready_device="/Volumes/IPOD", _exporting=False, _deleting=False,
-            _dev_scan_worker=None, _stock_view_worker=None,
-            player_bar=SimpleNamespace(is_playing=lambda: True), settings={},
-            device_tree=SimpleNamespace(topLevelItemCount=lambda: 0),
-            _stock_view_cache={}, _device_mount_tokens={}, lib=None,
-            _current_device_path='', _usb_view_cache={}, _usb_view_requests=set(),
-            _sync_playlists=lambda: [], overrides={}, titles={}, stock_ipod_shadow_store=None,
-            _supply_device_scan_playlists=lambda worker: None,
-            _on_devices_discovered=lambda rows: None,
-            _start_device_worker=lambda *args: started.append(args))
-        stub._release_eject_ready = lambda: setattr(stub, "_eject_ready_device", "")
-        with mock.patch("desktop.app.DeviceScanWorker") as worker:
-            MainWindow._refresh_devices(stub)
-        self.assertEqual(started, [(worker.return_value, "", "discover")])
-        self.assertFalse(stub._device_mount_refresh_pending)
-        self.assertEqual(stub._eject_ready_device, "")
-        # Ordinary status polling must also work while playback continues.
-        stub._dev_scan_worker = None
-        started.clear()
-        with mock.patch("desktop.app.DeviceScanWorker") as worker:
-            MainWindow._refresh_devices(stub)
-        self.assertEqual(started, [(worker.return_value, "", "discover")])
+        from PySide6.QtWidgets import QApplication
+        from tests.test_device_connection_lanes import ConnectionHost
+        from soundbox.device_operations import DeviceSessionIdentity
+
+        with tempfile.TemporaryDirectory() as area:
+            path = Path(area) / 'GENERATED-USB'
+            path.mkdir()
+            host = ConnectionHost(path)
+            host._isolated = False
+            host._eject_ready_device = str(path)
+            host._device_mount_refresh_pending = True
+            host.player_bar = SimpleNamespace(is_playing=lambda: True)
+            host._release_eject_ready = lambda:setattr(host, '_eject_ready_device', '')
+            host._schedule_device_connections = lambda:MainWindow._schedule_device_connections(host)
+            host._device_coordinator.observe(DeviceSessionIdentity(str(path), path.stat().st_dev))
+            entered, release = Event(), Event()
+            calls = []
+            def discover(*, only_paths, skip_paths=()):
+                calls.append(frozenset(only_paths))
+                entered.set()
+                if not release.wait(3):
+                    raise AssertionError('Generated playback-time probe was never released')
+                return []
+            def joined(controller):
+                deadline = monotonic() + 3
+                while controller.tasks.pending:
+                    QApplication.instance().processEvents()
+                    self.assertLess(monotonic(), deadline)
+                    sleep(.001)
+            try:
+                with mock.patch('desktop.devices.list_devices', side_effect=discover), \
+                        mock.patch('desktop.devices.discovery_needs_retry', return_value=False), \
+                        mock.patch('desktop.app.DeviceScanWorker') as global_scan:
+                    MainWindow._refresh_devices(host)
+                    self.assertTrue(entered.wait(1), 'Playback must not suppress a demanded mount read')
+                    controller = vars(host)['_device_connections']
+                    self.assertEqual(host._eject_ready_device, '')
+                    self.assertTrue(host._device_mount_refresh_pending)
+                    self.assertEqual(set(host._device_coordinator.probe_claims), {str(path)})
+                    self.assertEqual(controller.tasks.pending, 1)
+                    global_scan.assert_not_called()
+                    release.set()
+                    joined(controller)
+                    self.assertFalse(host._device_mount_refresh_pending)
+                    self.assertFalse(host._device_coordinator.probe_claims)
+                    # A known iPod status poll also runs while playback continues.
+                    host._device_profiles[str(path)] = SimpleNamespace(kind='stock_ipod', has_stock_ipod=True)
+                    entered.clear()
+                    release.clear()
+                    MainWindow._refresh_devices(host)
+                    self.assertTrue(entered.wait(1), 'Playback must not suppress an eligible status read')
+                    self.assertEqual(controller.tasks.pending, 1)
+                    release.set()
+                    joined(controller)
+                    self.assertEqual(calls, [frozenset((str(path),)), frozenset((str(path),))])
+                    global_scan.assert_not_called()
+            finally:
+                release.set()
+                controller = vars(host).get('_device_connections')
+                if controller is not None:
+                    controller.close()
+                    controller.tasks.join()
+                host.close()
+                host.deleteLater()
+                QApplication.instance().processEvents()
 
     def test_mount_notification_requests_force_scan(self):
         from types import SimpleNamespace
@@ -2396,6 +2493,7 @@ class StockIpodUI(unittest.TestCase):
             {'/Volumes/IPOD': DeviceSessionIdentity('/Volumes/IPOD', 1)}))
         self.enterContext(mock.patch.object(_win, '_eject_owner', None))
         self.enterContext(mock.patch.object(_win, '_eject_session', None))
+        self.enterContext(mock.patch.object(_win._device_coordinator, 'eject_paths', set()))
         old_exporting = _win._exporting
         old_pending = _win._device_coordinator.eject_pending
         try:
@@ -2409,46 +2507,64 @@ class StockIpodUI(unittest.TestCase):
             _win._stop_pulse(force=True)
 
     def test_eject_queues_behind_read_only_poll_without_busy_modal(self):
-        self.enterContext(mock.patch.dict(_win._device_coordinator.mounts,
-            {'/Volumes/IPOD': DeviceSessionIdentity('/Volumes/IPOD', 1)}))
+        from threading import Event
+        from desktop.workers import OneShotTask
+        from soundbox.device_operations import DeviceCommand, Phase
+        area = self.enterContext(tempfile.TemporaryDirectory(prefix='soundbox-eject-reader-'))
+        mount = Path(area) / 'IPOD'
+        mount.mkdir()
+        dev = str(mount)
+        _target, identity = self.mounted_target(dev, mount_token=mount.stat().st_dev)
         self.enterContext(mock.patch.object(_win, '_eject_owner', None))
         self.enterContext(mock.patch.object(_win, '_eject_session', None))
-        class FakeSignal:
-            def __init__(self):
-                self.slots = []
-
-            def connect(self, slot):
-                self.slots.append(slot)
-
-        class FakeScan:
-            def __init__(self):
-                self.finished = FakeSignal()
-
-            def isRunning(self):
-                return True
-
+        self.enterContext(mock.patch.object(_win, '_eject_proc', None, create=True))
         old_scan = _win._dev_scan_worker
-        old_pending_eject = _win._device_coordinator.eject_pending
         old_verify = _win._eject_verify_worker
         old_exporting = _win._exporting
         old_pulse_word = _win._pulse_word
+        release, entered = Event(), Event()
+        def inspect():
+            entered.set()
+            if not release.wait(3):
+                raise AssertionError('Generated read-only poll was never released')
+        scan = OneShotTask(inspect)
+        command = DeviceCommand(identity, 'discover')
+        state = _win._device_coordinator.begin(command, scan, Phase.DISCOVERING)
+        scan.device_command = state.command
+        scan.cancellation = state.cancellation
+        _win._dev_scan_worker = scan
+        scan.finished.connect(lambda:_win._finish_worker('_dev_scan_worker', scan))
+        scan.start()
         try:
-            scan = FakeScan()
-            _win._dev_scan_worker = scan
+            self.assertTrue(entered.wait(1))
             _win._eject_verify_worker = None
-            with mock.patch(
-                    "desktop.device_browser.QMessageBox.warning") as warning:
-                _win._eject("/Volumes/IPOD")
-            warning.assert_not_called()
-            self.assertIsNone(_win._eject_verify_worker)
-            self.assertTrue(_win._exporting)
-            self.assertEqual(_win._pulse_word, "Waiting to eject")
-            self.assertEqual(len(scan._eject_resume_callbacks), 1)
-            self.assertEqual(scan.finished.slots, [])
+            with mock.patch('desktop.device_browser.QMessageBox.warning') as warning, \
+                    mock.patch.object(_win, '_begin_macos_eject') as eject:
+                _win._eject(dev)
+                warning.assert_not_called()
+                eject.assert_not_called()
+                self.assertIsNone(_win._eject_verify_worker)
+                self.assertTrue(_win._exporting)
+                self.assertEqual(_win._pulse_word, 'Waiting to eject')
+                self.assertEqual(len(scan._eject_resume_callbacks), 1)
+                self.assertIs(_win._dev_scan_worker, scan)
+                release.set()
+                self.assertTrue(scan.wait(5000))
+                eject.assert_not_called()  # Thread return alone is not GUI retirement.
+                self.wait_for(lambda:eject.called)
+                eject.assert_called_once_with(dev)
+                self.assertIsNone(_win._dev_scan_worker)
+                self.assertEqual(scan._eject_resume_callbacks, [])
+                _win._finish_eject_attempt(dev, identity=identity, owner=_win._eject_owner)
         finally:
+            release.set()
+            try:
+                scan.wait(5000)
+            except RuntimeError:
+                pass  # The actual finished delivery may already have deleted it.
+            _app.processEvents()
             _win._stop_pulse(force=True)
             _win._dev_scan_worker = old_scan
-            _win._device_coordinator.eject_pending = old_pending_eject
             _win._eject_verify_worker = old_verify
             _win._exporting = old_exporting
             _win._pulse_word = old_pulse_word
@@ -2952,28 +3068,37 @@ class StockIpodUI(unittest.TestCase):
                 _win._stock_view_cache[dev] = old_cache
 
     def test_dashboard_read_waits_for_sidebar_reader(self):
-        dev = "/Volumes/SERIALIZED-IPOD"
-        old_scan = _win._dev_scan_worker
-        old_view = _win._stock_view_worker
-        old_pending = dict(_win._stock_view_pending)
-        old_callbacks = dict(_win._stock_view_callbacks)
-        scan = object()
-        profile = object()
+        from threading import Event
+        from desktop.task_owner import TaskOwner
+        from desktop.workers import OneShotTask
+        dev = '/Volumes/SERIALIZED-IPOD'
+        target, _identity = self.mounted_target(dev, kind='stock_ipod')
+        profile = _win._device_profiles[dev]
+        owner = TaskOwner(_win)
+        release, entered = Event(), Event()
+        def probe():
+            entered.set()
+            if not release.wait(3):
+                raise AssertionError('Generated sidebar probe was never released')
+        scan = OneShotTask(probe)
+        coordinator = _win._device_coordinator
+        self.assertEqual(coordinator.reserve_probes((dev,), scan), frozenset((dev,)))
+        owner.start(scan, lambda worker:coordinator.release_probes(worker))
         try:
-            _win._dev_scan_worker = scan
-            _win._stock_view_worker = None
-            _win._stock_view_pending.clear()
-            _win._stock_view_callbacks.clear()
+            self.assertTrue(entered.wait(1))
             _win._read_stock_device_view(dev, profile)
             self.assertIsNone(_win._stock_view_worker)
-            self.assertIs(_win._stock_view_pending[dev], profile)
+            self.assertIsNone(target._stock_view_worker)
+            self.assertIs(target._stock_view_pending[dev], profile)
+            self.assertIs(coordinator.probe_claims[dev], scan)
+            self.assertTrue(scan.isRunning())
         finally:
-            _win._dev_scan_worker = old_scan
-            _win._stock_view_worker = old_view
-            _win._stock_view_pending.clear()
-            _win._stock_view_pending.update(old_pending)
-            _win._stock_view_callbacks.clear()
-            _win._stock_view_callbacks.update(old_callbacks)
+            target._stock_view_pending.clear()
+            release.set()
+            owner.stop()
+            owner.join()
+            owner.deleteLater()
+        self.assertNotIn(dev, coordinator.probe_claims)
 
     def test_stock_device_pages_render_snapshot(self):
         from soundbox.stock_ipod_format import ARTWORK_PROFILE, DATABASE_PROFILE, StockWriteFormat
@@ -3371,16 +3496,13 @@ class StockIpodUI(unittest.TestCase):
                 _win._device_profiles[dev] = old_profile
 
     def test_drop_routes_selected_playlist_to_composite_dual_flow(self):
-        from types import SimpleNamespace
-
         dev = "/Volumes/IPOD"
         calls = []
         old_profile = _win._device_profiles.get(dev)
-        real = _win._begin_dual_ipod_sync
+        target, _identity = self.mounted_target(dev)
+        real = target._begin_dual_ipod_sync
         real_confirm = _win._confirm_dual_ipod_drop
-        _win._device_profiles[dev] = SimpleNamespace(
-            kind="dual_boot", stock_preview=True, rockbox_export=True)
-        _win._begin_dual_ipod_sync = (
+        target._begin_dual_ipod_sync = (
             lambda device, playlists, **kwargs:
             calls.append((device, playlists, kwargs)))
         _win._confirm_dual_ipod_drop = lambda _device, _playlist: True
@@ -3391,10 +3513,10 @@ class StockIpodUI(unittest.TestCase):
                              ["CRATES / SET ONE"])
             self.assertTrue(calls[0][2]["preconfirmed"])
         finally:
-            _win._begin_dual_ipod_sync = real
+            target._begin_dual_ipod_sync = real
             _win._confirm_dual_ipod_drop = real_confirm
-            _win._reset_dual_batch()
-            _win._dual_sync_queue.pop(dev, None)
+            target._reset_dual_batch()
+            target._dual_sync_queue.pop(dev, None)
             if old_profile is None:
                 _win._device_profiles.pop(dev, None)
             else:
@@ -3513,23 +3635,21 @@ class StockIpodUI(unittest.TestCase):
                 _win._device_profiles[dev] = old_profile
 
     def test_confirmed_multi_drop_starts_one_combined_generation(self):
-        from types import SimpleNamespace
-
         dev = "/Volumes/IPOD"
         old_profile = _win._device_profiles.get(dev)
-        real_begin = _win._begin_dual_ipod_sync
+        target, _identity = self.mounted_target(dev)
+        real_begin = target._begin_dual_ipod_sync
         real_confirm = _win._confirm_dual_ipod_drop
-        old_queue = dict(_win._dual_sync_queue)
+        old_queue = dict(target._dual_sync_queue)
         calls = []
         confirmations = []
         try:
-            _win._device_profiles[dev] = SimpleNamespace(kind="dual_boot")
-            _win._dual_sync_queue.clear()
-            _win._reset_dual_batch()
+            target._dual_sync_queue.clear()
+            target._reset_dual_batch()
             _win._confirm_dual_ipod_drop = (
                 lambda _device, playlist:
                 confirmations.append(playlist.display_path) or True)
-            _win._begin_dual_ipod_sync = (
+            target._begin_dual_ipod_sync = (
                 lambda device, playlists, **kwargs:
                 calls.append((device, playlists, kwargs)))
 
@@ -3546,15 +3666,15 @@ class StockIpodUI(unittest.TestCase):
             )
             self.assertTrue(calls[0][2]["preconfirmed"])
             self.assertEqual(
-                [item.display_path for item in _win._dual_sync_queue[dev]],
+                [item.display_path for item in target._dual_sync_queue[dev]],
                 [],
             )
-            self.assertEqual(_win._dual_batch_total_tracks, 3)
+            self.assertEqual(target._dual_batch_total_tracks, 3)
         finally:
-            _win._begin_dual_ipod_sync = real_begin
+            target._begin_dual_ipod_sync = real_begin
             _win._confirm_dual_ipod_drop = real_confirm
-            _win._dual_sync_queue = old_queue
-            _win._reset_dual_batch()
+            target._dual_sync_queue = old_queue
+            target._reset_dual_batch()
             if old_profile is None:
                 _win._device_profiles.pop(dev, None)
             else:
@@ -3788,8 +3908,8 @@ class StockIpodUI(unittest.TestCase):
 
             information.assert_not_called()
             detail = _win._last_device_completion['text']
-            self.assertIn("2 playlist jobs complete", detail)
-            self.assertIn("5 queued track entries", detail)
+            self.assertIn("2 playlists complete", detail)
+            self.assertIn("5 song entries ready", detail)
             self.assertEqual(refresh_calls, [dev])
             self.assertEqual(flash_calls, ["iPod synced"])
             self.assertEqual(_win._dual_batch_total_tracks, 0)
@@ -3862,73 +3982,95 @@ class StockIpodUI(unittest.TestCase):
 
     def test_device_playlist_order_routes_to_ordered_composite_reconcile(self):
         from types import SimpleNamespace
-        from PySide6.QtWidgets import QMessageBox
+        from threading import Event
+        from PySide6.QtWidgets import QMessageBox, QTreeWidgetItem
+        from desktop.stock_device_view import StockIpodPages, _ORDER_KEY
+        from desktop.ipod_order_intentions import KEY
+        from soundbox.state_repository import read_state
 
-        dev = "/Volumes/IPOD"
-        playlists = [
-            next(
-                playlist for playlist in _win.lib.playlists
-                if playlist.display_path == display_path)
-            for display_path in ("CRATES / SET ONE", "SET TWO")
-        ]
+        dev = '/Volumes/IPOD'
+        self.mounted_target(dev)
+        playlists = [next(playlist for playlist in _win.lib.playlists if playlist.display_path == path)
+                     for path in ('CRATES / SET ONE', 'SET TWO')]
         keys = [device_manifest.playlist_key(item) for item in playlists]
-        manifest = {
-            "playlist_order": list(reversed(keys)),
-            "playlists": {key: {} for key in keys},
-        }
-        old_current = _win._current_device_path
-        old_profile = _win._device_profiles.get(dev)
-        old_begin = _win._begin_dual_ipod_sync
+        requested = tuple(reversed(keys))
+        manifest = {'playlist_order': list(requested), 'playlists': {key: {} for key in keys}}
+        snapshot = SimpleNamespace(stock_format=None, identity_key='generated-ui-order',
+            volume_uuid='generated-ui-target', library_persistent_id=123, database_sha256='a' * 64)
+        pages = StockIpodPages(_win)
+        self.addCleanup(pages.deleteLater)
+        self.enterContext(mock.patch.object(_win, 'stock_ipod_pages', pages))
+        self.enterContext(mock.patch.dict(_win._stock_view_cache, {dev: (snapshot, None)}))
+        self.enterContext(mock.patch.object(_win, '_current_device_path', dev))
+        self.enterContext(mock.patch.object(_win, '_current_device_role', ''))
+        self.enterContext(mock.patch.object(_win, '_playlist_order_drop', None, create=True))
+        for playlist, key in zip(playlists, keys, strict=True):
+            item = QTreeWidgetItem([playlist.name])
+            item.setData(0, _ORDER_KEY, key)
+            pages.playlist_tree.addTopLevelItem(item)
+        self.assertTrue(pages._set_playlist_order(requested))
+        pages._committed_playlist_order = tuple(keys)
+        pages._pending_playlist_order = requested
+        token = pages._pending_playlist_order_token = object()
+        before = dict(_win.settings.get(KEY, {}))
         calls = []
+        begin = self.enterContext(mock.patch.object(_win, '_begin_dual_ipod_sync',
+            side_effect=lambda device, selected, **kwargs:calls.append((device, list(selected), kwargs))))
         try:
-            _win._current_device_path = dev
-            _win._device_profiles[dev] = SimpleNamespace(kind="dual_boot")
-            _win._begin_dual_ipod_sync = (
-                lambda device, selected, **kwargs:
-                calls.append((device, list(selected), kwargs)))
-            with (
-                mock.patch.object(
-                    _win, "_cached_composite_manifest", return_value=manifest),
-                mock.patch.object(
-                    QMessageBox, "question", side_effect=AssertionError("Second Apply Order review")) as question,
-            ):
-                _win._apply_composite_playlist_order(tuple(reversed(keys)))
+            with mock.patch.object(_win, '_cached_composite_manifest', return_value=manifest), \
+                    mock.patch.object(QMessageBox, 'question', side_effect=AssertionError('Second Apply Order review')) as question:
+                _win._apply_composite_playlist_order(requested)
+                self.assertEqual(calls, [], 'Planning must wait for the actual canonical Save acknowledgement')
+                self.wait_for(lambda:bool(calls))
                 question.assert_not_called()
-
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][0], dev)
-            self.assertEqual(
-                [device_manifest.playlist_key(item) for item in calls[0][1]],
-                list(reversed(keys)),
-            )
-            self.assertTrue(calls[0][2]["reconcile"])
-            self.assertTrue(calls[0][2]["respect_selected_order"])
-            self.assertTrue(calls[0][2]["confirmed"])
-            self.assertEqual(calls[0][2]["action"], "order")
-            self.assertIs(calls[0][2]["expected_manifest"],manifest)
+            self.assertEqual([device_manifest.playlist_key(item) for item in calls[0][1]], list(requested))
+            self.assertTrue(calls[0][2]['reconcile'])
+            self.assertTrue(calls[0][2]['respect_selected_order'])
+            self.assertTrue(calls[0][2]['confirmed'])
+            self.assertEqual(calls[0][2]['action'], 'order')
+            self.assertIs(calls[0][2]['expected_manifest'], manifest)
+            self.assertIs(pages.playlist_order_token, token)
+            saved = read_state(_win._data_file)['settings'][KEY]
+            fresh = [row for key, row in saved.items() if key not in before]
+            self.assertEqual(len(fresh), 1)
+            self.assertEqual(fresh[0]['order'], list(requested))
             calls.clear()
-            with mock.patch.object(_win,"_cached_composite_manifest",return_value=manifest), \
-                    mock.patch.object(QMessageBox,"question",side_effect=AssertionError("Order review")), \
-                    mock.patch.object(QMessageBox,"warning") as warning, \
-                    mock.patch.object(_win,"_refresh_device_surfaces") as refresh:
-                for invalid in ((keys[0],keys[0]),(keys[0],),(keys[0],'unknown')):
+            # After durable admission the planner independently rejects invalid
+            # permutations or a source playlist that disappeared before capture.
+            with mock.patch.object(_win, '_cached_composite_manifest', return_value=manifest), \
+                    mock.patch.object(QMessageBox, 'question', side_effect=AssertionError('Order review')), \
+                    mock.patch.object(QMessageBox, 'warning') as warning, \
+                    mock.patch.object(_win, '_refresh_device_surfaces') as refresh:
+                for invalid in ((keys[0], keys[0]), (keys[0],), (keys[0], 'unknown')):
                     with self.subTest(invalid=invalid):
-                        warning.reset_mock();refresh.reset_mock()
-                        _win._apply_composite_playlist_order(invalid)
-                        self.assertEqual(calls,[])
-                        warning.assert_called_once();refresh.assert_called_once_with(dev)
-                warning.reset_mock();refresh.reset_mock()
-                with mock.patch('desktop.app.device_manifest.current_playlists_by_key',return_value={}):
-                    _win._apply_composite_playlist_order(tuple(keys))
-                self.assertEqual(calls,[])
-                warning.assert_called_once();refresh.assert_called_once_with(dev)
+                        warning.reset_mock()
+                        refresh.reset_mock()
+                        _win._apply_composite_playlist_order(invalid, _durable=True)
+                        self.assertEqual(calls, [])
+                        warning.assert_called_once()
+                        refresh.assert_called_once_with(dev)
+                warning.reset_mock()
+                refresh.reset_mock()
+                with mock.patch('desktop.app.device_manifest.current_playlists_by_key', return_value={}):
+                    _win._apply_composite_playlist_order(tuple(keys), _durable=True)
+                self.assertEqual(calls, [])
+                warning.assert_called_once()
+                refresh.assert_called_once_with(dev)
+            self.assertEqual(begin.call_count, 1)
         finally:
-            _win._current_device_path = old_current
-            _win._begin_dual_ipod_sync = old_begin
-            if old_profile is None:
-                _win._device_profiles.pop(dev, None)
-            else:
-                _win._device_profiles[dev] = old_profile
+            _finish_local_playlist_admission()
+            created = set(_win.settings.get(KEY, {})) - set(before)
+            if created:
+                removed = Event()
+                errors = []
+                accepted = _win._state_committer.submit({}, tuple(('settings', KEY, key) for key in created),
+                    removed.set, lambda error:errors.append(error))
+                self.assertTrue(accepted, 'The exact generated order receipt could not retire')
+                self.wait_for(lambda:removed.is_set() or bool(errors))
+                self.assertFalse(errors)
+            _win._update_device_action_state()
 
     def test_declined_dual_sync_does_not_start_planning(self):
         from types import SimpleNamespace

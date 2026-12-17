@@ -153,6 +153,7 @@ def export_playlists(
     validate_artwork: Callable[[str], None] | None = None,
     expected_manifest_payload: bytes | None = None,
     expected_manifest_absent: bool = False,
+    _extension_stream=None,
 ):
     """Export already-resolved Playlist objects (rekordbox OR custom SoundBox).
 
@@ -175,6 +176,7 @@ def export_playlists(
         validate_artwork=validate_artwork,
         expected_manifest_payload=expected_manifest_payload,
         expected_manifest_absent=expected_manifest_absent,
+        **({'_extension_stream': _extension_stream} if _extension_stream is not None else {}),
     )
     if (not dry_run and clean and not report.cancelled
             and not any(row.errors for row in report.playlists)):

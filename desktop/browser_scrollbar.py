@@ -16,6 +16,10 @@ class BrowserScrollBar(QObject):
         view._soundbox_overlay_scrollbar=self.bar
         self.timer = QTimer(self); self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.sync)
+        # A C++-created combo view can outlive its collected Python wrapper.
+        # Its destroyed connection must retain this Python event-filter owner,
+        # including the timer, until the actual view retires.
+        view.destroyed.connect(lambda: self.timer.stop())
         self.native.rangeChanged.connect(self.sync)
         self.native.valueChanged.connect(self.bar.setValue)
         self.bar.valueChanged.connect(self.native.setValue)

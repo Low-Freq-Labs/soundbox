@@ -27,7 +27,7 @@ from contextlib import ExitStack, contextmanager
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, cast
+from typing import Callable, Iterator, TypedDict, cast
 
 from . import artencode
 from . import playlists as pl_mod
@@ -37,7 +37,8 @@ from . import rockbox_config
 from .library import Library, Playlist
 from .paths import device_music_path, is_external_device_path, is_within
 from .report import PlaylistReport, SyncReport
-from .operation_control import OperationCancelled, cancellation_disabled, checkpoint, phase_progress, record_metric
+from .operation_control import (OperationCancelled, cancellation_disabled,
+    cancellation_enabled, checkpoint, phase_progress, record_metric, user_cancelled)
 from .rockbox_media import RockboxMediaError
 from .source_acquisition import SourceContract, SourceAcquisitionError, acquire_source
 from .device_staging import (copy_stream, open_parent, staged_output, new_file_output,
@@ -48,6 +49,10 @@ from .ipod_export_metadata import freeze_display_rows, frozen_pair
 
 class NotEnoughSpace(RuntimeError):
     """Raised before any write when the new files won't fit on the target device."""
+
+
+class _ManifestPrecondition(TypedDict, total=False):
+    expected_payload: bytes | None
 
 
 def _copy_epoch(info: os.stat_result) -> tuple[int, ...]:
@@ -835,6 +840,7 @@ def plan(
     title_overrides: dict | None = None,
     existing_files: dict | None = None,
     display_rows: Mapping[str, Mapping] | None = None,
+    _known_tracks=None,
 ) -> tuple[dict[str, PlannedFile], dict[int, list[pl_mod.M3UEntry]]]:
     """Build the copy plan + playlist entries. READ ONLY (no writes).
 
@@ -864,11 +870,29 @@ def plan(
     source_keys: dict[Path, str] = {}
     display_by_track: dict[str, tuple[str, str]] = {}
     display_by_source: dict[str, tuple[str, str]] = {}
+    retained_sources = {str(row.canonical_source): row for row in (_known_tracks or {}).values()}
 
     for idx, plist in enumerate(selected):
         entries: list[pl_mod.M3UEntry] = []
         for track in lib.resolve(plist):
             src = track.path
+            retained = (_known_tracks or {}).get(str(track.track_id))
+            if retained is None:
+                retained = retained_sources.get(str(src))
+            if retained is not None:
+                captured = frozen_pair(display_rows, track.track_id)
+                if captured is None:
+                    from .engine import effective_pair
+                    captured = effective_pair(track, artist_overrides, title_overrides, derive_artists,
+                        library=lib, stem=src.stem, registry=cast(
+                            metadata.ArtistRegistry | metadata.FrozenArtistRegistry | None, lib.artist_registry))
+                if (src != retained.canonical_source
+                        or captured != (retained.title, retained.artist)):
+                    raise RockboxMediaError('An admitted Rockbox song changed during this export')
+                files.setdefault(retained.device_path, retained)
+                entries.append(pl_mod.M3UEntry(retained.device_path,
+                    retained.artist, retained.title))
+                continue
             if src not in observations:
                 try:
                     current = src.stat()
@@ -1123,6 +1147,7 @@ def run(
     expected_manifest_payload: bytes | None = None,
     expected_manifest_absent: bool = False,
     concise_playlists: bool | None = None,
+    _extension_stream=None,
 ) -> SyncReport:
     """Execute (or simulate, if dry_run) the sync. All writes are under target.
 
@@ -1132,6 +1157,7 @@ def run(
     """
     requested_target = target.expanduser()
     target = requested_target.resolve()
+    resume = _extension_stream.resume_snapshot() if _extension_stream is not None else None
     if concise_playlists is None:
         concise_playlists = rockbox_media_cache is not None or (target / '.rockbox').is_dir()
     if concise_playlists:
@@ -1153,17 +1179,48 @@ def run(
 
     # A missing explicit export folder has no prior device metadata. Never
     # adopt a root that appears while this source-only plan is being built.
+    if resume is not None:
+        expected_manifest_payload = resume.manifest_payload
+        expected_manifest_absent = False
+    if _extension_stream is not None and expected_manifest_payload is None and not expected_manifest_absent:
+        expected_manifest_payload = manifest.read_device_manifest(target, session=session) if session is not None else None
+        expected_manifest_absent = expected_manifest_payload is None
     previous_manifest = (_captured_export_manifest(target, session,
         expected_payload=expected_manifest_payload, expected_absent=expected_manifest_absent)
         if expected_manifest_payload is not None or expected_manifest_absent else
         manifest.load(target, session=session) if session is not None else manifest._empty())
+    manifest_predecessor_payload = expected_manifest_payload
+    manifest_precondition: _ManifestPrecondition = (dict(expected_payload=manifest_predecessor_payload)
+                             if _extension_stream is not None else {})
+
+    def bind_validator(validator):
+        binder = getattr(validator, 'bind_manifest', None)
+        if _extension_stream is not None and binder is not None:
+            return binder(manifest_predecessor_payload)
+        return validator
+
+    validate_inputs = bind_validator(validate_inputs)
     from .export_selection import retain_projection
-    selected = [retain_projection(playlist,previous_manifest.get('playlists',{}).get(
-                    manifest.playlist_key(playlist),{})) for playlist in selected]
-    files, entries_by_pl = plan(lib, selected, target, derive_artists=derive_artists,
-                                artist_overrides=artist_overrides,
-                                title_overrides=title_overrides,
-                                existing_files=previous_manifest.get("files"), display_rows=display_rows)
+    if resume is None:
+        selected = [retain_projection(playlist,previous_manifest.get('playlists',{}).get(
+                        manifest.playlist_key(playlist),{})) for playlist in selected]
+        files, entries_by_pl = plan(lib, selected, target, derive_artists=derive_artists,
+                                    artist_overrides=artist_overrides,
+                                    title_overrides=title_overrides,
+                                    existing_files=previous_manifest.get("files"), display_rows=display_rows)
+        playlist_entries = {manifest.playlist_key(row): manifest.entry_for(row,
+            getattr(lib, 'hidden_ids', frozenset()), getattr(lib, 'removed_by_playlist', None),
+            export_profile=manifest.ROCKBOX_EXPORT_PROFILE) for row in selected}
+        artwork_validators = {path: validate_artwork for path in files}
+        input_validators = ([validate_inputs] if _extension_stream is not None
+                            and validate_inputs is not None else [])
+    else:
+        selected = list(resume.selected)
+        files = dict(resume.files)
+        entries_by_pl = dict(resume.entries)
+        playlist_entries = dict(resume.playlist_entries)
+        artwork_validators = dict(resume.artwork_validators)
+        input_validators = list(resume.input_validators)
     assert_target_safe(target, [pf.canonical_source for pf in files.values()])
     if session is not None:
         session.revalidate()
@@ -1190,6 +1247,7 @@ def run(
         session.revalidate()
     exact_art_sides = tuple(sorted(retained_art_sides, reverse=True))
     selected_keys = {manifest.playlist_key(pl) for pl in selected}
+    requested_keys = set(selected_keys) if resume is None else set()
     for row in managed_files.values():
         row["playlists"] = [
             key for key in (row.get("playlists") or [])
@@ -1249,23 +1307,89 @@ def run(
 
     # --- Copy phase -------------------------------------------------------
     copied_paths: set[str] = set()
-    already: set[str] = set()
+    already: set[str] = set(resume.usable_paths) if resume is not None else set()
     conflicts: set[str] = set()
     global_errors: list[str] = []
     bytes_copied = 0
     written_dirs: set[Path] = set()  # folders we actually wrote → scoped AppleDouble scrub
 
     total = len(files)
+    if _extension_stream is not None:
+        _extension_stream.initialize(lib, selected, files, previous_manifest, target=target, session=session)
+    consumed_tickets = []
+
+    def copy_work():
+        """Drain prepared additions without repeating earlier source planning."""
+        nonlocal total
+        from collections import deque
+        pending = deque(files.items() if resume is None else ())
+        position = 0
+        while True:
+            if _extension_stream is not None:
+                for delta in _extension_stream.take(wait=not pending,
+                        should_cancel=should_cancel or (lambda: False)):
+                    try:
+                        delta_validator = bind_validator(delta.validate_inputs)
+                        if delta_validator is not None:
+                            delta_validator()
+                        _extension_stream._require_target(target, delta.library,
+                            (delta.files[path] for path in delta.new_paths), full_boundary=False)
+                        assert session is not None
+                        session.revalidate()
+                    except OperationCancelled:
+                        raise
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        _extension_stream.errors.append(str(exc))
+                        continue
+                    offset = len(selected)
+                    selected.extend(delta.selected)
+                    requested_keys.update(manifest.playlist_key(row) for row in delta.selected)
+                    playlist_entries.update(delta.playlist_entries)
+                    consumed_tickets.append(delta.ticket)
+                    if delta_validator is not None:
+                        input_validators.append(delta_validator)
+                    selected_keys.update(manifest.playlist_key(row) for row in delta.selected)
+                    for index, playlist in enumerate(delta.selected):
+                        entries = delta.entries[index]
+                        entries_by_pl[offset + index] = entries
+                        key = manifest.playlist_key(playlist)
+                        for entry in entries:
+                            if entry.device_path is not None:
+                                memberships.setdefault(entry.device_path, set()).add(key)
+                                row = managed_files.get(entry.device_path)
+                                if row is not None:
+                                    row['playlists'] = sorted(set(row.get('playlists', ())) | {key})
+                    for path, pf in delta.files.items():
+                        if path not in files:
+                            files[path] = pf
+                            pending.append((path, pf))
+                            artwork_validators[path] = delta.validate_artwork
+                    total = len(files)
+            if not pending:
+                return
+            path, item = pending.popleft()
+            position += 1
+            yield position, (path, item)
     # Emit an immediate 0/total so the UI bar is DETERMINATE from the first frame
     # (no indeterminate "candy cane") — the verify/copy of many files can take a
     # while, and a real 0%→100% bar reads far better than a barber-pole.
     if on_progress:
         on_progress(0, total, "")
     cancelled = False
-    for done, (device_path, pf) in enumerate(files.items(), 1):
+    def interruptible_copy_work():
+        nonlocal cancelled
+        try:
+            yield from copy_work()
+        except OperationCancelled:
+            cancelled = True
+
+    for done, (device_path, pf) in (interruptible_copy_work() if _extension_stream is not None else enumerate(files.items(), 1)):
         if should_cancel and should_cancel():
             cancelled = True
             break
+        if _extension_stream is not None:
+            phase_progress('Rockbox song', done, total, device_path)
+        file_artwork_validator = artwork_validators.get(device_path, validate_artwork)
         tgt = pf.target_path
         previous = managed_files.get(device_path) or {}
         if reuse_managed_inventory and previous.get("owned") is True:
@@ -1288,7 +1412,7 @@ def run(
                         _export_artwork(
                             pf, target, session, managed_files, memberships.get(device_path, set()),
                             artwork_by_parent, art_cache, rockbox_art_cache, exact_art_sides,
-                            written_dirs, reuse_inventory=True, validate_artwork=validate_artwork)
+                            written_dirs, reuse_inventory=True, validate_artwork=file_artwork_validator)
                     except OperationCancelled:
                         cancelled = True
                         break
@@ -1299,6 +1423,8 @@ def run(
                         global_errors.append(f"ERROR writing artwork for {pf.source}: {exc}")
                 if on_progress:
                     on_progress(done, total, pf.source.name)
+                if _extension_stream is not None and not global_errors:
+                    phase_progress('Rockbox song verified', done, total, device_path)
                 continue
         staged = ExitStack()
         original_source = pf.source
@@ -1313,9 +1439,17 @@ def run(
                 if on_progress:
                     on_progress(done - 1, total, f"Acquiring {pf.canonical_source.name}")
                 if rockbox_media_cache is not None:
-                    prepared = rockbox_media_cache.prepare(
-                        pf.canonical_source, title=pf.title, artist=pf.artist)
+                    prepared = (_extension_stream.prepared(device_path)
+                                if _extension_stream is not None else None)
+                    if prepared is None:
+                        prepared = rockbox_media_cache.prepare(
+                            pf.canonical_source, title=pf.title, artist=pf.artist)
                     staged.callback(rockbox_media_cache.discard, prepared)
+                    if (prepared.source_device, prepared.source_inode, prepared.source_size,
+                            prepared.source_mtime_ns, prepared.source_ctime_ns) != (
+                            source_stat.st_dev, source_stat.st_ino, source_stat.st_size,
+                            source_stat.st_mtime_ns, source_stat.st_ctime_ns):
+                        raise RockboxMediaError('Prepared Rockbox source changed before copying')
                     pf.source = prepared.payload
                     pf.size = prepared.payload_size
                     pf.payload_profile = prepared.profile
@@ -1410,7 +1544,7 @@ def run(
                 _export_artwork(
                     pf, target, session, managed_files, memberships.get(device_path, set()),
                     artwork_by_parent, art_cache, rockbox_art_cache, exact_art_sides,
-                    written_dirs, reuse_inventory=False, validate_artwork=validate_artwork)
+                    written_dirs, reuse_inventory=False, validate_artwork=file_artwork_validator)
             except OperationCancelled:
                 cancelled = True
                 break
@@ -1421,63 +1555,102 @@ def run(
                 global_errors.append(f"ERROR writing artwork for {pf.source}: {exc}")
         if on_progress:
             on_progress(done, total, pf.source.name)
+        if (_extension_stream is not None and not global_errors
+                and (device_path in copied_paths or device_path in already)):
+            phase_progress('Rockbox song verified', done, total, device_path)
 
     report.bytes_to_copy = bytes_copied
     cancelled = cancelled or bool(should_cancel and should_cancel())
+    report.completed_media = tuple((path, int(managed_files[path]['size']),
+        str(managed_files[path]['sha256']), str(managed_files[path]['source']))
+        for path in sorted(copied_paths | already) if path in managed_files)
 
-    def keep_previous_playlists():
-        # A cancellation before any media work can leave a previously complete
-        # export untouched. Verify only its small owned playlist artifacts; this
-        # neither verifies today's audio nor acknowledges a new export.
-        if dry_run or session is None:return False
-        seen:dict[str,str]={}
-        try:
-            for idx,plist in enumerate(selected):
-                entries=entries_by_pl[idx]
-                key=manifest.playlist_key(plist)
-                if previous_manifest.get('playlists',{}).get(key,{}).get('sig')!=manifest.playlist_sig(
-                        plist,getattr(lib,'hidden_ids',frozenset()),getattr(lib,'removed_by_playlist',None)):return False
-                paths=[]
-                if layout in ('tree','both'):
-                    paths.append(pl_mod.tree_playlist_path(playlists_root,plist.destination_folder_path,plist.name))
-                if layout in ('flat','both'):
-                    paths.append(pl_mod.flat_playlist_path(playlists_root,[] if concise_playlists else plist.destination_folder_path,plist.name))
-                expected=pl_mod.render_m3u8(entries).encode('utf-8');sha=hashlib.sha256(expected).hexdigest()
-                for path in paths:
-                    relative='/'+path.relative_to(target).as_posix();alias=_destination_key(relative)
-                    if alias in seen:
-                        if seen[alias]!=key:return False
-                        continue
-                    seen[alias]=key;row=managed_files.get(relative,{})
-                    if (row.get('kind')!='playlist' or row.get('owned') is not True or row.get('source')!=key
-                            or row.get('size')!=len(expected) or row.get('sha256')!=sha):return False
-                    path=session.guard(path)
-                    descriptor=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
-                    with os.fdopen(descriptor,'rb') as stream:
-                        details=os.fstat(stream.fileno())
-                        if not stat_mod.S_ISREG(details.st_mode) or details.st_size!=len(expected):return False
-                        if stream.read(len(expected)+1)!=expected:return False
-            return True
-        except (OSError,RuntimeError):return False
-
-    keep_cancelled=False
-    if cancelled and not (copied_paths or already or global_errors):
-        # Match the ordinary cancelled playlist commit boundary: only bounded
-        # playlist text is inspected here, with no source/audio acquisition.
-        with cancellation_disabled():keep_cancelled=keep_previous_playlists()
-    if keep_cancelled:
-        report.cancelled=True
-        report.playlists=[PlaylistReport(name=plist.display_path,in_playlist=len(entries_by_pl[idx]),
-            found=sum(entry.device_path is not None for entry in entries_by_pl[idx]),
-            missing=sum(entry.device_path is None for entry in entries_by_pl[idx])) for idx,plist in enumerate(selected)]
+    def stopped_report() -> SyncReport:
+        report.cancelled = cancelled
+        report.written_dirs = written_dirs
+        report.playlists = [PlaylistReport(name=plist.display_path,
+            in_playlist=len(entries_by_pl[index]),
+            found=sum(entry.device_path is not None for entry in entries_by_pl[index]),
+            missing=sum(entry.device_path is None for entry in entries_by_pl[index]),
+            copied=sum(entry.device_path in copied_paths for entry in entries_by_pl[index]),
+            already_present=sum(entry.device_path in already for entry in entries_by_pl[index]),
+            conflicts=sum(entry.device_path in conflicts for entry in entries_by_pl[index]))
+            for index, plist in enumerate(selected)]
+        if global_errors and report.playlists:
+            report.playlists[0].errors.extend(global_errors)
         return report
+
+    partial_allowed = user_cancelled() or bool(
+        not cancellation_enabled() and should_cancel is not None and should_cancel())
+    if global_errors or cancelled and not partial_allowed:
+        # A copy failure or revoked owner cannot replace playlists with a new
+        # partial selection. Keep exact completed custody in the result. A
+        # current owner may durably record media-only recovery without changing
+        # any previously committed playlist intention.
+        if not dry_run and session is not None and copied_paths and not cancelled:
+            checkpoint()
+            recovery_files = {path: dict(row) for path, row in previous_manifest.get('files', {}).items()}
+            for path, row in managed_files.items():
+                if row.get('kind') not in {'track', 'artwork'}:
+                    continue
+                if path in copied_paths or path not in recovery_files:
+                    recovery_files[path] = dict(row, playlists=list(
+                        recovery_files.get(path, {}).get('playlists', ())))
+            try:
+                manifest.record_export(target, [], managed_files=recovery_files,
+                                       completed=False, session=session, **manifest_precondition)
+            except (OSError, RuntimeError) as exc:
+                global_errors.append(f'ERROR saving completed media recovery: {exc}')
+        return stopped_report()
+
+    # Cancel with no admitted usable media does not publish empty replacement
+    # playlists or acknowledge a new intention as device success.
+    usable_requested = any(entry.device_path in copied_paths or entry.device_path in already
+        for index, playlist in enumerate(selected) if manifest.playlist_key(playlist) in requested_keys
+        for entry in entries_by_pl[index])
+    if cancelled and not usable_requested:
+        return stopped_report()
+    if resume is not None and not consumed_tickets:
+        report = stopped_report()
+        report.publication_complete = not cancelled
+        return report
+
+    # Source permissions are checked once at the final catalog boundary. Each
+    # addition retains its own captured validator and exclusions.
+    try:
+        with cancellation_disabled():
+            for validator in input_validators:
+                bind_validator(validator)()
+    except (OSError, RuntimeError, ValueError) as exc:
+        global_errors.append(f'ERROR validating Rockbox publication: {exc}')
+        return stopped_report()
+    if cancellation_enabled():
+        try:
+            checkpoint()
+        except OperationCancelled:
+            cancelled = True
+            if not user_cancelled():
+                return stopped_report()
 
     # --- Playlist phase ---------------------------------------------------
     # Runs even after a cancel: every playlist still gets an HONEST m3u8 of what
     # made it onto the device, so finished/partial playlists are usable NOW and
     # the incomplete ones are flagged (poisoned sig) for the next Sync to finish.
     incomplete: set[str] = set()
+    published_selected = []
+    playlist_payloads = {}
     used_playlist_paths: dict[str, str] = {}
+
+    def publication_stopped():
+        nonlocal cancelled
+        if cancellation_enabled() and not user_cancelled():
+            try:
+                checkpoint()
+            except OperationCancelled:
+                cancelled = True
+                return True
+        return False
+
     for idx, plist in enumerate(selected):
         entries = entries_by_pl[idx]
         pr = PlaylistReport(name=plist.display_path)
@@ -1487,6 +1660,14 @@ def run(
         pr.copied = sum(1 for e in entries if e.device_path in copied_paths)
         pr.already_present = sum(1 for e in entries if e.device_path in already)
         pr.conflicts = sum(1 for e in entries if e.device_path in conflicts)
+        if resume is not None and manifest.playlist_key(plist) not in requested_keys:
+            report.playlists.append(pr)
+            continue
+        if cancelled and not any(entry.device_path in copied_paths or entry.device_path in already
+                                 for entry in entries):
+            incomplete.add(manifest.playlist_key(plist))
+            report.playlists.append(pr)
+            continue
 
         # An existing name alone never proves the selected audio. Conflicts and
         # unprocessed rows after error/cancellation cannot enter playable M3Us.
@@ -1521,6 +1702,8 @@ def run(
 
         for op in resolved_paths:
             if not dry_run:
+                if publication_stopped():
+                    return stopped_report()
                 device_playlist_path = "/" + str(
                     op.relative_to(target)).replace(os.sep, "/")
                 previous_playlist = managed_files.get(
@@ -1536,14 +1719,12 @@ def run(
                     encoded = text.encode("utf-8")
                     with cancellation_disabled():
                         session.atomic_write(op, encoded)
+                    playlist_payloads[op] = encoded
                     managed_files[device_playlist_path] = {
                         "kind": "playlist",
                         "owned": True,
                         "source": playlist_identity,
-                        "source_identity": manifest.playlist_sig(
-                            plist,
-                            getattr(lib, "hidden_ids", frozenset()),
-                            getattr(lib, "removed_by_playlist", None)),
+                        "source_identity": playlist_entries[playlist_identity]['sig'],
                         "size": len(encoded),
                         "sha256": hashlib.sha256(encoded).hexdigest(),
                         "playlists": [playlist_identity],
@@ -1558,6 +1739,7 @@ def run(
             pr.playlist_files.append(str(op))
 
         report.playlists.append(pr)
+        published_selected.append(plist)
 
     report.written_dirs = written_dirs
 
@@ -1581,18 +1763,21 @@ def run(
                 name_retirements[key] = relative, old_row
     report.cancelled = cancelled
     if not dry_run:
+        if publication_stopped():
+            return stopped_report()
         try:
             assert session is not None
             session.revalidate()
             with cancellation_disabled():
-                manifest.record_export(target, selected, incomplete,
+                published_manifest = manifest.record_export(target, published_selected, incomplete,
                                        hidden=getattr(lib, "hidden_ids", frozenset()),
                                        removals=getattr(lib, "removed_by_playlist", None),
                                        managed_files=managed_files,
+                                       playlist_entries=playlist_entries,
                                        completed=not cancelled and not global_errors,
-                                       session=session)
+                                       session=session, **manifest_precondition)
             session.revalidate()
-        except OSError as exc:
+        except (OSError, manifest.ManifestPublicationConflict) as exc:
             if report.playlists:
                 report.playlists[0].errors.append(
                     f"ERROR writing SoundBox manifest: {exc}")
@@ -1621,13 +1806,56 @@ def run(
                         by_key[key].errors.append(f'Old playlist name retained: {exc}')
                 if retired or incomplete:
                     try:
-                        manifest.record_export(target, selected, incomplete,
+                        cleanup_precondition: _ManifestPrecondition = (dict(expected_payload=json.dumps(published_manifest,
+                            ensure_ascii=False, indent=2, sort_keys=True).encode('utf-8'))
+                            if _extension_stream is not None else {})
+                        published_manifest = manifest.record_export(target, published_selected, incomplete,
                             hidden=getattr(lib, 'hidden_ids', frozenset()),
                             removals=getattr(lib, 'removed_by_playlist', None), managed_files=managed_files,
-                            completed=not incomplete, session=session)
+                            playlist_entries=playlist_entries,
+                            completed=not incomplete, session=session, **cleanup_precondition)
                     except (OSError, RuntimeError) as exc:
                         report.playlists[0].errors.append(f'ERROR saving playlist-name cleanup: {exc}')
+            if not report.cancelled and not incomplete and not global_errors:
+                try:
+                    with cancellation_disabled():
+                        actual_payload = manifest.read_device_manifest(target, session=session)
+                        if actual_payload is None or manifest.parse(actual_payload) != published_manifest:
+                            raise OSError('Rockbox manifest readback did not match the published generation')
+                        for playlist_path, expected in playlist_payloads.items():
+                            _verify_playlist_readback(session, playlist_path, expected)
+                    report.publication_complete = True
+                    if _extension_stream is not None:
+                        from .rockbox_export_stream import RockboxResume
+                        from dataclasses import replace
+                        _extension_stream.published(RockboxResume(tuple(selected),
+                            {path: replace(item) for path, item in files.items()},
+                            dict(entries_by_pl), dict(playlist_entries), dict(artwork_validators),
+                            tuple(input_validators), published_manifest, actual_payload,
+                            frozenset(copied_paths | already)), consumed_tickets)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if report.playlists:
+                        report.playlists[0].errors.append(f'ERROR verifying Rockbox publication: {exc}')
     return report
+
+
+def _verify_playlist_readback(session: DeviceSession, path: Path, expected: bytes) -> None:
+    """Bounded no-follow catalog readback; never opens source or device audio."""
+    with session.parent_fd(path) as (parent, name):
+        before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(descriptor, 'rb') as stream:
+            opened = os.fstat(stream.fileno())
+            if (not stat_mod.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                    or opened.st_size != len(expected) or _copy_epoch(before) != _copy_epoch(opened)):
+                raise OSError(f'Rockbox playlist changed before readback: {path}')
+            if stream.read(len(expected) + 1) != expected:
+                raise OSError(f'Rockbox playlist readback did not match: {path}')
+            after = os.fstat(stream.fileno())
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if _copy_epoch(opened) != _copy_epoch(after) or _copy_epoch(after) != _copy_epoch(current):
+            raise OSError(f'Rockbox playlist changed during readback: {path}')
+    session.revalidate()
 
 
 def _prune_manifest_owned(

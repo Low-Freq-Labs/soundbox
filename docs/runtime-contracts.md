@@ -233,8 +233,11 @@ for concrete implementation and test traps.
 
 ## Device operations
 
-- Device activity and desktop playback/editing are independent. Physical command
-  ownership serializes competing device work through joined finalization.
+- Device activity and desktop playback/editing are independent. Role ownership
+  serializes competing work through joined finalization. Up to five physical iPods
+  and USBs export in parallel with independent outcomes. An iPod's native and CDJ
+  roles plan independently and share one physical copy stream. Eject reserves all
+  known partitions of its physical device and waits for every affected owner.
 - Generic USBs export selected playlists explicitly. They have no idle source
   comparison, Sync badge or automatic sync operation.
 - Stock, Rockbox, dual and explicit iPod-USB roles have distinct capabilities.
@@ -257,7 +260,24 @@ for concrete implementation and test traps.
   current signature verification, retain saved provenance and never become fresh
   host hardware observations. The signing ID and source/native data stay intact.
 - Device exports use immutable selected generations. Later library edits retain
-  their own saves without retargeting an admitted export.
+  their own saves without retargeting an admitted export. Playlist additions extend
+  the same target/role/attachment session through delta preparation and guarded
+  successor catalogs. Reuse admitted media and bindings; do not restart full target
+  scans or old-media preparation. Pending additions show uncertain metrics until
+  planning resolves; completed counts represent verified unique requested audio.
+  Native iPod playlist names use leaf names without folder prefixes.
+- Finalizing may hold at 100%; terminal completion waits for joined readback and
+  durable request acknowledgement. Intake during acknowledgement extends the
+  same session. A failed acknowledgement preserves its full source intention;
+  a current verified no-op can acknowledge it without copying media again.
+- Explicit user Cancel can finalize a verified subset while retaining the full
+  source intention and separately versioned partial receipt. iPod Needs Sync
+  survives reconnect; CDJ continues through Export. Non-user stops do not acquire
+  partial-publication authority. Zero usable songs preserve existing playlists.
+- Playlist order Save retains its exact intention durably before planning.
+  Failed attempts preserve the draft and Needs Sync; drag history is irrelevant.
+  Retain committed destination projections with unchanged source ancestry, and
+  acknowledge only matching actual native/composite order after readback.
 - Preserve authored playlist occurrences, stable native/local bindings and foreign
   contents. Native playlists never adopt device-side changes into rekordbox.
 - Regular stock playlist deletion and the exact supported Videos index have

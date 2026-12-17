@@ -120,7 +120,7 @@ def _start(host, request, operation, attribute, intent, complete):
 
 def _failed(host, request, error):
     from .export_dialog import device_failure_text
-    host.stock_ipod_pages.restore_playlist_order(request.token)
+    host.stock_ipod_pages.retain_playlist_order(request.token)
     if host._device_coordinator.active is not None:
         return
     host._exporting = False; host._cancelling = False
@@ -130,7 +130,7 @@ def _failed(host, request, error):
     host.progress.setVisible(False); host.cancel_btn.setVisible(False)
     host._update_device_action_state()
     if isinstance(error, OperationCancelled) and not getattr(error, 'committed', False):
-        host._flash_status('Playlist order cancelled — previous order kept', 15)
+        host._flash_status('Playlist order cancelled — requested order retained for retry', 15)
     else:
         QMessageBox.warning(host, 'Playlist order could not be saved', device_failure_text(error))
     if getattr(error, 'committed', False):

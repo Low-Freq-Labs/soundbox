@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from PySide6.QtCore import QObject
 from PySide6.QtWidgets import QApplication
 
 from desktop.app import MainWindow
@@ -16,7 +17,8 @@ from desktop.usb_device_view import UsbSnapshot
 from soundbox import cdj_export, cdj_transaction as tx
 from soundbox.device_operations import (DeviceCommand, DeviceOperationCoordinator,
                                        DeviceSessionIdentity, Phase)
-from soundbox.operation_control import OperationCancelled, operation_scope
+from soundbox.operation_control import (CancellationEvent,CancellationReason,OperationCancelled,
+                                       operation_scope,request_cancel,user_cancelled)
 from soundbox.source_acquisition import SourceAcquisitionError, SourceContract, acquire_source
 from tests import test_cdj_transaction as fixtures
 
@@ -45,6 +47,12 @@ class _HeldRead:
         return value
 
 
+class _LifecycleHost(QObject):
+    def __init__(self,**attributes):
+        super().__init__()
+        self.__dict__.update(attributes)
+
+
 class CdjCancellationLifecycle(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -56,11 +64,10 @@ class CdjCancellationLifecycle(unittest.TestCase):
         self.addCleanup(f.doCleanups)
         self.workers = []
         self.releases = []
-        self.addCleanup(self.retire_workers)
         self.messages = []
         self.enterContext(mock.patch('desktop.cdj.QMessageBox.warning',
             side_effect=lambda *_args:self.messages.append(_args)))
-        self.host = h = SimpleNamespace(_cdj_worker=None, _exporting=True, _cancelling=False,
+        self.host = h = _LifecycleHost(_cdj_worker=None, _exporting=True, _cancelling=False,
             _shutting_down=False, _export_batch=None, _dual_sync_queue={},
             _device_coordinator=DeviceOperationCoordinator(),
             _device_mount_tokens={str(f.target):f.token},
@@ -73,6 +80,8 @@ class CdjCancellationLifecycle(unittest.TestCase):
             _update_device_action_state=mock.Mock(), _export_target_result=mock.Mock(),
             _maybe_finish_export_target=mock.Mock(), _restore_edit_status=mock.Mock(),
             _present_usb_device=mock.Mock(), _on_device_phase_progress=mock.Mock())
+        self.addCleanup(h.deleteLater)
+        self.addCleanup(self.retire_workers)
         for name in ('_start_device_worker', '_finish_worker', '_finish_device_result_worker'):
             setattr(h, name, MethodType(getattr(MainWindow, name), h))
         for name in ('_review_cdj_plan', '_finish_cdj'):
@@ -96,16 +105,24 @@ class CdjCancellationLifecycle(unittest.TestCase):
             sleep(.001)
         self.app.processEvents()
 
-    def start(self, operation, *, cancelled=False, review=False):
+    def start(self, operation, *, cancelled=False, review=False, stop_event=None):
         worker = CdjWorker(operation)
         self.workers.append(worker)
         self.host._cdj_worker = worker
+        self.host._exporting = True
+        if stop_event is not None:worker.stop=stop_event
         if cancelled:worker.cancel()
         worker.finished.connect(lambda:self.host._finish_device_result_worker('_cdj_worker', worker,
             lambda result:self.host._review_cdj_plan(str(self.fixture.target), result, worker.stop.is_set())
             if review else self.host._finish_cdj(str(self.fixture.target), result)))
         self.host._start_device_worker(worker, str(self.fixture.target), 'plan-cdj' if review else 'commit-cdj')
         return worker
+
+    def cancel_user(self,worker):
+        coordinator=self.host._device_coordinator
+        coordinator.cancel(worker=worker,reason=CancellationReason.USER_CANCEL)
+        self.assertEqual(worker.stop.reason,CancellationReason.USER_CANCEL)
+        worker.cancel()
 
     def publish(self, plan):
         self.host._review_cdj_plan(str(self.fixture.target), plan)
@@ -179,6 +196,68 @@ class CdjCancellationLifecycle(unittest.TestCase):
         self.assertEqual(source.read_bytes(), raw)
         self.fixture.assert_old_generation()
 
+    def test_prebound_user_stale_and_untyped_stops_never_launch_or_gain_user_authority(self):
+        for reason in (CancellationReason.USER_CANCEL,CancellationReason.STALE,None):
+            with self.subTest(reason=reason):
+                stopped=CancellationEvent() if reason is not None else Event()
+                if reason is None:stopped.set()
+                else:request_cancel(stopped,reason)
+                operation=mock.Mock(side_effect=AssertionError('Stopped CDJ operation ran'))
+                worker=self.start(operation,stop_event=stopped)
+                self.finished();operation.assert_not_called()
+                self.assertIsInstance(worker.result,OperationCancelled)
+                self.assertIsInstance(worker.stop,CancellationEvent)
+                self.assertTrue(worker.stop.is_set())
+                self.assertEqual(worker.stop.reason,reason)
+                with operation_scope(worker.stop):
+                    self.assertEqual(user_cancelled(),reason==CancellationReason.USER_CANCEL)
+                result=self.host._device_coordinator.last_result
+                self.assertTrue(result.cancelled);self.assertFalse(result.committed)
+                self.fixture.assert_old_generation()
+                self.assertFalse((self.fixture.target/tx.JOURNAL).exists())
+                self.assertFalse((self.fixture.target/tx.MANIFEST).exists())
+
+    def test_prelaunch_cancel_closes_exact_candidate_after_retirement_even_when_result_becomes_stale(self):
+        source,raw=self.source_audio()
+        before={path.relative_to(self.fixture.target):(path.read_bytes(),path.stat().st_ino,path.stat().st_mtime_ns)
+                for path in self.fixture.target.rglob('*') if path.is_file()}
+        unrelated=self.fixture.root/'unrelated-local-staging.bin'
+        unrelated.write_bytes(b'preserve another local capture')
+        for stale in (False,True):
+            with self.subTest(stale=stale):
+                workspace=tempfile.TemporaryDirectory(prefix='soundbox-cdj-owned-candidate-')
+                self.addCleanup(workspace.cleanup)
+                folder=Path(workspace.name)
+                (folder/'prepared-metadata.bin').write_bytes(b'exact private candidate')
+                plan=self.fixture.plan(workspace=workspace)
+                close=plan.close
+                self.host._flash_status.reset_mock()
+                self.host._start_pulse.side_effect=lambda *_args,**_kwargs:self.host._cdj_worker.cancel()
+                def retired_close():
+                    self.assertIsNone(self.host._device_coordinator.state_for(worker))
+                    self.assertIsNone(self.host._cdj_worker)
+                    close()
+                with mock.patch.object(plan,'close',side_effect=retired_close) as cleanup, \
+                        mock.patch('soundbox.cdj_transaction.commit',side_effect=AssertionError('Stopped operation ran')) as commit, \
+                        mock.patch.object(CdjWorker,'start',side_effect=AssertionError('Stopped worker launched')) as start:
+                    worker=self.publish(plan)
+                    self.assertIs(self.host._device_coordinator.state_for(worker).worker,worker)
+                    self.assertTrue(folder.is_dir())
+                    self.assertIs(plan.workspace,workspace)
+                    if stale:self.host._device_coordinator.disconnect(str(self.fixture.target))
+                    self.finished()
+                    commit.assert_not_called();start.assert_not_called();cleanup.assert_called_once()
+                self.assertIsNone(plan.workspace);self.assertFalse(folder.exists())
+                self.assertIsInstance(worker.result,OperationCancelled)
+                self.assertFalse(self.host._device_coordinator.last_result.committed)
+                self.assertEqual({path.relative_to(self.fixture.target):(path.read_bytes(),path.stat().st_ino,
+                    path.stat().st_mtime_ns) for path in self.fixture.target.rglob('*') if path.is_file()},before)
+                self.assertFalse((self.fixture.target/tx.JOURNAL).exists())
+                self.assertEqual(source.read_bytes(),raw)
+                self.assertEqual(unrelated.read_bytes(),b'preserve another local capture')
+                if stale:self.host._flash_status.assert_not_called()
+                else:self.assert_quiet_cancel()
+
     def test_mid_copy_cancel_rolls_back_native_catalogs_and_preserves_sources(self):
         source, raw = self.source_audio()
         plan = self.fixture.plan()
@@ -187,7 +266,7 @@ class CdjCancellationLifecycle(unittest.TestCase):
         with self.held_read(lambda path:path == audio) as (entered, release, reads):
             worker = self.publish(plan)
             self.until(entered.is_set)
-            worker.cancel();self.host._cancelling = True;release.set()
+            self.cancel_user(worker);self.host._cancelling = True;release.set()
             self.finished()
         self.assertEqual(reads, [1024 * 1024])
         self.host._set_status_count.assert_called()
@@ -207,7 +286,7 @@ class CdjCancellationLifecycle(unittest.TestCase):
         worker = None
         def operation(cancel, _progress):
             return tx.commit(plan, should_cancel=cancel,
-                on_progress=lambda *_args:worker.cancel())
+                on_progress=lambda *_args:self.cancel_user(worker))
         worker = self.start(operation)
         self.finished()
         self.assert_quiet_cancel()
@@ -225,7 +304,7 @@ class CdjCancellationLifecycle(unittest.TestCase):
         with self.held_read(lambda path:path == backup) as (entered, release, reads):
             worker = self.publish(plan)
             self.until(entered.is_set)
-            worker.cancel();release.set()
+            self.cancel_user(worker);release.set()
             self.finished()
         self.assertEqual(reads, [1024 * 1024])
         self.host._set_status_count.assert_called()

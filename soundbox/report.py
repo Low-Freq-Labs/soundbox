@@ -44,6 +44,10 @@ class SyncReport:
     # Exact original target, retained as pure data for deferred batch cleanup.
     # A later session must compare this identity before inspecting/mutating it.
     mount_identity: tuple[int, int] | None = None
+    # Verified completed media custody, including stops which cannot publish a
+    # playlist. Pure immutable facts; possession grants no later write authority.
+    completed_media: tuple[tuple[str, int, str, str], ...] = ()
+    publication_complete: bool = False
 
     def print(self) -> None:
         mode = "DRY-RUN (nothing written)" if self.dry_run else "SYNC"

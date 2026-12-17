@@ -569,13 +569,20 @@ class CdjDeviceMixin:
             plan.close()
             finish(None, unchanged=True)
             return
+        plan_closed = False
+        def close_plan():
+            nonlocal plan_closed
+            if plan_closed:
+                return
+            plan_closed = True
+            plan.close()
         def publish(cancel, progress):
             try:
                 if request_current is not None and not request_current():
                     raise OperationCancelled('USB, source or selected device role changed before publication')
                 return cdj_transaction.commit(plan, should_cancel=cancel, on_progress=progress)
             finally:
-                plan.close()
+                close_plan()
         worker = CdjWorker(publish)
         self._cdj_worker = worker
         state={'song_total':sum(max(0,change.size) for change in plan.changes
@@ -585,8 +592,14 @@ class CdjDeviceMixin:
                'song_copied':0}
         worker.detail_progress.connect(lambda stage,done,total,label:
             _cdj_progress(self,worker,state,stage,done,total,label))
-        worker.finished.connect(lambda w=worker: self._finish_device_result_worker(
-            '_cdj_worker', w, finish))
+        def finished():
+            try:
+                self._finish_device_result_worker('_cdj_worker', worker, finish)
+            finally:
+                # Admission can stop before run(), including after a mount
+                # replacement. Also retire that unexecuted capture exactly once.
+                close_plan()
+        worker.finished.connect(finished)
         self._start_pulse('Deleting USB playlists' if intent=='delete' else
                           'Configuring CDJ USB' if intent=='initialize' else 'Exporting CDJ USB')
         _cdj_progress_bar(self)
@@ -595,8 +608,10 @@ class CdjDeviceMixin:
 
     def _finish_cdj(self, dev, result, *, cancelled=False, unchanged=False, intent='export'):
         from soundbox.cdj_transaction import CommittedCleanupPending
+        from soundbox.cdj_partial_export import PartialExportCommitted
         from soundbox.operation_control import OperationCancelled
         saved_warning = isinstance(result, CommittedCleanupPending)
+        partial = isinstance(result, PartialExportCommitted)
         cancelled = cancelled or isinstance(result, OperationCancelled)
         cleanup_cancelled = saved_warning and result.cleanup_cancelled
         self._exporting = False
@@ -615,6 +630,8 @@ class CdjDeviceMixin:
                                     'USB configured — cleanup pending' if intent=='initialize' else 'CDJ export saved — cleanup pending', str(result))
             self._flash_status('Playlist delete saved — space cleanup pending' if intent=='delete' else
                                'USB configured — space cleanup pending' if intent=='initialize' else 'Playlist export saved — space cleanup pending', 15)
+        elif partial:
+            self._flash_status(str(result), 15)
         elif cancelled:
             from .export_wait import retain_source_cancellation
             if not retain_source_cancellation(self):
@@ -633,11 +650,12 @@ class CdjDeviceMixin:
         # rows without a final USB read, retaining the user's settings drafts.
         # A post-commit cleanup warning still changed the USB catalogs.
         # Pre-commit failures/unchanged exports keep their previous presentation.
-        if (saved_warning or not isinstance(result, Exception)) and not cancelled and not unchanged:
+        if (saved_warning or partial or not isinstance(result, Exception)) and (partial or not cancelled) and not unchanged:
             from dataclasses import replace
             from .usb_device_view import UsbSnapshot
             previous = self._usb_view_cache.get(dev)
-            notice = ('USB updated. Space cleanup is pending; export again to finish.' if saved_warning else
+            notice = (str(result)+'. Export again to finish.' if partial else
+                      'USB updated. Space cleanup is pending; export again to finish.' if saved_warning else
                       'USB updated. Select a tab to browse its contents.')
             snapshot = (replace(previous, playlists=(), error='', notice=notice)
                         if isinstance(previous, UsbSnapshot) else

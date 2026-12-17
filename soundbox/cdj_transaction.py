@@ -273,6 +273,12 @@ class CdjPlan:
     ipod_control_identity: tuple[int,int] | None = None
     overwritten_playlists: tuple[str,...] = ()
     setup_profile_hashes: tuple[tuple[str,str],...] = ()
+    partial_track_ids: tuple[int,...] = ()
+    partial_playlist_ids: tuple[int,...] = ()
+    partial_nodes: tuple[dict,...] = field(default=(), repr=False)
+    captured_metadata: dict | None = field(default=None, repr=False)
+    captured_bindings: dict = field(default_factory=dict, repr=False)
+    deferred_predecessor: bool = False
 
     @property
     def requires_commit(self):
@@ -307,16 +313,22 @@ def _hash_file(path, cancel=lambda: False):
 _UNCAPTURED_MANIFEST = object()
 
 
-def make_plan(session, candidate, *, selection, db_id, view, workspace=None, should_cancel=lambda:False, settings_only=False, recovery_root=None, allowed_profile_changes=(), retained_files=(), source_contracts=None, catalog_baseline=None, allowed_asset_changes=(), expected_manifest=_UNCAPTURED_MANIFEST, expected_profile_hashes=None, removed_files=()):
+def make_plan(session, candidate, *, selection, db_id, view, workspace=None, should_cancel=lambda:False, settings_only=False, recovery_root=None, allowed_profile_changes=(), retained_files=(), source_contracts=None, catalog_baseline=None, allowed_asset_changes=(), expected_manifest=_UNCAPTURED_MANIFEST, expected_profile_hashes=None, removed_files=(), deferred_baseline=None):
     # The inspector also returns per-membership IDs for browser presentation.
     # Keep that ephemeral projection out of every render/merge/settings/initialize
     # manifest, matching read_library's catalog. Otherwise an unchanged repeat
     # would publish a new generation solely to remove this display field.
     view = dict(view)
     view.pop('playlist_track_ids', None)
-    if session.read_optional(JOURNAL, limit=8*1024*1024) is not None:
+    if deferred_baseline is None and session.read_optional(JOURNAL, limit=8*1024*1024) is not None:
         raise ValueError('Interrupted CDJ transaction requires recovery before another export')
-    previous,old_manifest = read_manifest(session)
+    if deferred_baseline is None:
+        previous,old_manifest = read_manifest(session)
+    else:
+        if settings_only:
+            raise ValueError('Settings cannot use a predicted export predecessor')
+        previous=deferred_baseline
+        old_manifest=_json(previous)
     if expected_manifest is not _UNCAPTURED_MANIFEST and old_manifest != expected_manifest:
         raise ValueError('USB manifest changed during preparation; retry the export')
     if catalog_baseline is not None:
@@ -347,7 +359,7 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
         raise ValueError('Profile baseline requires an explicitly allowed settings change')
     if any(not p.startswith('PIONEER/USBANLZ/') or PurePosixPath(p).suffix not in ('.DAT','.EXT','.2EX') for p in allowed_asset_changes):
         raise ValueError('Only selected native analysis may change through catalog adoption')
-    reuse_proof = reusable_proof(session,recovery_root)
+    reuse_proof = reusable_proof(session,recovery_root) if deferred_baseline is None else {}
     reusable = reuse_proof.get('files',{})
     # Never let a partial native candidate reach publication.
     if not settings_only and any(not (candidate/p).is_file() for p in DATABASE_FILES):
@@ -362,14 +374,16 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
         if _key(path) in seen:
             raise ValueError('Candidate has a FAT filename collision')
         seen.add(_key(path))
-        session.guard(session.target/path)
+        if deferred_baseline is None:session.guard(session.target/path)
         new_hash, size = _hash_file(local, should_cancel), local.stat().st_size
         if path in source_contracts and (new_hash,size)!=(source_contracts[path]['sha256'],source_contracts[path]['size']):
             raise ValueError('Generated CDJ audio differs from captured source')
         destination = session.target/path
         owner = previous_files.get(path)
         old = None
-        if destination.exists():
+        if deferred_baseline is not None:
+            old=owner['sha256'] if owner else None
+        elif destination.exists():
             info = destination.lstat()
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError('CDJ destination is not a regular file')
@@ -409,12 +423,17 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
             continue
         # Removed managed media participates in this same reviewed rollback set.
         destination = session.guard(session.target/path)
-        if not destination.is_file() or _hash_file(destination, should_cancel) != owner['sha256']:
+        if deferred_baseline is None and (not destination.is_file() or _hash_file(destination, should_cancel) != owner['sha256']):
             raise ValueError(f'Removed owned CDJ file changed: {path}')
         changes.append(Change(path, owner['sha256'], None))
     for path in sorted(removed_files):
         if path in inventory:
             raise ValueError('Removed media is still in the export inventory')
+        if deferred_baseline is not None:
+            owner=previous_files.get(path)
+            if owner and owner.get('owned'):
+                changes.append(Change(path,owner['sha256'],None,retire=True))
+            continue
         destination=session.guard(session.target/path)
         if destination.exists():
             if not stat.S_ISREG(destination.lstat().st_mode):
@@ -423,16 +442,17 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
     if not source_contracts.keys() <= inventory.keys():
         raise ValueError('Captured CDJ audio is missing from the candidate')
     required = sum(c.size for c in changes if c.new_sha256)
-    free = shutil.disk_usage(session.target).free
-    if required + 16*1024*1024 > free:
+    if deferred_baseline is None and required + 16*1024*1024 > shutil.disk_usage(session.target).free:
         raise ValueError('Insufficient USB free space for the recoverable generation')
     manifest = dict(schema=1, volume_uuid=session.volume_uuid, generation=uuid.uuid4().hex,
                     db_id=db_id, selection=selection, files=inventory, view=view,
                     library_managed=(previous.get('library_managed', True) if previous else False) if settings_only else True)
-    return CdjPlan(session.target, session.mount_identity, session.volume_uuid, candidate,
+    result=CdjPlan(session.target, session.mount_identity, session.volume_uuid, candidate,
                    manifest, tuple(changes), old_manifest, replaces, int(view['tracks']),
                    len([p for p in view['playlists'] if not p['folder']]), workspace, recovery_root,
                    session.target_role,session.ipod_control_identity)
+    result.deferred_predecessor=deferred_baseline is not None
+    return result
 
 
 def _json(value):
@@ -452,12 +472,55 @@ def commit(plan, *, should_cancel=lambda:False, on_progress=lambda *_:None):
     """Publish a prepared plan in its owned lane, authorized by a drop or review."""
     started=time.perf_counter_ns()
     try:
-        return _commit(plan,should_cancel=should_cancel,on_progress=on_progress)
+        completed: set[str] = set()
+        try:
+            return _commit(plan,should_cancel=should_cancel,on_progress=on_progress,
+                           completed=completed)
+        except OperationCancelled:
+            from .operation_control import user_cancelled
+            if not plan.partial_track_ids or not user_cancelled():
+                raise
+            from contextvars import copy_context
+            cancellation_context=copy_context()
+            from .cdj_partial_export import finalize_partial
+            with cancellation_disabled():
+                return finalize_partial(plan, completed, on_progress=on_progress,
+                    current=lambda:cancellation_context.run(user_cancelled))
     finally:
         record_metric('cdj_commit_elapsed_ns',time.perf_counter_ns()-started)
 
 
-def _commit(plan, *, should_cancel, on_progress):
+def _verify_published(session, relative, expected):
+    """Hash the pinned destination, retaining exact before/after entity epochs."""
+    import hashlib
+    with session.parent_fd(session.target/relative) as (parent, name):
+        descriptor=os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            before=os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode) or before.st_size!=expected['size']:
+                raise ValueError('Published CDJ asset size/type failed readback: '+relative)
+            checksum=hashlib.sha256()
+            remaining=before.st_size
+            while remaining:
+                block=os.read(descriptor,min(1024*1024,remaining))
+                if not block:
+                    raise ValueError('Published CDJ asset ended during readback: '+relative)
+                checksum.update(block)
+                remaining-=len(block)
+            if os.read(descriptor,1):
+                raise ValueError('Published CDJ asset grew during readback: '+relative)
+            after=os.fstat(descriptor)
+            current=os.stat(name,dir_fd=parent,follow_symlinks=False)
+            session.revalidate()
+            if (_identity(before)!=_identity(after) or _identity(after)!=_identity(current)
+                    or checksum.hexdigest()!=expected['sha256']):
+                raise ValueError('Published CDJ asset failed readback: '+relative)
+            record_metric('cdj_readback_bytes',before.st_size)
+        finally:
+            os.close(descriptor)
+
+
+def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=()):
     preflight_started=time.perf_counter_ns()
     _check_cancel(should_cancel, 'CDJ export cancelled before publication')
     session = CdjSession(plan.target, [], token=plan.mount_identity[0], volume_uuid=plan.volume_uuid,
@@ -470,6 +533,10 @@ def _commit(plan, *, should_cancel, on_progress):
         raise ValueError('An interrupted generation is awaiting recovery')
     if session.read_optional(MANIFEST, limit=8*1024*1024) != plan.old_manifest:
         raise ValueError('USB manifest changed after approval')
+    if plan.deferred_predecessor:
+        required=sum(change.size for change in plan.changes if change.new_sha256)
+        if required+16*1024*1024>shutil.disk_usage(session.target).free:
+            raise ValueError('Insufficient USB free space for the admitted export addition')
     assert_no_database_journals(session.target,session.mount_identity[0])
     for path,expected in plan.setup_profile_hashes:
         if path not in {'PIONEER/'+name for name in PROFILE_FILES}:
@@ -499,6 +566,11 @@ def _commit(plan, *, should_cancel, on_progress):
             if _hash_file(session.guard(session.target/path),should_cancel)!=plan.manifest['files'][path]['sha256']:
                 raise ValueError('USB library changed during preparation; retry the update')
     record_metric('cdj_preflight_elapsed_ns',time.perf_counter_ns()-preflight_started)
+    verify_assets=set(verify_assets)
+    changed_assets={change.path for change in plan.changes if change.new_sha256}
+    for path in sorted(verify_assets-changed_assets):
+        _check_cancel(should_cancel, 'CDJ retained media readback cancelled')
+        _verify_published(session,path,plan.manifest['files'][path])
     transaction = '.soundbox-cdj/transactions/'+plan.manifest['generation']
     journal = dict(schema=1, volume_uuid=plan.volume_uuid, mount_identity=list(plan.mount_identity),
                    transaction=transaction, state='executing',
@@ -544,10 +616,20 @@ def _commit(plan, *, should_cancel, on_progress):
                 finally:
                     record_metric('cdj_copy_elapsed_ns',time.perf_counter_ns()-copy_started)
                 record_metric('cdj_published_bytes',change.size)
+                if change.path in verify_assets:
+                    _verify_published(session,change.path,plan.manifest['files'][change.path])
+                if completed is not None:completed.add(change.path)
             on_progress(index+1, total, change.path)
             phase_progress('CDJ publishing',index+1,len(plan.changes),change.path)
         _check_cancel(should_cancel, 'CDJ export cancelled; restoring previous generation')
         phase_progress('CDJ finalizing',0,1,'')
+        for relative in DATABASE_FILES:
+            expected=plan.manifest['files'].get(relative)
+            if expected is None:
+                continue  # Settings-only operations can retain a legacy subset.
+            if expected['size']>64*1024*1024:
+                raise ValueError('CDJ catalog exceeds bounded readback size')
+            _verify_published(session,relative,expected)
         session.atomic_write(session.target/MANIFEST, _json(plan.manifest))
         journal['state'] = 'committed'
         session.atomic_write(session.target/JOURNAL, _json(journal))

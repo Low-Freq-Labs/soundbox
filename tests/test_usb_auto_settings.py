@@ -426,10 +426,9 @@ class UsbAutoSettings(unittest.TestCase):
         self.assertFalse(c.enqueue(self.binding,{'device_name':'Import owned'}));del w._import_tasks
         self.assertFalse(c.pending);self.assertNotIn(QUEUE,read_state(w._state_repository.path)['settings'])
 
-    def test_other_joined_device_owner_delays_usb_write_but_never_rejects_durable_gesture(self):
+    def test_same_device_owner_delays_usb_write_but_never_rejects_durable_gesture(self):
         from desktop.cdj import CdjWorker
         c=self.controller;w=self.window
-        other_binding=self.attach('USB-B','uuid-B',9)
         entered,release=Event(),Event();self.addCleanup(release.set)
         def operation(cancel,_progress):
             entered.set()
@@ -439,7 +438,7 @@ class UsbAutoSettings(unittest.TestCase):
         def finished():
             w._finish_worker('_other_device_worker',other);c.schedule()
         other.finished.connect(finished)
-        w._start_device_worker(other,str(other_binding[0].target),'inspect')
+        w._start_device_worker(other,str(self.binding[0].target),'inspect')
         self.wait(lambda:entered.is_set())
         try:
             self.assertTrue(c.enqueue(self.binding,{'device_name':'Accepted behind other owner'}))
@@ -453,6 +452,36 @@ class UsbAutoSettings(unittest.TestCase):
         self.assertIsNone(w._other_device_worker)
         self.assertEqual(self.written,[{'device_name':'Accepted behind other owner'}])
         self.assertEqual(w._usb_view_cache[str(self.binding[0].target)].native.name,'Accepted behind other owner')
+
+    def test_settings_complete_while_another_device_owner_waits_for_eject(self):
+        from desktop.cdj import CdjWorker
+        c=self.controller;w=self.window
+        other_binding=self.attach('USB-B','uuid-B',9)
+        other_path=str(other_binding[0].target)
+        entered,release=Event(),Event();self.addCleanup(release.set)
+        def operation(cancel,_progress):
+            entered.set()
+            if not release.wait(4):raise RuntimeError('Other owned device fixture timed out')
+            return None
+        other=CdjWorker(operation);w._other_device_worker=other
+        other.finished.connect(lambda:w._finish_worker('_other_device_worker',other))
+        w._start_device_worker(other,other_path,'inspect')
+        self.wait(entered.is_set)
+        w._device_coordinator.eject_pending=other_path
+        w._device_coordinator.eject_paths.add(other_path)
+        try:
+            self.assertTrue(c.enqueue(self.binding,{'device_name':'Independent settings'}))
+            self.wait(lambda:not c.pending and not c.admission_pending)
+            self.assertEqual(self.written,[{'device_name':'Independent settings'}])
+            self.assertEqual(w._usb_view_cache[str(self.binding[0].target)].native.name,'Independent settings')
+            self.assertIsNotNone(w._device_coordinator.state_for(other))
+            self.assertTrue(other.isRunning())
+            self.assertFalse(c.owned(other_path))
+        finally:
+            w._device_coordinator.eject_pending=''
+            w._device_coordinator.eject_paths.clear()
+            release.set()
+        self.wait(lambda:w._other_device_worker is None)
 
     def test_invalid_saved_queue_and_unknown_preferences_are_preserved(self):
         c=self.controller;w=self.window
@@ -488,6 +517,7 @@ class UsbAutoSettings(unittest.TestCase):
         w._usb_view_cache[dev]=self.binding[0]
         w._usb_device_rows[dev]=('Generated',500,None,w._device_profiles[dev])
         w._current_device_path=dev;w._current_device_role=''
+        self.enterContext(mock.patch('desktop.app.device_facts', side_effect=lambda path, **_options:self.facts[path]))
         entered,release=Event(),Event();self.addCleanup(release.set)
         tail_entered,tail_release=Event(),Event();self.addCleanup(tail_release.set)
         calls=[]

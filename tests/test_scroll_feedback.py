@@ -1,10 +1,12 @@
 """Trackpad input lights the actual visible thumb, including overlay browsers."""
 import unittest
+import gc
+import weakref
 
-from PySide6.QtCore import QEvent,QObject,QPoint,QPointF,Qt
+from PySide6.QtCore import QCoreApplication,QEvent,QObject,QPoint,QPointF,Qt
 from PySide6.QtGui import QWheelEvent,QColor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication,QListWidget,QScrollArea,QTableWidget,QTableWidgetItem,QTextEdit,QWidget
+from PySide6.QtWidgets import QApplication,QComboBox,QListWidget,QScrollArea,QTableWidget,QTableWidgetItem,QTextEdit,QVBoxLayout,QWidget
 
 from desktop import theme
 from desktop.browser_scrollbar import BrowserScrollBar
@@ -152,6 +154,129 @@ class ScrollFeedback(unittest.TestCase):
         finally:
             for window in windows:window.close();window.deleteLater()
             theme.set_accent(*previous);self.controller.update();self.app.processEvents()
+
+    def test_anonymous_cpp_popup_view_survives_python_host_collection_before_qt_deletion(self):
+        from desktop.choices import ComboBox
+        # Do not retrieve combo.view(): an explicit Python view reference can
+        # mask the anonymous C++ popup wrapper's original collection problem.
+        for _ in range(8):
+            host = QWidget()
+            layout = QVBoxLayout(host)
+            plain = QComboBox(host)
+            custom = ComboBox(host)
+            for combo in (plain, custom):
+                combo.addItems([f'Device {index}' for index in range(80)])
+                layout.addWidget(combo)
+            table = QTableWidget(100, 2, host)
+            listing = QListWidget(host)
+            listing.addItems([str(index) for index in range(80)])
+            layout.addWidget(table)
+            layout.addWidget(listing)
+            host.resize(500, 400)
+            host.show()
+            self.app.processEvents()
+            try:
+                for combo in (plain, custom):
+                    combo.showPopup()
+                    self.app.processEvents()
+                    combo.hidePopup()
+                    self.app.processEvents()
+            finally:
+                host.hide()
+                host.close()
+                host.deleteLater()
+                del table, listing, plain, custom, layout, host, combo
+                gc.collect()
+                self.app.processEvents()
+                QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+                self.app.processEvents()
+                gc.collect()
+
+    def test_cpp_combo_popup_retains_complete_scrollbar_owner_until_actual_view_destruction(self):
+        from desktop.choices import ComboBox
+        for cycle in range(3):
+            with self.subTest(cycle=cycle):
+                host = QWidget()
+                layout = QVBoxLayout(host)
+                combo = QComboBox(host)
+                combo.addItems([f'Device {index}' for index in range(100)])
+                custom = ComboBox(host)
+                custom.addItems(['Collection', 'Playlist'])
+                table = QTableWidget(100, 1, host)
+                layout.addWidget(combo)
+                layout.addWidget(custom)
+                layout.addWidget(table)
+                host.resize(400, 240)
+                host.show()
+                self.assertTrue(QTest.qWaitForWindowExposed(host))
+                self.app.processEvents()
+                owner_ref = timer_ref = view_ref = None
+                try:
+                    for reopening in range(3):
+                        combo.setCurrentIndex(0)
+                        combo.showPopup()
+                        self.app.processEvents()
+                        self.app.processEvents()
+                        view = combo.view()
+                        self.assertTrue(QTest.qWaitForWindowExposed(view.window()))
+                        self.app.processEvents()
+                        edge = view._edge_scrollbar
+                        if owner_ref is None:
+                            owner_ref = weakref.ref(edge)
+                            timer_ref = weakref.ref(edge.timer)
+                            view_ref = weakref.ref(view)
+                        self.assertIs(owner_ref(), edge)
+                        self.assertIs(timer_ref(), edge.timer)
+                        self.assertGreater(edge.native.maximum(), edge.native.minimum())
+                        self.assertTrue(edge.bar.isVisible())
+                        geometry = edge.bar.geometry()
+                        self.assertEqual(geometry.right(), view.viewport().geometry().right())
+                        event = QWheelEvent(QPointF(30, 60), QPointF(30, 60),
+                            QPoint(), QPoint(0, -120), Qt.NoButton, Qt.NoModifier,
+                            Qt.NoScrollPhase, False)
+                        self.app.sendEvent(view.viewport(), event)
+                        self.app.processEvents()
+                        self.assertGreater(edge.native.value(), edge.native.minimum())
+                        self.assertEqual(edge.native.value(), edge.bar.value())
+                        # Cocoa's combo scroll arrows may resize the viewport
+                        # when wheel input begins; the thumb follows that exact
+                        # viewport rather than reserving its own layout strip.
+                        self.assertEqual(edge.bar.geometry().right(), view.viewport().geometry().right())
+                        self.assertEqual(edge.bar.geometry().top(), view.viewport().geometry().top())
+                        self.assertEqual(edge.bar.geometry().height(), view.viewport().geometry().height())
+                        QTest.keyClick(view, Qt.Key_End)
+                        self.assertEqual(view.currentIndex().row(), 99)
+                        combo.hidePopup()
+                        self.wait_for_idle_feedback()
+                        self.assertFalse(edge.bar.property('wheelScrolling'))
+                        del edge, view
+                        gc.collect()
+                        self.assertIsNotNone(owner_ref())
+                        self.assertIsNotNone(timer_ref())
+                        self.assertIsNotNone(view_ref())
+                    custom.showPopup()
+                    self.app.processEvents()
+                    self.assertTrue(custom.view().property('soundboxThemePainted'))
+                    self.assertFalse(hasattr(custom.view(), '_edge_scrollbar'))
+                    custom.hidePopup()
+                finally:
+                    host.close()
+                    host.deleteLater()
+                    del combo, custom, table, layout, host
+                    # Python owners may disappear before Qt processes its
+                    # deferred widget deletion. The installed C++ filter must
+                    # remain a complete Python owner through this gap.
+                    gc.collect()
+                    retained_before_destroy = (owner_ref() is not None,
+                                               timer_ref() is not None,
+                                               view_ref() is not None)
+                    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+                    self.app.processEvents()
+                    gc.collect()
+                self.assertEqual(retained_before_destroy, (True, True, True))
+                self.assertIsNone(owner_ref())
+                self.assertIsNone(timer_ref())
+                self.assertIsNone(view_ref())
 
     def test_hidden_popup_reopens_idle_when_its_trackpad_end_was_not_delivered(self):
         view = QListWidget();view.addItems([str(i) for i in range(100)])

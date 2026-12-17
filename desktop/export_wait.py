@@ -42,7 +42,7 @@ def defer_selected_artwork(host, device, track_ids, *, current, ready, failed,
         if (host._state_maintenance or getattr(host,'_export_batch',None) is not batch or not current()
                 or batch is not None and (not _batch_owned(host,request) or batch.get('cancelled',False))):
             remove();failed(RuntimeError('The selected artwork, library or iPod changed before Sync'));return
-        if (waiting[0] is not request or host._device_operation_owned()
+        if (waiting[0] is not request or host._device_operation_owned(device, domain='ipod')
                 or selected_artwork_pending(host,ids)):
             if waiting[0] is request and not host._device_operation_owned():
                 host._start_pulse('Saving selected artwork');host.cancel_btn.setVisible(True)
@@ -207,7 +207,8 @@ def defer_source_sync(host,kind,dev,playlists,*,_ready=False,**options):
         error=_source_edits_error(host)
         if error:
             reject(error);return
-        if (host._state_maintenance or _source_edits_pending(host) or host._device_operation_owned()):
+        if (host._state_maintenance or _source_edits_pending(host)
+                or host._device_operation_owned(dev, domain='ipod')):
             QTimer.singleShot(100,ready);return
         command=request;request['terminal']=True;remove();library=host.lib;selected=None
         if command['batch'] is not None and (

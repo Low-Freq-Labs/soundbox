@@ -307,7 +307,11 @@ class TestSyncEndToEnd(unittest.TestCase):
         sync_mod.run(self.lib, self.lib.playlists, self.target, layout="tree", dry_run=False,
                      art_cache=cache)
         path = "/Music/Artist X/Good One/cover.jpg"
-        self.assertFalse(manifest.load(self.target)["files"][path]["owned"])
+        before = manifest.load(self.target)
+        self.assertFalse(before["files"][path]["owned"])
+        playlists = {candidate: (candidate.read_bytes(), candidate.stat().st_ino,
+                                candidate.stat().st_mtime_ns)
+                     for candidate in (self.target / 'Playlists').rglob('*.m3u8')}
         image.write_bytes(b"new local art")
         with self._forbid_audio_reads():
             report = sync_mod.resync(self.lib, self.target, art_cache=cache)
@@ -315,7 +319,9 @@ class TestSyncEndToEnd(unittest.TestCase):
         self.assertEqual(cover.read_bytes(), b"preexisting art")
         saved = manifest.load(self.target)
         self.assertFalse(saved["files"][path]["owned"])
-        self.assertEqual(saved["playlists"][manifest.playlist_key(self.lib.playlists[0])]["sig"], "partial")
+        self.assertEqual(saved['playlists'], before['playlists'])
+        self.assertEqual({candidate: (candidate.read_bytes(), candidate.stat().st_ino,
+                                     candidate.stat().st_mtime_ns) for candidate in playlists}, playlists)
 
     def test_unavailable_local_art_preserves_cover_through_membership_sync(self):
         playlist = Playlist("First", [], ["1"], pid="first")
@@ -577,9 +583,10 @@ class TestSyncEndToEnd(unittest.TestCase):
             self.lib, self.lib.playlists, self.target, dry_run=False)
         self.assertEqual(victim.read_bytes(), b"USER-CONTENT")
         self.assertEqual(rep.playlists[0].conflicts, 1)
-        self.assertNotIn('/Music/Artist X/Good One/Good One.flac',
-            (self.target/'Playlists/SETS/My Set.m3u8').read_text().splitlines())
-        self.assertNotIn('/Music/Artist X/Good One/Good One.flac',manifest.load(self.target)['files'])
+        self.assertFalse((self.target/'Playlists/SETS/My Set.m3u8').exists())
+        saved = manifest.load(self.target)
+        self.assertNotIn('/Music/Artist X/Good One/Good One.flac', saved['files'])
+        self.assertEqual(saved['playlists'], {})
 
     def test_clean_applefiles_scoped(self):
         sync_mod.run(self.lib, self.lib.playlists, self.target, dry_run=False)

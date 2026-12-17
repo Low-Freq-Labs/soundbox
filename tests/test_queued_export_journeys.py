@@ -1,4 +1,4 @@
-"""Actual Qt capture, queue, native/dual writers and joined disposable refresh."""
+"""Actual Qt continuous native exports, successor rollback and joined refresh."""
 from dataclasses import replace
 from pathlib import Path
 import json
@@ -21,7 +21,6 @@ from soundbox.library import Playlist
 from soundbox.providers import Providers
 from soundbox.stock_ipod_capture import capture_stock_ipod_native
 from clickwheel.ipod import read_ipod
-from desktop.workers import DeviceScanWorker
 from soundbox.stock_ipod_format import inspect_stock_write_format
 from soundbox.stock_ipod_info import read_stock_ipod_header
 from soundbox.sync import DeviceSession
@@ -105,27 +104,40 @@ class QueuedExportJourneys(unittest.TestCase):
         w._device_profiles[dev] = profile
         w._device_mount_tokens[dev] = f.ipod.stat().st_dev
         w._device_coordinator.observe(DeviceSessionIdentity(dev,f.ipod.stat().st_dev))
-        for module in ('desktop.app','desktop.workers','desktop.ipod_export_capture','desktop.export_wait'):
+        for module in ('desktop.app','desktop.workers','desktop.ipod_exports',
+                       'desktop.ipod_export_capture','desktop.export_wait','desktop.devices'):
             self.enterContext(mock.patch(module+'.device_facts', return_value=facts))
         self.enterContext(mock.patch('desktop.app.device_fs',return_value='msdos'))
         self.enterContext(mock.patch('desktop.workers.device_profile',return_value=profile))
         self.enterContext(mock.patch('desktop.workers.list_devices',return_value=[('Generated',dev,10**9)]))
+        self.enterContext(mock.patch('desktop.devices.list_devices',return_value=[('Generated',dev,10**9)]))
         self.enterContext(mock.patch('desktop.workers.refresh_device_mount'))
         self.enterContext(mock.patch('desktop.app.QMessageBox.warning'))
         self.enterContext(mock.patch('desktop.app.QMessageBox.critical'))
-        completed = self.enterContext(mock.patch.object(w,'_device_completion_message'))
-        failures = self.enterContext(mock.patch.object(w,'_show_dual_ipod_failure'))
+        target = w._native_device_exports().get(dev)
+        completed = self.enterContext(mock.patch.object(target,'_device_completion_message'))
+        failures = self.enterContext(mock.patch.object(target,'_show_dual_ipod_failure'))
         self.assertTrue(w._save_state())
-        # Enable the actual final sidebar worker with disposable discovery only.
-        w._isolated = False
-        return f, w, first, second, dev, completed, failures
+        # Native target finalization reads the generated device even in isolated
+        # mode; ordinary kernel discovery must remain disabled.
+        self.assertTrue(w._isolated)
+        return f, w, target, first, second, dev, completed, failures
 
     def barrier(self):
         barrier = Event()
         self.barriers.append(barrier)
         return barrier
 
-    def assert_released(self, w):
+    def assert_released(self, w, target):
+        self.until(lambda:target.request is None and not target.busy)
+        self.assertFalse(target._exporting)
+        self.assertIsNone(target._dual_plan_worker)
+        self.assertIsNone(target._dual_commit_worker)
+        self.assertIsNone(target._stock_view_worker)
+        self.assertFalse(target._device_finalization_refreshing)
+        self.assertIsNone(target._device_finalization_token)
+        self.assertIsNone(target._pending_device_operation)
+        self.assertTrue(target.cancel_btn.isHidden())
         self.assertFalse(w._exporting)
         self.assertIsNone(w._dual_plan_worker)
         self.assertIsNone(w._dual_commit_worker)
@@ -139,7 +151,7 @@ class QueuedExportJourneys(unittest.TestCase):
         self.assertTrue(w.cancel_btn.isHidden())
 
     def test_folder_queued_during_real_commit_captures_preceding_manifest_and_joins_refresh(self):
-        f, w, first, second, dev, completed, failures = self.prepare_window()
+        f, w, target, first, second, dev, completed, failures = self.prepare_window()
         release, entered = self.barrier(), Event()
         sidebar_release, sidebar_entered = self.barrier(), Event()
         actual_commit = dual_ipod.commit_dual_ipod_sync
@@ -152,28 +164,41 @@ class QueuedExportJourneys(unittest.TestCase):
             commits.append((plan,result))
             return result
         self.enterContext(mock.patch.object(dual_ipod,'commit_dual_ipod_sync',side_effect=commit))
-        actual_scan = DeviceScanWorker.run
-        def scan(worker):
-            actual_scan(worker)
-            if len(commits)==2 and w._device_finalization_refreshing:
+        from soundbox import stock_ipod_capture
+        actual_capture = stock_ipod_capture.capture_stock_ipod_native
+        def capture(*args, **kwargs):
+            result = actual_capture(*args, **kwargs)
+            if len(commits)==2 and target._device_finalization_refreshing:
                 sidebar_entered.set()
                 if not sidebar_release.wait(10):raise RuntimeError('Generated sidebar barrier expired')
-        self.enterContext(mock.patch.object(DeviceScanWorker,'run',scan))
+            return result
+        self.enterContext(mock.patch.object(stock_ipod_capture,'capture_stock_ipod_native',side_effect=capture))
         w._start_confirmed_dual_jobs(dev,[first])
         self.until(entered.is_set)
-        self.assertTrue(w._dual_commit_worker.isRunning())
+        initial_worker = target._dual_commit_worker
+        self.assertTrue(initial_worker.isRunning())
         root = dict(kind='native',binding=dict(source=str(f.library.source),library_id=f.library.source_library_id,
                     id='genres',uuid='generated-folder',alias=None))
         items=[('rb',first.display_path),('rb',second.display_path),('folder-roots',json.dumps([root]))]
         projected=w._resolve_jobs(items)
         w._on_device_drop(dev,items)
-        self.assertEqual([row.pid for row in w._dual_sync_queue[dev]],['second-child'])
+        session = target.native_session
+        operation_id = session.model.operation_id
+        self.assertTrue(target.progress.session_view.uncertain)
+        self.until(lambda:session.prepared is not None or bool(session.model.snapshot().errors))
+        self.assertFalse(session.model.snapshot().errors)
+        self.assertIs(target._dual_commit_worker, initial_worker)
+        self.assertTrue(initial_worker.isRunning())
+        self.assertEqual(len(commits), 0, 'The base writer must still be held during delta preparation')
+        successor = session.prepared[0]
+        self.assertEqual(len(successor.stock.copies), 0, 'Retained stock media was prepared again')
+        self.assertEqual(len(successor.media_copies), 1, 'Only the new Rockbox asset needs copying')
         release.set()
         self.until(lambda: sidebar_entered.is_set() or failures.called)
         failures.assert_not_called()
         completed.assert_not_called()
-        self.assertTrue(w._dev_scan_worker.isRunning())
-        self.assertTrue(w._device_finalization_refreshing)
+        self.assertTrue(target._stock_view_worker.isRunning())
+        self.assertTrue(target._device_finalization_refreshing)
         sidebar_release.set()
         self.until(lambda: completed.called or failures.called)
         failures.assert_not_called()
@@ -182,9 +207,22 @@ class QueuedExportJourneys(unittest.TestCase):
         self.assertIsNone(commits[0][0].manifest_payload_before)
         self.assertEqual(json.loads(commits[1][0].manifest_payload_before)['generation'],commits[0][0].generation)
         self.assertEqual(commits[1][0].manifest_payload_before,commits[0][0].manifest_payload)
+        self.assertIs(commits[0][1].stock.committed_plan, commits[0][0].stock)
         baseline = manifest.load_composite(f.ipod)
         self.assertEqual(set(baseline['playlists']),{'dual-test','second-child'})
-        self.assert_released(w)
+        self.assert_released(w, target)
+        self.assertEqual(session.model.operation_id, operation_id)
+        self.assertEqual(session.model.snapshot().completed, 2)
+        self.assertEqual(session.model.snapshot().total, 2)
+        self.assertEqual(target.progress.value(), 1000)
+        self.assertFalse(w._native_device_exports().needs_sync(dev), 'Durable ACK must retire both intentions')
+        self.assertEqual(completed.call_args.args[0], 'iPod export complete')
+        message = completed.call_args.args[1]
+        self.assertIn('2 playlists complete', message)
+        self.assertIn('2 songs ready', message)
+        self.assertIn('Media copied: 1', message)
+        self.assertIn('Media metadata refreshed: 1', message)
+        self.assertNotIn('queued', message)
         native = {row['Title']:row for row in read_ipod(f.ipod)['mhlp']}
         playlist_files = {item.playlist_key:item.relative_path for plan,_result in commits for item in plan.playlists}
         for key,row in baseline['playlists'].items():
@@ -204,11 +242,10 @@ class QueuedExportJourneys(unittest.TestCase):
         self.assertFalse(q.requires_commit,'Repeat must pass verified no-op admission')
         self.assertEqual((f.ipod/'iPod_Control/iTunes/iTunesDB').read_bytes(),before_native)
         self.assertEqual((f.ipod/'.soundbox/manifest.json').read_bytes(),before_manifest)
-        self.assertFalse(w._device_coordinator.busy)
-        self.assertFalse(w._device_finalization_refreshing)
+        self.assert_released(w, target)
 
     def test_second_queued_catalog_failure_rolls_back_before_joined_refresh_and_eject(self):
-        f, w, first, second, dev, completed, failures = self.prepare_window()
+        f, w, target, first, second, dev, completed, failures = self.prepare_window()
         release, entered = self.barrier(), Event()
         sidebar_release, sidebar_entered = self.barrier(), Event()
         actual_commit = dual_ipod.commit_dual_ipod_sync
@@ -313,22 +350,29 @@ class QueuedExportJourneys(unittest.TestCase):
         self.enterContext(mock.patch.object(DeviceSession, 'atomic_write', write))
         self.enterContext(mock.patch.object(dual_ipod, 'begin_recovery', side_effect=begin))
         self.enterContext(mock.patch.object(stock_ipod, 'begin_recovery', side_effect=begin))
-        actual_scan = DeviceScanWorker.run
+        from soundbox import stock_ipod_capture
+        actual_capture = stock_ipod_capture.capture_stock_ipod_native
 
-        def scan(worker):
-            actual_scan(worker)
-            if fault_paths and w._device_finalization_refreshing:
+        def capture(*args, **kwargs):
+            result = actual_capture(*args, **kwargs)
+            if fault_paths and target._device_finalization_refreshing:
                 sidebar_entered.set()
                 if not sidebar_release.wait(10):
                     raise RuntimeError('Generated sidebar barrier expired')
+            return result
 
-        self.enterContext(mock.patch.object(DeviceScanWorker, 'run', scan))
+        self.enterContext(mock.patch.object(stock_ipod_capture, 'capture_stock_ipod_native', side_effect=capture))
         begin_eject = self.enterContext(mock.patch.object(w, '_begin_macos_eject'))
         w._current_device_path = dev
+        w._current_device_role = ''
         w._start_confirmed_dual_jobs(dev, [first])
         self.until(entered.is_set)
         w._on_device_drop(dev, [('rb', second.display_path)])
-        self.assertEqual([row.pid for row in w._dual_sync_queue[dev]], ['second-child'])
+        session = target.native_session
+        self.until(lambda:session.prepared is not None or bool(session.model.snapshot().errors))
+        self.assertFalse(session.model.snapshot().errors)
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(target._dual_commit_worker.isRunning())
         release.set()
         self.until(lambda: sidebar_entered.is_set() or failures.called)
         self.assertTrue(sidebar_entered.is_set(), 'Failure skipped its final real sidebar scan')
@@ -336,8 +380,8 @@ class QueuedExportJourneys(unittest.TestCase):
         completed.assert_not_called()
         self.assertEqual(len(attempts), 2)
         self.assertEqual(len(fault_paths), 1)
-        self.assertTrue(w._dev_scan_worker.isRunning())
-        self.assertTrue(w._device_finalization_refreshing)
+        self.assertTrue(target._stock_view_worker.isRunning())
+        self.assertTrue(target._device_finalization_refreshing)
         self.assertTrue(w._device_operation_owned())
         self.assertFalse(w.eject_btn.isEnabled())
         w._eject(dev)
@@ -357,10 +401,14 @@ class QueuedExportJourneys(unittest.TestCase):
         native = {row['Title'] for row in read_ipod(f.ipod)['mhlp']}
         self.assertIn(baseline['playlists']['dual-test']['native_device_name'], native)
         self.assertNotIn('Second child', native)
-        self.assert_released(w)
-        self.assertFalse(w._dual_sync_queue)
-        self.assertLess(w.progress.value(), 1000)
-        self.assertTrue(w.eject_btn.isEnabled())
+        self.assert_released(w, target)
+        self.assertFalse(target._dual_sync_queue)
+        self.assertLess(target.progress.value(), 1000)
+        self.assertTrue(w._native_device_exports().needs_sync(dev))
+        self.assertTrue(w.eject_btn.isEnabled(), (w._current_device_path,
+            w._device_coordinator.eject_pending, w._device_physical_owned(dev),
+            w._device_operation_owned(dev), target.request, target.busy,
+            tuple(w._device_coordinator.operations)))
         w._eject(dev)
         begin_eject.assert_called_once_with(dev)
         # The OS boundary is deliberately stubbed; retire only this generated

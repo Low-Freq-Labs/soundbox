@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import secrets
 import stat as stat_mod
@@ -301,6 +302,21 @@ class StockIpodSyncPlan:
     noop_shadow_before: StockIpodShadow | None = field(default=None, repr=False, compare=False)
     noop_source_epochs: tuple[tuple[Path, tuple[int, ...]], ...] | None = field(default=None, repr=False, compare=False)
     playlist_order_names: tuple[tuple[int, str], ...] = ()
+    partial_artwork_prepared: dict = field(default_factory=dict, repr=False, compare=False)
+    partial_artwork_cache: StockArtworkCache | None = field(default=None, repr=False, compare=False)
+    partial_artwork_database: bytes | None = field(default=None, repr=False, compare=False)
+    partial_artwork_references: NativeArtworkReferences | None = field(default=None, repr=False, compare=False)
+    partial_database_before: bytes | None = field(default=None, repr=False, compare=False)
+    partial_shadow_before: StockIpodShadow | None = field(default=None, repr=False, compare=False)
+    partial_merged_tracks: list[dict] | None = field(default=None, repr=False, compare=False)
+    extension_track_sources: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+    extension_alias_values: dict = field(default_factory=dict, repr=False, compare=False)
+    extension_track_bindings: dict = field(default_factory=dict, repr=False, compare=False)
+    extension_occupied_paths: frozenset[str] = field(default_factory=frozenset, repr=False, compare=False)
+    extension_source: tuple[str, str, str] | None = field(default=None, repr=False, compare=False)
+    extension_context: object | None = field(default=None, repr=False, compare=False)
+    partial_requested_playlist_keys: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
+    extension_playlist_order: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
 
     @property
     def bytes_to_copy(self) -> int:
@@ -415,6 +431,11 @@ class StockIpodCommitResult:
     recovery_payloads: RecoveryPayloads | None = field(default=None, repr=False, compare=False)
     copied_entities: tuple[stock_delete.IndexedFile, ...] = field(default=(), repr=False, compare=False)
     artwork_entities: tuple[stock_delete.IndexedFile, ...] = field(default=(), repr=False, compare=False)
+    cancelled: bool = False
+    saved_tracks: int = 0
+    intended_tracks: int = 0
+    committed_plan: StockIpodSyncPlan | None = field(default=None, repr=False, compare=False)
+    committed_ithmb: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -643,15 +664,31 @@ def _new_dbid(occupied: set[int]) -> int:
             return value
 
 
-def _technical_audio(path: Path) -> tuple[int, int, int]:
+def _checked_audio_properties(value: tuple[float, int, int, int, int]) -> tuple[float, int, int, int, int]:
+    """Validate detached facts from an already verified local payload parse."""
+    if type(value) is not tuple or len(value) != 5:
+        raise ValueError('Invalid captured audio properties')
+    length, rate, channels, bitrate, layer = value
+    if (type(length) not in (int, float) or not math.isfinite(length)
+            or any(type(number) is not int for number in (rate, channels, bitrate, layer))):
+        raise ValueError('Invalid captured audio properties')
+    return float(length), rate, channels, bitrate, layer
+
+
+def _technical_audio(path: Path, *,
+        audio_properties: tuple[float, int, int, int, int] | None = None) -> tuple[int, int, int]:
     """Return duration-ms, bitrate-kbps, and sample rate without mutation."""
     try:
-        parsed = mutagen.File(path)
-        info = getattr(parsed, "info", None)
-        duration = int(round(float(getattr(info, "length")) * 1000))
-        sample_rate = int(getattr(info, "sample_rate"))
-        bitrate_raw = int(getattr(info, "bitrate", 0) or 0)
-    except (AttributeError, OSError, TypeError, ValueError) as exc:
+        if audio_properties is None:
+            parsed = mutagen.File(path)
+            info = getattr(parsed, "info", None)
+            length = float(getattr(info, "length"))
+            sample_rate = int(getattr(info, "sample_rate"))
+            bitrate_raw = int(getattr(info, "bitrate", 0) or 0)
+        else:
+            length, sample_rate, _channels, bitrate_raw, _layer = _checked_audio_properties(audio_properties)
+        duration = int(round(length * 1000))
+    except (AttributeError, OSError, TypeError, ValueError, OverflowError) as exc:
         raise StockIpodError(f"Could not read audio properties from {path}: {exc}") from exc
     if duration <= 0 or sample_rate <= 0:
         raise StockIpodError(f"Invalid audio properties for {path}")
@@ -835,7 +872,8 @@ def _remember_stock_snapshot_omission(path: Path, observation: os.stat_result,
         pass
 
 
-def _stock_media_omission(path: Path) -> str:
+def _stock_media_omission(path: Path, *,
+        audio_properties: tuple[float, int, int, int, int] | None = None) -> str:
     """Return why a source is unsafe for the validated MA446 boundary, or ''.
 
     This is deliberately stock-only. Rockbox and generic-device exporters never
@@ -844,11 +882,14 @@ def _stock_media_omission(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix == ".mp3":
         try:
-            info = MP3(str(path)).info
-            layer = int(getattr(info, "layer", 0) or 0)
-            rate = int(getattr(info, "sample_rate", 0) or 0)
-            channels = int(getattr(info, "channels", 0) or 0)
-            bitrate = int(getattr(info, "bitrate", 0) or 0)
+            if audio_properties is None:
+                info = MP3(str(path)).info
+                layer = int(getattr(info, "layer", 0) or 0)
+                rate = int(getattr(info, "sample_rate", 0) or 0)
+                channels = int(getattr(info, "channels", 0) or 0)
+                bitrate = int(getattr(info, "bitrate", 0) or 0)
+            else:
+                _length, rate, channels, bitrate, layer = _checked_audio_properties(audio_properties)
         except Exception as exc:
             return f"unreadable MP3 properties ({exc})"
         if layer != 3:
@@ -1053,6 +1094,28 @@ def _raw_blob(raw: dict, key: str) -> bytes | None:
         return base64.b64decode(value, validate=True)
     except (ValueError, TypeError) as exc:
         raise StockIpodError(f"Invalid {key} playlist blob") from exc
+
+
+def _captured_playlist_key_order(shadow_playlists, native_rows) -> tuple[str, ...]:
+    """Keep known source keys in the already validated native candidate order."""
+    keys_by_name: dict[str, list[str]] = {}
+    for key, row in shadow_playlists.items():
+        name = str(row.get('device_name') or '')
+        if name:
+            keys_by_name.setdefault(name, []).append(key)
+    native_counts: dict[str, int] = {}
+    native_names = []
+    for row in native_rows:
+        if not row.get('isMaster'):
+            name = str(row.get('Title') or '')
+            native_names.append(name)
+            native_counts[name] = native_counts.get(name, 0) + 1
+    order = []
+    for name in native_names:
+        keys = keys_by_name.get(name, ())
+        if native_counts[name] == 1 and len(keys) == 1:
+            order.append(keys[0])
+    return tuple(order)
 
 
 def _playlist_info(raw: dict, track_id_to_dbid: dict[int, int]) -> PlaylistInfo:
@@ -2185,6 +2248,8 @@ def plan_stock_ipod_sync(
     extra_playlists: tuple[Playlist, ...] = (),
     omission_cache_root: Path | None = None,
     playlist_order_candidate: bool = False,
+    _partial_requested_playlist_keys: tuple[str, ...] | None = None,
+    _planning_baseline=None,
 ) -> StockIpodSyncPlan:
     """Render and validate a complete stock-iPod sync without target writes."""
     timings = PlanTimings('stock')
@@ -2195,6 +2260,11 @@ def plan_stock_ipod_sync(
         sum(len(library.resolve(playlist)) for playlist in selected) + 4,
         'Reading iPod library')
     root = Path(target).expanduser().resolve(strict=True)
+    if _planning_baseline is not None:
+        from .native_export_extension import StockPlanningBaseline
+        if not isinstance(_planning_baseline, StockPlanningBaseline):
+            raise StockIpodError('Unknown native successor baseline')
+        _planning_baseline.require(root, library)
     negative_sources = _negative_stock_sources(omission_cache_root, root)
     guard_paths = tuple(getattr(library, 'export_source_paths', ()))
     planning_session = DeviceSession(root, list(guard_paths), create=False)
@@ -2241,12 +2311,16 @@ def plan_stock_ipod_sync(
     # contract; legacy/missing/changed source proofs still acquire exact bytes.
     database = _db_path(root)
     try:
-        captured = capture_stock_ipod_native(root, include_artwork=True)
+        captured = (_planning_baseline.native if _planning_baseline is not None
+                    else capture_stock_ipod_native(root, include_artwork=True))
     except StockIpodCaptureError as exc:
         raise StockIpodError(str(exc)) from exc
     original = captured.database
     planning.advance(label='Read iPod library')
-    write_format = _captured_write_format(captured, usb_family=usb_family, firewire_guid=firewire_guid)
+    write_format = (_planning_baseline.predecessor.stock_format if _planning_baseline is not None else
+                    _captured_write_format(captured, usb_family=usb_family, firewire_guid=firewire_guid))
+    if write_format is None or not write_format.writable:
+        raise StockIpodError('The admitted native writer format is unavailable')
     artwork_warning = ""
     if stock_art_cache is not None and not write_format.supports_artwork:
         artwork_warning = write_format.artwork_reason
@@ -2260,10 +2334,11 @@ def plan_stock_ipod_sync(
         raise StockIpodError(
             f"Stock database requires unsupported checksum scheme {hashing_scheme}")
     database_sha256 = captured.database_sha256
-    shadow = shadow_store.load(identity_key) if shadow_store and identity_key else None
-    shadow_fast_path, shadow_reason = _shadow_matches_live(
-        shadow, root=root, identity_key=identity_key, model=model,
-        serial_number=serial_number, database_sha256=database_sha256)
+    shadow = (_planning_baseline.shadow if _planning_baseline is not None else
+              shadow_store.load(identity_key) if shadow_store and identity_key else None)
+    shadow_fast_path, shadow_reason = ((True, 'Prepared native predecessor') if _planning_baseline is not None else
+        _shadow_matches_live(shadow, root=root, identity_key=identity_key, model=model,
+            serial_number=serial_number, database_sha256=database_sha256))
     if not shadow_fast_path:
         shadow = None
 
@@ -2426,6 +2501,8 @@ def plan_stock_ipod_sync(
     alias_values: dict[Path, tuple[str, tuple, str]] = {}
     alias_by_track: dict[str, tuple[tuple, str]] = {}
     alias_artwork = ArtworkAliasProofs()
+    extension_track_sources = {}
+    extension_track_bindings = {}
 
     def observe_source(path: Path, observations: dict[Path, Path | None]) -> Path | None:
         # Memberships can repeat a source thousands of times. This is only a
@@ -2442,11 +2519,13 @@ def plan_stock_ipod_sync(
     for playlist in selected:
         checkpoint()
         for track in library.resolve(playlist):
+            extension_track_bindings[track.track_id] = (track.native_id, track.source_uuid, str(track.path), str(track.native_path))
             observed_source = observe_source(track.path, source_observations)
             if observed_source is None:
                 missing.append(track.path)
             else:
                 source = observed_source
+                extension_track_sources[track.track_id] = str(source)
                 if track.track_id not in alias_by_track:
                     title, artist = _effective_track_metadata(track, source, derive_artists=derive_artists,
                         artist_overrides=artist_overrides, title_overrides=title_overrides,
@@ -2533,7 +2612,9 @@ def plan_stock_ipod_sync(
                 os.sep, "/").casefold())
     music = root / "iPod_Control" / "Music"
     occupied_paths.update(indexed_paths)
-    if (not trust_managed_inventory or allow_interrupted_media_adoption) and music.is_dir():
+    if _planning_baseline is not None:
+        occupied_paths.update(_planning_baseline.predecessor.extension_occupied_paths)
+    if _planning_baseline is None and (not trust_managed_inventory or allow_interrupted_media_adoption) and music.is_dir():
         for path in music.glob("F*/*"):
             if path.is_file():
                 relative_key = str(path.relative_to(root)).replace(
@@ -2658,7 +2739,9 @@ def plan_stock_ipod_sync(
 
     remember_content = content_index.add
 
-    if shadow is not None:
+    if _planning_baseline is not None:
+        pass  # New DTOs cannot inspect or reprepare already admitted B media.
+    elif shadow is not None:
         live_dbids = {int(raw.get("dbid") or 0) for raw in parsed_tracks}
         for source_text,row in shadow.sources.items():
             try:
@@ -2878,6 +2961,12 @@ def plan_stock_ipod_sync(
                     f"Selected source identity changed during planning: {track.path}")
             if playlist_source in source_to_dbid:
                 playlist_sequences[name].append(source_to_dbid[playlist_source])
+    if _planning_baseline is not None:
+        new_ids = {track.track_id: source_to_dbid[source] for track, source, _payload in resolved}
+        for playlist, name in zip(selected, names, strict=True):
+            playlist_sequences[name] = [dbid for identity in _planning_baseline.memberships[
+                device_manifest.playlist_key(playlist)]
+                if (dbid := _planning_baseline.known_dbids.get(identity, new_ids.get(identity))) is not None]
 
     raw_regular = [
         item for item in (parsed.get("mhlp") or [])
@@ -3067,7 +3156,10 @@ def plan_stock_ipod_sync(
                     image_path, verify_cache=shadow is None)
                 alias_artwork.require_prepared(image_path, prepared_by_dbid[artwork_dbid].source_sha256)
     full_artwork_before = {}
-    if stock_art_cache is None:
+    if _planning_baseline is not None and stock_art_cache is not None:
+        rendered_artwork = _planning_baseline.render_artwork(track_infos, prepared_by_dbid, stock_art_cache,
+                                                           native_references)
+    elif stock_art_cache is None:
         rendered_artwork = None
     elif shadow is not None and (root / "iPod_Control/Artwork/ArtworkDB").is_file():
         rendered_artwork = render_incremental_stock_artwork(
@@ -3255,6 +3347,11 @@ def plan_stock_ipod_sync(
                 if before is not None:
                     artwork_before.append(before)
                 continue
+            if _planning_baseline is not None:
+                before = _planning_baseline.artwork_before(relative)
+                if before is not None:
+                    artwork_before.append(before)
+                continue
             live = root / relative
             if live.is_file():
                 artwork_before.append(StockArtworkBefore(
@@ -3320,6 +3417,9 @@ def plan_stock_ipod_sync(
             getattr(library, "removed_by_playlist", None),
         )
         shadow_playlists[key]['device_name'] = device_name
+        pending_receipts = (shadow.playlists.get(key, {}) if shadow else {}).get('partial_export_receipts')
+        if pending_receipts:
+            shadow_playlists[key]['partial_export_receipts'] = list(pending_receipts)
     track_id_by_dbid = {
         source_to_dbid[source]: first_track_for_source[source].track_id
         for source in sources
@@ -3375,13 +3475,25 @@ def plan_stock_ipod_sync(
     catalog_warning = ''
     catalog_notice = ''
     if display_rows is not None:
-        comparison = build_export_witness(library, selected, names,
+        witness_playlists = selected
+        witness_tracks = {track.track_id: source_to_dbid[source] for track, source, _payload in resolved}
+        witness_artwork = {dbid: image.cache_key for dbid, image in prepared_by_dbid.items()}
+        if _planning_baseline is not None:
+            # Only source preparation uses delta members. The rendered catalog
+            # contains the full admitted union, including retained occurrences.
+            witness_playlists = [replace(playlist,
+                keys=list(_planning_baseline.memberships[device_manifest.playlist_key(playlist)]),
+                added_keys=[]) for playlist in selected]
+            witness_tracks = {**_planning_baseline.known_dbids, **witness_tracks}
+            witness_artwork = {**{dbid: image.cache_key for dbid, image in
+                _planning_baseline.predecessor.partial_artwork_prepared.items()}, **witness_artwork}
+        comparison = build_export_witness(library, witness_playlists, names,
             device_key=identity_key, rendered=rendered,
             artwork_sha256=(hashlib.sha256(rendered_artwork.artwork_db).hexdigest()
                 if rendered_artwork is not None and rendered_artwork.publish_artwork_db
                 else captured.artwork_database_sha256),
-            track_dbids={track.track_id: source_to_dbid[source] for track, source, _payload in resolved},
-            artwork_keys={dbid: image.cache_key for dbid, image in prepared_by_dbid.items()},
+            track_dbids=witness_tracks,
+            artwork_keys=witness_artwork,
             previous_witness=catalog_witness,
             previous_database=original,
             previous_artwork_sha256=captured.artwork_database_sha256,
@@ -3438,6 +3550,24 @@ def plan_stock_ipod_sync(
         catalog_warning=catalog_warning,
         catalog_notice=catalog_notice,
         captured_export=display_rows is not None,
+        partial_requested_playlist_keys=(_partial_requested_playlist_keys
+            if _partial_requested_playlist_keys is not None else
+            tuple(device_manifest.playlist_key(playlist) for playlist in selected)),
+        partial_artwork_prepared=prepared_by_dbid,
+        partial_artwork_cache=stock_art_cache,
+        partial_artwork_database=captured.artwork_database,
+        partial_artwork_references=native_references,
+        partial_database_before=original,
+        partial_shadow_before=shadow,
+        partial_merged_tracks=parsed_tracks,
+        extension_track_sources=extension_track_sources,
+        extension_alias_values=alias_values,
+        extension_track_bindings=extension_track_bindings,
+        extension_occupied_paths=frozenset(occupied_paths),
+        extension_source=(str(library.source), library.source_kind, library.source_library_id),
+        extension_context=_planning_baseline,
+        extension_playlist_order=_captured_playlist_key_order(shadow_playlists,
+            parsed.get('mhlp', ()) if rendered is original else check.get('mhlp', ())),
     )
     if not plan.requires_commit and not plan.dual_boot:
         noop_epochs = []
@@ -3498,6 +3628,8 @@ def accept_stock_ipod_noop(plan: StockIpodSyncPlan) -> StockIpodCommitResult:
     owned completion boundary can publish its exact checked replacement.
     """
     checkpoint()
+    if plan.extension_context is not None:
+        raise StockIpodError('Bind the prepared successor after its predecessor completes')
     if plan.requires_commit or plan.dual_boot:
         raise StockIpodError('A verified no-write stock plan is required')
     session = DeviceSession(plan.target, list(plan.source_guard_paths), create=False)
@@ -3543,7 +3675,7 @@ def accept_stock_ipod_noop(plan: StockIpodSyncPlan) -> StockIpodCommitResult:
     return StockIpodCommitResult(plan.target / '.soundbox', 0, 0, plan.reused_track_count, 0,
         plan.playlist_names, plan.database_sha256_before, shadow_updated=shadow_updated,
         catalog_witness=witness, catalog_warning=plan.catalog_warning, catalog_notice=plan.catalog_notice,
-        cleanup_failures=(identity_warning,) if identity_warning else ())
+        cleanup_failures=(identity_warning,) if identity_warning else (), committed_plan=plan)
 
 
 def _require_copy_cleanup_catalog(session: DeviceSession, relative: Path,
@@ -3621,13 +3753,26 @@ def _record_new_media_conflict(session: DeviceSession, recovery: Path,
 def commit_stock_ipod_sync(
     plan: StockIpodSyncPlan,
     on_track_committed: Callable[[Path], None] | None = None,
-    *, song_progress=None,
+    *, song_progress=None, should_finalize_partial: Callable[[], bool] | None = None,
+    finalization_current: Callable[[], None] | None = None,
 ) -> StockIpodCommitResult:
-    """Commit a validated plan with DB-last ordering and exact-file rollback."""
+    """Commit the captured generation, retaining usable media on explicit Cancel."""
+    with ExitStack() as finalization:
+        return _commit_stock_ipod_sync(plan, on_track_committed,
+            song_progress=song_progress, should_finalize_partial=should_finalize_partial,
+            finalization=finalization, finalization_current=finalization_current)
+
+
+def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
+                            should_finalize_partial, finalization, finalization_current) -> StockIpodCommitResult:
+    from .ipod_partial_export import finalization_guard
+    require_finalization_current = finalization_current or finalization_guard(should_finalize_partial)
     from .ipod_progress import IpodSongProgress
     songs = song_progress if song_progress is not None else IpodSongProgress(len(plan.copies) + len(plan.rewrites))
     sources = [*plan.source_guard_paths, *[item.source for item in plan.copies + plan.rewrites]]
     session = DeviceSession(plan.target, sources, create=False)
+    if plan.extension_context is not None:
+        raise StockIpodError('Bind the prepared successor after its predecessor completes')
     preflight = _StockProgress('Checking iPod files',
         len(plan.adoptions) + len(plan.copies) + len(plan.rewrites) + len(plan.media_deletes),
         'Checking source and destination files')
@@ -3875,103 +4020,140 @@ def commit_stock_ipod_sync(
     copied_entities: dict[Path, stock_delete.IndexedFile] = {}
     artwork_entities: dict[Path, stock_delete.IndexedFile] = {}
     rewritten: list[StockMediaRewrite] = []
+    verified_media_paths: set[Path] = set()
     committed = False
     artwork_committed = False
     try:
-        for copy_item in plan.copies:
-            checkpoint()
-            songs.start(copy_item.source)
-            destination = session.guard(copy_item.relative_path)
-            prepared = None
-            copy_source = copy_item.source
-            staging = ExitStack()
-            try:
-                if copy_item.media_plan is not None:
-                    assert plan.rockbox_media_cache is not None
-                    prepared = plan.rockbox_media_cache.materialize(
-                        copy_item.media_plan)
-                    copy_source = prepared.payload
-                else:
-                    snapshot = staging.enter_context(acquire_source(
-                        SourceContract(copy_item.source.resolve(), copy_item.size, copy_item.sha256),
-                        Path(tempfile.gettempdir()) / "soundbox-source-staging"))
-                    copy_source = snapshot.path
-                prior = media_progress.done
-                def copy_progress(phase, done, _total):
-                    songs.work(phase, done, _total)
-                    work = 2 * prior + done + (copy_item.size if phase == 'verifying' else 0)
-                    phase_progress('iTunes verifying' if phase == 'verifying' else 'iTunes copying',
-                                   work, 2 * plan.bytes_to_copy, copy_item.source.name)
-                with session.atomic_copy_verified(copy_source, destination,
-                        expected_size=copy_item.size, expected_sha256=copy_item.sha256,
-                        on_progress=copy_progress) as receipt:
-                    if not isinstance(receipt, VerifiedCopyReceipt):
-                        raise PublicationOwnershipLost('New media copy lost its exact publication receipt')
-                    entity = stock_delete.capture(session, copy_item.relative_path)
-                    receipt.require_current(session, destination, size=copy_item.size, sha256=copy_item.sha256)
-                    if entity is None:
-                        raise PublicationOwnershipLost('Verified new media disappeared before ownership capture')
-                    copied_entities[destination] = entity
-                copied.append(destination)
-            except PublicationOwnershipLost as ownership_error:
-                raise PublicationOwnershipLost(
-                    f'New stock media {copy_item.relative_path}: {ownership_error}') from ownership_error
-            finally:
-                staging.close()
-                if prepared is not None:
-                    assert plan.rockbox_media_cache is not None
-                    plan.rockbox_media_cache.discard(prepared)
-            media_progress.advance(copy_item.size, copy_item.source.name)
-            songs.finish()
-            if on_track_committed is not None:
-                on_track_committed(copy_item.relative_path)
-            if plan.dual_boot:
-                _pace_classic_usb()
-        for rewrite_item in plan.rewrites:
-            checkpoint()
-            songs.start(rewrite_item.source)
-            destination = session.guard(rewrite_item.relative_path)
-            prepared = None
-            copy_source = rewrite_item.source
-            staging = ExitStack()
-            try:
-                if rewrite_item.media_plan is not None:
-                    assert plan.rockbox_media_cache is not None
-                    prepared = plan.rockbox_media_cache.materialize(
-                        rewrite_item.media_plan)
-                    copy_source = prepared.payload
-                else:
-                    snapshot = staging.enter_context(acquire_source(
-                        SourceContract(rewrite_item.source.resolve(), rewrite_item.size, rewrite_item.sha256),
-                        Path(tempfile.gettempdir()) / "soundbox-source-staging"))
-                    copy_source = snapshot.path
+        partial_receipt = None
+        try:
+            for copy_item in plan.copies:
+                checkpoint()
+                songs.start(copy_item.source)
+                destination = session.guard(copy_item.relative_path)
+                prepared = None
+                copy_source = copy_item.source
+                staging = ExitStack()
+                try:
+                    if copy_item.media_plan is not None:
+                        assert plan.rockbox_media_cache is not None
+                        prepared = plan.rockbox_media_cache.materialize(
+                            copy_item.media_plan)
+                        copy_source = prepared.payload
+                    else:
+                        snapshot = staging.enter_context(acquire_source(
+                            SourceContract(copy_item.source.resolve(), copy_item.size, copy_item.sha256),
+                            Path(tempfile.gettempdir()) / "soundbox-source-staging"))
+                        copy_source = snapshot.path
+                    prior = media_progress.done
+                    def copy_progress(phase, done, _total):
+                        songs.work(phase, done, _total)
+                        work = 2 * prior + done + (copy_item.size if phase == 'verifying' else 0)
+                        phase_progress('iTunes verifying' if phase == 'verifying' else 'iTunes copying',
+                                       work, 2 * plan.bytes_to_copy, copy_item.source.name)
+                    with session.atomic_copy_verified(copy_source, destination,
+                            expected_size=copy_item.size, expected_sha256=copy_item.sha256,
+                            on_progress=copy_progress) as receipt:
+                        if not isinstance(receipt, VerifiedCopyReceipt):
+                            raise PublicationOwnershipLost('New media copy lost its exact publication receipt')
+                        entity = stock_delete.capture(session, copy_item.relative_path)
+                        receipt.require_current(session, destination, size=copy_item.size, sha256=copy_item.sha256)
+                        if entity is None:
+                            raise PublicationOwnershipLost('Verified new media disappeared before ownership capture')
+                        copied_entities[destination] = entity
+                    copied.append(destination)
+                except PublicationOwnershipLost as ownership_error:
+                    raise PublicationOwnershipLost(
+                        f'New stock media {copy_item.relative_path}: {ownership_error}') from ownership_error
+                finally:
+                    staging.close()
+                    if prepared is not None:
+                        assert plan.rockbox_media_cache is not None
+                        plan.rockbox_media_cache.discard(prepared)
+                verified_media_paths.add(copy_item.relative_path)
+                media_progress.advance(copy_item.size, copy_item.source.name)
+                songs.finish()
+                if on_track_committed is not None:
+                    on_track_committed(copy_item.relative_path)
                 if plan.dual_boot:
-                    saved = session.guard(
-                        recovery / "media" / rewrite_item.relative_path.parent
-                        / (rewrite_item.relative_path.name + ".before"))
-                    saved.parent.mkdir(parents=True, exist_ok=True)
-                    session.revalidate()
-                    os.replace(destination, saved)
-                    rewritten.append(rewrite_item)
-                    recovery_payloads = recovery_payloads.remember(session, (saved.relative_to(plan.target),))
-                session.atomic_copy(copy_source, destination)
-                if not plan.dual_boot:
-                    rewritten.append(rewrite_item)
-                if destination.stat().st_size != rewrite_item.size or _sha256(
-                        destination) != rewrite_item.sha256:
-                    raise StockIpodError(
-                        f"Rewritten media failed verification: {destination}")
-            finally:
-                staging.close()
-                if prepared is not None:
-                    assert plan.rockbox_media_cache is not None
-                    plan.rockbox_media_cache.discard(prepared)
-            media_progress.advance(rewrite_item.size, rewrite_item.source.name)
-            songs.finish()
-            if on_track_committed is not None:
-                on_track_committed(rewrite_item.relative_path)
-            if plan.dual_boot:
-                _pace_classic_usb()
+                    _pace_classic_usb()
+            for rewrite_item in plan.rewrites:
+                checkpoint()
+                songs.start(rewrite_item.source)
+                destination = session.guard(rewrite_item.relative_path)
+                prepared = None
+                copy_source = rewrite_item.source
+                staging = ExitStack()
+                try:
+                    if rewrite_item.media_plan is not None:
+                        assert plan.rockbox_media_cache is not None
+                        prepared = plan.rockbox_media_cache.materialize(
+                            rewrite_item.media_plan)
+                        copy_source = prepared.payload
+                    else:
+                        snapshot = staging.enter_context(acquire_source(
+                            SourceContract(rewrite_item.source.resolve(), rewrite_item.size, rewrite_item.sha256),
+                            Path(tempfile.gettempdir()) / "soundbox-source-staging"))
+                        copy_source = snapshot.path
+                    if plan.dual_boot:
+                        saved = session.guard(
+                            recovery / "media" / rewrite_item.relative_path.parent
+                            / (rewrite_item.relative_path.name + ".before"))
+                        saved.parent.mkdir(parents=True, exist_ok=True)
+                        session.revalidate()
+                        os.replace(destination, saved)
+                        rewritten.append(rewrite_item)
+                        recovery_payloads = recovery_payloads.remember(session, (saved.relative_to(plan.target),))
+                    session.atomic_copy(copy_source, destination)
+                    if not plan.dual_boot:
+                        rewritten.append(rewrite_item)
+                    if destination.stat().st_size != rewrite_item.size or _sha256(
+                            destination) != rewrite_item.sha256:
+                        raise StockIpodError(
+                            f"Rewritten media failed verification: {destination}")
+                finally:
+                    staging.close()
+                    if prepared is not None:
+                        assert plan.rockbox_media_cache is not None
+                        plan.rockbox_media_cache.discard(prepared)
+                verified_media_paths.add(rewrite_item.relative_path)
+                media_progress.advance(rewrite_item.size, rewrite_item.source.name)
+                songs.finish()
+                if on_track_committed is not None:
+                    on_track_committed(rewrite_item.relative_path)
+                if plan.dual_boot:
+                    _pace_classic_usb()
+            checkpoint()
+        except OperationCancelled:
+            if not (should_finalize_partial and should_finalize_partial()):
+                raise
+            from .ipod_partial_export import partial_stock_plan
+            completed = verified_media_paths
+            # Rollback custody precedes verification for a moved dual rewrite.
+            # An unfinished replacement must regain its original usable bytes.
+            for item in rewritten:
+                if item.relative_path in completed:
+                    continue
+                saved = recovery / 'media' / item.relative_path.parent / (item.relative_path.name + '.before')
+                with cancellation_disabled():
+                    from .ipod_partial_export import restore_unverified_rewrite
+                    restore_unverified_rewrite(session, item, saved)
+            finalization.enter_context(cancellation_disabled())
+            partial = partial_stock_plan(plan, original_database, completed)
+            if partial is None:
+                raise
+            plan, partial_receipt = partial
+            require_finalization_current()
+            session.revalidate()
+            if _sha256(database) != plan.database_sha256_before:
+                raise StockIpodError('Native catalog changed before partial finalization')
+            from .transaction_outcome import write_partial_export_receipt
+            reference = write_partial_export_receipt(session, recovery, partial_receipt)
+            from .ipod_partial_export import bind_partial_reference
+            plan = bind_partial_reference(plan, reference)
+        # Every admitted audio item has now settled. Artwork and catalogs are
+        # one publication boundary; a Cancel here cannot leave half a library.
+        if should_finalize_partial is not None:
+            finalization.enter_context(cancellation_disabled())
         artwork_total = 0
         if plan.rendered_artwork is not None and (
                 plan.rendered_artwork.publish_artwork_db or plan.rendered_artwork.range_writes):
@@ -4002,6 +4184,7 @@ def commit_stock_ipod_sync(
                     plan.rendered_artwork.range_writes,
                     key=lambda item: (str(item.relative_path), item.offset),
                 ):
+                    require_finalization_current()
                     if write.relative_path in new_paths:
                         artwork_progress.advance(write.segment.size, str(write.relative_path))
                         continue
@@ -4029,6 +4212,7 @@ def commit_stock_ipod_sync(
                             f"Committed artwork failed verification: {destination}")
                     artwork_progress.advance(ithmb.size, str(ithmb.relative_path))
             if plan.rendered_artwork.publish_artwork_db:
+                require_finalization_current()
                 artwork_db = session.guard(
                     Path("iPod_Control") / "Artwork" / "ArtworkDB")
                 session.atomic_write(artwork_db, plan.rendered_artwork.artwork_db)
@@ -4037,6 +4221,7 @@ def commit_stock_ipod_sync(
                     raise StockIpodError("Committed ArtworkDB failed verification")
                 artwork_committed = True
                 artwork_progress.advance(len(plan.rendered_artwork.artwork_db), 'ArtworkDB')
+        require_finalization_current()
         checkpoint()
         database_progress = _StockProgress('iTunes database', 1, 'Saving songs and playlists')
         with cancellation_disabled():
@@ -4214,6 +4399,7 @@ def commit_stock_ipod_sync(
         database_after = hashlib.sha256(plan.rendered_database).hexdigest()
         shadow_updated = False
         shadow_warning = ""
+        shadow_ithmb = {}
         if plan.shadow_store is not None and plan.identity_key:
             try:
                 artwork_dir = plan.target / "iPod_Control" / "Artwork"
@@ -4246,6 +4432,13 @@ def commit_stock_ipod_sync(
             try:recovery_payloads.retire(session)
             except (OSError, RuntimeError, ValueError) as cleanup_error:
                 cleanup_failures.append(f'Transient transaction payload cleanup: {cleanup_error}')
+        if partial_receipt is None and not plan.dual_boot and shadow_updated:
+            try:
+                from .ipod_partial_export import acknowledge_partial_intentions
+                acknowledge_partial_intentions(plan, session, plan.shadow_playlists,
+                    plan.database_relative_path, plan.rendered_database)
+            except (OSError, RuntimeError, ValueError) as cleanup_error:
+                cleanup_failures.append(f'Partial intention acknowledgement: {cleanup_error}')
         cleanup_failures.extend(previous_retirement_warnings)
         cleanup_progress.advance(label='Cleanup needs attention' if cleanup_failures else 'Finished export cleanup')
         return StockIpodCommitResult(
@@ -4281,6 +4474,11 @@ def commit_stock_ipod_sync(
             recovery_payloads=recovery_payloads if plan.dual_boot else None,
             copied_entities=tuple(copied_entities.values()),
             artwork_entities=tuple(artwork_entities.values()),
+            cancelled=partial_receipt is not None,
+            saved_tracks=len(partial_receipt['saved_dbids']) if partial_receipt else 0,
+            intended_tracks=len(partial_receipt['intended_dbids']) if partial_receipt else 0,
+            committed_plan=plan,
+            committed_ithmb=shadow_ithmb,
         )
 
     except Exception as exc:

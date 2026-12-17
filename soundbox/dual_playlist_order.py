@@ -14,6 +14,10 @@ if TYPE_CHECKING:
     from .dual_ipod import DualIpodSyncPlan
 
 
+class PlaylistOrderNeedsSync(ValueError):
+    """The requested order also requires the selected device export changes."""
+
+
 def playlist_order_plan(plan: DualIpodSyncPlan, before: dict[str, Any] | None) -> DualIpodSyncPlan:
     """Refuse media/metadata drift; preserve complete native history and unknowns."""
     if any((plan.stock.copies, plan.stock.rewrites, plan.stock.adoptions,
@@ -23,19 +27,27 @@ def playlist_order_plan(plan: DualIpodSyncPlan, before: dict[str, Any] | None) -
             plan.file_adoptions, plan.orphan_deletes,
             plan.playlist_additions, plan.playlist_updates,
             any(item.kind != 'playlist' for item in plan.file_deletes))):
-        raise ValueError('Export the pending song changes before saving playlist order')
+        raise PlaylistOrderNeedsSync('Export the pending song changes before saving playlist order')
     after = json.loads(plan.manifest_payload)
     if before is None or set(before['playlists']) != set(after['playlists']):
         raise ValueError('Refresh the connected playlists before saving their order')
     for key, current in after['playlists'].items():
         previous = before['playlists'][key]
+        # Order Save captures the current source ancestry, which does not carry
+        # the destination root selected by an earlier folder drag. Retain that
+        # committed projection only when its source ancestry still matches.
+        # An explicit new projection remains a separate export intention.
+        if ('export_folder_path' in previous
+                and 'export_folder_path' not in current
+                and previous.get('folder_path') == current.get('folder_path')):
+            current['export_folder_path'] = previous['export_folder_path']
         canonical = lambda row: {field: value for field, value in row.items()
             if field not in {'device_name', 'native_device_name'}}
         if canonical(previous) != canonical(current):
-            raise ValueError('Export the pending playlist changes before saving their order')
+            raise PlaylistOrderNeedsSync('Export the pending playlist changes before saving their order')
         old_name = previous.get('device_name') or previous['name']
         if current.get('device_name') != old_name:
-            raise ValueError('Export the pending playlist rename before saving their order')
+            raise PlaylistOrderNeedsSync('Export the pending playlist rename before saving their order')
     captured = capture_stock_ipod_native(plan.target, include_artwork=True)
     if captured.database_sha256 != plan.stock.database_sha256_before:
         raise ValueError('The native catalog changed before playlist ordering')
@@ -70,4 +82,13 @@ def playlist_order_plan(plan: DualIpodSyncPlan, before: dict[str, Any] | None) -
         preserve_play_counts=True, playlist_order_names=tuple(names.items()),
         catalog_witness=witness,
         play_counts_sha256_before=counts, merged_play_count_entries=0)
-    return replace(plan, stock=stock, title_display_update=None)
+    generation = plan.generation
+    unchanged = dict(after, generation=before.get('generation'),
+                     completed_generation=before.get('completed_generation'))
+    if unchanged == before and plan.manifest_payload_before is not None:
+        payload = plan.manifest_payload_before
+        generation = int(before.get('generation') or 0)
+    else:
+        payload = json.dumps(after, ensure_ascii=False, indent=2, sort_keys=True).encode('utf-8')
+    return replace(plan, stock=stock, manifest_payload=payload, generation=generation,
+                   title_display_update=None)

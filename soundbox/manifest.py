@@ -41,6 +41,11 @@ LEGACY_COMPOSITE_EXPORT_PROFILES = frozenset({
 })
 _DIRNAME = ".soundbox"
 _FILENAME = "manifest.json"
+_UNCAPTURED = object()
+
+
+class ManifestPublicationConflict(RuntimeError):
+    """The exact standalone predecessor changed without changing its mount."""
 
 
 @dataclass(frozen=True)
@@ -394,6 +399,8 @@ def entry_for(playlist, hidden=frozenset(), removals=None, *,
 def record_export(device_root, playlists, incomplete=(), hidden=frozenset(),
                   removals=None, *, managed_files: dict | None = None,
                   completed: bool = True,
+                  playlist_entries: dict | None = None,
+                  expected_payload=_UNCAPTURED,
                   session: DeviceSession | None = None) -> dict:
     """After an export, upsert the exported playlists into the device's manifest
     (accumulates — never clobbers entries for other playlists).
@@ -404,12 +411,20 @@ def record_export(device_root, playlists, incomplete=(), hidden=frozenset(),
     must never masquerade as a completed one."""
     inc = set(incomplete)
     _, session = _guarded_manifest_path(device_root, create=True, session=session)
-    if has_composite_ownership(device_root, session=session):
-        raise RuntimeError("Rockbox export cannot replace composite dual-library ownership")
-    m = load(device_root, session=session)
+    if expected_payload is _UNCAPTURED:
+        if has_composite_ownership(device_root, session=session):
+            raise RuntimeError("Rockbox export cannot replace composite dual-library ownership")
+        m = load(device_root, session=session)
+    else:
+        payload = read_device_manifest(device_root, session=session)
+        if payload != expected_payload:
+            raise ManifestPublicationConflict('The Rockbox manifest changed before publication')
+        if payload is not None and json.loads(payload).get('schema') == COMPOSITE_SCHEMA:
+            raise RuntimeError("Rockbox export cannot replace composite dual-library ownership")
+        m = parse(payload)
     generation = int(m.get("generation") or 0) + 1
     for pl in playlists:
-        e = entry_for(
+        e = dict(playlist_entries[playlist_key(pl)]) if playlist_entries is not None else entry_for(
             pl, hidden, removals,
             export_profile=ROCKBOX_EXPORT_PROFILE)
         if playlist_key(pl) in inc:

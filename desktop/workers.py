@@ -26,7 +26,8 @@ from soundbox import engine, rekordbox_db
 from soundbox.library import Playlist
 from soundbox.export_snapshot import ExportSnapshot, capture_export
 from soundbox.providers import ArtworkProvider, provider_operation
-from soundbox.operation_control import OperationCancelled, checkpoint, operation_scope
+from soundbox.operation_control import (CancellationEvent, CancellationReason, OperationCancelled,
+                                       checkpoint, operation_scope, request_cancel)
 from soundbox.report import SyncReport
 if TYPE_CHECKING:
     from soundbox import sync as sync_mod
@@ -52,7 +53,7 @@ class ExportWorker(QThread):
     phase_progress = Signal(str, object, object, str)
 
     def __init__(self, lib, overrides=None, titles=None, art_cache=None,
-                 rockbox_media_cache=None, rockbox_art_cache=None):
+                 rockbox_media_cache=None, rockbox_art_cache=None, *, extension_stream=None):
         super().__init__()
         # Only add(), on the GUI producer, reads this weak fallback. Each queued
         # admission owns immutable bytes; run() never reads the live library.
@@ -62,13 +63,15 @@ class ExportWorker(QThread):
         self.art_cache = art_cache
         self.rockbox_media_cache = rockbox_media_cache
         self.rockbox_art_cache = rockbox_art_cache
+        self.extension_stream = extension_stream
         self._lock = threading.Lock()
         self._jobs: deque[tuple[str, ExportSnapshot, int, int,
             Callable[[],None] | None,Callable[[str],None] | None,bytes | None,bool]] = deque()
         self._total = 0
         self._base_done = 0
         self._stop = False
-        self.cancellation = threading.Event()
+        self._stop_reason: CancellationReason | None = None
+        self.cancellation = CancellationEvent()
         self._cancelled_targets: dict[str, None] = {}
         self._reports: list[tuple[str, object]] = []
         self.result: list[tuple[str, object]] | None = None
@@ -100,10 +103,14 @@ class ExportWorker(QThread):
         # real current position with the new total, so adding a playlist mid-export
         # smoothly lowers the % instead of jarringly snapping the bar to 0%.
 
-    def cancel(self):
+    def cancel(self, reason: CancellationReason = CancellationReason.USER_CANCEL):
         with self._lock:
             self._stop = True
-            self.cancellation.set()
+            if (reason == CancellationReason.USER_CANCEL and self.cancellation.is_set()
+                    and getattr(self.cancellation, 'reason', None) is None):
+                reason = CancellationReason.FAILURE
+            request_cancel(self.cancellation, reason)
+            self._stop_reason = getattr(self.cancellation, 'reason', None) or reason
             self._cancelled_targets.update((device, None) for device, *_ in self._jobs)
             self._jobs.clear()
 
@@ -113,9 +120,18 @@ class ExportWorker(QThread):
 
     @cancellation.setter
     def cancellation(self, event):
+        previous = getattr(self, '_cancellation', None)
+        previous_reason = getattr(previous, 'reason', None)
+        stopped = self._stop or previous is not None and previous.is_set()
         self._cancellation = event
-        if self._stop:
-            event.set()
+        if stopped:
+            reason = getattr(event, 'reason', None)
+            if reason in (None, CancellationReason.USER_CANCEL):
+                reason = previous_reason or self._stop_reason
+            if reason is None:
+                event.set()
+            else:
+                request_cancel(event, reason)
 
     def _should_cancel(self):
         return self._stop or self.cancellation.is_set()
@@ -162,6 +178,8 @@ class ExportWorker(QThread):
                     if validate_artwork is not None:options['validate_artwork']=validate_artwork
                     if expected_manifest_payload is not None:options['expected_manifest_payload']=expected_manifest_payload
                     if expected_manifest_absent:options['expected_manifest_absent']=True
+                    if self.extension_stream is not None:
+                        options['_extension_stream'] = self.extension_stream
                     rep = engine.export_playlists(
                         inputs.library, playlists, device, dry_run=False, derive_artists=True,
                         on_progress=cb, should_cancel=self._should_cancel, clean=False,
@@ -170,21 +188,23 @@ class ExportWorker(QThread):
                         rockbox_media_cache=self.rockbox_media_cache,
                         rockbox_art_cache=self.rockbox_art_cache,**options)
                     self._reports.append((device, rep))
-                    if (getattr(rep, "cancelled", False)
-                            or any(p.errors for p in getattr(rep, "playlists", []))):
-                        self.cancel()
+                    if any(p.errors for p in getattr(rep, "playlists", [])):
+                        self.cancel(CancellationReason.FAILURE)
+                    elif getattr(rep, "cancelled", False):
+                        self.cancel(getattr(self.cancellation, 'reason', None) or CancellationReason.FAILURE)
                 except OperationCancelled:
                     self._reports.append((device, SyncReport(dry_run=False, cancelled=True)))
-                    self.cancel()
+                    self.cancel(getattr(self.cancellation, 'reason', None) or CancellationReason.FAILURE)
                 except Exception as exc:  # noqa: BLE001 - surface failure in report
                     self._reports.append((device, str(exc) or repr(exc)))
-                    self.cancel()
+                    self.cancel(CancellationReason.FAILURE)
                 with self._lock:
                     self._base_done = base + est
                     total = self._total
                 self.progress.emit(self._base_done, total, "")
         except Exception as exc:  # never let the thread take down the app
             self._reports.append(("(worker)", repr(exc)))
+            self.cancel(CancellationReason.FAILURE)
         with self._lock:
             cancelled_targets = tuple(self._cancelled_targets)
         for device in cancelled_targets:
@@ -250,12 +270,17 @@ class ResyncWorker(QThread):
         self.rockbox_media_cache = rockbox_media_cache
         self.rockbox_art_cache = rockbox_art_cache
         self._stop = False
-        self.cancellation = threading.Event()
+        self._stop_reason: CancellationReason | None = None
+        self.cancellation = CancellationEvent()
         self.result = None
 
-    def cancel(self):
+    def cancel(self, reason: CancellationReason = CancellationReason.USER_CANCEL):
         self._stop = True
-        self.cancellation.set()
+        if (reason == CancellationReason.USER_CANCEL and self.cancellation.is_set()
+                and getattr(self.cancellation, 'reason', None) is None):
+            reason = CancellationReason.FAILURE
+        request_cancel(self.cancellation, reason)
+        self._stop_reason = getattr(self.cancellation, 'reason', None) or reason
 
     @property
     def cancellation(self):
@@ -263,9 +288,18 @@ class ResyncWorker(QThread):
 
     @cancellation.setter
     def cancellation(self, event):
+        previous = getattr(self, '_cancellation', None)
+        previous_reason = getattr(previous, 'reason', None)
+        stopped = self._stop or previous is not None and previous.is_set()
         self._cancellation = event
-        if self._stop:
-            event.set()
+        if stopped:
+            reason = getattr(event, 'reason', None)
+            if reason in (None, CancellationReason.USER_CANCEL):
+                reason = previous_reason or self._stop_reason
+            if reason is None:
+                event.set()
+            else:
+                request_cancel(event, reason)
 
     def _should_cancel(self):
         return self._stop or self.cancellation.is_set()
@@ -301,11 +335,17 @@ class ResyncWorker(QThread):
                 rockbox_art_cache=self.rockbox_art_cache,
                 extra=list(inputs.extra),**options)
             self.result = rep
+            if any(row.errors for row in getattr(rep, 'playlists', ())):
+                self.cancel(CancellationReason.FAILURE)
+            elif getattr(rep, 'cancelled', False):
+                self.cancel(getattr(self.cancellation, 'reason', None) or CancellationReason.FAILURE)
             self.done.emit(self.device, rep)
         except OperationCancelled:
+            self.cancel(getattr(self.cancellation, 'reason', None) or CancellationReason.FAILURE)
             self.result = SyncReport(dry_run=False, cancelled=True)
             self.done.emit(self.device, self.result)
         except Exception as exc:  # noqa: BLE001 - surface, never crash the app
+            self.cancel(CancellationReason.FAILURE)
             self.result = str(exc) or repr(exc)
             self.done.emit(self.device, self.result)
         finally:
@@ -383,9 +423,12 @@ class DeviceScanWorker(QThread):
                  stock_models=None, known_paths=None,
                  known_mount_tokens=None, usb_views=None, usb_requests=None,
                  defer_playlists=False, stock_catalog_witnesses=None, stock_catalog_store=None,
-                 art_cache=None, usb_setup_known=None):
+                 art_cache=None, usb_setup_known=None, only_paths=None, skip_paths=()):
         super().__init__()
         self.lib = lib
+        self.only_paths = None if only_paths is None else frozenset(map(str, only_paths))
+        self.skip_paths = frozenset(map(str, skip_paths))
+        self.error = None
         self.extra = extra or []  # custom SoundBox playlists (not in lib.playlists)
         self.artist_overrides = dict(artist_overrides or {})
         self.title_overrides = dict(title_overrides or {})
@@ -524,9 +567,21 @@ class DeviceScanWorker(QThread):
         self.usb_setup_results[path] = (*identity, readiness)
 
     def run(self):
+        try:
+            self._run_scan()
+        except Exception as error:
+            self.error = error
+            self.results = None
+            self.retry_discovery = True
+
+    def _run_scan(self):
         started = time.monotonic()
         from .devices import discovery_needs_retry
-        devices = list_devices()
+        if self.only_paths is None:
+            devices = list_devices()
+        else:
+            from .devices import list_devices as list_selected_devices
+            devices = list_selected_devices(only_paths=self.only_paths, skip_paths=self.skip_paths)
         self.retry_discovery = discovery_needs_retry()
         verified_devices = []
         for name, path, free in devices:

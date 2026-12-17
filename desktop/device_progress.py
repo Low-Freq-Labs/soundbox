@@ -118,3 +118,122 @@ def stock_phase_progress(stage, done, total):
     message, base, span, unit = phase
     value = base + span * min(done, total) // total if total else None
     return PhaseProgress(message, value, unit)
+
+
+class IpodPendingCounts:
+    """Measured pending media, separate from the last committed catalog.
+
+    Construction examines one immutable plan. Observation consumes existing
+    worker events only; neither path opens catalogs, media or artwork.
+    """
+    def __init__(self, target, mount_identity, identity_key, steps, unmeasured, artwork_names,
+                 planned, committed):
+        self.target = str(target)
+        self.mount_identity = mount_identity
+        self.identity_key = identity_key
+        self.steps = tuple(steps)
+        self.artwork_names = frozenset(artwork_names)
+        self.planned = planned
+        self.committed = committed
+        self.activity = 'Preparing export'
+        self._started = None
+        self._verified = set()
+        self._new = {name:set() for name in ('managed', 'itunes', 'rockbox')}
+        self._updates = {name:set() for name in self._new}
+        self._verified_new = {name:set() for name in self._new}
+        self._verified_updates = {name:set() for name in self._new}
+        self.unmeasured = frozenset(unmeasured)
+        for kind, path, updated, _name in (*self.steps, *unmeasured):
+            bucket = self._updates if updated else self._new
+            bucket[kind].add(path)
+            bucket['managed'].add((kind, path))
+
+    @classmethod
+    def from_plan(cls, plan):
+        """Capture actual audio ordering once, without parsing rendered native bytes."""
+        import json
+        from pathlib import Path
+        from soundbox.manifest import composite_library_counts
+        dual = hasattr(plan, 'stock')
+        stock = plan.stock if dual else plan
+        steps = []
+        unmeasured = []
+        artwork_names = set()
+        if dual:
+            for updated, items in ((False, plan.media_copies), (True, plan.file_rewrites)):
+                for item in items:
+                    if item.kind == 'rockbox-media':
+                        steps.append(('rockbox', str(item.relative_path), updated, item.source.name))
+            for item in plan.file_adoptions:
+                if item.kind == 'rockbox-media':
+                    unmeasured.append(('rockbox', str(item.relative_path), False, item.source.name))
+            artwork_names.update(Path(item.relative_path).name for item in plan.artwork_copies)
+            before = json.loads(plan.manifest_payload_before) if plan.manifest_payload_before else None
+            after = json.loads(plan.manifest_payload)
+            def counts(value):
+                if value is None:
+                    return dict(managed=0, itunes=0, rockbox=0, playlists=0)
+                result = composite_library_counts(value)
+                return dict(managed=result.managed_tracks, itunes=result.stock_visible_tracks,
+                            rockbox=result.rockbox_only_tracks, playlists=result.managed_playlists)
+            planned, committed = counts(after), counts(before)
+        else:
+            planned = dict(managed=None, itunes=stock.final_track_count, rockbox=None,
+                           playlists=len(stock.playlist_names))
+            committed = dict(managed=None, itunes=stock.existing_track_count, rockbox=None, playlists=None)
+        for updated, items in ((False, stock.copies), (True, stock.rewrites)):
+            steps.extend(('itunes', str(item.relative_path), updated, item.source.name) for item in items)
+        unmeasured.extend(('itunes', str(item.relative_path), False, item.source.name)
+                          for item in stock.adoptions)
+        return cls(plan.target, plan.target_mount_identity, stock.identity_key,
+                   steps, unmeasured, artwork_names, planned, committed)
+
+    def observe(self, stage, done, total, label):
+        """Return whether a displayed count/activity changed; duplicates are harmless."""
+        before = (self.activity, len(self._verified))
+        if stage == 'iPod song':
+            if (type(done) is int and type(total) is int and total == len(self.steps)
+                    and 0 < done <= total and label == self.steps[done - 1][3]):
+                self._started = done - 1
+                self.activity = 'Copying songs'
+        elif stage == 'iPod song verified':
+            index = done - 1 if type(done) is int else -1
+            if (index == self._started and 0 <= index < len(self.steps)
+                    and type(total) is int and total == len(self.steps) and label == self.steps[index][3]
+                    and index not in self._verified):
+                self._verified.add(index)
+                kind, path, updated, _name = self.steps[index]
+                bucket = self._verified_updates if updated else self._verified_new
+                bucket[kind].add(path)
+                bucket['managed'].add((kind, path))
+                self.activity = 'Songs verified · catalogs not yet saved'
+        elif stage in {'Copying to device', 'Verifying device copy'} and label in self.artwork_names:
+            self.activity = ('Copying Rockbox artwork' if stage == 'Copying to device'
+                             else 'Verifying Rockbox artwork')
+        elif stage in {'iTunes artwork', 'iTunes database', 'iTunes cleanup',
+                       'Acquiring source', 'Waiting for cloud source'}:
+            self.activity = {'iTunes artwork':'Updating iTunes artwork',
+                             'iTunes database':'Saving iTunes catalog',
+                             'iTunes cleanup':'Finalizing iPod',
+                             'Acquiring source':'Preparing next song',
+                             'Waiting for cloud source':'Waiting for cloud source'}[stage]
+        return before != (self.activity, len(self._verified))
+
+    def rows(self):
+        """Small detached dashboard scalars; no progress is reported as committed."""
+        rows = [('Export activity', self.activity)]
+        for kind, caption in (('managed', 'Pending managed tracks'),
+                              ('itunes', 'Pending iTunes tracks'),
+                              ('rockbox', 'Pending Rockbox-only tracks')):
+            if kind == 'rockbox' and self.planned[kind] is None:
+                continue
+            new = len(self._new[kind])
+            updates = len(self._updates[kind])
+            verified_new = len(self._verified_new[kind])
+            verified_updates = len(self._verified_updates[kind])
+            rows.append((caption, f'{verified_new}/{new} new verified · '
+                         f'{verified_updates}/{updates} updates verified · not yet saved'))
+        total = self.planned['playlists']
+        rows.append(('Pending playlist catalog', f'{total} planned · awaiting catalog readback'
+                     if total is not None else 'Awaiting catalog readback'))
+        return tuple(rows)

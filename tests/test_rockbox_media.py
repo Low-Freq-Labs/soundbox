@@ -318,6 +318,11 @@ class RockboxAudioDerivative(unittest.TestCase):
             self.assertEqual(again, prepared)
             self.assertEqual(_hash(source), source_hash)
             cache.clear()
+            self.assertTrue(prepared.payload.is_file())
+            cache.discard(prepared)
+            self.assertTrue(again.payload.is_file())
+            cache.discard(again)
+            cache.clear()
             self.assertFalse((root / "cache").exists())
 
     def test_audio_without_embedded_art_passes_through(self):
@@ -405,6 +410,35 @@ class RockboxAudioDerivative(unittest.TestCase):
             ]
             self.assertEqual(comments, [])
             self.assertNotIn("Purchased at Beatport", " ".join(user_text))
+
+    def test_normalization_rechecks_decoder_properties_before_publishing(self):
+        from soundbox import rockbox_media
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "source.wav"
+            with wave.open(str(source), "wb") as output:
+                output.setnchannels(2)
+                output.setsampwidth(2)
+                output.setframerate(44_100)
+                output.writeframes(b"\1\0\2\0" * 100)
+            original = source.read_bytes()
+            cache = RockboxMediaCache(root / "cache")
+            normalize = rockbox_media._normalize_display_tags
+
+            def changed_rate(path, title, artist):
+                normalize(path, title, artist)
+                # Change only decoder header properties; the PCM proof still
+                # matches, so a retained pre-transform parse cannot catch this.
+                with path.open("r+b") as handle:
+                    handle.seek(24)
+                    handle.write(struct.pack("<II", 48_000, 48_000 * 4))
+
+            with mock.patch.object(rockbox_media, "_normalize_display_tags", changed_rate):
+                with self.assertRaisesRegex(RockboxMediaError, "Audio properties changed"):
+                    cache.prepare(source, title="Title", artist="Artist")
+            self.assertEqual(source.read_bytes(), original)
+            self.assertEqual(list(cache.root.rglob("*.wav")), [])
+            self.assertEqual(list(cache.root.rglob("manifest.json")), [])
 
     def test_display_tags_are_normalized_in_wav_without_changing_pcm(self):
         with tempfile.TemporaryDirectory() as td:
