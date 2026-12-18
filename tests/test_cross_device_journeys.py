@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox
 
-from desktop.trees import DEVPATH_ROLE, DEVROLE_ROLE
+from desktop.trees import DEVPATH_ROLE
 from desktop.usb_device_view import UsbSnapshot
 from soundbox import cdj_transaction as transaction
 from soundbox.cdj_usb import read_library
@@ -38,7 +38,10 @@ class CrossDeviceJourneys(unittest.TestCase):
         w.resize(1300, 850)
         w.show()
         self.playlist = host._shared_generated_native_source().playlist
-        self.export, self.spare = host.paths
+        ipod, self.spare = host.paths
+        self.export = str(host.fixture.base.resolve() / 'Export USB')
+        Path(self.export).mkdir()
+        host.facts[self.export] = replace(host.facts[ipod], usb_family='', model_number='')
         self.delete = str(drive.target)
         host.facts[self.delete] = replace(host.facts[self.export], volume_uuid=drive.case.volume,
             device_identifier='disk98s1', usb_family='', model_number='')
@@ -49,10 +52,10 @@ class CrossDeviceJourneys(unittest.TestCase):
         self.confirm = host.enterContext(mock.patch('desktop.cdj.QMessageBox.question', return_value=QMessageBox.Yes))
         self.info = host.enterContext(mock.patch('desktop.cdj.QMessageBox.information'))
         profile = DeviceProfile('generic_usb', 'USB', 'msdos', False, False, False, False, False)
-        names = {self.export: 'Player', self.delete: 'USB', self.spare: 'Other'}
+        names = {self.export: 'Export USB', self.delete: 'USB', self.spare: 'Other'}
         w._mount_snapshot = tuple((path, Path(path).stat().st_dev, 0, '/dev/' + host.facts[path].device_identifier)
                                   for path in names)
-        w._on_devices_scanned([(name, path, 6000, 0, profile if path == self.delete else w._device_profiles[path])
+        w._on_devices_scanned([(name, path, 6000, 0, profile if path != self.spare else w._device_profiles[path])
                                for path, name in names.items()],
                               mount_tokens={path: Path(path).stat().st_dev for path in names})
         w._usb_view_cache[self.delete] = UsbSnapshot(drive.target, drive.case.token,
@@ -76,8 +79,7 @@ class CrossDeviceJourneys(unittest.TestCase):
     def select(self, path):
         tree = self.window.device_tree
         item = next(row for row in map(tree.topLevelItem, range(tree.topLevelItemCount()))
-                    if row.data(0, DEVPATH_ROLE) == path
-                    and (path != self.export or row.data(0, DEVROLE_ROLE) == 'ipod_usb'))
+                    if row.data(0, DEVPATH_ROLE) == path)
         tree.scrollToItem(item)
         self.host.app.processEvents()
         QTest.mouseClick(tree.viewport(), Qt.LeftButton, pos=tree.visualItemRect(item).center())
@@ -95,7 +97,7 @@ class CrossDeviceJourneys(unittest.TestCase):
             self.assertTrue(pages.delete_playlist_button.isEnabled())
             QTest.mouseClick(pages.delete_playlist_button, Qt.LeftButton)
         else:
-            self.assertTrue(self.window._begin_cdj_export(path, [self.playlist], target_role='ipod_usb'))
+            self.assertTrue(self.window._begin_cdj_export(path, [self.playlist], target_role='generic_usb'))
         self.host.until(self.entered[path].is_set)
 
     def exercise(self, start, cancel, finish):

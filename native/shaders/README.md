@@ -9,12 +9,12 @@ These headers are literal fragments, intentionally without include guards or hos
 - `Palette.h`: BLUE palette and existing RGB red-reference calibration.
 - `Attributes.h`: attribute evaluation and main/overview compute kernels.
 - `Coverage.h`: pixel-area integration, signed intervals and independent 3BAND composition.
-- `Waveform.h`: overview sampling and final waveform fragment.
+- `Waveform.h`: overview sampling, waveform composition and RGB horizontal filtering.
 - `Overlays.h`: beat/cue projection, local masking and overlay vertex/fragment entry points.
 
 Host packet layouts live in [deck/WaveformTypes.h](../deck/WaveformTypes.h).
 Mode geometry, palettes, signed source lattice, transfer/attachment semantics and buffer slots are contracts.
-Legacy/3BAND specialize mode selectors eagerly; generic BLUE/RGB share the same math.
-Specialized/generic pixels are checked byte for byte; RGB motion pumping remains unresolved.
+Legacy and 3BAND specialize both selectors. RGB specializes inactive 3BAND only. BLUE stays generic.
+Specialized/generic pixels are checked byte for byte.
 The [numerical/native oracles](../../tests/native/README.md) compile this same program.
 See the [rendering map](../../docs/waveform-rendering.md) for the full path and evidence limits.

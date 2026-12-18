@@ -1,4 +1,4 @@
-"""Explicit CDJ publication coexists with generated stock and Rockbox trees."""
+"""Stale CDJ requests cannot publish to stock or Rockbox trees."""
 from dataclasses import replace
 import unittest
 
@@ -11,12 +11,13 @@ class CdjIpodUsb(unittest.TestCase):
         self.case=fixtures.CdjTransactionTests();self.case.setUp()
         self.addCleanup(self.case.doCleanups)
         self.target=self.case.target
+        self.plan=self.case.plan()
         for name in ('iPod_Control/iTunes/iTunesDB','iPod_Control/Artwork/ArtworkDB',
                      'iPod_Control/Artwork/F1060_1.ithmb','iPod_Control/Music/F00/OLD.wav',
                      '.rockbox/config.cfg','.soundbox/manifest.json','Music/rockbox.wav','Playlists/old.m3u8'):
             self.case.put(self.target/name,('protected '+name).encode())
         self.before=self.protected()
-        self.case.session=self.session()
+
 
     def session(self):
         return tx.CdjSession(self.target,[],token=self.case.token,volume_uuid=self.case.volume,target_role='ipod_usb')
@@ -29,31 +30,19 @@ class CdjIpodUsb(unittest.TestCase):
                     info=path.stat();result[path.relative_to(self.target).as_posix()]=(path.read_bytes(),info.st_ino,info.st_mode,info.st_mtime_ns)
         return result
 
-    def test_role_is_retained_through_commit_and_both_firmware_trees_are_exact(self):
-        plan=self.case.plan()
-        self.assertEqual(plan.target_role,'ipod_usb')
-        self.assertEqual(plan.ipod_control_identity,self.case.session.ipod_control_identity)
-        result=tx.commit(plan)
-        self.assertEqual(result,plan.manifest)
-        self.assertEqual(self.protected(),self.before)
-        for path in tx.DATABASE_FILES:
-            self.assertEqual((self.target/path).read_bytes(),(self.case.candidate/path).read_bytes())
-
-    def test_failed_publication_and_fresh_recovery_preserve_stock_bytes(self):
-        plan=self.case.plan()
-        with self.assertRaises(fixtures.SimulatedCrash):
-            tx.commit(plan,on_progress=lambda *_:(_ for _ in ()).throw(fixtures.SimulatedCrash()))
-        self.assertTrue((self.target/tx.JOURNAL).exists())
-        tx.recover(self.session(),self.case.root/'receipts')
-        self.case.assert_old_generation()
-        self.assertEqual(self.protected(),self.before)
+    def test_legacy_plan_and_generic_plan_both_refuse_before_publication(self):
+        for role in ('generic_usb','ipod_usb'):
+            with self.subTest(role=role), self.assertRaises(ValueError):
+                tx.commit(replace(self.plan,target_role=role))
+            self.case.assert_old_generation()
+            self.assertFalse((self.target/tx.JOURNAL).exists())
+            self.assertEqual(self.protected(),self.before)
 
     def test_default_role_and_unknown_role_do_not_admit_an_ipod(self):
-        for options in ({},{'target_role':'stock_ipod'},{'target_role':True}):
-            with self.subTest(options=options),self.assertRaises(ValueError):
-                tx.CdjSession(self.target,[],token=self.case.token,volume_uuid=self.case.volume,**options)
-        with self.assertRaises(ValueError):tx.commit(replace(self.case.plan(),target_role='generic_usb'))
-        self.case.assert_old_generation();self.assertEqual(self.protected(),self.before)
+        for role in ('generic_usb','stock_ipod','ipod_usb',True):
+            with self.subTest(role=role), self.assertRaises(ValueError):
+                tx.CdjSession(self.target,[],token=self.case.token,volume_uuid=self.case.volume,target_role=role)
+        self.assertEqual(self.protected(),self.before)
 
     def test_explicit_role_refuses_missing_false_linked_or_case_aliased_layout(self):
         marker=self.target/'iPod_Control';saved=self.target/'held-stock';marker.rename(saved)
@@ -69,8 +58,8 @@ class CdjIpodUsb(unittest.TestCase):
         self.assertEqual(self.protected(),self.before)
 
     def test_marker_replacement_after_plan_refuses_before_publication(self):
-        plan=self.case.plan();marker=self.target/'iPod_Control';marker.rename(self.target/'saved-stock');marker.mkdir()
-        with self.assertRaisesRegex(ValueError,'layout changed'):tx.commit(plan)
+        plan=self.plan;marker=self.target/'iPod_Control';marker.rename(self.target/'saved-stock');marker.mkdir()
+        with self.assertRaisesRegex(ValueError,'generic USB'):tx.commit(plan)
         self.case.assert_old_generation()
         marker.rmdir();(self.target/'saved-stock').rename(marker)
         self.assertEqual(self.protected(),self.before)
@@ -80,7 +69,7 @@ class CdjIpodUsb(unittest.TestCase):
                      'Music/rockbox.wav','Playlists/old.m3u8',
                      '.soundbox-cdj/../iPod_Control/iTunes/iTunesDB',
                      'PIONEER/../iPod_Control/iTunes/iTunesDB'):
-            with self.subTest(path=path),self.assertRaisesRegex(ValueError,'namespace'):
+            with self.subTest(path=path),self.assertRaisesRegex(ValueError,'generic USB'):
                 self.case.session.atomic_write(self.target/path,b'forbidden')
         (self.target/'.PIONEER').mkdir()
         with self.assertRaises(ValueError):self.case.session.guard(self.target/'Contents/new.wav')
@@ -90,7 +79,7 @@ class CdjIpodUsb(unittest.TestCase):
     def test_role_preserves_source_and_mount_guards(self):
         with self.assertRaises(ValueError):
             tx.CdjSession(self.target,[],token=self.case.token+1,volume_uuid=self.case.volume,target_role='ipod_usb')
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(ValueError):
             tx.CdjSession(self.target,[self.target/'iPod_Control/Music/source.wav'],token=self.case.token,
                           volume_uuid=self.case.volume,target_role='ipod_usb')
         self.assertEqual(self.protected(),self.before)

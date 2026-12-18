@@ -71,14 +71,27 @@ class DeviceProfiles(unittest.TestCase):
             for path in root.rglob("*")
         )
 
-    def test_generic_fat32_is_rockbox_style_writable(self):
+    def test_generic_fat32_is_cdj_only(self):
         root = self._root()
         before = self._snapshot(root)
         profile = inspect_device(root, "msdos")
         self.assertEqual(profile.kind, "generic_usb")
         self.assertEqual(profile.label, "USB")
-        self.assertTrue(profile.rockbox_export)
+        self.assertFalse(profile.rockbox_export)
+        self.assertTrue(profile.cdj_export)
         self.assertEqual(self._snapshot(root), before)
+
+    def test_incomplete_apple_layout_never_offers_cdj_or_displaces_rockbox(self):
+        root = self._root()
+        (root / 'iPod_Control').mkdir()
+        profile = inspect_device(root, 'msdos')
+        self.assertFalse(profile.cdj_export)
+        self.assertFalse(profile.stock_write)
+        (root / '.rockbox').mkdir()
+        profile = inspect_device(root, 'msdos')
+        self.assertEqual(profile.kind, 'rockbox')
+        self.assertTrue(profile.rockbox_export)
+        self.assertFalse(profile.cdj_export)
 
     def test_rockbox_stock_and_dual_boot_are_distinct(self):
         root = self._root()

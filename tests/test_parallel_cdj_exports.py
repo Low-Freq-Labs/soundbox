@@ -34,8 +34,14 @@ class ParallelCdjExports(unittest.TestCase):
         usb = host.fixture.base.resolve() / 'USB'
         usb.mkdir()
         self.usb = str(usb)
-        self.player = host.paths[0]
-        self.roles = {self.usb: 'generic_usb', self.player: 'ipod_usb'}
+        self.player = str(usb.parent / 'Second USB')
+        Path(self.player).mkdir()
+        host.facts[self.player] = replace(host.facts[host.paths[0]], usb_family='', model_number='')
+        window._device_coordinator.observe(DeviceSessionIdentity(self.player, case.token))
+        window._device_mount_tokens[self.player] = case.token
+        window._device_profiles[self.player] = DeviceProfile('generic_usb', 'USB', 'msdos',
+                                                             False, False, False, False, False)
+        self.roles = {self.usb: 'generic_usb', self.player: 'generic_usb'}
         host.facts[self.player] = replace(host.facts[self.player], device_identifier='disk97s1')
         host.facts[self.usb] = replace(host.facts[self.player], device_identifier='disk98s1',
                                        volume_uuid=case.volume, usb_family='', model_number='')
@@ -146,7 +152,7 @@ class ParallelCdjExports(unittest.TestCase):
         return assets
 
     def test_shared_sources_finish_second_target_first_and_reuse_replacements(self):
-        original = Path(self.player) / 'iPod_Control/iTunes/iTunesDB'
+        original = Path(self.host.paths[0]) / 'iPod_Control/iTunes/iTunesDB'
         before = original.read_bytes()
         entered, release = Event(), Event()
         overlap = Event()

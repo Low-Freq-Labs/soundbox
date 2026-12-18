@@ -6,10 +6,9 @@
 
 double SBDeck::predictedFrame(CFTimeInterval presentationTime) const {
     const double frame = static_cast<double>(positionFrame());
-    if (!playback_.playing()) {
-        return frame;
-    }
-    if (!visualClockValid_.load(std::memory_order_acquire)) {
+    const auto playback = playback_.snapshot();
+    if (!(playback & SBPlaybackState::Playing)
+            || visualClockPlayback_.load(std::memory_order_acquire) != playback) {
         return frame;
     }
     uint64_t sequence = 0;
@@ -30,6 +29,9 @@ double SBDeck::predictedFrame(CFTimeInterval presentationTime) const {
         confirmed =
             visualClockSequence_.load(std::memory_order_acquire);
     } while (sequence != confirmed || (confirmed & 1u));
+    if (playback_.snapshot() != playback) {
+        return static_cast<double>(positionFrame());
+    }
     mach_timebase_info_data_t info{};
     mach_timebase_info(&info);
     const double hostSeconds =
@@ -49,11 +51,12 @@ double SBDeck::predictedFrame(CFTimeInterval presentationTime) const {
     return std::min(duration, std::max(start, predicted));
 }
 
-void SBDeck::updateVisualClock(uint64_t sourceFrame, uint64_t hostTime) {
+void SBDeck::updateVisualClock(uint64_t sourceFrame, uint64_t hostTime,
+                               SBPlaybackState::Snapshot playback) {
     const uint64_t now = hostTime ? hostTime : mach_absolute_time();
     const double nominalRate =
         std::max(1.0, sampleRate_.load(std::memory_order_acquire));
-    if (!visualClockValid_.load(std::memory_order_acquire)) {
+    if (visualClockPlayback_.load(std::memory_order_acquire) != playback) {
         visualClockSequence_.fetch_add(1, std::memory_order_acq_rel);
         visualAnchorFrame_.store(
             static_cast<double>(sourceFrame), std::memory_order_relaxed);
@@ -64,7 +67,7 @@ void SBDeck::updateVisualClock(uint64_t sourceFrame, uint64_t hostTime) {
         visualLastSourceFrame_.store(
             sourceFrame, std::memory_order_release);
         visualLastHostTime_.store(now, std::memory_order_release);
-        visualClockValid_.store(true, std::memory_order_release);
+        visualClockPlayback_.store(playback, std::memory_order_release);
         return;
     }
     const uint64_t anchorHost =
@@ -199,8 +202,8 @@ OSStatus SBDeck::render(
         timestamp
         && (timestamp->mFlags & kAudioTimeStampHostTimeValid))
         ? timestamp->mHostTime : mach_absolute_time();
-    if (current && playback_.snapshot() == playback) {
-        updateVisualClock(startPosition, hostTime);
+    if (count && current && playback_.snapshot() == playback) {
+        updateVisualClock(startPosition, hostTime, playback);
     }
     if (count < frames && !decoderEnded_.load(std::memory_order_acquire)) {
         underruns_.fetch_add(1, std::memory_order_relaxed);
@@ -249,7 +252,6 @@ void SBDeck::restartAudioUnitForDefaultDevice() {
     {
         std::lock_guard<std::mutex> lock(commandMutex_);
         playback_.command(SBPlaybackState::Playing);
-        visualClockValid_.store(false, std::memory_order_release);
     }
     stopAudioUnit();
     startAudioUnit(sampleRate_.load(std::memory_order_acquire));

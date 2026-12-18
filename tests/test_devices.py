@@ -124,7 +124,7 @@ if __name__ == "__main__":
 
 
 class IdleDiscoveryRetries(unittest.TestCase):
-    def test_ipod_layout_created_after_mount_replaces_temporary_usb_profile_without_remount(self):
+    def test_ipod_layout_created_after_mount_replaces_provisional_ipod_profile_without_remount(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as td:
             volume=Path(td);child=volume/'IPOD';child.mkdir()
@@ -136,10 +136,16 @@ class IdleDiscoveryRetries(unittest.TestCase):
                         _PROFILE_CACHE={},_INFO_CACHE={str(child):{'MediaType':'iPod'}},_IPOD_FACTS_CACHE={}), \
                     mock.patch.object(devices,'_DISCOVERY_RETRY',False), \
                     mock.patch.object(devices,'_is_external',return_value=True):
-                before=devices.device_profile(child);self.assertEqual(before.kind,'generic_usb')
+                before=devices.device_profile(child);self.assertEqual(before.kind,'stock_ipod')
+                self.assertFalse(before.cdj_export)
+                self.assertFalse(before.stock_write)
                 self.assertEqual(len(devices.list_devices()),1)
                 self.assertTrue(devices.discovery_needs_retry())
-                (child/'iPod_Control/iTunes').mkdir(parents=True)
+                (child/'iPod_Control').mkdir()
+                self.assertEqual(len(devices.list_devices()),1)
+                self.assertTrue(devices.discovery_needs_retry())
+                self.assertFalse(devices.device_profile(child).cdj_export)
+                (child/'iPod_Control/iTunes').mkdir()
                 self.assertEqual(len(devices.list_devices()),1)
                 after=devices.device_profile(child)
                 self.assertEqual(after.kind,'stock_ipod');self.assertTrue(after.stock_preview)

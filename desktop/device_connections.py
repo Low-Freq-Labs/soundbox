@@ -342,10 +342,9 @@ class DeviceConnections(QObject):
         identity = coordinator.mounts.get(path)
         if identity is None:
             return
-        from .devices import device_facts, device_target_profile
-        profile = device_target_profile(host._device_profiles.get(path),
-            'ipod_usb' if getattr(host._device_profiles.get(path), 'has_stock_ipod', False) else '')
-        if profile is None or profile.kind not in {'generic_usb', 'ipod_usb'}:
+        from .devices import device_facts
+        profile = host._device_profiles.get(path)
+        if profile is None or profile.kind != 'generic_usb':
             return
         if (path in vars(host).get('_usb_orders', {})
                 or coordinator.owned(path, 'cdj') or coordinator.eject_pending == path):

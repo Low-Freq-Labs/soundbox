@@ -1,8 +1,4 @@
-"""Backend namespace stress: real dual/CDJ writes overlap with copy scheduling disabled.
-
-Production serializes copy streams on one physical device. These tests exercise
-stronger engine overlap to prove namespace, recovery and ownership separation.
-"""
+"""Independent native and CDJ exports on separate disposable devices."""
 from copy import deepcopy
 import hashlib
 import json
@@ -34,10 +30,12 @@ class ParallelActualDeviceExports(unittest.TestCase):
         self.addCleanup(self.cdj.doCleanups)
         self.cdj.extra_track('18');self.cdj.playlist.keys=['17','18','17']
         self.ipod=self.dual.ipod.resolve()
+        self.usb=self.cdj.root/'second-usb'
+        self.usb.mkdir()
         self.other=self.cdj.target
         self.coordinator=DeviceOperationCoordinator(serialize_copies=False)
         self.identities={}
-        for path in (self.ipod,self.other):
+        for path in (self.ipod,self.usb,self.other):
             identity=DeviceSessionIdentity(str(path),path.stat().st_dev)
             self.coordinator.observe(identity);self.identities[path]=identity
         source_paths={self.dual.safe,self.dual.unsafe}
@@ -136,25 +134,25 @@ class ParallelActualDeviceExports(unittest.TestCase):
             self.assertTrue((target/song.path.lstrip('/')).is_file())
         return {path:(target/path).read_bytes() for path in DATABASE_FILES}
 
-    def test_dual_and_same_mount_cdj_and_second_usb_publish_concurrently(self):
-        dual=self.dual._plan();cdj=self.cdj_plan(self.ipod,'ipod_usb')
+    def test_dual_and_two_usb_drives_publish_concurrently(self):
+        dual=self.dual._plan();cdj=self.cdj_plan(self.usb,'generic_usb')
         other=self.cdj_plan(self.other,'generic_usb');barrier=Barrier(3);self.barriers.append(barrier)
         self.start('dual',self.ipod,'ipod',lambda progress:dual_ipod.commit_dual_ipod_sync(dual,progress),barrier)
-        self.start('cdj',self.ipod,'cdj',lambda progress:cdj_transaction.commit(cdj,on_progress=progress),barrier)
+        self.start('cdj',self.usb,'cdj',lambda progress:cdj_transaction.commit(cdj,on_progress=progress),barrier)
         self.start('other',self.other,'cdj',lambda progress:cdj_transaction.commit(other,on_progress=progress),barrier)
         self.await_entered();self.assert_eject_blocked()
         self.assertNotIsInstance(self.finish('other'),BaseException)
         self.assert_cdj_readback(self.other,{'17','18'});self.assert_eject_blocked()
         self.assertNotIsInstance(self.finish('cdj'),BaseException)
-        cdj_bytes=self.assert_cdj_readback(self.ipod,{'17','18'});self.assert_eject_blocked()
+        cdj_bytes=self.assert_cdj_readback(self.usb,{'17','18'});self.assert_eject_blocked()
         self.assertNotIsInstance(self.finish('dual'),BaseException)
         self.assert_dual_readback()
-        for path,raw in cdj_bytes.items():self.assertEqual((self.ipod/path).read_bytes(),raw)
+        for path,raw in cdj_bytes.items():self.assertEqual((self.usb/path).read_bytes(),raw)
         eject=object();self.coordinator.begin(DeviceCommand(self.identities[self.ipod],'eject'),eject,Phase.EJECTING)
         self.coordinator.finished(eject);self.assert_sources_unchanged()
 
     def test_cdj_failure_rolls_back_its_namespace_while_dual_finishes(self):
-        dual=self.dual._plan();cdj=self.cdj_plan(self.ipod,'ipod_usb')
+        dual=self.dual._plan();cdj=self.cdj_plan(self.usb,'generic_usb')
         barrier=Barrier(2);self.barriers.append(barrier)
         def failed(progress):
             def fault(done,total,label):
@@ -162,16 +160,16 @@ class ParallelActualDeviceExports(unittest.TestCase):
                 raise OSError('Generated independent CDJ publication fault')
             return cdj_transaction.commit(cdj,on_progress=fault)
         self.start('dual',self.ipod,'ipod',lambda progress:dual_ipod.commit_dual_ipod_sync(dual,progress),barrier)
-        self.start('cdj',self.ipod,'cdj',failed,barrier)
+        self.start('cdj',self.usb,'cdj',failed,barrier)
         self.await_entered();self.assertIsInstance(self.finish('cdj'),OSError)
-        self.assertFalse((self.ipod/cdj_transaction.MANIFEST).exists())
-        self.assertFalse((self.ipod/cdj_transaction.JOURNAL).exists())
+        self.assertFalse((self.usb/cdj_transaction.MANIFEST).exists())
+        self.assertFalse((self.usb/cdj_transaction.JOURNAL).exists())
         self.assert_eject_blocked();self.assertNotIsInstance(self.finish('dual'),BaseException)
         self.assert_dual_readback();self.assert_sources_unchanged()
 
     def test_cdj_partial_cancel_retains_usable_catalog_without_cancelling_dual(self):
         from soundbox.cdj_incremental import referenced_files
-        dual=self.dual._plan();cdj=self.cdj_plan(self.ipod,'ipod_usb')
+        dual=self.dual._plan();cdj=self.cdj_plan(self.usb,'generic_usb')
         barrier=Barrier(2);self.barriers.append(barrier)
         first=next(row for row in cdj.manifest['view']['track_rows'] if str(row['source_id'])=='17')
         needed=referenced_files({'track_rows':[first]})
@@ -182,13 +180,13 @@ class ParallelActualDeviceExports(unittest.TestCase):
                 if needed<=seen:self.coordinator.cancel(worker=self.threads['cdj'],reason=CancellationReason.USER_CANCEL)
             return cdj_transaction.commit(cdj,on_progress=observe)
         self.start('dual',self.ipod,'ipod',lambda progress:dual_ipod.commit_dual_ipod_sync(dual,progress),barrier)
-        self.start('cdj',self.ipod,'cdj',cancelled,barrier)
+        self.start('cdj',self.usb,'cdj',cancelled,barrier)
         self.await_entered();result=self.finish('cdj')
         self.assertIsInstance(result,PartialExportCommitted);self.assertEqual(result.saved,1)
-        cdj_bytes=self.assert_cdj_readback(self.ipod,{'17'})
+        cdj_bytes=self.assert_cdj_readback(self.usb,{'17'})
         self.assertFalse(self.states['dual'].cancellation.is_set());self.assert_eject_blocked()
         self.assertNotIsInstance(self.finish('dual'),BaseException);self.assert_dual_readback()
-        for path,raw in cdj_bytes.items():self.assertEqual((self.ipod/path).read_bytes(),raw)
+        for path,raw in cdj_bytes.items():self.assertEqual((self.usb/path).read_bytes(),raw)
         self.assert_sources_unchanged()
 
 
@@ -214,7 +212,8 @@ class ParallelManagerActualWriters(unittest.TestCase):
         host._device_coordinator=case.coordinator
         host._device_mount_tokens={str(path):identity.mount_token for path,identity in case.identities.items()}
         host._device_profiles[str(case.ipod)]=DeviceProfile('dual_boot','iPod','fat32',True,True,False,True,True)
-        host._current_device_path=str(case.ipod);host._current_device_role='ipod_usb'
+        host._device_profiles[str(case.usb)]=DeviceProfile('generic_usb','USB','fat32',False,False,False,False,False)
+        host._current_device_path=str(case.usb);host._current_device_role=''
         host._exporting=True;host.titles={};host.overrides={};host.art_cache=None
         host._data_file=case.cdj.root/'state'/'library.json'
         host._flash_status=lambda *_args:None
@@ -240,20 +239,22 @@ class ParallelManagerActualWriters(unittest.TestCase):
         with mock.patch('desktop.cdj_exports.device_facts',return_value=facts), \
                 mock.patch('soundbox.cdj_source.capture_metadata',side_effect=captured), \
                 mock.patch.object(cdj_transaction,'commit',side_effect=observed_commit):
-            self.assertTrue(controller.enqueue(str(case.ipod),[case.cdj.playlist],target_role='ipod_usb'))
+            self.assertFalse(controller.enqueue(str(case.ipod),[case.cdj.playlist],target_role='ipod_usb'))
+            self.assertFalse(controller.enqueue(str(case.ipod),[case.cdj.playlist]))
+            self.assertTrue(controller.enqueue(str(case.usb),[case.cdj.playlist],target_role='generic_usb'))
             deadline=monotonic()+12
             while not cdj_entered.is_set():
                 self.app.processEvents();self.assertLess(monotonic(),deadline);sleep(.001)
             self.assertTrue(case.entered['dual'].is_set());case.assert_eject_blocked()
             cdj_release.set()
-            lane=controller.lanes[(str(case.ipod),'ipod_usb',case.identities[case.ipod].mount_epoch)]
+            lane=controller.lanes[(str(case.usb),'generic_usb',case.identities[case.usb].mount_epoch)]
             deadline=monotonic()+12
             while controller.tasks.pending or lane.request is not None:
                 self.app.processEvents();self.assertLess(monotonic(),deadline);sleep(.001)
             self.assertNotIsInstance(lane.result,BaseException)
-        cdj_bytes=case.assert_cdj_readback(case.ipod,{'17','18'})
+        cdj_bytes=case.assert_cdj_readback(case.usb,{'17','18'})
         case.assert_eject_blocked()
         self.assertFalse(case.states['dual'].cancellation.is_set())
         self.assertNotIsInstance(case.finish('dual'),BaseException);case.assert_dual_readback()
-        for path,raw in cdj_bytes.items():self.assertEqual((case.ipod/path).read_bytes(),raw)
+        for path,raw in cdj_bytes.items():self.assertEqual((case.usb/path).read_bytes(),raw)
         case.assert_sources_unchanged()

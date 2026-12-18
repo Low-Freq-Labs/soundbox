@@ -769,9 +769,7 @@ class NativeTargetIntegration(unittest.TestCase):
         native = read_library(usb, identity.mount_token, check_pair=True)
         self.assertEqual({song.source_id for song in native.songs}, {'17'})
 
-    def test_same_physical_cdj_plans_while_native_copies_then_waits_for_copy_stream(self):
-        from soundbox.cdj_usb import read_library
-        from soundbox.device_operations import Phase
+    def test_ipod_rejects_both_cdj_requests_during_native_copy(self):
         case = self._shared_generated_native_source()
         entered, releases = self._held_actual_native_copies()
         cdj_entered, cdj_release = self._hold_actual_cdj_copy()
@@ -780,23 +778,14 @@ class NativeTargetIntegration(unittest.TestCase):
         self.until(entered[path].is_set)
         owner = self.manager.get(path)
         worker = owner._stock_commit_worker
-        self.assertTrue(self.window._begin_cdj_export(path, [case.playlist], target_role='ipod_usb'))
-        controller = self.window._cdj_exports
-        self.until(lambda:any(lane.phase == 'waiting-copy' for lane in controller.lanes.values()))
-        lane = next(iter(controller.lanes.values()))
-        self.assertIsNotNone(lane.plan)
-        self.assertIsNotNone(lane.session)
+        for role in ('ipod_usb', 'generic_usb'):
+            self.assertFalse(self.window._begin_cdj_export(path, [case.playlist], target_role=role))
         self.assertFalse(cdj_entered.is_set())
         self.assertIs(owner._stock_commit_worker, worker)
         self.assertTrue(worker.isRunning())
-        self.assertEqual(lane.state.phase, Phase.READY)
         self.assertFalse(worker.cancellation.is_set())
         releases[path].set()
-        self.until(cdj_entered.is_set)
-        self.assertFalse(owner.busy)
-        cdj_release.set()
-        self.until(lambda:not controller.tasks.pending and lane.request is None)
-        self.assertNotIsInstance(lane.result, Exception)
+        self.until(lambda: not owner.busy)
         self.assertNotIsInstance(owner.result, Exception)
-        native = read_library(path, self.window._device_mount_tokens[path], check_pair=True)
-        self.assertEqual({song.source_id for song in native.songs}, {'17'})
+        self.assertFalse(cdj_entered.is_set())
+        self.assertFalse((Path(path) / 'PIONEER').exists())

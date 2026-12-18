@@ -136,9 +136,8 @@ class UsbReorder(unittest.TestCase):
         self.assertEqual(self.item('One').checkState(0), Qt.Checked)
         self.assertTrue(self.item('One').isExpanded())
 
-    def test_ipod_usb_newer_drag_uses_the_first_readback(self):
-        (self.fixture.target / 'iPod_Control').mkdir()
-        host = self.host('ipod_usb')
+    def test_usb_newer_drag_uses_the_first_readback(self):
+        host = self.host('generic_usb')
         self.assertTrue(self.move('Four', 'Three', False))
         first = self.save()
         tentative = self.tree.order()
@@ -154,7 +153,7 @@ class UsbReorder(unittest.TestCase):
         updated = dict(self.read().native.files)
         self.deliver(self.save())
         self.assertEqual(self.plan.call_count, 2)
-        self.assertEqual(self.plan.call_args.kwargs['target_role'], 'ipod_usb')
+        self.assertEqual(self.plan.call_args.kwargs['target_role'], 'generic_usb')
         self.assertEqual(self.plan.call_args.kwargs['expected_catalog_files'], updated)
         self.assertEqual(preorder(self.read().native.playlists), desired)
         self.assertFalse(host._usb_order_pending())

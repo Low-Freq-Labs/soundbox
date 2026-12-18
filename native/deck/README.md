@@ -10,7 +10,7 @@
 - `AudioDetailUpload.mm`: signed detail validation, display transfer, range-index preparation and atomic publication.
 - `Overlays.mm`: immutable beat/cue geometry, ruler labels and playhead packet construction.
 - `Renderer.mm`: AppKit/display-link lifetime, eager pipelines, draw orchestration and actual-presentation callbacks.
-- `WaveformFrame.mm`: complete surface snapshot, overview gains, attribute-cache preparation and render encoding.
+- `WaveformFrame.mm`: complete surface snapshot, overview gains, attribute cache, RGB scratch texture and render encoding.
 - `Diagnostics.mm`: snapshots/statistics, bounded trace reservation/copy and off-frame file output.
 - `WaveformTypes.h`: host/GPU layouts; `WaveformPreparation.h`: upload-only scalar/range helpers.
 - `WaveformPresentation.h`: pure displayed-pose policy; `WaveformFrame.h`: strong per-frame surface ownership.

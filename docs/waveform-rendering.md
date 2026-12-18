@@ -1,9 +1,11 @@
 # Scrolling waveform implementation
 
 This maps the current player and the boundary of its colour/motion checks.
-The reported RGB/BLUE pumping affects every zoom to varying degrees, including
-broad coloured bodies as well as fine edges. It remains unresolved. A passing
-pixel or timing check is not visual acceptance of that defect.
+Real-track comparisons identified residual RGB shimmer at 92 and 128
+points/second. Wider filtering helped at 92 and stopped the visible shimmer
+at 128 in the tested passage. A lighter five-pixel filter helped at 576.
+The same filter as 92 was preferred at 864–1500. A perceived change in red brightness between play
+and pause remains. Other tracks and BLUE require separate visual judgment.
 
 ## Ownership and data flow
 
@@ -33,8 +35,9 @@ does not supply the playing clock. Active drag preview deliberately takes visual
 ownership until the accepted seek/transport handoff.
 
 Legacy (with/without band data) and independent 3BAND draws use eager function-
-constant specializations of the same fragment. BLUE/RGB retain the uniform-driven
-generic pipeline. This removes unrelated branches without changing palette,
+constant specializations of the same fragment. RGB specializes the inactive
+3BAND selector alone to preserve pixel rounding. BLUE uses the generic
+pipeline. This removes unrelated branches without changing palette,
 coverage, source clocks, attachment semantics or latency-one presentation.
 Headless checks compare all output bytes against the generic path at every zoom,
 1×/2×, three phases and with/without audio detail, including varying band layers.
@@ -52,6 +55,16 @@ the ruler. Paused/preview RGB/BLUE preserve their accepted phase: physical-pixel
 steps at 64/128/184, logical-point steps at 576/864, continuous phase at the other
 stops. 3BAND retains continuous motion. Stopping requests a complete paused frame.
 
+CoreAudio publishes the playback command with the first nonempty buffer's
+timestamp. On play, resume or a playing seek, the display link stays awake
+until that command owns the clock. The last image may hold briefly, then the
+first new pose uses the audio prediction for its target presentation time.
+Audio never waits for the display. A drawable already committed to Metal
+can still appear after a command. The display refresh interval and pixel
+rounding limit visible alignment. Manual preview overrides playback.
+A pause hold and the reservation of the next displayed pose share a lock,
+so an intervening hold rejects a moving frame still being prepared.
+
 The attribute cache follows the exact position, independently of that display
 choice. It stores four attributes per physical pixel, with a 4096-pixel margin;
 canonical 128-attribute clock blocks make overlapping rebuilds reproducible.
@@ -64,7 +77,7 @@ The earlier draw path separately rounded the guide clock and then overwrote the
 waveform's intermediate offset. At half-pixel ties, different multiplication
 orders could select adjacent pixels. The shared pose removes that disagreement.
 The numerical regression reproduces it at 1.5×/3× and retains the tested 1×/2×
-results. This narrow correction does not explain the all-zoom pumping report.
+results.
 
 ## Geometry, colour and output
 
@@ -90,7 +103,21 @@ this path.
 
 The main fragment combines encoded background and premultiplied foreground once,
 then decodes the result for the BGRA8 sRGB-transfer attachment. Its output alpha
-is one and main-pipeline blending is disabled. Guides/cues use their separate
+is one and main-pipeline blending is disabled.
+
+For RGB, the deck reuses a drawable-sized private texture and fully renders it
+each frame. Before overlays, the main lane averages horizontal backing pixels
+in display codes. The same weights apply in playback and preview.
+
+| Points/second | Weights from left to right | Divisor |
+| --- | --- | --- |
+| 92, 864, 1152, 1500 | 1, 6, 15, 20, 15, 6, 1 | 64 |
+| 128 | 1, 2, 2, 2, 2, 2, 1 | 12 |
+| 576 | 1, 4, 6, 4, 1 | 16 |
+| All others | 1, 2, 1 | 4 |
+
+The horizontal taps clamp at the edges. Overview and diagnostic marker rows
+pass through unchanged. Guides/cues use their separate
 blending pass on the same opaque Metal layer. The layer declares Display P3
 primaries; the attachment's transfer function does not declare its primaries.
 Changing these choices changes the accepted paused appearance.

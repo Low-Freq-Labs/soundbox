@@ -235,17 +235,16 @@ for concrete implementation and test traps.
 
 - Device activity and desktop playback/editing are independent. Role ownership
   serializes competing work through joined finalization. Up to five physical iPods
-  and USBs export in parallel with independent outcomes. An iPod's native and CDJ
-  roles plan independently and share one physical copy stream. Eject reserves all
+  and USBs export in parallel with independent outcomes. Eject reserves all
   known partitions of its physical device and waits for every affected owner.
 - Generic USBs export selected playlists explicitly. They have no idle source
   comparison, Sync badge or automatic sync operation.
-- Stock, Rockbox, dual and explicit iPod-USB roles have distinct capabilities.
+- Stock, Rockbox, dual and generic USB targets have distinct capabilities.
   Capture physical mount/session/UUID and role; names or display model facts do
   not grant writes. Recheck source separation and target identity before commit.
-- An iPod-USB role is an explicit same-mount CDJ scope, confined to its managed
-  PIONEER, Contents and `.soundbox-cdj` paths. It does not grant stock/Rockbox
-  mutation through the generic exporter or admit hidden `.PIONEER` layouts.
+- Only generic USBs admit CDJ operations. Reject legacy secondary roles and
+  iPod, Rockbox or hidden `.PIONEER` layouts at setup and publication. Preserve
+  any existing CDJ files on an iPod.
 - Dual libraries use their composite schema/manifest, stock shadow and shared
   payload ownership. Do not migrate unknown schemas or approximate one composite
   transaction with two independent exporters.

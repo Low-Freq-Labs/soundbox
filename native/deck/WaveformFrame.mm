@@ -11,11 +11,11 @@ bool SBDeck::captureWaveformFrame(
         ? static_cast<double>(
             previewFrame_.load(std::memory_order_acquire))
         : predictedFrame(update.targetPresentationTimestamp);
-    frame.submittedFrame = static_cast<uint64_t>(
-        std::llround(std::max(0.0, frame.exactFrame)));
     frame.submittedGeneration =
         renderGeneration_.load(std::memory_order_acquire);
     frame.rate = std::max(1.0, sampleRate_.load(std::memory_order_acquire));
+    frame.submittedFrame = static_cast<uint64_t>(
+        std::llround(std::max(0.0, frame.exactFrame)));
     frame.drawableScale = static_cast<float>(
         update.drawable.texture.width / std::max(1.0, size.width));
     Uniforms &uniforms = frame.uniforms;
@@ -127,6 +127,24 @@ bool SBDeck::captureWaveformFrame(
         frame.hasCurrentBeat = rulerPosition(frame.presentation.frame / frame.rate, frame.currentBeat);
     }
     setUniformPosition(uniforms, frame.presentation.frame, frame.rate);
+    if (uniforms.waveformMode == 2u && frame.waveBuffer && uniforms.sampleCount) {
+        // Both passes run in order on one command queue. A resize replaces the
+        // texture; already encoded frames retain their original allocation.
+        id<MTLTexture> target = update.drawable.texture;
+        if (!rgbSurface_ || rgbSurface_.width != target.width || rgbSurface_.height != target.height) {
+            MTLTextureDescriptor *descriptor = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:target.pixelFormat
+                width:target.width height:target.height mipmapped:NO];
+            descriptor.storageMode = MTLStorageModePrivate;
+            descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            rgbSurface_ = [device_ newTextureWithDescriptor:descriptor];
+            if (!rgbSurface_) {
+                setError(-43, "Metal RGB surface allocation failed");
+                return false;
+            }
+        }
+        frame.rgbSurface = rgbSurface_;
+    }
     return true;
 }
 
@@ -350,7 +368,7 @@ void SBDeck::encodeWaveformFrame(
     const Uniforms &uniforms = frame.uniforms;
     MTLRenderPassDescriptor *pass =
         [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = drawable.texture;
+    pass.colorAttachments[0].texture = frame.rgbSurface ? frame.rgbSurface : drawable.texture;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     // Clear values for an sRGB attachment are linear-light inputs.
@@ -367,6 +385,8 @@ void SBDeck::encodeWaveformFrame(
         id<MTLRenderPipelineState> surfacePipeline = pipeline_;
         if (uniforms.waveformMode == 0u) {
             surfacePipeline = surfacePipelines_[uniforms.threeBandActive ? 1 : 0];
+        } else if (uniforms.waveformMode == 2u && !uniforms.threeBandActive) {
+            surfacePipeline = rgbSurfacePipeline_;
         } else if (uniforms.waveformMode == 3u && uniforms.threeBandActive) {
             surfacePipeline = surfacePipelines_[2];
         }
@@ -388,6 +408,17 @@ void SBDeck::encodeWaveformFrame(
             offset:0 atIndex:9];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle
                     vertexStart:0 vertexCount:3];
+    }
+    if (frame.rgbSurface) {
+        // Resolve the current waveform before drawing sharp guides and cues.
+        [encoder endEncoding];
+        pass.colorAttachments[0].texture = drawable.texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        [encoder setRenderPipelineState:rgbResolvePipeline_];
+        [encoder setFragmentTexture:frame.rgbSurface atIndex:0];
+        [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     }
     // Snapshot the small cue-position index with its marker buffer.
     // Exact coincident grid stems yield to cues before edge blending.

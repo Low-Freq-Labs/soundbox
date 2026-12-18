@@ -2840,18 +2840,16 @@ class StockIpodUI(unittest.TestCase):
                     capacity_bytes=256_000_000_000)),
             ):
                 _win._on_devices_scanned(rows)
-                self.assertEqual(_win.device_tree.topLevelItemCount(), 2)
+                self.assertEqual(_win.device_tree.topLevelItemCount(), 1)
 
                 self.assertNotIn("Loading", _win.device_tree.topLevelItem(0).text(0))
                 self.assertFalse(_win.device_tree.topLevelItem(0).isDisabled())
                 self.assertEqual(_win.device_tree.topLevelItem(0).data(0,DEVROLE_ROLE),'')
-                self.assertEqual(_win.device_tree.topLevelItem(1).data(0,DEVPATH_ROLE),dev)
-                self.assertEqual(_win.device_tree.topLevelItem(1).data(0,DEVROLE_ROLE),'ipod_usb')
                 # Preload completion clears the bottom loading status.
                 _win._stock_view_cache[dev] = (object(), None)
                 _win._on_devices_scanned(rows)
 
-            self.assertEqual(_win.device_tree.topLevelItemCount(), 2)
+            self.assertEqual(_win.device_tree.topLevelItemCount(), 1)
             item = _win.device_tree.topLevelItem(0)
             self.assertEqual(item.data(0, DEVPATH_ROLE), dev)
             self.assertEqual(item.text(0),

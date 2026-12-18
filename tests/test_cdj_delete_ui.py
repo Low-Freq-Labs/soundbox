@@ -82,12 +82,16 @@ class CdjDeleteUI(unittest.TestCase):
         worker=host.started[-1][0];self.workers.append(worker)
         worker.run();worker.finished.emit();return worker
 
-    def test_both_roles_read_fresh_confirm_once_then_plan_and_commit_captured_delete(self):
+    def test_generic_usb_read_fresh_confirm_once_then_plan_and_commit_captured_delete(self):
         for role in ('generic_usb','ipod_usb'):
             with self.subTest(role=role):
                 host=self.host(role);self.prepare.reset_mock();self.commit.reset_mock();self.question.reset_mock()
                 host._begin_cdj_delete(host.dev,['11'],target_role=role)
                 self.reader.assert_not_called();self.prepare.assert_not_called();self.question.assert_not_called()
+                if role == 'ipod_usb':
+                    self.assertEqual(host.started, [])
+                    self.commit.assert_not_called()
+                    continue
                 self.deliver(host)
                 self.question.assert_called_once()
                 self.assertIn('Folder / Selected',self.question.call_args.args[2])
@@ -109,7 +113,7 @@ class CdjDeleteUI(unittest.TestCase):
         from desktop.device_export_footer import ExportPanel
         host = self.host()
         footer = host._device_export_footer
-        other = ('other', 'ipod_usb', 1)
+        other = ('other', 'generic_usb', 1)
         failed = ExportPanel(host)
         footer.register(other, 'Other · USB', failed)
         footer.begin(other)
@@ -176,9 +180,9 @@ class CdjDeleteUI(unittest.TestCase):
     def test_discovery_deferral_keeps_role_and_refuses_same_path_replacement(self):
         for replaced in (False,True):
             with self.subTest(replaced=replaced):
-                host=self.host('ipod_usb');pending=[]
+                host=self.host('generic_usb');pending=[]
                 host._defer_device_operation_until_scan_finishes.side_effect=lambda callback,**_:pending.append(callback) or True
-                host._begin_cdj_delete(host.dev,['11'],target_role='ipod_usb')
+                host._begin_cdj_delete(host.dev,['11'],target_role='generic_usb')
                 self.assertEqual(host.started,[])
                 if replaced:host._device_mount_tokens[host.dev]=8
                 host._defer_device_operation_until_scan_finishes.side_effect=None
@@ -187,7 +191,7 @@ class CdjDeleteUI(unittest.TestCase):
                 self.assertEqual(bool(host.started),not replaced)
                 if not replaced:
                     self.deliver(host);self.deliver(host)
-                    self.assertEqual(self.prepare.call_args.kwargs['target_role'],'ipod_usb')
+                    self.assertEqual(self.prepare.call_args.kwargs['target_role'],'generic_usb')
                     host.started[-1][0].cancel();self.deliver(host)
 
     def test_chooser_uses_fresh_folder_and_playlist_rows_and_cancel_never_shows_delete_confirmation(self):
@@ -197,13 +201,18 @@ class CdjDeleteUI(unittest.TestCase):
         self.assertEqual(chooser.call_args.args[0],{'10':'Folder (folder)','11':'Folder / Selected','12':'Keep'})
         dialog.deleteLater.assert_called_once();self.question.assert_not_called();self.prepare.assert_not_called()
 
-    def test_explicit_empty_folder_is_confirmed_and_sent_as_exact_root_for_both_roles(self):
+    def test_explicit_empty_folder_is_confirmed_and_sent_as_exact_root_for_generic_usb(self):
         self.native=replace(self.native,playlists=(CdjPlaylist('4','0','SETS',True,()),
             CdjPlaylist('5','4','HAMDI',True,())))
         for role in ('generic_usb','ipod_usb'):
             with self.subTest(role=role):
                 host=self.host(role);self.prepare.reset_mock();self.question.reset_mock()
                 host._begin_cdj_delete(host.dev,['5'],target_role=role)
+                if role == 'ipod_usb':
+                    self.assertEqual(host.started, [])
+                    self.question.assert_not_called()
+                    self.prepare.assert_not_called()
+                    continue
                 self.deliver(host)
                 self.assertIn('SETS / HAMDI (folder)',self.question.call_args.args[2])
                 self.assertIn('subfolders',self.question.call_args.args[2])
@@ -221,10 +230,10 @@ class CdjDeleteUI(unittest.TestCase):
     def test_role_remount_source_and_restore_changes_block_after_read(self):
         for mutation in ('role','mount','source','restore'):
             with self.subTest(mutation=mutation):
-                host=self.host('ipod_usb');self.question.reset_mock()
+                host=self.host('generic_usb');self.question.reset_mock()
                 host._state_repository=SimpleNamespace(generation=1,area=SimpleNamespace(generation=1))
-                host._begin_cdj_delete(host.dev,['11'],target_role='ipod_usb')
-                if mutation=='role':host._current_device_role=''
+                host._begin_cdj_delete(host.dev,['11'],target_role='generic_usb')
+                if mutation=='role':host._current_device_role='ipod_usb'
                 elif mutation=='mount':host._device_mount_tokens[host.dev]=8
                 elif mutation=='source':host.lib.source_library_id='different'
                 else:host._state_repository.area.generation=2
@@ -232,29 +241,29 @@ class CdjDeleteUI(unittest.TestCase):
         self.prepare.assert_not_called();self.commit.assert_not_called()
 
     def test_change_during_confirmation_and_after_plan_prevents_commit_and_closes_plan(self):
-        host=self.host('ipod_usb')
-        def change(*_args):host._current_device_role='';return QMessageBox.Yes
+        host=self.host('generic_usb')
+        def change(*_args):host._current_device_role='ipod_usb';return QMessageBox.Yes
         self.question.side_effect=change
-        host._begin_cdj_delete(host.dev,['11'],target_role='ipod_usb');self.deliver(host)
+        host._begin_cdj_delete(host.dev,['11'],target_role='generic_usb');self.deliver(host)
         self.prepare.assert_not_called()
-        self.question.side_effect=None;host=self.host('ipod_usb')
-        host._begin_cdj_delete(host.dev,['11'],target_role='ipod_usb');self.deliver(host)
+        self.question.side_effect=None;host=self.host('generic_usb')
+        host._begin_cdj_delete(host.dev,['11'],target_role='generic_usb');self.deliver(host)
         plan_worker=host.started[-1][0];self.workers.append(plan_worker);plan_worker.run()
         host._device_mount_tokens[host.dev]=8;plan_worker.finished.emit()
         self.plan.close.assert_called_once();self.commit.assert_not_called()
 
     def test_late_role_change_before_commit_does_not_publish_or_repaint_stock_page(self):
-        host=self.host('ipod_usb');host._begin_cdj_delete(host.dev,['11'],target_role='ipod_usb')
+        host=self.host('generic_usb');host._begin_cdj_delete(host.dev,['11'],target_role='generic_usb')
         self.deliver(host);self.deliver(host)
-        host._current_device_role='';self.deliver(host)
+        host._current_device_role='ipod_usb';self.deliver(host)
         self.commit.assert_not_called();self.plan.close.assert_called_once()
         host._present_usb_device.assert_not_called()
 
     def test_success_keeps_delete_intent_without_repainting_new_stock_selection(self):
-        host=self.host('ipod_usb');host._begin_cdj_delete(host.dev,['11'],target_role='ipod_usb')
+        host=self.host('generic_usb');host._begin_cdj_delete(host.dev,['11'],target_role='generic_usb')
         self.deliver(host);self.deliver(host)
         worker=host.started[-1][0];self.workers.append(worker);worker.run()
-        host._current_device_role='';worker.finished.emit()
+        host._current_device_role='ipod_usb';worker.finished.emit()
         self.assertEqual(host._device_export_footer.stack.visible_panels[0].caption.text(),'Playlist delete complete ✓')
         host._present_usb_device.assert_not_called()
 

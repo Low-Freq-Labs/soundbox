@@ -282,11 +282,6 @@ class DeviceNavigationPublication(unittest.TestCase):
             stock=kind in ('stock_ipod','dual_boot');rockbox=kind in ('rockbox','dual_boot')
             profile=DeviceProfile(kind,kind,'msdos',rockbox,stock,rockbox,stock,False)
             w._device_profiles[path]=profile;rows.append((kind,item))
-            if stock:
-                companion=QTreeWidgetItem([kind+' USB']);companion.setData(0,DEVPATH_ROLE,path)
-                companion.setData(0,DEVROLE_ROLE,'ipod_usb');w.device_tree.addTopLevelItem(companion)
-                w._usb_view_cache[path]=replace(w._usb_view_cache['/synthetic/ACTIVE'],target=Path(path))
-                w._usb_device_rows[path]=(kind,500,None,profile);rows.append((kind+' USB',companion))
         w.resize(1240,1100);w.show();w._sidebar_split.setSizes([180,500]);self.app.processEvents()
         self.addCleanup(w.hide)
         return active,rows
@@ -308,11 +303,7 @@ class DeviceNavigationPublication(unittest.TestCase):
     def test_real_right_context_preserves_browser_location_for_every_device_role(self):
         w=self.window;active,rows=self.context_devices();tree=w.device_tree
         for kind,item in rows:
-            other=next((sibling for _kind,sibling in rows
-                        if sibling.data(0,DEVPATH_ROLE)==item.data(0,DEVPATH_ROLE)
-                        and (sibling.data(0,DEVROLE_ROLE) or '')!=(item.data(0,DEVROLE_ROLE) or '')),None)
-            origins=[None,active,item]+([other] if other is not None else [])
-            for origin in origins:
+            for origin in (None,active,item):
                 with self.subTest(kind=kind,origin=None if origin is None else origin.text(0)):
                     if origin is None:self.context_collection()
                     else:w._on_device_click(origin,0)
@@ -347,7 +338,7 @@ class DeviceNavigationPublication(unittest.TestCase):
     def test_context_browse_publishes_exact_attached_role_after_rebuild_and_ignores_disconnection(self):
         w=self.window;active,rows=self.context_devices();tree=w.device_tree
         target=next(item for kind,item in rows if kind=='stock_ipod')
-        sibling=next(item for kind,item in rows if kind=='stock_ipod USB')
+        sibling=next(item for kind,item in rows if kind=='generic_usb')
         for origin in (None,active,sibling):
             if origin is None:self.context_collection()
             else:w._on_device_click(origin,0)
@@ -503,8 +494,8 @@ class DeviceNavigationPublication(unittest.TestCase):
         profile = pages._delete_profile
         chosen = bar.value()
         self.apply_usb_snapshot(pages, snapshot,
-            profile=SimpleNamespace(kind='ipod_usb', has_stock_ipod=True,
-                                    has_rockbox=False, cdj_export=True))
+            profile=SimpleNamespace(kind='rockbox', has_stock_ipod=False,
+                                    has_rockbox=True, cdj_export=False))
         self.apply_usb_snapshot(pages, snapshot, profile=profile)
         self.app.processEvents()
         self.assertEqual(bar.value(), chosen)

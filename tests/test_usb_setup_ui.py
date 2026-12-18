@@ -114,12 +114,12 @@ class UsbSetupUi(unittest.TestCase):
         self.controller.poll();self.assertFalse(self.controller.seen)
         self.host._begin_cdj_initialize.assert_not_called()
 
-    def test_ipod_companion_offer_names_volume_and_dispatches_only_usb_role(self):
+    def test_obsolete_ipod_offer_cannot_dispatch_setup(self):
         self.host._device_profiles[self.path]=DeviceProfile('stock_ipod','iTunes','fat32',False,True,False,True,True)
         self.host._usb_device_rows[self.path]=('SONNY',1000,None,self.host._device_profiles[self.path])
         proof=replace(self.proof,target_role='ipod_usb',ipod_control_identity=(self.token,100))
-        self.queue((*self.observation[:3],'ipod_usb',proof));self.answer(True)
-        self.host._begin_cdj_initialize.assert_called_once_with(self.path,target_role='ipod_usb',expected_setup=proof)
+        self.queue((*self.observation[:3],'ipod_usb',proof))
+        self.host._begin_cdj_initialize.assert_not_called()
 
     def test_busy_batch_restore_initial_loading_and_other_modal_defer_offer(self):
         guards=(('_export_batch',{'active':True}),('_state_maintenance',True),('_state_publication',True),

@@ -44,7 +44,7 @@ class FooterMatrixCocoa(unittest.TestCase):
 
     def start_five(self):
         keys = []
-        roles = [('Deck', 'ipod'), ('Deck', 'ipod_usb'), ('A', 'generic_usb'),
+        roles = [('Deck', 'ipod'), ('USB C', 'generic_usb'), ('A', 'generic_usb'),
                  ('Long removable volume name', 'generic_usb'), ('B', 'ipod')]
         for name, role in roles:
             path = '/synthetic/' + name

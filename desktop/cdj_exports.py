@@ -156,9 +156,9 @@ class CdjExports(QObject):
         coordinator.bind_physical(path, physical_device_key(path, getattr(host, '_mount_snapshot', ())))
         profile = device_target_profile(host._device_profiles.get(path),
                                        '' if target_role == 'generic_usb' else target_role)
-        if (identity is None or identity.mount_token != host._device_mount_tokens.get(path)
+        if (target_role != 'generic_usb' or identity is None or identity.mount_token != host._device_mount_tokens.get(path)
                 or not facts.volume_uuid or not facts.writable or profile is None
-                or profile.kind not in {'generic_usb', 'ipod_usb'} or not profile.cdj_export
+                or profile.kind != 'generic_usb' or not profile.cdj_export
                 or drop_target is not None and drop_target != (identity.mount_token, facts.volume_uuid)
                 or path in getattr(host, '_usb_format_volumes', ())):
             host._flash_status('USB changed or unavailable; choose the connected target again', 15)
@@ -960,9 +960,9 @@ class CdjExports(QObject):
     def select_device(self, path, role):
         profile = device_target_profile(self.host._device_profiles.get(path), role)
         identity = self.host._device_coordinator.mounts.get(path)
-        key = (path, 'ipod_usb' if role == 'ipod_usb' else 'generic_usb',
+        key = (path, 'generic_usb',
                getattr(identity, 'mount_epoch', None))
-        self.footer.select(key if getattr(profile, 'kind', '') in {'generic_usb', 'ipod_usb'} else None)
+        self.footer.select(key if getattr(profile, 'kind', '') == 'generic_usb' else None)
 
     def close(self):
         self.closed = True

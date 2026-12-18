@@ -116,12 +116,12 @@ class ExportDialogTests(unittest.TestCase):
     def drain(self):
         for _ in range(4):self.app.processEvents()
 
-    def test_batch_completion_retains_both_role_summaries_on_one_physical_mount(self):
+    def test_batch_completion_retains_both_summaries_on_separate_devices(self):
         from desktop.app import MainWindow
         host=self.host();batch=host._export_batch
         original=batch['pending'][0]
         stock={**original,'name':'SONNY iPod','kind':'stock_ipod','role':''}
-        usb={**original,'name':'SONNY USB','kind':'generic_usb','role':'ipod_usb'}
+        usb={**batch['pending'][1],'name':'SONNY USB','kind':'generic_usb','role':''}
         for target,summary in ((stock,' · 10 songs'),(usb,' · 7 songs')):
             batch['active']=target
             MainWindow._device_completion_message(host,'Completed','Generated result',summary=summary)

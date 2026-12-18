@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from soundbox.device_profile import DeviceProfile, FAT_FILESYSTEMS, inspect_device
+from soundbox.device_profile import DeviceProfile, inspect_device
 from soundbox.device_readiness import DeviceWriteReadiness, stock_write_readiness
 from soundbox.paths import is_external_device_path
 from soundbox.stock_ipod_identity import StockIdentityObservation, hardware_model, model_from_serial
@@ -95,15 +95,8 @@ def _volume_writable(info: dict) -> bool:
 
 
 def device_target_profile(profile, role: str = ''):
-    """Project an explicit export role without changing physical protection."""
-    if role in ('', None):
-        return profile
-    if (role != 'ipod_usb' or not isinstance(profile, DeviceProfile)
-            or not profile.has_stock_ipod
-            or profile.filesystem not in FAT_FILESYSTEMS | {'exfat'}):
-        return None
-    return replace(profile, kind='ipod_usb', label='USB', stock_preview=False,
-                   stock_write=False, has_stock_ipod=True, rockbox_export=False)
+    """Only the mounted profile is selectable. Reject stale secondary roles."""
+    return profile if role in ('', None) else None
 
 
 def device_export_readiness(profile, facts: DeviceFacts, mount_token: int, *,
@@ -121,12 +114,12 @@ def device_export_readiness(profile, facts: DeviceFacts, mount_token: int, *,
             filesystem=getattr(profile, 'filesystem', '') or getattr(stock_snapshot, 'filesystem', ''),
             stock_format=getattr(stock_snapshot if stock_snapshot is not None else profile, 'stock_format', None),
             firewire_guid=facts.firewire_guid)
-    if kind in {'generic_usb', 'ipod_usb'} and getattr(profile, 'cdj_export', False):
+    if kind == 'generic_usb' and getattr(profile, 'cdj_export', False):
         return DeviceWriteReadiness(True, '')
     if kind == 'rockbox' and getattr(profile, 'rockbox_export', False):
         return DeviceWriteReadiness(True, '')
     reason = ('Rockbox export requires FAT32' if kind == 'rockbox'
-              else 'USB export requires FAT32 or exFAT' if kind in {'generic_usb', 'ipod_usb'}
+              else 'USB export requires FAT32 or exFAT' if kind == 'generic_usb'
               else 'This device layout does not support export')
     return DeviceWriteReadiness(False, reason)
 
@@ -463,6 +456,13 @@ def device_profile(path) -> DeviceProfile:
                     (str(info.get('MediaType') or '').casefold() == 'ipod'
                      or (Path(key) / 'iPod_Control').is_dir()) else {})
         profile = inspect_device(key, device_fs(key), firewire_guid=hardware.get('firewire_guid', ''))
+        if profile.kind == 'generic_usb' and str(info.get('MediaType') or '').casefold() == 'ipod':
+            # A restoring iPod can mount before its library appears. Keep it out
+            # of CDJ routing and leave the provisional profile uncached.
+            return replace(profile, kind='stock_ipod', label='iTunes', has_stock_ipod=True,
+                           stock_preview=True, rockbox_export=False)
+        if profile.kind == 'stock_ipod' and profile.stock_format is None:
+            return profile
         if not (getattr(profile.stock_format, 'requires_fwid', False)
                 and not hardware.get('firewire_guid')):
             _PROFILE_CACHE[key] = profile
@@ -644,7 +644,8 @@ def list_devices(*, skip_paths=(), only_paths=None) -> list[tuple[str, str, int 
                 profile=_PROFILE_CACHE.get(key)
                 if profile is None or profile.kind=='generic_usb':
                     _PROFILE_CACHE.pop(key,None)
-                    retry |= device_profile(key).kind=='generic_usb'
+                    observed = device_profile(key)
+                    retry |= observed.kind == 'stock_ipod' and observed.stock_format is None
             try:
                 st = os.statvfs(d)
                 free = st.f_bavail * st.f_frsize

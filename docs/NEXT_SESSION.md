@@ -1,8 +1,8 @@
 # Current scope
 
-[SoundBox 238](HANDOFF.md) is installed and launch-verified. The full release
+[SoundBox 239](HANDOFF.md) is installed and launch-verified. The complete release
 gate passed. Saved curation matched the pre-install capture. No test owns a
-device. Sonny will handle any physical reformatting.
+device. Occasional visual hitches remain accepted for this installation.
 
 Preserve the earlier partial-cancel journals and any unretired rollback payloads.
 Their original disposal evidence was never persisted. Never reconstruct disposal

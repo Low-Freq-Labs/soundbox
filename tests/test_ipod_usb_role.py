@@ -1,4 +1,4 @@
-"""An explicit USB companion preserves physical iPod identity and lazy reads."""
+"""iPods have one firmware target and never request a CDJ snapshot."""
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -27,14 +27,7 @@ class IpodUsbRoleCapabilities(unittest.TestCase):
                     self.assertEqual(original.to_dict(),before)
                     self.assertIs(devices.device_target_profile(original,''),original)
                     self.assertIs(devices.device_target_profile(original,None),original)
-                    self.assertEqual((usb.kind,usb.label),('ipod_usb','USB'))
-                    self.assertTrue(usb.cdj_export)
-                    self.assertTrue(usb.has_stock_ipod)
-                    self.assertEqual(usb.has_rockbox,original.has_rockbox)
-                    self.assertFalse(usb.stock_preview);self.assertFalse(usb.stock_write)
-                    self.assertFalse(usb.rockbox_export)
-                    self.assertEqual(usb.library_persistent_id,original.library_persistent_id)
-                    self.assertIs(usb.stock_format,original.stock_format)
+                    self.assertIsNone(usb)
                     self.assertFalse(original.cdj_export)
 
     def test_unknown_role_unavailable_filesystem_and_non_ipod_never_gain_companion(self):
@@ -47,7 +40,7 @@ class IpodUsbRoleCapabilities(unittest.TestCase):
 
     def test_usb_readiness_uses_volume_guards_independently_of_stock_writer_admission(self):
         original=replace(physical(),stock_write=False,stock_format=None)
-        usb=devices.device_target_profile(original,'ipod_usb')
+        usb=replace(original,kind='generic_usb',has_stock_ipod=False)
         facts=devices.DeviceFacts(volume_uuid='generated-volume',writable=True)
         self.assertTrue(devices.device_export_readiness(usb,facts,41).ready)
         self.assertFalse(devices.device_export_readiness(original,facts,41).ready)
@@ -87,26 +80,26 @@ class IpodUsbRoleScan(unittest.TestCase):
         self.assertIs(worker.results[0][4],self.profile)
         self.assertTrue(worker.stock_detected)
 
-    def test_prepared_companion_survives_native_dashboard_warmup_without_reread(self):
+    def test_native_dashboard_warmup_never_prepares_usb(self):
         initial = self.run_worker(lib=None, prepare_usb=True)
         second = self.run_worker(lib=None, prepare_usb=True, usb_views=initial.usb_snapshots)
-        self.native.assert_called_once_with(self.path, self.token, self.facts)
-        self.assertIs(second.usb_snapshots[self.path], initial.usb_snapshots[self.path])
+        self.native.assert_not_called()
+        self.assertEqual(second.usb_snapshots, {})
         self.assertIs(second.results[0][4], self.profile)
 
     def test_explicit_usb_catalog_read_keeps_physical_result_and_existing_stock_drift(self):
         worker=self.run_worker(lib=object(),usb_requests={self.path})
-        self.native.assert_called_once_with(self.path,self.token,self.facts)
+        self.native.assert_not_called()
         self.filesystem.assert_not_called();self.drift.assert_called_once()
         self.assertIs(worker.results[0][4],self.profile)
         self.assertEqual(worker.results[0][3],2)
-        self.assertIs(worker.usb_snapshots[self.path],self.native.return_value)
+        self.assertNotIn(self.path,worker.usb_snapshots)
 
     def test_idle_usb_cache_reuse_does_not_probe_or_refresh_native_catalog(self):
         cached=SimpleNamespace(mount_token=self.token)
         worker=self.run_worker(lib=None,known_paths={self.path},usb_views={self.path:cached})
         self.native.assert_not_called();self.filesystem.assert_not_called();self.drift.assert_not_called()
-        self.assertIs(worker.usb_snapshots[self.path],cached)
+        self.assertNotIn(self.path,worker.usb_snapshots)
         self.assertIs(worker.results[0][4],self.profile)
 
     def test_stale_usb_cache_waits_for_explicit_request_even_during_stock_discovery(self):
@@ -117,9 +110,10 @@ class IpodUsbRoleScan(unittest.TestCase):
         self.assertNotIn(self.path,worker.usb_snapshots)
         self.assertEqual(worker.results[0][3],2)
 
-    def test_usb_catalog_failure_stays_in_usb_snapshot_and_keeps_stock_profile(self):
+    def test_usb_catalog_failure_is_unreachable_for_stock_profile(self):
         self.native.side_effect=ValueError('Generated native USB catalog unavailable')
         worker=self.run_worker(lib=None,usb_requests={self.path})
-        self.assertIn('Generated native USB catalog unavailable',worker.usb_snapshots[self.path].error)
+        self.native.assert_not_called()
+        self.assertEqual(worker.usb_snapshots,{})
         self.assertIs(worker.results[0][4],self.profile)
         self.assertIsNone(worker.results[0][3])

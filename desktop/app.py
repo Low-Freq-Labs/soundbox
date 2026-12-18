@@ -6241,7 +6241,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             rows.append((label, path, free, status, kind))
         self._on_devices_scanned(rows, mount_tokens=dict(self._device_mount_tokens))
         pages = vars(self).get('stock_ipod_pages')
-        if pending and pages is not None and dev == self._current_device_path and self._current_device_role != 'ipod_usb':
+        if pending and pages is not None and dev == self._current_device_path and self._current_device_role == '':
             detail = ('Playlist order is saved locally and needs Sync' if order is not None else
                       'An unfinished export retains its full source selection')
             pages.set_sync_status('local_changes', detail, changes,
@@ -6283,8 +6283,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if target:
             if domain is None:
                 profile = self._device_profiles.get(target)
-                role = getattr(self, '_current_device_role', '') if target == self._current_device_path else ''
-                domain = ('cdj' if role == 'ipod_usb' or getattr(profile, 'kind', '') == 'generic_usb'
+                domain = ('cdj' if getattr(profile, 'kind', '') == 'generic_usb'
                           else 'ipod' if getattr(profile, 'kind', '') in {'stock_ipod', 'dual_boot', 'rockbox'}
                           else 'device')
             pending = getattr(self, '_pending_device_operation_binding', None)
@@ -6360,8 +6359,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         dev = self._current_device_path
         profile = MainWindow._current_device_profile(self)
         kind = getattr(profile, 'kind', '')
-        if kind in {'generic_usb', 'ipod_usb'}:
-            self._show_export_dialog((dev, 'ipod_usb') if kind == 'ipod_usb' else dev)
+        if kind == 'generic_usb':
+            self._show_export_dialog(dev)
             return
         native = vars(self).get('_ipod_exports')
         if native is not None and native.owned(dev):
@@ -6386,14 +6385,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             getattr(self,'_current_device_role',''))
 
     def _device_sidebar_rows(self,devs):
-        from .devices import device_target_profile
-        rows=[]
-        for name,path,free,drift,profile in devs:
-            rows.append((name,path,free,drift,profile,''))
-            companion=device_target_profile(profile,'ipod_usb')
-            if companion is not None:
-                rows.append((name,path,free,0,companion,'ipod_usb'))
-        return rows
+        return [(name, path, free, drift, profile, '') for name, path, free, drift, profile in devs]
 
     def _device_format_reserved(self, path):
         formatter = getattr(self, '_usb_format_device', '')
@@ -6431,7 +6423,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         # Formatting reserves its own drive. The ordinary export lane remains
         # available for another connected USB, using only cached target facts.
         if (getattr(self, 'device_sync_btn', None) is not None
-                and getattr(MainWindow._current_device_profile(self), 'kind', '') in {'generic_usb','ipod_usb'}):
+                and getattr(MainWindow._current_device_profile(self), 'kind', '') == 'generic_usb'):
             export_ready = bool(self._current_device_path) and not (
                 self._device_operation_owned(self._current_device_path)
                 or getattr(self, '_export_batch', None))
@@ -6446,7 +6438,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             caption = 'Export'
             if button.text() != caption:
                 button.setText(caption)
-            if ready and kind in {'stock_ipod', 'dual_boot','ipod_usb'}:
+            if ready and kind in {'stock_ipod', 'dual_boot'}:
                 from .devices import device_export_readiness
                 cached = self._stock_view_cache.get(self._current_device_path)
                 readiness = device_export_readiness(profile,
@@ -6455,7 +6447,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     stock_snapshot=cached[0] if cached is not None else None)
                 button.setEnabled(readiness.ready)
                 button.setToolTip(readiness.reason)
-            if kind in {'stock_ipod', 'dual_boot', 'rockbox', 'generic_usb', 'ipod_usb'}:
+            if kind in {'stock_ipod', 'dual_boot', 'rockbox', 'generic_usb'}:
                 from .devices import device_export_readiness
                 dev = self._current_device_path
                 cached = getattr(self, '_stock_view_cache', {}).get(dev)
@@ -6472,7 +6464,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     and not self._shutting_down and not getattr(self, '_state_maintenance', False)
                     and not MainWindow._device_format_reserved(self, dev) and not unknown_activity and not settings_busy
                     and not self._device_coordinator.eject_pending
-                    and (kind not in {'generic_usb', 'ipod_usb'} or dev not in vars(self).get('_usb_orders', {})))
+                    and (kind != 'generic_usb' or dev not in vars(self).get('_usb_orders', {})))
                 button.setEnabled(accepting and readiness.ready)
                 button.setToolTip(readiness.reason if not readiness.ready else '')
             if self.lib is None:
@@ -6486,10 +6478,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             usb_pages=self.__dict__.get('usb_device_pages')
             if usb_pages is not None:
                 usb_pages.set_primary_action('Export',
-                    button.isEnabled() and kind in {'generic_usb','ipod_usb'},button.toolTip())
+                    button.isEnabled() and kind == 'generic_usb',button.toolTip())
             delete_gate=getattr(usb_pages,'set_playlist_deletion_available',None)
             if delete_gate is not None:
-                delete_gate(bool(self._current_device_path) and kind in {'generic_usb','ipod_usb'}
+                delete_gate(bool(self._current_device_path) and kind == 'generic_usb'
                             and not self._device_operation_owned(self._current_device_path, domain='cdj'))
             reformat_gate=getattr(usb_pages,'set_reformat_available',None)
             if reformat_gate is not None:
@@ -6781,7 +6773,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             LOG.info('Stock iPod status changed: device=%s state=%s local_changes=%s kinds=%s detail=%s',
                 dev,status.state,status.local_changes,getattr(status,'change_summary',()),status.detail)
             self._stock_view_cache[dev] = (snapshot,cached[1])
-            if dev == self._current_device_path and getattr(self,'_current_device_role','')!='ipod_usb':
+            if dev == self._current_device_path and getattr(self,'_current_device_role','') == '':
                 self._stock_snapshot = snapshot
                 self.stock_ipod_pages.set_sync_status(status.state,status.detail,
                     status.local_changes,status.committed_at)
@@ -6927,8 +6919,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             if snapshot.mount_token != self._device_mount_tokens.get(path, 0):
                 self._usb_view_cache.pop(path, None)
         if (self._current_device_path in self._usb_device_rows
-                and (getattr(self,'_current_device_role','')=='ipod_usb'
-                     or not getattr(self._device_profiles.get(self._current_device_path), 'has_stock_ipod', False))):
+                and not getattr(self._device_profiles.get(self._current_device_path), 'has_stock_ipod', False)):
             self._present_usb_device(self._current_device_path)
         stale_stock_paths = (
             set(self._stock_view_cache)
@@ -7065,16 +7056,14 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         fs = device_fs(path) or "unknown"
         size = human(capacity) if capacity > 0 else 'unavailable'
         tip = f"{path}\nFilesystem: {fs} · Capacity: {size} · {human(free)} free"
-        if getattr(profile, 'kind', '') not in {'generic_usb','ipod_usb'}:
+        if getattr(profile, 'kind', '') != 'generic_usb':
             if drift is None:tip += '\nSync status pending'
             elif drift:tip += '\n⚠ Sync needed'
         if profile is not None:
             tip += f"\nDetected layout: {profile.label}"
             if profile.model:
                 tip += f" ({profile.model})"
-            if profile.kind=='ipod_usb':
-                tip+='\nExport selected playlists as a rekordbox/CDJ USB.'
-            elif profile.has_rockbox and profile.rockbox_export:
+            if profile.has_rockbox and profile.rockbox_export:
                 if profile.kind == "dual_boot":
                     tip += (
                         "\nComposite single-copy dual sync is available: "
@@ -7116,7 +7105,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self.device_sync_btn.setText('Export')
             stock = bool(
                 profile is not None
-                and getattr(profile, "has_stock_ipod", False) and role!='ipod_usb')
+                and getattr(profile, "has_stock_ipod", False) and role == '')
             from .usb_preferences import USB_TABS
             labels = ('Device', 'Songs', 'Playlists') if stock else USB_TABS
             for index, button in enumerate(self.device_tab_buttons):
@@ -7156,9 +7145,6 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if row is None:
             row = (Path(dev).name, None, self._drift_cache.get(dev), self._device_profiles.get(dev))
         name, free, drift, profile = row
-        if dev==self._current_device_path and getattr(self,'_current_device_role','')=='ipod_usb':
-            profile=MainWindow._current_device_profile(self)
-            drift=0
         snapshot=self._usb_view_cache.get(dev)
         if snapshot is None:
             from .usb_device_view import UsbSnapshot
@@ -7188,7 +7174,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         profile=MainWindow._current_device_profile(self)
         if (not ids or not self._current_device_path or self.stack.currentIndex()!=1
                 or self.device_content_stack.currentIndex()!=2
-                or getattr(profile,'kind','') not in {'generic_usb','ipod_usb'}
+                or getattr(profile,'kind','') != 'generic_usb'
                 or self._device_operation_owned(self._current_device_path, domain='cdj')):
             return
         self._begin_cdj_delete(self._current_device_path,list(ids),
@@ -7242,7 +7228,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
     def _sync_device_tab_header(self,index,*,surface):
         """Only the visible device surface may publish its restored page tab."""
         if self.device_content_stack.currentIndex()!=surface:return
-        if surface==1 and getattr(self,'_current_device_role','')=='ipod_usb':return
+        if surface==1 and getattr(self,'_current_device_role','') != '':return
         buttons=self.device_tab_buttons
         if not buttons:return
         index=max(0,min(len(buttons)-1,int(index)))
@@ -7588,7 +7574,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         # The accepted export may have started from Collection or another
         # device. Its cached native catalog must still become current before
         # completion, without changing the page the user is viewing.
-        if dev == self._current_device_path and getattr(self,'_current_device_role','')!='ipod_usb':
+        if dev == self._current_device_path and getattr(self,'_current_device_role','') == '':
             self.stock_ipod_pages.set_loading(preserve_page=True)
 
         self._read_stock_device_view(
@@ -7932,7 +7918,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         from soundbox.stock_ipod_info import StockIpodSnapshot
         if isinstance(result, Exception):
             self._fail_initial_ipod_preload(dev)
-            if dev != self._current_device_path or getattr(self,'_current_device_role','')=='ipod_usb':
+            if dev != self._current_device_path or getattr(self,'_current_device_role','') != '':
                 LOG.warning("iPod dashboard preload failed for %s: %s", dev, result,
                     exc_info=(type(result), result, result.__traceback__))
                 return
@@ -7965,7 +7951,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             result, composite_data = result[:2]
         if not isinstance(result, StockIpodSnapshot):
             self._fail_initial_ipod_preload(dev)
-            if dev != self._current_device_path or getattr(self,'_current_device_role','')=='ipod_usb':
+            if dev != self._current_device_path or getattr(self,'_current_device_role','') != '':
                 LOG.warning("Unexpected iPod dashboard preload result for %s", dev)
                 return
             preserve_snapshot = bool(
@@ -8024,7 +8010,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._stock_view_warming.discard(dev)
         self._finish_ipod_loading_status()
         self._update_device_action_state()
-        if dev != self._current_device_path or getattr(self,'_current_device_role','')=='ipod_usb':
+        if dev != self._current_device_path or getattr(self,'_current_device_role','') != '':
             LOG.info(
                 "iPod dashboard preloaded: %s (%d tracks, %d playlists)",
                 dev, len(result.tracks), len(result.playlists))
@@ -8077,7 +8063,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         role=item.data(0,DEVROLE_ROLE) or ''
         from .devices import device_target_profile
         profile = device_target_profile(self._device_profiles.get(dev),role)
-        if profile is not None and profile.kind in {'generic_usb','ipod_usb'}:
+        if profile is not None and profile.kind == 'generic_usb':
             busy=self._device_operation_owned()
             actions=[
                     ('Export…',lambda:self._show_export_dialog((dev,role) if role else dev)),
@@ -11756,7 +11742,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if role and profile is None:
             self._flash_status('The selected USB target changed. Choose the connected row again.',15)
             return
-        if profile is not None and profile.kind in {"generic_usb",'ipod_usb'}:
+        if profile is not None and profile.kind == 'generic_usb':
             self._begin_cdj_export(dev, pls, from_drop=True,target_role=role or 'generic_usb')
             return
         if getattr(self,'_export_batch',None) and not _from_export:

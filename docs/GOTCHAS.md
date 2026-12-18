@@ -223,7 +223,7 @@ Use bounded retry, cancellation and captured local bytes for transformation.
   manifest may support normal Sync without walking/hashing all media.
 - Explicit Repair may restore missing owned paths only after proving absence.
   Existing occupants, inaccessible paths and symlinks are not absence.
-- Stock, Rockbox, dual and iPod-USB capabilities are separate. Do not approximate
+- Stock, Rockbox, dual and generic USB capabilities are separate. Do not approximate
   a dual transaction by invoking independent exporters against the same volume.
 - Shared Apple media uses four-letter filenames. Dual exports select the verified
   Rockbox tagged-title viewer setting with exact configuration CAS and journaled

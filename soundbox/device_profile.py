@@ -17,7 +17,6 @@ from .stock_ipod_format import StockWriteFormat, inspect_stock_write_format
 
 
 FAT_FILESYSTEMS = frozenset({"msdos", "fat32", "fat"})
-_STOCK_DATABASES = ("iTunesDB", "iTunesCDB", "Library.itdb")
 
 
 @dataclass(frozen=True)
@@ -36,7 +35,8 @@ class DeviceProfile:
 
     @property
     def cdj_export(self) -> bool:
-        return self.kind in {'generic_usb', 'ipod_usb'} and self.filesystem in FAT_FILESYSTEMS | {'exfat'}
+        return (self.kind == 'generic_usb' and not self.has_stock_ipod and not self.has_rockbox
+                and self.filesystem in FAT_FILESYSTEMS | {'exfat'})
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -122,11 +122,11 @@ def inspect_device(root: str | Path, filesystem: str = "", *, firewire_guid: str
     fs = str(filesystem or "").lower()
     has_rockbox = (base / ".rockbox").is_dir()
     ipod_control = base / "iPod_Control"
-    itunes = ipod_control / "iTunes"
-    has_stock = ipod_control.is_dir() and (
-        itunes.is_dir()
-        or any((itunes / name).is_file() for name in _STOCK_DATABASES)
-    )
+    # A partial Apple layout must never become a CDJ target. Rockbox-only
+    # devices retain their filesystem route until an iTunes library appears.
+    has_control = ipod_control.is_dir()
+    has_itunes = has_control and (ipod_control / 'iTunes').is_dir()
+    has_stock = has_itunes or (has_control and not has_rockbox)
     if has_rockbox and has_stock:
         kind, label = "dual_boot", "iTunes/Rockbox"
     elif has_rockbox:
@@ -137,7 +137,7 @@ def inspect_device(root: str | Path, filesystem: str = "", *, firewire_guid: str
         kind, label = "generic_usb", "USB"
     fat = fs in FAT_FILESYSTEMS
     model = _read_model(base) if has_stock else ""
-    stock_format = _stock_database_format(base, firewire_guid=firewire_guid) if has_stock else None
+    stock_format = _stock_database_format(base, firewire_guid=firewire_guid) if has_itunes else None
     # Routing is derived from the mounted on-disk layout, not from a guessed
     # last-booted firmware. Dual boot uses the separately guarded composite
     # planner; this flag only describes whether the stock half is compatible.
@@ -148,7 +148,7 @@ def inspect_device(root: str | Path, filesystem: str = "", *, firewire_guid: str
         filesystem=fs,
         has_rockbox=has_rockbox,
         has_stock_ipod=has_stock,
-        rockbox_export=fat and kind != "stock_ipod",
+        rockbox_export=fat and has_rockbox,
         stock_preview=has_stock,
         stock_write=stock_write,
         model=model,

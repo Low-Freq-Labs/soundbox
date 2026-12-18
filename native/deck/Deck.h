@@ -199,7 +199,7 @@ private:
 
     // Audio: realtime callback and read-only presentation prediction.
     double predictedFrame(CFTimeInterval presentationTime) const;
-    void updateVisualClock(uint64_t sourceFrame, uint64_t hostTime);
+    void updateVisualClock(uint64_t sourceFrame, uint64_t hostTime, SBPlaybackState::Snapshot playback);
     static OSStatus renderCallback(
         void *refCon,
         AudioUnitRenderActionFlags *,
@@ -339,11 +339,14 @@ private:
     id<MTLCommandQueue> commandQueue_ = nil;
     std::array<id<MTLRenderPipelineState>, 3> surfacePipelines_{};
     id<MTLRenderPipelineState> pipeline_ = nil;
+    id<MTLRenderPipelineState> rgbSurfacePipeline_ = nil;
+    id<MTLRenderPipelineState> rgbResolvePipeline_ = nil;
     id<MTLComputePipelineState> attributePipeline_ = nil;
     id<MTLComputePipelineState> rgbRedOverviewPipeline_ = nil;
     std::shared_ptr<RGBRedOverviewFrame> rgbRedOverview_;
     id<MTLRenderPipelineState> gridPipeline_ = nil;
-    // Display thread owns attribute cache and immutable overview-gain reuse.
+    // Display thread owns attribute cache, RGB scratch and overview-gain reuse.
+    id<MTLTexture> rgbSurface_ = nil;
     id<MTLBuffer> waveAttributeBuffer_ = nil;
     // Upload workers publish complete surfaces under renderMutex_.
     id<MTLBuffer> waveBuffer_ = nil;
@@ -453,7 +456,8 @@ private:
     std::atomic<uint64_t> seekSerial_{0};
     std::atomic<uint64_t> decodedSeekSerial_{0};
     // Audio publishes a sequence-locked clock; display prediction only reads it.
-    std::atomic<bool> visualClockValid_{false};
+    // Only a timestamp published by this exact playback command can drive motion.
+    std::atomic<SBPlaybackState::Snapshot> visualClockPlayback_{0};
     std::atomic<uint64_t> visualStartFrame_{0};
     std::atomic<uint64_t> visualClockSequence_{0};
     std::atomic<uint64_t> visualAnchorHostTime_{0};

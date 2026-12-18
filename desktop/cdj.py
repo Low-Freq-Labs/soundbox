@@ -245,7 +245,7 @@ class CdjDeleteRequest:
                                           '' if self.role=='generic_usb' else self.role)
             return (not host._shutting_down and not getattr(host,'_state_maintenance',False)
                 and host.lib is not None and profile is not None
-                and profile.kind in {'generic_usb','ipod_usb'} and profile.cdj_export
+                and profile.kind == 'generic_usb' and profile.cdj_export
                 and facts.writable and facts.volume_uuid==self.volume_uuid
                 and host._device_mount_tokens.get(self.device,0)==self.token
                 and _delete_scope(host)==self.source
@@ -282,7 +282,7 @@ class CdjInitializeRequest:
             return (not host._shutting_down and not getattr(host,'_state_maintenance',False)
                 and not getattr(host,'_export_batch',None)
                 and host.lib is not None and profile is not None and profile.cdj_export
-                and profile.kind in {'generic_usb','ipod_usb'} and facts.writable
+                and profile.kind == 'generic_usb' and facts.writable
                 and facts.volume_uuid==self.volume_uuid
                 and host._device_mount_tokens.get(self.device,0)==self.token
                 and host._device_coordinator.mounts.get(self.device)==self.mount
@@ -548,7 +548,7 @@ class CdjDeviceMixin:
                                'USB changed after the drop; drop the playlist onto the connected device again',15)
             if getattr(self,'_export_batch',None):self._export_target_result(dev,RuntimeError('USB changed; select the connected device again'))
             return
-        if not profile or profile.kind not in {'generic_usb','ipod_usb'} or not getattr(profile,'cdj_export',profile.rockbox_export) or not facts.writable or not facts.volume_uuid:
+        if not profile or profile.kind != 'generic_usb' or not getattr(profile,'cdj_export',profile.rockbox_export) or not facts.writable or not facts.volume_uuid:
             QMessageBox.warning(self, 'CDJ export unavailable', 'Select a writable FAT32 or exFAT USB.')
             return
         self._release_eject_ready()
@@ -713,7 +713,7 @@ class CdjDeviceMixin:
             self._usb_view_requests.discard(dev)
             current_profile=device_target_profile(getattr(self,'_device_profiles',{}).get(dev),
                                                   getattr(self,'_current_device_role',''))
-            if dev == self._current_device_path and getattr(current_profile,'kind','') in {'generic_usb','ipod_usb'}:
+            if dev == self._current_device_path and getattr(current_profile,'kind','') == 'generic_usb':
                 self._present_usb_device(dev)
         self._update_device_action_state()
         if getattr(self, '_usb_format_device', ''):
@@ -1057,7 +1057,7 @@ class CdjDeviceMixin:
             self._schedule_settings_save('device_views')
 
     def _remember_stock_device_view(self, *_):
-        if getattr(self,'_restoring_stock_view',False) or getattr(self,'_current_device_role','')=='ipod_usb':
+        if getattr(self,'_restoring_stock_view',False) or getattr(self,'_current_device_role','') != '':
             return
         dev = self._current_device_path
         profile = self._device_profiles.get(dev)

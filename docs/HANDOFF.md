@@ -1,18 +1,22 @@
-# Installed SoundBox 238
+# Installed SoundBox 239
 
-Personal build 238 is installed at `/Applications/Soundbox.app`. Build 191 remains
+Personal build 239 is installed at `/Applications/Soundbox.app`. Build 191 remains
 the accepted ground-zero baseline. Guarded installation preserved canonical state,
 referenced records, preferences, permissions and the icon. Normal launch loaded
 3,282 tracks and 86 playlists. The executable and native deck mapped from
 the installed bundle. Saved titles, artists, aliases and other curation matched
-the pre-install capture. Only connection metadata and application preferences changed at launch.
+the pre-install capture. Only the application preference file changed at launch.
 Previous apps and completed installation captures were moved to Trash.
 
 ## Current behavior
 
-Native iPod and CDJ exports have independent target sessions across up to five
-physical devices. Each physical disk has one copy stream; its other role may
-prepare work in the background. Playlist additions extend their existing session
+The approved RGB filters reduce shimmer at each zoom. Playback starts immediately
+and moving frames follow the CoreAudio clock. Occasional missed refreshes remain
+visible, especially at 1500 pt/s. See [waveform rendering](waveform-rendering.md).
+
+iPods use their firmware-specific export. Generic USB drives use CDJ export.
+Up to five physical devices can export independently. Each disk has one copy
+stream. Playlist additions extend their existing session
 with retained captures, delta planning and cumulative unique progress. Native
 playlist names use leaf names; CDJ retains folders. Device discovery and last-good
 presentation are independent of another target's export. Local device Track Info
@@ -45,7 +49,7 @@ Failed operations clear after 12 seconds or when another export begins. CDJ rese
 that fail native reuse checks. Repeat exports avoid duplicate database staging.
 iPod drift checks decode a valid manifest once per fresh observation.
 The USB overview is prepared before the connection publishes its sidebar row.
-Read-only checks preserve Ready and both USB roles use the same table geometry.
+Read-only checks preserve Ready.
 USB playlist and folder moves within their parent save automatically to Classic
 and Plus. New moves during a save supersede the earlier desired order. Reopening
 the page presents the draft until verified publication.
@@ -69,18 +73,18 @@ partial selections.
 
 ## Qualification and limits
 
-Bare `./check.sh --render` passed all 8,665 tests, including 8,516 offscreen
-and 149 native Cocoa cases, rendering and nine mandatory fault checks.
-The final run passed the unchanged playback timing and editor draft checks
-that were intermittent in earlier runs. Device and cloud failure checks for
-this build used isolated fixtures. They do not measure physical export speed
-or live cloud availability.
+Bare `./check.sh --render` passed all 8,670 tests, including 8,518 offscreen
+and 152 native Cocoa cases, rendering and nine mandatory fault checks.
+The steady playback check uses one continuous audio clock across all 13 zooms.
+Play/pause while zooming has separate coverage. Real-music trials also included
+seeks and reported no audio underruns. Occasional visual hitches remain possible.
+Device checks used isolated fixtures.
 
 The personal package verified 349 runtime modules, 135 notices, signing, the
 private path inventory and isolated native, process, SQL and AES checks.
 Source fingerprint
-`0867ef40f83d029ba44b674bc2c07f630c571eb5c06bcdf9ce0e3f456dabd706`
-retains dirty local provenance. Receipts are in `build/source-review/footer238`.
+`9dedf5b8658e5e90ff352a28606277298bbf99cb9fe3e657c875c75931f2c76d`
+retains dirty local provenance. Receipts are in `build/source-review/scroll239`.
 
 Preserve the older partial-cancel recovery evidence. A remount may change the
 filesystem device number. A matching directory number and old committed plan

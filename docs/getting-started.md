@@ -47,8 +47,8 @@ Native-deck failure disables playback with a diagnostic while library work remai
 Regular playlists retain authored occurrence order; Collection and intelligent
 playlists default newest first. Header sorting changes only the view.
 
-A stock iPod can also expose a separate USB/CDJ role sharing the same physical
-busy/Eject owner. Configure creates missing CDJ setup after consent without
+Use iPod export for an iPod and a separate USB drive for CDJ export.
+Configure creates missing CDJ setup after consent without
 formatting. [DEVICES](DEVICES.md) describes media/firmware and transaction limits.
 
 ## Check and build

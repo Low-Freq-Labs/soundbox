@@ -51,12 +51,19 @@ int main(int argc, const char **argv) {
         const bool rgbOnly = std::string(argv[3]) == "rgb";
         const bool verifySpecialization = std::string(argv[3]) == "specialized";
         const bool variedBands = verifySpecialization || std::string(argv[3]) == "all-variable-bands";
-        id<MTLRenderPipelineState> specialized[3] = {nil,nil,nil};
+        id<MTLRenderPipelineState> resolve = nil;
+        if (!rgbOnly && !variedBands) {
+            description.fragmentFunction = [library newFunctionWithName:@"rgb_resolve_fragment"];
+            if (!description.fragmentFunction) return 11;
+            resolve = [device newRenderPipelineStateWithDescriptor:description error:&error];
+            if (!resolve) return 5;
+        }
+        id<MTLRenderPipelineState> specialized[4] = {nil,nil,nil,nil};
         if (verifySpecialization) {
-            const uint32_t modes[] = {0u,0u,3u}, bands[] = {0u,1u,1u};
-            for (size_t index=0;index<3;++index) {
+            const uint32_t modes[] = {0u,0u,3u,2u}, bands[] = {0u,1u,1u,0u};
+            for (size_t index=0;index<4;++index) {
                 MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
-                [values setConstantValue:&modes[index] type:MTLDataTypeUInt atIndex:0];
+                if (index != 3) [values setConstantValue:&modes[index] type:MTLDataTypeUInt atIndex:0];
                 [values setConstantValue:&bands[index] type:MTLDataTypeUInt atIndex:1];
                 description.fragmentFunction = [library newFunctionWithName:@"wave_surface_fragment"
                     constantValues:values error:&error];
@@ -168,7 +175,7 @@ int main(int argc, const char **argv) {
         for (bool audioDetail : {false,true}) for (uint32_t scale : {1u,2u}) for (float zoom : {24.f,32.f,48.f,64.f,92.f,128.f,184.f,256.f,384.f,576.f,864.f,1152.f,1500.f})
         for (float phase : {0.f,.375f,.875f}) for (uint32_t mode : {0u,1u,2u,3u,4u}) {
             if (verifySpecialization) {
-                if (mode == 1 || mode == 2) continue;
+                if (mode == 1) continue;
             } else if (mode == 0 || mode == 4) continue;
             if (rgbOnly && mode != 2) continue;
             // Test kind 4 exercises legacy transport with active band data.
@@ -198,7 +205,7 @@ int main(int argc, const char **argv) {
             id<MTLBuffer> clockBuffer = buffer(device,clocks);
             MTLTextureDescriptor *textureInfo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
                 MTLPixelFormatBGRA8Unorm_sRGB width:96*scale height:166*scale mipmapped:NO];
-            textureInfo.usage = MTLTextureUsageRenderTarget;
+            textureInfo.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
             textureInfo.storageMode = MTLStorageModeShared;
             id<MTLTexture> texture = [device newTextureWithDescriptor:textureInfo];
             id<MTLBuffer> redOverviewGains = [device newBufferWithLength:u.drawableWidthPixels*sizeof(float)
@@ -247,7 +254,7 @@ int main(int argc, const char **argv) {
                 pass.colorAttachments[0].storeAction = MTLStoreActionStore;
                 pass.colorAttachments[0].clearColor = MTLClearColorMake(linear(13./255),linear(14./255),linear(18./255),1);
                 id<MTLRenderCommandEncoder> painter = [commands renderCommandEncoderWithDescriptor:pass];
-                const size_t specializedIndex = mode == 0 ? 0 : mode == 4 ? 1 : 2;
+                const size_t specializedIndex = mode == 0 ? 0 : mode == 4 ? 1 : mode == 2 ? 3 : 2;
                 [painter setRenderPipelineState:variant ? specialized[specializedIndex] : render];
                 [painter setFragmentBuffer:waveBuffers[stream] offset:0 atIndex:0];
                 [painter setFragmentBytes:&u length:sizeof(u) atIndex:1];
@@ -258,7 +265,21 @@ int main(int argc, const char **argv) {
                 [painter setFragmentBuffer:blueOverview offset:0 atIndex:8];
                 [painter setFragmentBuffer:redOverviewGains offset:0 atIndex:9];
                 [painter drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                [painter endEncoding]; [commands commit]; [commands waitUntilCompleted];
+                [painter endEncoding];
+                id<MTLTexture> resolved = nil;
+                if (mode == 2 && resolve) {
+                    resolved = [device newTextureWithDescriptor:textureInfo];
+                    if (!resolved) return 7;
+                    pass.colorAttachments[0].texture = resolved;
+                    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                    painter = [commands renderCommandEncoderWithDescriptor:pass];
+                    [painter setRenderPipelineState:resolve];
+                    [painter setFragmentTexture:texture atIndex:0];
+                    [painter setFragmentBytes:&u length:sizeof(u) atIndex:1];
+                    [painter drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [painter endEncoding];
+                }
+                [commands commit]; [commands waitUntilCompleted];
                 if (commands.status != MTLCommandBufferStatusCompleted) {
                     fprintf(stderr,"%s\n",commands.error.description.UTF8String);return 8;
                 }
@@ -275,6 +296,12 @@ int main(int argc, const char **argv) {
                 NSString *attributeName = [name stringByAppendingString:@".attributes"];
                 if (![pixels writeToFile:[directory stringByAppendingPathComponent:pixelName] atomically:YES]
                         || ![values writeToFile:[directory stringByAppendingPathComponent:attributeName] atomically:YES]) return 9;
+                if (resolved) {
+                    [resolved getBytes:pixels.mutableBytes bytesPerRow:96*scale*4
+                        fromRegion:MTLRegionMake2D(0,0,96*scale,166*scale) mipmapLevel:0];
+                    NSString *outputName = [name stringByAppendingString:@".resolved.bgra"];
+                    if (![pixels writeToFile:[directory stringByAppendingPathComponent:outputName] atomically:YES]) return 9;
+                }
                 NSString *genericName = [name stringByAppendingString:@".generic.bgra"];
                 if (verifySpecialization && ![genericPixels writeToFile:
                         [directory stringByAppendingPathComponent:genericName] atomically:YES]) return 9;

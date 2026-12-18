@@ -59,12 +59,53 @@ class WaveformModeGeometry(unittest.TestCase):
         variable=render_mode_frames(binary,native_deck_source(),cls.variable_frames,varied_bands=True)
         cls.variable_cases={(row['scale'],row['zoom'],row['phase'],row['mode'],bool(row['detail'])):row for row in variable}
 
+    def test_rgb_horizontal_filter_matches_display_codes_at_every_zoom(self):
+        checked = set()
+        distinguishes_medium = set()
+        for (scale, zoom, phase, mode, detail), row in self.cases.items():
+            if mode != 2:
+                continue
+            with self.subTest(scale=scale, zoom=zoom, phase=phase, detail=detail):
+                path = self.frames / row['pixels']
+                shape = (row['height'], row['width'], 4)
+                raw = np.fromfile(path, dtype='u1').reshape(shape)
+                output = np.fromfile(path.with_suffix('.resolved.bgra'), dtype='u1').reshape(shape)
+                top = 49 * scale
+                np.testing.assert_array_equal(output[:top], raw[:top])
+                self.assertTrue(np.all(output[..., 3] == 255))
+                source = raw[top:, :, :3].astype(float)
+                padded = np.pad(source, ((0, 0), (3, 3), (0, 0)), mode='edge')
+                samples = np.lib.stride_tricks.sliding_window_view(padded, 7, axis=1)
+                baseline = samples @ np.array([0, 0, 1, 2, 1, 0, 0]) / 4
+                wide = samples @ np.array([1, 6, 15, 20, 15, 6, 1]) / 64
+                box = samples @ np.array([1, 2, 2, 2, 2, 2, 1]) / 12
+                medium = samples @ np.array([0, 1, 4, 6, 4, 1, 0]) / 16
+                if zoom in (92, 864, 1152, 1500):
+                    expected = wide
+                else:
+                    expected = {128: box, 576: medium}.get(zoom, baseline)
+                actual = output[top:, :, :3].astype(float)
+                # Compare quantized BGRA8 codes. Hardware sRGB conversion
+                # may round a boundary to the adjacent code.
+                error = np.abs(actual - np.rint(expected))
+                self.assertLessEqual(error.max(), 1)
+                self.assertLess(error.mean(), .15)
+                # Verify that applying the 576 filter at other zooms (or
+                # keeping the default at 576) would fail the pixel check.
+                alternate = baseline if zoom == 576 else medium
+                if np.max(np.abs(actual - np.rint(alternate))) > 1:
+                    distinguishes_medium.add((scale, zoom))
+                if min(np.max(np.abs(baseline - wide)), np.max(np.abs(box - wide))) > 4:
+                    checked.add((scale, zoom))
+        self.assertEqual(checked, {(scale, zoom) for scale in (1, 2) for zoom in ZOOMS})
+        self.assertEqual(distinguishes_medium, checked)
+
     def test_specialized_legacy_and_three_band_fragments_match_generic_pixels(self):
         directory = self.directory / 'specialized'
         cases = render_mode_frames(self.directory / 'frame-runner', native_deck_source(),
                                    directory, verify_specialization=True)
-        self.assertEqual(len(cases), len(ZOOMS)*2*len(PHASES)*3*2)
-        self.assertEqual({row['mode'] for row in cases}, {0, 3, 4})
+        self.assertEqual(len(cases), len(ZOOMS)*2*len(PHASES)*4*2)
+        self.assertEqual({row['mode'] for row in cases}, {0, 2, 3, 4})
         for row in cases:
             with self.subTest(scale=row['scale'], zoom=row['zoom'], phase=row['phase'],
                               mode=row['mode'], detail=row['detail']):

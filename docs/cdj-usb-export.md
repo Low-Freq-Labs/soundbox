@@ -1,6 +1,6 @@
 # CDJ USB export
 
-Generic USB and the USB surface of an iPod provide explicit CDJ export. They never
+Only generic USB drives support CDJ export. They never
 perform automatic sync, idle catalog comparisons or background verification.
 Stock iPod and Rockbox use their separate routes in [DEVICES](DEVICES.md).
 
@@ -12,10 +12,10 @@ automatically after a brief pause. More moves during a save update the desired
 order. The next save uses the last verified catalogs. Revisiting a pending USB
 keeps the requested order visible. Quit waits for pending saves.
 
-Both generic and iPod USB roles use the same transaction. A complete sibling
+A complete sibling
 order and matching catalog files are required. The renderer updates sequence
 fields in Classic and Plus, then checks both trees. Track order, folder membership,
-audio, analysis, artwork, and the iPod library are preserved. A failed save
+audio, analysis and artwork are preserved. A failed save
 refreshes the selected USB and reports the error. A new attachment never
 inherits an earlier attachment's pending moves.
 
@@ -26,8 +26,7 @@ The writer supports recognized writable FAT32/exFAT targets and the native class
 version 1000. Classic pages/indexes and both catalogs are validated from private
 copies. Stable DB/WAL capture is separate from live SQL; unknown layouts and active
 or unreconciled companions refuse writes. Separate physical devices export in
-parallel. The CDJ role and the disjoint iPod transaction have independent planning
-and outcomes, with one copy stream on their shared physical device. Physical Eject
+parallel. Physical Eject
 still requires all affected owners to join.
 
 CDJ export owns the selected changes beneath `PIONEER`, `Contents` and
@@ -168,12 +167,12 @@ partial generation. Publication/readback failures keep recoverable prior state.
 
 ## Reformat and Eject
 
-Generic USB exposes Export, Delete playlists, Reformat USB and Eject. iPod USB
-omits Reformat. Formatting binds the exact target role, mount session, volume UUID,
+Generic USB exposes Export, Delete playlists, Reformat USB and Eject.
+Formatting binds the exact target role, mount session, volume UUID,
 external physical disk and affected partitions; it rechecks source separation and
 shows real capacity plus FAT32/exFAT choice before destructive confirmation.
 It reserves all mounted partitions on that disk and verifies the resulting map,
-filesystem and identity. Stock, dual, Rockbox, iPod USB and HFS+ are outside this
+filesystem and identity. Stock, dual, Rockbox and HFS+ are outside this
 format surface. Cancellation before erase is honored; an already-running macOS
 erase remains owned and reaped. Other device work retains its own lane.
 

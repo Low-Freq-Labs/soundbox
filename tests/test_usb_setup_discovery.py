@@ -89,16 +89,14 @@ class UsbSetupDiscovery(unittest.TestCase):
                 marker.unlink()
         self.payload.assert_not_called(); self.renderer.assert_not_called()
 
-    def test_stock_companion_probes_usb_role_without_replacing_physical_profile(self):
+    def test_stock_profile_never_probes_usb_setup(self):
         (self.mount / 'iPod_Control').mkdir()
         self.profile = replace(self.profile, kind='stock_ipod', label='iTunes',
                                filesystem='msdos', has_stock_ipod=True,
                                stock_preview=True, stock_write=True)
         worker = self.worker()
-        row = worker.usb_setup_results[self.path]
-        self.assertEqual(row[3], 'ipod_usb')
-        self.assertEqual(row[-1].state, 'missing')
-        self.assertIsNotNone(row[-1].ipod_control_identity)
+        self.assertEqual(worker.usb_setup_results, {})
+        self.probe.assert_not_called()
         self.assertIs(worker.results[0][4], self.profile)
         self.assertEqual(worker.usb_snapshots, {})
         self.native.assert_not_called(); self.drift.assert_not_called()
@@ -142,8 +140,8 @@ class UsbSetupDiscovery(unittest.TestCase):
         (self.mount / 'iPod_Control').mkdir()
         self.profile = replace(self.profile, kind='stock_ipod', has_stock_ipod=True)
         settled = self.worker(known_paths={self.path}, known_mount_tokens={self.path: self.token})
-        self.assertEqual(settled.usb_setup_results[self.path][3], 'ipod_usb')
-        self.probe.assert_called_once()
+        self.assertEqual(settled.usb_setup_results, {})
+        self.probe.assert_not_called()
 
     def test_bad_mount_token_never_probes_or_publishes(self):
         worker = DeviceScanWorker(None)

@@ -69,10 +69,10 @@ class EjectNavigation(unittest.TestCase):
         self.assertEqual(window._pulse_word, 'Ejecting')
         return process
 
-    def test_kernel_removal_holds_both_roles_until_eject_status_and_navigation(self):
-        process = self.detach_while_ejecting('SONNY', 'ipod_usb')
+    def test_kernel_removal_holds_stock_row_until_eject_status_and_navigation(self):
+        process = self.detach_while_ejecting('SONNY', '')
         self.assertTrue(self.row('SONNY').isDisabled())
-        self.assertEqual(self.w.device_tree.topLevelItemCount(), 4)
+        self.assertEqual(self.w.device_tree.topLevelItemCount(), 3)
         self.assertEqual(self.w._current_device_path, self.paths['SONNY'])
         with mock.patch('desktop.device_browser.mounted_volume_snapshot', return_value=self.w._mount_snapshot):
             process.finished.emit(0, 0)
@@ -87,12 +87,12 @@ class EjectNavigation(unittest.TestCase):
         # An unrelated sidebar change must still publish during the hold.
         self.w._mount_snapshot = self.w._mount_snapshot[:1]
         self.w._device_connections._discover()
-        self.assertEqual(self.w.device_tree.topLevelItemCount(), 3)
+        self.assertEqual(self.w.device_tree.topLevelItemCount(), 2)
         self.assertTrue(self.row('FIRST').isDisabled())
         with mock.patch('desktop.device_browser.mounted_volume_snapshot', return_value=self.w._mount_snapshot):
             process.finished.emit(1, 0)
         self.assertIn('did not confirm', self.w.status_label.text())
-        self.assertEqual(self.w.device_tree.topLevelItemCount(), 2)
+        self.assertEqual(self.w.device_tree.topLevelItemCount(), 1)
         self.assertEqual(self.w.stack.currentIndex(), 0)
 
     def test_replacement_waits_for_old_process_then_gets_its_own_probe(self):
@@ -122,10 +122,10 @@ class EjectNavigation(unittest.TestCase):
         self.assertIn('changed while ejecting', self.w.status_label.text())
         self.assertEqual(self.w._device_coordinator.mounts[path], replacement)
         self.assertFalse(self.row('FIRST').isDisabled())
-        self.assertEqual(self.w.device_tree.topLevelItemCount(), 4)
+        self.assertEqual(self.w.device_tree.topLevelItemCount(), 3)
 
-    def test_ejecting_either_ipod_role_selects_next_usb_and_removes_both_rows(self):
-        for role in ('','ipod_usb'):
+    def test_ejecting_ipod_selects_next_usb_and_removes_its_row(self):
+        for role in ('',):
             with self.subTest(role=role):
                 self.scan();self.select('SONNY',role)
                 DeviceBrowserMixin._retire_ejected_device(self.w,self.paths['SONNY'])
@@ -137,10 +137,10 @@ class EjectNavigation(unittest.TestCase):
                 self.assertEqual(self.w.device_sync_btn.text(),'Export')
                 self.assertEqual(self.w.device_tree.topLevelItemCount(),2)
 
-    def test_last_usb_uses_nearest_previous_ipod_usb_role(self):
+    def test_last_usb_uses_nearest_previous_ipod(self):
         self.select('LAST');DeviceBrowserMixin._retire_ejected_device(self.w,self.paths['LAST'])
-        self.assertEqual((self.w._current_device_path,self.w._current_device_role),(self.paths['SONNY'],'ipod_usb'))
-        self.assertIs(self.w.device_tree.currentItem(),self.row('SONNY','ipod_usb'))
+        self.assertEqual((self.w._current_device_path,self.w._current_device_role),(self.paths['SONNY'],''))
+        self.assertIs(self.w.device_tree.currentItem(),self.row('SONNY',''))
         self.assertEqual(self.w.device_sync_btn.text(),'Export')
 
     def test_first_usb_uses_next_stock_ipod_role(self):
@@ -150,16 +150,16 @@ class EjectNavigation(unittest.TestCase):
         self.assertEqual(self.w.device_content_stack.currentIndex(),1)
 
     def test_ejecting_an_unselected_mount_keeps_current_page_and_role(self):
-        self.select('SONNY','ipod_usb');self.w._set_device_tab(1)
+        self.select('SONNY','');self.w._set_device_tab(1)
         item=self.w.device_tree.currentItem()
         DeviceBrowserMixin._retire_ejected_device(self.w,self.paths['FIRST'])
-        self.assertEqual((self.w._current_device_path,self.w._current_device_role),(self.paths['SONNY'],'ipod_usb'))
+        self.assertEqual((self.w._current_device_path,self.w._current_device_role),(self.paths['SONNY'],''))
         self.assertIs(self.w.device_tree.currentItem(),item)
-        self.assertEqual(self.w.usb_device_pages.stack.currentIndex(),1)
+        self.assertEqual(self.w.stock_ipod_pages.stack.currentIndex(),1)
 
     def test_no_devices_remaining_selects_and_presents_collection(self):
         for name in ('FIRST','LAST'):DeviceBrowserMixin._retire_ejected_device(self.w,self.paths[name])
-        self.select('SONNY','ipod_usb');DeviceBrowserMixin._retire_ejected_device(self.w,self.paths['SONNY'])
+        self.select('SONNY','');DeviceBrowserMixin._retire_ejected_device(self.w,self.paths['SONNY'])
         self.assertEqual(self.w.device_tree.topLevelItemCount(),0)
         self.assertEqual(self.w.stack.currentIndex(),0)
         self.assertEqual((self.w._current_device_path,self.w._current_device_role),('',''))
@@ -168,7 +168,7 @@ class EjectNavigation(unittest.TestCase):
         self.assertEqual(self.w._view_key,'sb:Collection')
 
     def test_library_navigation_during_eject_is_not_stolen_by_a_remaining_device(self):
-        self.select('SONNY','ipod_usb');collection=self.w.sb_tree.topLevelItem(0)
+        self.select('SONNY','');collection=self.w.sb_tree.topLevelItem(0)
         self.w._on_custom_select(collection,None)
         self.assertEqual(self.w.stack.currentIndex(),0)
         DeviceBrowserMixin._retire_ejected_device(self.w,self.paths['SONNY'])
@@ -176,7 +176,7 @@ class EjectNavigation(unittest.TestCase):
         self.assertEqual(self.w._view_key,'sb:Collection')
 
     def test_artists_navigation_during_eject_preserves_its_actual_page_and_sidebar(self):
-        self.select('SONNY','ipod_usb');artists=self.w.sb_tree.topLevelItem(1)
+        self.select('SONNY','');artists=self.w.sb_tree.topLevelItem(1)
         self.w.sb_tree.setCurrentItem(artists);self.w._on_custom_select(artists,None)
         before=(self.w.stack.currentIndex(),self.w.body_stack.currentIndex(),self.w._view_key,
                 self.w.sb_tree.currentItem(),tuple(self.w.sb_tree.selectedItems()))

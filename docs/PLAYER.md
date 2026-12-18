@@ -275,10 +275,18 @@ pose, colour reconstruction and the limits of motion diagnostics.
   song lattice remain exact. Paused/preview and 3BAND retain their existing phase.
   `waveformPresentationPose` chooses the displayed frame and attribute coordinate
   together, avoiding independent half-pixel rounding decisions.
+- Play, resume and playing seeks wait for the first audio timestamp belonging
+  to the current playback command before submitting moving frames. Audio
+  starts immediately. A pause captures the last scheduled pose under the same
+  lock that admits moving frames. Manual preview retains its own clock.
 - RGB red-dominant foreground below 128 points/second uses the +5/128-point
   occupied-area reference over the same source interval. Linear RGB scaling
   preserves foreground hue; mixed red hues follow softly. Main +5–+12, BLUE and
   3BAND bypass this brightness correction; geometry and coverage stay unchanged.
+- The RGB main lane softens horizontal edges before overlays. A three-pixel
+  filter widens to five pixels at 576 points/second and seven at 92, 128,
+  864, 1152 and 1500.
+  Play and pause share the same weights. Each frame uses only its own pixels.
 - The RGB overview derives its own source/width/scale gains independently of
   main zoom. Immutable gains publish on the tracked render queue with their
   captured source; failed work cannot satisfy readiness. Its existing zero-height
@@ -314,8 +322,9 @@ pose, colour reconstruction and the limits of motion diagnostics.
 - Paused/static rendering draws a dirty frame then pauses the display link.
   Moving/interactive rendering uses the display's negotiated cadence; it does not
   force a high refresh rate onto a slower display. Legacy and independent 3BAND
-  fragments use eagerly compiled mode specializations; BLUE/RGB use the generic
-  pipeline. They share the same palette/coverage math and latency-one policy.
+  fragments specialize both mode selectors eagerly. RGB specializes only the
+  inactive 3BAND selector. BLUE keeps the generic pipeline. All modes retain
+  the same palette/coverage math and latency-one policy.
 - Resize commits the actual AppKit point size and Retina drawable synchronously.
   Final geometry must not appear stretched from an earlier frame.
   RGB attributes also refresh at every zoom when main height changes: their

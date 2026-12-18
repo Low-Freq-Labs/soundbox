@@ -222,7 +222,7 @@ def setup_readiness(target,*,token,volume_uuid,target_role='generic_usb') -> Cdj
     target=Path(target);session=None;mount=None;ipod=None
     try:
         checkpoint()
-        if target_role not in ('generic_usb','ipod_usb') or not volume_uuid:
+        if target_role != 'generic_usb' or not volume_uuid:
             raise ValueError('Verified USB role and volume identity are required')
         if not target.is_absolute() or target.resolve(strict=True)!=target:
             raise ValueError('CDJ setup target is linked or not canonical')
@@ -235,10 +235,8 @@ def setup_readiness(target,*,token,volume_uuid,target_role='generic_usb') -> Cdj
         for marker in ('iPod_Control','.rockbox','.PIONEER'):
             observed=stamp(marker,directory=True)
             layout[marker]=None if observed is None else observed[:4]
-            if observed is None:continue
-            if marker=='.PIONEER' or target_role=='generic_usb':raise ValueError('The selected CDJ role does not admit this device layout')
-            if marker=='iPod_Control':ipod=(observed[0],observed[1])
-        if target_role=='ipod_usb' and ipod is None:raise ValueError('The iPod USB layout is unavailable')
+            if observed is not None:
+                raise ValueError('The selected CDJ role does not admit this device layout')
         before=tuple((path,stamp(path)) for path in _SETUP_PATHS)
         # Reobserve fixed entries, including absence, before publishing the hint.
         cache.clear();after=tuple((path,stamp(path)) for path in _SETUP_PATHS)

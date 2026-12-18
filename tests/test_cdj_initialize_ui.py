@@ -40,13 +40,18 @@ class CdjInitializeUI(unittest.TestCase):
         worker=host.started[-1][0];self.workers.append(worker);worker.run();worker.finished.emit()
         return worker
 
-    def test_both_roles_configure_only_empty_native_assets_without_source_capture_or_format(self):
+    def test_generic_usb_configure_only_empty_native_assets_without_source_capture_or_format(self):
         for role in ('generic_usb','ipod_usb'):
             with self.subTest(role=role),mock.patch('soundbox.cdj_source.capture_metadata',side_effect=AssertionError('source capture')),\
                     mock.patch('soundbox.usb_format.capture',side_effect=AssertionError('format')):
                 host,proof=self.host(role);self.prepare.reset_mock();self.commit.reset_mock()
                 host.tag_controller=SimpleNamespace(owned=True,pending=[{'error':'Unrelated queued tag'}])
                 host._begin_cdj_initialize(host.dev,target_role=role,expected_setup=proof)
+                if role == 'ipod_usb':
+                    self.assertEqual(host.started, [])
+                    self.prepare.assert_not_called()
+                    self.commit.assert_not_called()
+                    continue
                 self.assertEqual(host.started[-1][2],'plan-cdj-initialize')
                 self.prepare.assert_not_called();self.commit.assert_not_called()
                 host.settings['cdj_my_settings']['PLAYER']['fixture']=2
@@ -85,9 +90,9 @@ class CdjInitializeUI(unittest.TestCase):
     def test_discovery_deferral_keeps_exact_role_and_proof_and_refuses_a_remount(self):
         for remount in (False,True):
             with self.subTest(remount=remount):
-                host,proof=self.host('ipod_usb');callbacks=[]
+                host,proof=self.host('generic_usb');callbacks=[]
                 host._defer_device_operation_until_scan_finishes.side_effect=lambda callback,**_:callbacks.append(callback) or True
-                host._begin_cdj_initialize(host.dev,target_role='ipod_usb',expected_setup=proof)
+                host._begin_cdj_initialize(host.dev,target_role='generic_usb',expected_setup=proof)
                 self.assertEqual(host.started,[])
                 if remount:host._device_mount_tokens[host.dev]=8
                 host._defer_device_operation_until_scan_finishes.side_effect=None
@@ -134,9 +139,9 @@ class CdjInitializeUI(unittest.TestCase):
         self.commit.assert_not_called();self.plan.close.assert_called_once()
 
     def test_navigation_and_ordinary_settings_save_do_not_cancel_accepted_configuration(self):
-        host,proof=self.host('ipod_usb')
-        host._begin_cdj_initialize(host.dev,target_role='ipod_usb',expected_setup=proof)
-        host._state_repository.generation+=1;host._current_device_role=''
+        host,proof=self.host('generic_usb')
+        host._begin_cdj_initialize(host.dev,target_role='generic_usb',expected_setup=proof)
+        host._state_repository.generation+=1;host._current_device_role='ipod_usb'
         self.deliver(host);self.deliver(host)
         self.commit.assert_called_once();host._present_usb_device.assert_not_called()
         self.assertEqual(host._flash_status.call_args.args[0],'USB configured for CDJ export ✓')

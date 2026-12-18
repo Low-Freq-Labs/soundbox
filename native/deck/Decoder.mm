@@ -166,7 +166,6 @@ void SBDeck::decodeLoop() {
             decoderEnded_.store(false, std::memory_order_release);
             decoderComplete_.store(false, std::memory_order_release);
             positionFrames_.store(requestedSeek, std::memory_order_release);
-            visualClockValid_.store(false, std::memory_order_release);
             observedSeek = seekSerial;
             seekNeeded = false;
             decodedSeekSerial_.store(

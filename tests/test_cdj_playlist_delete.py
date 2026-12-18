@@ -1,4 +1,4 @@
-"""Real native CDJ Delete and explicit iPod USB coexistence on disposable targets."""
+"""Real native CDJ Delete and foreign file preservation on disposable targets."""
 from copy import deepcopy
 import json
 import unittest
@@ -13,6 +13,7 @@ from tests import test_cdj_transaction as faults
 
 class CdjPlaylistDelete(unittest.TestCase):
     role='generic_usb'
+    foreign_files=False
 
     @classmethod
     def setUpClass(cls):fixtures.CdjIntegrationTests.setUpClass()
@@ -21,10 +22,10 @@ class CdjPlaylistDelete(unittest.TestCase):
         self.case=fixtures.CdjIntegrationTests();self.case.setUp()
         self.addCleanup(self.case.doCleanups);self.target=self.case.target
         self.stock={}
-        if self.role=='ipod_usb':
-            for name in ('iPod_Control/iTunes/iTunesDB','iPod_Control/Artwork/ArtworkDB',
-                         'iPod_Control/Artwork/F1060_1.ithmb','iPod_Control/Music/F00/SONG.wav',
-                         '.rockbox/config.cfg','.soundbox/manifest.json','Music/other.wav'):
+        if self.foreign_files:
+            for name in ('Archive/iPod_Control/iTunes/iTunesDB','Archive/iPod_Control/Artwork/ArtworkDB',
+                         'Archive/iPod_Control/Artwork/F1060_1.ithmb','Archive/iPod_Control/Music/F00/SONG.wav',
+                         'Archive/.rockbox/config.cfg','.soundbox/manifest.json','Music/other.wav'):
                 path=self.target/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(name.encode())
                 self.stock[name]=(path.read_bytes(),path.stat().st_ino,path.stat().st_mtime_ns)
 
@@ -210,8 +211,8 @@ class CdjPlaylistDelete(unittest.TestCase):
         self.assertIn('Unselected',[p.title for p in self.native().playlists]);self.assert_stock()
 
 
-class CdjIpodUsbPlaylistDelete(CdjPlaylistDelete):
-    role='ipod_usb'
+class CdjForeignFilesPlaylistDelete(CdjPlaylistDelete):
+    foreign_files=True
 
 
 class FolderDeleteGraphProof(unittest.TestCase):

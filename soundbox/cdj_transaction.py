@@ -66,7 +66,7 @@ class CdjSession(DeviceSession):
     def __init__(self, target, sources, *, token, volume_uuid, target_role='generic_usb'):
         if not volume_uuid:
             raise ValueError('A verified USB volume identity is required')
-        if target_role not in ('generic_usb','ipod_usb'):
+        if target_role != 'generic_usb':
             raise ValueError('Unknown CDJ export target role')
         super().__init__(Path(target), list(sources), create=False, allow_external_roots=True)
         if self.mount_identity[0] != token:
@@ -90,19 +90,8 @@ class CdjSession(DeviceSession):
             observed=names.get(_key(marker),[])
             if observed and observed!=[marker]:
                 raise ValueError('Ambiguous device layout spelling for CDJ export')
-            if not observed:continue
-            if marker=='.PIONEER' or self.target_role=='generic_usb':
-                raise ValueError('CDJ export requires an explicit iPod USB role for iPod/Rockbox layouts; hidden libraries are not supported')
-            info=(self.target/marker).lstat()
-            if not stat.S_ISDIR(info.st_mode) or info.st_dev!=self.mount_identity[0]:
-                raise ValueError('iPod USB layout must be an unlinked directory on its captured mount')
-        if self.target_role=='ipod_usb':
-            if names.get(_key('iPod_Control'))!=['iPod_Control']:
-                raise ValueError('The explicit iPod USB target no longer has its stock iPod layout')
-            info=(self.target/'iPod_Control').lstat();current=(info.st_dev,info.st_ino)
-            if self.ipod_control_identity is not None and current!=self.ipod_control_identity:
-                raise ValueError('The iPod USB layout changed after capture')
-            self.ipod_control_identity=current
+            if observed:
+                raise ValueError('CDJ export requires a generic USB without iPod, Rockbox or hidden libraries')
 
     def revalidate(self):
         super().revalidate()
@@ -162,9 +151,8 @@ class CdjSession(DeviceSession):
         try:relative=candidate.relative_to(self.target)
         except ValueError:
             raise RuntimeError(f'REFUSING path outside device target: {candidate}') from None
-        if (self.target_role=='ipod_usb' and relative.parts
-                and (relative.parts[0] not in ('PIONEER','Contents','.soundbox-cdj') or '..' in relative.parts)):
-            raise ValueError('iPod USB export cannot access the stock/Rockbox namespace')
+        if relative.parts and _key(relative.parts[0]) in {_key('iPod_Control'), _key('.rockbox')}:
+            raise ValueError('Invalid CDJ publication path')
         if '..' in relative.parts:raise ValueError('Invalid CDJ publication path')
         # No-follow observations replace repeated exists/resolve/stat passes.
         # Fresh parent identity still gates name reuse;

@@ -98,7 +98,7 @@ class _VisibleCounts:
         self._export_counts_attachment = attachment if counts is not None else None
         target = self.target
         if (not target.current() or target.host._current_device_path != target.path
-                or target.host._current_device_role == 'ipod_usb'):
+                or target.host._current_device_role != ''):
             return False
         pages = vars(target.host).get('stock_ipod_pages')
         return pages.set_export_counts(counts, attachment=attachment) if pages is not None else False
@@ -1176,7 +1176,7 @@ class IpodExports(QObject):
                    for target in self.targets.values())
 
     def select_device(self, path, role=''):
-        if role == 'ipod_usb':
+        if role != '':
             return
         identity = self.host._device_coordinator.mounts.get(path)
         if identity is not None and (path, identity.mount_epoch) in self.targets:

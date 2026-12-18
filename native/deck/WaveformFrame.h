@@ -16,6 +16,7 @@ struct WaveformFrame {
     BeatPosition currentBeat{};
     bool hasCurrentBeat = false;
     id<MTLBuffer> waveBuffer = nil;
+    id<MTLTexture> rgbSurface = nil;
     id<MTLBuffer> geometryBuffer = nil;
     DisplayWaveform geometryWaveform;
     id<MTLBuffer> audioDetailBuffer = nil;

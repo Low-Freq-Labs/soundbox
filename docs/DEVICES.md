@@ -7,16 +7,14 @@ and detecting a mount grants no permission to rewrite it.
 
 | Role | Data written | Command model |
 | --- | --- | --- |
-| Generic USB / iPod USB role | Native CDJ catalogs, selected media/analysis/artwork and CDJ settings | Explicit Export, selected Delete and Eject |
+| Generic USB | Native CDJ catalogs, selected media/analysis/artwork and CDJ settings | Explicit Export, selected Delete and Eject |
 | Stock iPod | Supported native iTunesDB/signature/artwork and managed media | Firmware-specific Sync/Delete |
 | Custom iPod (dual iTunes/Rockbox) | Stock database plus Rockbox files/playlists | One coordinated transaction |
 | Rockbox | Managed files, M3U playlists and SoundBox manifest | Filesystem Sync/Delete |
 
-An iPod can also appear as an independent USB/CDJ destination. Its CDJ writes stay
-inside the dedicated namespaces. Its export lane is independent of the coordinated
-iPod lane. They share one physical copy stream and retain the physical device's
-Eject guard through joined completion. Up to five physical iPods and USBs export in
-parallel; their separate roles do not consume extra physical-device slots. Ordinary iPod exporters exclude those namespaces.
+Each device appears once in the sidebar and export chooser. iPods use their
+firmware export only. Use a separate generic USB for CDJ export. Existing CDJ
+files on an iPod are left alone. Up to five physical devices can export in parallel.
 
 Generic USB has no automatic Sync, idle source comparison or background catalog
 verification. Connection reads the first USB browser snapshot on a worker before
@@ -24,9 +22,7 @@ the sidebar publishes the USB target. Opening a page may refresh that snapshot.
 A CDJ writer reads the saved catalog before releasing its target. Its joined
 callback refreshes the matching open playlist tree without changing tabs.
 Idle polls reuse the prepared catalog. Only a matching active export can show
-export progress. Both USB roles reserve the same maintenance space. Reformat
-remains hidden and unavailable on the iPod. The USB role always opens the export
-chooser even when the native role has a pending playlist order.
+export progress. Reformat is available only on eligible generic USB drives.
 A new CDJ song whose path contains unlisted audio or analysis gets a
 different audio filename and matching analysis location before rendering. This
 checks candidate paths only. Existing catalog bindings and interrupted copies
@@ -43,8 +39,7 @@ confirming absence allow the success message. A replacement stays untouched.
 `DeviceOperationCoordinator` serializes conflicting device roles through joined
 completion. Each target/role/attachment has its own expandable export session,
 progress, cancellation and result; stock plus Rockbox remain one iPod transaction.
-Different physical devices copy concurrently, while roles on the same physical
-disk plan independently and take turns copying. Each discovery/status worker claims only its idle target before
+Different physical devices copy concurrently. Each discovery/status worker claims only its idle target before
 probing and skips active physical devices. Healthy targets publish and refresh
 without waiting for a blocked sibling; callbacks do not repeatedly probe them. Cached kernel attachment changes still revoke
 disconnected or replaced owners without opening their filesystems.

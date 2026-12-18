@@ -275,7 +275,7 @@ class ExportDialog(QDialog):
         for target in devices:
             path=target['path']
             reason=target.get('reason', '')
-            repeated=sum(row['path']==path for row in devices)>1
+            repeated = sum(row['name'] == target['name'] for row in devices) > 1
             label=target['name']+(f" · {target['label']}" if repeated else '')
             item=QTreeWidgetItem(self.devices,[label + (f' · {reason}' if reason else '')])
             available=target.get('selectable', True)
@@ -340,26 +340,21 @@ class ExportSelectionMixin:
                 or getattr(self, '_state_maintenance', False)):return
         binding=(str(self.lib.source),str(self.lib.source_library_id))
         targets=[]
-        for path,physical in self._device_profiles.items():
+        for path,profile in self._device_profiles.items():
             if (getattr(self, '_usb_format_device', '')
                     and path in getattr(self, '_usb_format_volumes', (self._usb_format_device,))):continue
             facts=device_facts(path,cached_only=True)
             token=self._device_mount_tokens.get(path,0)
             cached=getattr(self,'_stock_view_cache',{}).get(path)
             row=self._usb_device_rows.get(path)
-            roles=['']
-            companion=device_target_profile(physical,'ipod_usb')
-            if companion is not None and companion.kind=='ipod_usb':roles.append('ipod_usb')
-            for role in roles:
-                profile=device_target_profile(physical,role)
-                readiness=device_export_readiness(profile,facts,token,
-                    stock_snapshot=cached[0] if cached is not None else None)
-                name=row[0] if row else Path(path).name
-                targets.append(dict(path=path,name=name,role=role,
-                    label=profile.label,free=row[1] if row else facts.free_bytes,
-                    token=token,uuid=facts.volume_uuid,kind=profile.kind,
-                    attachment=getattr(getattr(self,'_device_coordinator',None),'mounts',{}).get(path),
-                    selectable=readiness.selectable,reason=readiness.reason))
+            readiness=device_export_readiness(profile,facts,token,
+                stock_snapshot=cached[0] if cached is not None else None)
+            name=row[0] if row else Path(path).name
+            targets.append(dict(path=path,name=name,role='',
+                label=profile.label,free=row[1] if row else facts.free_bytes,
+                token=token,uuid=facts.volume_uuid,kind=profile.kind,
+                attachment=getattr(getattr(self,'_device_coordinator',None),'mounts',{}).get(path),
+                selectable=readiness.selectable,reason=readiness.reason))
         if not targets:
             self._flash_status('Connected devices are being formatted; wait for completion'
                 if self._device_profiles else 'Connect a USB or iPod to export')
@@ -384,7 +379,7 @@ class ExportSelectionMixin:
             if (attachment is not None and self._device_coordinator.mounts.get(target['path']) != attachment):
                 self._flash_status('A selected device changed; choose its current row again', 15)
                 continue
-            if isinstance(self, QMainWindow) and target['kind'] in {'generic_usb', 'ipod_usb'}:
+            if isinstance(self, QMainWindow) and target['kind'] == 'generic_usb':
                 self._begin_cdj_export(target['path'], selected, from_drop=True,
                     drop_target=(target['token'],target['uuid']), target_role=target.get('role') or 'generic_usb')
             else:
@@ -484,7 +479,7 @@ class ExportSelectionMixin:
             playlists=[available[key] for key in batch['keys']]
             dev=target['path']
             self._validate_export_target(dev,device_facts(dev,cached_only=True))
-            if target['kind'] in {'generic_usb','ipod_usb'}:
+            if target['kind'] == 'generic_usb':
                 options=dict(from_drop=True,drop_target=(target['token'],target['uuid']))
                 if target.get('role'):options['target_role']=target['role']
                 self._begin_cdj_export(dev,playlists,**options)

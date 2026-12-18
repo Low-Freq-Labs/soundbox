@@ -442,8 +442,7 @@ class UsbDevicePages(QWidget):
                  and mount.path==str(snapshot.target) and mount.mount_token==snapshot.mount_token
                  and snapshot.facts.writable is True and bool(snapshot.facts.volume_uuid))
         self.reformat_usb_button.setVisible(self._reformat_profile)
-        self.reformat_footer.setVisible(
-            self._reformat_profile or getattr(self._delete_profile, 'kind', '') == 'ipod_usb')
+        self.reformat_footer.setVisible(self._reformat_profile)
         self.reformat_usb_button.setEnabled(self._reformat_profile and self._reformat_ready and current)
 
     def _request_reformat(self):
@@ -501,15 +500,15 @@ class UsbDevicePages(QWidget):
         same_device = not target_changed and self._view_key == (facts.volume_uuid or target)
         preserve_drafts = bool(same_device and (same_catalog or notice or getattr(snapshot,'refresh_status','')
                                                or getattr(self,'_hold_preference_drafts',False)))
-        self.general.setVisible(getattr(profile, 'kind', '') in {'generic_usb','ipod_usb'})
+        self.general.setVisible(getattr(profile, 'kind', '') == 'generic_usb')
         if not preserve_drafts:
             self._set_general(native, reset=not same_device)
         count = len([p for p in native.playlists if not p.folder]) if native else len(playlists)
         self._rows('Playlists', (('Playlists', str(count) if available else 'Not loaded' if notice else 'Unavailable'),
-                   ('Location', '/PIONEER/rekordbox' if native or getattr(profile, 'kind', '') in {'generic_usb','ipod_usb'} else '/Playlists'),
+                   ('Location', '/PIONEER/rekordbox' if native or getattr(profile, 'kind', '') == 'generic_usb' else '/Playlists'),
                    ('Status', getattr(snapshot,'refresh_status','') or notice or (snapshot.error if snapshot and snapshot.error
                     else ('Ready' if available else 'Reading device…')))))
-        if getattr(profile, 'kind', '') in {'generic_usb','ipod_usb'}:
+        if getattr(profile, 'kind', '') == 'generic_usb':
             supported = getattr(profile, 'cdj_export', False)
             self._rows('SoundBox', (('Playlist export', 'Ready' if supported else 'FAT32 or exFAT required'),
                        ('Library format', 'Device Library + Device Library Plus'),
@@ -642,7 +641,7 @@ class UsbDevicePages(QWidget):
         snapshot=self._snapshot
         native=getattr(snapshot,'native',None)
         if (not self._delete_enabled or native is None or getattr(snapshot,'error','') or getattr(snapshot,'notice','')
-                or getattr(self._delete_profile,'kind','') not in {'generic_usb','ipod_usb'}
+                or getattr(self._delete_profile,'kind','') != 'generic_usb'
                 or getattr(snapshot.facts,'writable',False) is not True):return ()
         rows={}
         for playlist in native.playlists:

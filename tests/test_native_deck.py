@@ -1353,6 +1353,54 @@ class NativeDeckContract(unittest.TestCase):
             self.assertEqual(
                 self.deck.diagnostic_analysis_shape(), (4, 150.0))
 
+    def test_player_pause_resume_during_zoom_never_rewinds_a_presented_frame(self):
+        from desktop.player import PlayerBar
+
+        pb = PlayerBar(waveform_mode='RGB', waveform_zoom=1500)
+        pb._deck_volume = 0
+        pb.audio.setVolume(0.0)
+        pb.resize(980, 260)
+        pb.show()
+        deck = pb.player
+        try:
+            with mock.patch.object(pb, '_start_waveform', side_effect=lambda *_: self._prepared_surface(pb)):
+                pb.play_track('zoom-hold', self.audio, autoplay=False)
+                self._wait_until(lambda: pb._waveform_ready and pb._dur > 0 and not pb._pending_autoplay)
+            deck.diagnostic_begin_frame_trace(300, 64)
+            stops = []
+            for start, end in ((1500, 864), (576, 128), (92, 1152), (864, 1500)):
+                pb.toggle()
+                pb.set_waveform_zoom(start)
+                self._wait_until(pb.is_playing)
+                QTest.qWait(55)
+                pb.toggle()
+                pb.set_waveform_zoom(end)
+                QTest.qWait(8)
+                pb.set_waveform_zoom(start)
+                self._wait_until(lambda: not pb.is_playing() and not pb._pause_pending)
+                held = deck.diagnostic_scheduled_frame()
+                self._wait_until(lambda: deck.diagnostic_presented_frame() == held)
+                pb.set_waveform_zoom(end)
+                QTest.qWait(55)
+                self.assertEqual(deck.diagnostic_presented_frame(), held)
+                self.assertEqual(deck.diagnostic_scheduled_frame(), held)
+                self.assertGreater(held, stops[-1] if stops else 0)
+                stops.append(held)
+            trace = Path(self.temp.name) / 'pause-during-zoom'
+            deck.diagnostic_finish_frame_trace(trace)
+            with (trace / 'frames.csv').open() as stream:
+                visible = [row for row in csv.DictReader(stream)
+                           if float(row['actual_presented_time']) > 0]
+            frames = [int(row['source_frame']) for row in visible]
+            self.assertEqual(frames, sorted(frames))
+            self.assertTrue(set(stops).issubset(frames))
+            self.assertIn(1500, {float(row['pixels_per_second']) for row in visible})
+            self.assertEqual(deck.diagnostic_underruns(), 0)
+        finally:
+            deck.diagnostic_cancel_frame_trace()
+            pb.shutdown()
+            pb.close()
+
     def test_mouse_hold_atomically_captures_the_continuous_visual_clock(self):
         self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
         self.deck.play()
@@ -2756,6 +2804,132 @@ class NativeDeckContract(unittest.TestCase):
                         np.testing.assert_array_equal(frame, body[0])
         self.assertEqual(_sha256(self.audio), before)
 
+    def _load_moving_rgb_detail(self, width, *, repeats=1):
+        import numpy as np
+
+        audio = self.audio
+        if repeats > 1:
+            audio = Path(self.temp.name) / 'continuous-rgb.wav'
+            with wave.open(str(self.audio), 'rb') as source, wave.open(str(audio), 'wb') as output:
+                output.setparams(source.getparams())
+                output.writeframes(source.readframes(source.getnframes()) * repeats)
+        count = 300 * repeats
+        samples = 2000 * repeats
+        self.host.resize(width, 166)
+        self.deck.sync_view_geometry()
+        self.deck.setSource(QUrl.fromLocalFile(str(audio)))
+        self._wait_until(lambda: self.deck.duration() >= samples)
+        self.deck.set_analysis({'heights': [.5] * count, 'colors': [[255, 0, 0]] * count,
+                                'sample_rate': 150.0})
+        self.assertTrue(self.deck._set_waveform_streams({
+            '_blue_detail': bytes([255]) * count,
+            '_rgb_detail': bytes.fromhex('e07c03fc1c7c') * (count // 3),
+            '_detail_bands': bytes([60, 45, 30]) * count}, 150.0))
+        centers = .59 * np.sin(np.arange(samples) * .089)
+        self.assertTrue(self.deck.set_audio_detail({
+            'rate': 1000.0, 'base_count': samples,
+            'mip_divisors': [1], 'mip_counts': [samples],
+            'range_min_mips': [np.rint((centers-.12)*32767).astype('<i2').tobytes()],
+            'range_max_mips': [np.rint((centers+.12)*32767).astype('<i2').tobytes()],
+            'encoding': 'song-anchored-extrema-i16le-v1'}))
+        self.deck.set_waveform_mode('RGB')
+
+    def test_populated_rgb_playback_cadence_at_every_zoom(self):
+        # Measure actual presentation during hands-off playback. Recording
+        # pixels adds a GPU readback, so keep it in the separate motion test.
+        from PySide6.QtCore import QEventLoop, Qt, QTimer
+
+        def run_display(ms):
+            loop = QEventLoop()
+            timer = QTimer(loop)
+            timer.setSingleShot(True)
+            timer.setTimerType(Qt.PreciseTimer)
+            timer.timeout.connect(loop.quit)
+            timer.start(ms)
+            loop.exec()
+
+        # Exercise a continuous audio clock and the full populated width even
+        # at 24 pt/s. Play/pause during zoom has its own transport test.
+        self._load_moving_rgb_detail(1350, repeats=48)
+        self.deck.setPosition(40000)
+        self.deck.play()
+        self._wait_until(lambda: self.deck.playbackState() == PlaybackState.PLAYING)
+        expected = min(120.0, max(60.0, float(self.host.screen().refreshRate() or 60)))
+        for zoom in (24, 32, 48, 64, 92, 128, 184, 256, 384, 576, 864, 1152, 1500):
+            with self.subTest(zoom=zoom):
+                self.assertEqual(self.deck.set_zoom(zoom), zoom)
+                run_display(150)
+                start = self.deck.diagnostic_presented_frame()
+                self.deck.diagnostic_reset_display_stats()
+                run_display(1000)
+                count, fps, longest_ms = self.deck.diagnostic_display_stats()
+                end = self.deck.diagnostic_presented_frame()
+                self.assertGreater(end - start, 44100 * .9)
+                self.assertGreaterEqual(count, round(expected * .9))
+                self.assertGreaterEqual(fps, expected * .95)
+                self.assertLessEqual(longest_ms, 2.1 * 1000 / expected)
+                self.assertEqual(self.deck.diagnostic_underruns(), 0)
+        self.deck.pause()
+
+    def test_rgb_scroll_matches_fresh_signed_detail_through_incoming_edge(self):
+        import numpy as np
+
+        self._load_moving_rgb_detail(512)
+        self.addCleanup(self.deck.diagnostic_cancel_frame_trace)
+
+        def capture(name, count):
+            self.deck.diagnostic_begin_frame_trace(count, 1024)
+            self.deck.request_display()
+            self._wait_until(lambda: self.deck.diagnostic_frame_trace_status()[
+                'presentation_completed_frames'] == count)
+            self.deck.pause()
+            output = Path(self.temp.name) / name
+            self.deck.diagnostic_finish_frame_trace(output)
+            info = json.loads((output/'manifest.json').read_text())
+            with (output/'frames.csv').open() as stream:
+                records = list(csv.DictReader(stream))
+            pixels = np.frombuffer((output/'frames.bgra').read_bytes(), dtype='u1').reshape(
+                count, info['crop_height_pixels'], info['crop_width_pixels'], 4)
+            return records, pixels[:, 30:-30, :, :3]
+
+        self.deck.set_zoom(1500)
+        self.deck.setPosition(600)
+        self.deck.play()
+        self._wait_until(lambda: self.deck.playbackState() == PlaybackState.PLAYING)
+        rows, pixels = capture('scroll-detail', 24)
+        # Exclude the playhead and the three clamped filter taps at either
+        # boundary. Incoming pixels must translate intact on the next frame.
+        half = pixels.shape[2] // 2
+        offsets = [int(float(row['attribute_offset']) / 4) for row in rows]
+        compared = 0
+        for i, (start, end) in enumerate(zip(offsets, offsets[1:])):
+            shift = end - start
+            if 0 < shift < half // 2:
+                previous = pixels[i, :, half+8+shift:-3]
+                current = pixels[i+1, :, half+8:-3-shift]
+                self.assertGreater(int(previous.max()), 60)
+                np.testing.assert_array_equal(previous, current)
+                compared += 1
+        self.assertGreaterEqual(compared, 16)
+
+        # At 128 the preview and moving poses snap to the same backing pixel.
+        # Compare the complete lane including both clamped edges.
+        self.deck.set_zoom(128)
+        self.deck.setPosition(800)
+        self.deck.play()
+        self._wait_until(lambda: self.deck.playbackState() == PlaybackState.PLAYING)
+        rows, moving = capture('scroll-wide', 12)
+        # Pick a pose far from a rounding boundary. The trace exports the
+        # audio position to the nearest sample, while Metal uses sub-samples.
+        rate = 128 * float(rows[-1]['drawable_scale'])
+        positions = [int(row['source_frame']) * rate / 44100 for row in rows]
+        index = min(range(1, len(rows)), key=lambda i: abs(positions[i] - round(positions[i])))
+        self.deck.set_visual_position(round(positions[index]) * 1000 / rate, True)
+        QTest.qWait(40)
+        fresh_rows, fresh = capture('scroll-fresh', 1)
+        self.assertEqual(rows[index]['attribute_offset'], fresh_rows[0]['attribute_offset'])
+        np.testing.assert_array_equal(moving[index], fresh[0])
+
     def test_thin_signed_carrier_does_not_gain_a_retina_point_stroke(self):
         import numpy as np
 
@@ -2994,10 +3168,8 @@ class NativeDeckContract(unittest.TestCase):
                     self.assertLessEqual(int(np.max(np.abs(palettes[48] - palettes[64]))), 8)
                     continue
                 reference_time, reference_scale, reference_row, reference_x = evidence[128]
-                rejected_uncalibrated = False
-                for zoom in (32, 48, 64):
-                    pixel_time, scale, _, _ = evidence[zoom]
-                    pixel_rate = zoom*scale
+
+                def pixel_bounds(pixel_time, pixel_rate, scale):
                     left, right = (pixel_time-.5/pixel_rate, pixel_time+.5/pixel_rate)
                     # The complete original quarter-pixel profile, including
                     # its interpolated endpoints. Integration remains in the
@@ -3037,14 +3209,29 @@ class NativeDeckContract(unittest.TestCase):
                             for c in range(3)])
                         profile /= np.interp(knots, lattice/(pixel_rate*4), weight)[:, None]
                         predicted.append(np.trapezoid(profile, knots, axis=0)*pixel_rate*255)
+                    return np.array(predicted), reference[:, 2].min()
+
+                rejected_uncalibrated = False
+                rejected_unfiltered = False
+                for zoom in (32, 48, 64):
+                    pixel_time, scale, _, _ = evidence[zoom]
+                    pixel_rate = zoom*scale
+                    # Each backing pixel integrates a separate signed profile.
+                    # B blends the resulting display codes, including dark gaps.
+                    taps, references = zip(*(pixel_bounds(
+                        pixel_time+dx/pixel_rate, pixel_rate, scale) for dx in (-1, 0, 1)))
+                    predicted = (taps[0]+2*taps[1]+taps[2])/4
                     actual = palettes[zoom]
                     # One final code plus the reference's half-code intervals;
                     # intensity AND linear-RGB hue must fit the same gain ray.
                     self.assertTrue(np.all(actual>=predicted[0]-1),
-                                    (zoom, actual, predicted, gains))
+                                    (zoom, actual, predicted, taps))
                     self.assertTrue(np.all(actual<=predicted[1]+1),
-                                    (zoom, actual, predicted, gains))
-                    rejected_uncalibrated |= reference[:, 2].min()>predicted[1][2]+1
+                                    (zoom, actual, predicted, taps))
+                    rejected_uncalibrated |= min(references)>predicted[1][2]+1
+                    rejected_unfiltered |= np.any(actual>taps[1][1]+1) or np.any(actual<taps[1][0]-1)
+                self.assertTrue(rejected_unfiltered,
+                                'the transient must distinguish the three-tap resolve from its center')
                 self.assertTrue(rejected_uncalibrated,
                                 'the independent intensity bounds must reject omitted calibration')
 

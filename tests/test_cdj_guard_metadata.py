@@ -17,13 +17,13 @@ class CdjGuardMetadata(unittest.TestCase):
         # Keep the benchmark's canonical root depth fixed: fresh root.resolve
         # must still inspect its ancestors, independently of path-guard savings.
         self.root=Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp'))).resolve()
-        self.target=self.root/'USB';self.target.mkdir();(self.target/'iPod_Control').mkdir()
+        self.target=self.root/'USB';self.target.mkdir()
         self.token=self.target.stat().st_dev;self.volume=str(uuid.uuid4())
         self.session=self.new_session();self.outside=self.root/'originals';self.outside.mkdir()
         (self.outside/'keep.wav').write_bytes(b'original source bytes')
 
     def new_session(self):
-        return CdjSession(self.target,[],token=self.token,volume_uuid=self.volume,target_role='ipod_usb')
+        return CdjSession(self.target,[],token=self.token,volume_uuid=self.volume)
 
     @contextmanager
     def metadata_counts(self):
@@ -101,8 +101,8 @@ class CdjGuardMetadata(unittest.TestCase):
 
     def test_reroot_and_source_overlap_are_still_independent_guards(self):
         with self.assertRaises(RuntimeError):
-            CdjSession(self.target,[self.target/'Contents/source.wav'],token=self.token,volume_uuid=self.volume,target_role='ipod_usb')
-        self.target.rename(self.root/'held-USB');self.target.mkdir();(self.target/'iPod_Control').mkdir()
+            CdjSession(self.target,[self.target/'Contents/source.wav'],token=self.token,volume_uuid=self.volume)
+        self.target.rename(self.root/'held-USB');self.target.mkdir()
         with self.assertRaisesRegex(RuntimeError,'changed or was remounted'):self.session.guard(self.target/'Contents/song.wav')
 
     def test_cross_mount_observation_refuses_even_after_name_cache_is_warm(self):

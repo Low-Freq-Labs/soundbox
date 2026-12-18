@@ -325,7 +325,9 @@
       "name": "USB preparation and eject",
       "proves": "Bounded blank-drive placement, progress before copying, overwrite confirmation, format isolation and synchronized eject outcomes.",
       "selectors": [
-        "test_eject_navigation.EjectNavigation.test_kernel_removal_holds_both_roles_until_eject_status_and_navigation",
+        "test_eject_navigation.EjectNavigation.test_kernel_removal_holds_stock_row_until_eject_status_and_navigation",
+        "test_ipod_usb_target_ui.IpodUsbTargets.test_one_row_per_device_and_no_ipod_cdj_request",
+        "test_cdj_ipod_usb.CdjIpodUsb.test_legacy_plan_and_generic_plan_both_refuse_before_publication",
         "test_eject_navigation.EjectNavigation.test_failed_eject_after_kernel_removal_does_not_claim_success_or_leave_ghost_row",
         "test_eject_navigation.EjectNavigation.test_replacement_already_published_is_not_removed_by_old_process",
         "test_eject_navigation.EjectNavigation.test_replacement_waits_for_old_process_then_gets_its_own_probe",

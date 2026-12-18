@@ -114,9 +114,8 @@ inline float3 native_blue_overview_color(BlueOverviewSample sample,
 constant uint kSurfaceWaveformMode [[function_constant(0)]];
 constant uint kSurfaceThreeBandActive [[function_constant(1)]];
 
-// Unspecified constants preserve the uniform-driven generic path. Legacy and
-// independent 3BAND pipelines specialize only these selectors; all palette,
-// footprint and coverage arithmetic remains shared.
+// Unspecified selectors stay uniform-driven. RGB specializes only the
+// inactive 3BAND flag. Palette, footprint and coverage math stays shared.
 inline uint surface_waveform_mode(constant Uniforms &u) {
     return is_function_constant_defined(kSurfaceWaveformMode)
         ? kSurfaceWaveformMode : u.waveformMode;
@@ -124,6 +123,18 @@ inline uint surface_waveform_mode(constant Uniforms &u) {
 inline uint surface_three_band_active(constant Uniforms &u) {
     return is_function_constant_defined(kSurfaceThreeBandActive)
         ? kSurfaceThreeBandActive : u.threeBandActive;
+}
+
+inline bool wave_trace_row(float y, float scale, float heightPoints) {
+    const float markerHeight = max(4.0, round(4.0 * scale));
+    const float markerGap = max(2.0, round(2.0 * scale));
+    const float mainTop = 49.0 * scale;
+    const float mainBottom = heightPoints * scale;
+    return
+        (y >= mainTop + markerGap
+            && y < mainTop + markerGap + markerHeight)
+        || (y >= mainBottom - markerGap - markerHeight
+            && y < mainBottom - markerGap);
 }
 
 fragment float4 wave_surface_fragment(
@@ -148,16 +159,7 @@ fragment float4 wave_surface_fragment(
         // 600-frame trace; the alternating parity cell exposes an exposure
         // that blended adjacent 120 Hz refreshes. Repeating the code at both
         // main-lane edges also reveals a rolling-shutter phase change.
-        const float markerHeight = max(4.0, round(4.0 * scale));
-        const float markerGap = max(2.0, round(2.0 * scale));
-        const float mainTop = 49.0 * scale;
-        const float mainBottom = u.heightPoints * scale;
-        const bool markerRow =
-            (in.position.y >= mainTop + markerGap
-                && in.position.y < mainTop + markerGap + markerHeight)
-            || (in.position.y >= mainBottom - markerGap - markerHeight
-                && in.position.y < mainBottom - markerGap);
-        if (markerRow) {
+        if (wave_trace_row(in.position.y, scale, u.heightPoints)) {
             const uint cellWidth = max(8u, uint(round(6.0 * scale)));
             const uint cellCount = 14u;
             const uint codeWidth = cellWidth * cellCount;
@@ -465,5 +467,51 @@ fragment float4 wave_surface_fragment(
     return float4(mix(
         background, color,
         saturate(coverage)), 1.0);
+}
+
+// Resolve one frame in display codes. The signed profile and its coverage
+// are already integrated, so dark gaps participate alongside bright lines.
+fragment float4 rgb_resolve_fragment(
+        Out in [[stage_in]], texture2d<float, access::read> surface [[texture(0)]],
+        constant Uniforms &u [[buffer(1)]]) {
+    const uint2 p = uint2(in.position.xy);
+    const float4 center = surface.read(p);
+    const float scale = max(1.0, u.drawableScale);
+    if (in.position.y < 49.0 * scale) return center;
+    if (u.frameTraceMarkerActive != 0u
+        && wave_trace_row(in.position.y, scale, u.heightPoints)) return center;
+    const uint left = max(1u, p.x) - 1u;
+    const uint right = min(p.x + 1u, surface.get_width() - 1u);
+    const float3 a = surface.read(uint2(left, p.y)).rgb;
+    const float3 b = surface.read(uint2(right, p.y)).rgb;
+    // Wider horizontal filters reduce shimmer in alternating lines.
+    // Use the same seven-tap binomial filter at 92 and the three closest zooms.
+    const bool wide = u.pixelsPerSecond == 92.0 || u.pixelsPerSecond >= 864.0;
+    if (wide || u.pixelsPerSecond == 128.0 || u.pixelsPerSecond == 576.0) {
+        const uint last = surface.get_width() - 1u;
+        const float3 middle = linear_to_display_srgb(center.rgb);
+        const float3 nearPair = linear_to_display_srgb(a) + linear_to_display_srgb(b);
+        const float3 nextPair =
+            linear_to_display_srgb(surface.read(uint2(max(2u, p.x) - 2u, p.y)).rgb)
+            + linear_to_display_srgb(surface.read(uint2(min(p.x + 2u, last), p.y)).rgb);
+        if (u.pixelsPerSecond == 576.0) {
+            // Five taps keep the fine peaks sharper than the wider 128 filter.
+            const float3 filtered = (nextPair + 4.0 * nearPair + 6.0 * middle) / 16.0;
+            return float4(display_srgb_to_linear(filtered), 1.0);
+        }
+        const float3 endpoints =
+            linear_to_display_srgb(surface.read(uint2(max(3u, p.x) - 3u, p.y)).rgb)
+            + linear_to_display_srgb(surface.read(uint2(min(p.x + 3u, last), p.y)).rgb);
+        // At 128 average six pixels with half weight at the two endpoints.
+        const float3 filtered = wide
+            ? (endpoints + 6.0 * nextPair + 15.0 * nearPair + 20.0 * middle) / 64.0
+            : (endpoints + 2.0 * (nextPair + nearPair + middle)) / 12.0;
+        return float4(display_srgb_to_linear(filtered), 1.0);
+    }
+    if (all(a == center.rgb) && all(b == center.rgb)) return center;
+    const float3 encoded = (linear_to_display_srgb(a)
+        + 2.0 * linear_to_display_srgb(center.rgb)
+        + linear_to_display_srgb(b)) * 0.25;
+    return float4(display_srgb_to_linear(encoded), 1.0);
 }
 )METAL"

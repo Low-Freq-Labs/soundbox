@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from soundbox.stock_artwork import StockArtworkCache
 
 from .devices import (
-    DeviceFacts, device_facts, device_profile, device_target_profile, list_devices, refresh_device_mount,
+    DeviceFacts, device_facts, device_profile, list_devices, refresh_device_mount,
 )
 from .analysis_fence import AnalysisWriteFence
 
@@ -527,17 +527,15 @@ class DeviceScanWorker(QThread):
 
     def _probe_usb_setup(self, path, profile):
         """Observe fixed setup markers once per eligible mounted USB identity."""
-        usb_profile = (device_target_profile(profile, 'ipod_usb')
-                       if getattr(profile, 'has_stock_ipod', False) else profile)
-        if (usb_profile is None or usb_profile.kind not in {'generic_usb', 'ipod_usb'}
-                or not usb_profile.cdj_export):
+        if (profile is None or profile.kind != 'generic_usb'
+                or not profile.cdj_export):
             return
         token = self.mount_tokens.get(path, 0)
         facts = device_facts(path, cached_only=True)
         if (not token or not facts.volume_uuid or facts.writable is not True
-                or (usb_profile.kind == 'generic_usb' and facts.media_type.casefold() == 'ipod')):
+                or facts.media_type.casefold() == 'ipod'):
             return
-        identity = (path, token, facts.volume_uuid, usb_profile.kind)
+        identity = (path, token, facts.volume_uuid, profile.kind)
         if identity in self.usb_setup_known:
             return
         try:
@@ -550,7 +548,7 @@ class DeviceScanWorker(QThread):
         try:
             with operation_scope(self.cancellation):
                 readiness = setup_readiness(path, token=token, volume_uuid=facts.volume_uuid,
-                                            target_role=usb_profile.kind)
+                                            target_role=profile.kind)
         except OperationCancelled:
             self.cancel()
             return
@@ -731,17 +729,14 @@ class DeviceScanWorker(QThread):
                         self.stock_comparison_errors[path]=type(exc).__name__+': '+str(exc)[:240]
                         drift = None
             requested = path in self.usb_requests
-            usb_profile = (device_target_profile(profile, 'ipod_usb')
-                           if getattr(profile, 'has_stock_ipod', False) else profile)
-            if usb_profile is not None and (not getattr(profile, 'has_stock_ipod', False)
-                                           or requested or self.prepare_usb or path in self.usb_views):
+            if profile is not None and not getattr(profile, 'has_stock_ipod', False):
                 from .usb_device_view import UsbSnapshot, read_usb_snapshot, read_native_usb_snapshot
                 cached = self.usb_views.get(path)
                 token = self.mount_tokens.get(path, 0)
                 # Prepare the first USB frame before publishing this attachment.
                 # The iPod dashboard may still be warming on subsequent polls.
                 invalid = cached is None or cached.mount_token != token
-                cdj_target = usb_profile.kind in {'generic_usb', 'ipod_usb'}
+                cdj_target = profile.kind == 'generic_usb'
                 if requested or (invalid and (self.prepare_usb or not cdj_target)):
                     try:
                         reader = read_native_usb_snapshot if cdj_target else read_usb_snapshot

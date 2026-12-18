@@ -103,7 +103,7 @@ def _bind_order_owner(host, dev, pages):
     root = _host(host)
     attachment = root._device_coordinator.mounts.get(dev)
     def owned():
-        if root._current_device_path != dev or root._current_device_role == 'ipod_usb':
+        if root._current_device_path != dev or root._current_device_role != '':
             return False
         return (root._device_coordinator.mounts.get(dev) != attachment
                 or _order_owned(root, dev))
@@ -172,7 +172,7 @@ def admit(host, keys, token, ready):
             return
         stages.pop(dev, None)
         if (host._shutting_down or host._device_coordinator.mounts.get(dev) != attachment
-                or host._current_device_path != dev or host._current_device_role == 'ipod_usb'
+                or host._current_device_path != dev or host._current_device_role != ''
                 or host.stock_ipod_pages.playlist_order_token is not token):
             host.stock_ipod_pages.retain_playlist_order(token)
             return

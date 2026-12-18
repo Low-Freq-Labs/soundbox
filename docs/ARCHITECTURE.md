@@ -110,8 +110,8 @@ into publication. [PLAYER](PLAYER.md) owns playback details.
 ## Devices and providers
 
 Generic CDJ USB, stock iPod, dual iTunes/Rockbox and Rockbox exporters retain
-separate formats and transactions. A physical device can expose multiple roles
-while sharing one busy/Eject owner. Export snapshots preserve source audio and
+separate formats and transactions. Each mounted destination has one export route.
+Export snapshots preserve source audio and
 full source/target separation. [DEVICES](DEVICES.md) describes those routes.
 
 Package profiles admit optional modules/actions explicitly; settings cannot enable

@@ -124,9 +124,9 @@ class CdjPlaylistOrder(unittest.TestCase):
             file = self.target / path
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(path.encode())
-        with self.assertRaisesRegex(ValueError, 'explicit iPod USB'):
+        with self.assertRaisesRegex(ValueError, 'generic USB'):
             self.plan()
-        tx.commit(self.plan(target_role='ipod_usb'))
-        self.assert_order(self.read())
+        with self.assertRaises(ValueError):
+            self.plan(target_role='ipod_usb')
         for path in paths:
             self.assertEqual((self.target / path).read_bytes(), path.encode())

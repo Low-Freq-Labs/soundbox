@@ -14,7 +14,6 @@ bool SBDeck::load(const char *path, uint64_t leadFrames,
         positionFrames_.store(0, std::memory_order_release);
         durationFrames_.store(0, std::memory_order_release);
         loaded_.store(false, std::memory_order_release);
-        visualClockValid_.store(false, std::memory_order_release);
         const uint64_t generation =
             generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
         pendingPath_ = path;
@@ -37,7 +36,6 @@ void SBDeck::play() {
         playback_.command(SBPlaybackState::Ended, SBPlaybackState::Requested);
         visualStartFrame_.store(positionFrames_.load(std::memory_order_acquire),
                                 std::memory_order_release);
-        visualClockValid_.store(false, std::memory_order_release);
         startPlaybackIfReadyLocked();
     }
     decodeWake_.notify_all();
@@ -48,7 +46,6 @@ void SBDeck::pause() {
     {
         std::lock_guard<std::mutex> lock(commandMutex_);
         playback_.command(SBPlaybackState::Requested | SBPlaybackState::Playing);
-        visualClockValid_.store(false, std::memory_order_release);
     }
     decodeWake_.notify_all();
     requestDisplay();
@@ -80,7 +77,6 @@ void SBDeck::seekLocked(uint64_t frame) {
     requestedSeek_.store(frame, std::memory_order_release);
     positionFrames_.store(frame, std::memory_order_release);
     visualStartFrame_.store(frame, std::memory_order_release);
-    visualClockValid_.store(false, std::memory_order_release);
     seekSerial_.fetch_add(1, std::memory_order_acq_rel);
 }
 
@@ -152,12 +148,13 @@ uint64_t SBDeck::beginPreviewHold() {
                 frame = presentedFrames_->scheduledFrame;
             }
         }
+        if (frame == 0) {
+            frame = visualFrameNow();
+        }
+        // Publish the hold before a later moving pose can be scheduled.
+        previewFrame_.store(frame, std::memory_order_release);
+        previewActive_.store(true, std::memory_order_release);
     }
-    if (frame == 0) {
-        frame = visualFrameNow();
-    }
-    previewFrame_.store(frame, std::memory_order_release);
-    previewActive_.store(true, std::memory_order_release);
     requestDisplay();
     return frame;
 }

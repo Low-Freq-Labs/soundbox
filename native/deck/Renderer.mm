@@ -177,7 +177,13 @@ void SBDeck::draw(CAMetalDisplayLinkUpdate *update) {
             == SBPausedPresentation::Action::AwaitPresentation) {
         return;
     }
-    if (!pipeline_ || !attributePipeline_ || !update.drawable) {
+    // During a playing seek the new target can precede its first audio
+    // buffer. Keep the display link awake, without submitting a guessed pose.
+    if (!previewActive && (playback & SBPlaybackState::Requested)
+            && (!moving || visualClockPlayback_.load(std::memory_order_acquire) != playback)) {
+        return;
+    }
+    if (!pipeline_ || !rgbResolvePipeline_ || !attributePipeline_ || !update.drawable) {
         postponePausedDisplay(pausedDecision.ticket, displayCallbackTime);
         return;
     }
@@ -214,13 +220,22 @@ void SBDeck::draw(CAMetalDisplayLinkUpdate *update) {
         postponePausedDisplay(pausedDecision.ticket, displayCallbackTime);
         return;
     }
+    // Pair with beginPreviewHold. If the hand took ownership during
+    // capture, the old moving frame must never follow the frozen pose.
+    bool scheduled = false;
     {
         std::lock_guard<std::mutex> lock(presentedFrames_->mutex);
-        if (presentedFrames_->generation == frame.submittedGeneration) {
-            presentedFrames_->scheduledTarget =
-                update.targetPresentationTimestamp;
+        if (presentedFrames_->generation == frame.submittedGeneration
+                && previewActive_.load(std::memory_order_acquire) == previewActive
+                && (previewActive || playback_.snapshot() == playback)) {
+            presentedFrames_->scheduledTarget = update.targetPresentationTimestamp;
             presentedFrames_->scheduledFrame = frame.submittedFrame;
+            scheduled = true;
         }
+    }
+    if (!scheduled) {
+        postponePausedDisplay(pausedDecision.ticket, displayCallbackTime);
+        return;
     }
     FrameTraceSubmission trace;
     reserveFrameTrace(update, displayCallbackTime, frame, trace);
@@ -318,9 +333,30 @@ void SBDeck::buildPipelines() {
         return [device_ newRenderPipelineStateWithDescriptor:wave error:&error];
     };
     pipeline_ = buildSurface([MTLFunctionConstantValues new]);
-    // Eager specialization removes unrelated fragment branches from legacy
-    // and independent 3BAND draws. No compilation happens during a gesture;
-    // BLUE/RGB retain the uniform-driven generic pipeline and shared math.
+    MTLRenderPipelineDescriptor *resolve = [wave copy];
+    resolve.fragmentFunction = [library newFunctionWithName:@"rgb_resolve_fragment"];
+    if (resolve.fragmentFunction) {
+        rgbResolvePipeline_ = [device_ newRenderPipelineStateWithDescriptor:resolve error:&error];
+    }
+    if (!rgbResolvePipeline_) {
+        const char *message = error.localizedDescription.UTF8String;
+        setError(-42, message ? message : "Metal RGB resolve pipeline failed");
+        pipeline_ = nil;
+        return;
+    }
+    // Remove inactive 3BAND work while retaining the uniform-driven RGB
+    // arithmetic. Fixing both selectors can change pixel rounding.
+    MTLFunctionConstantValues *rgb = [MTLFunctionConstantValues new];
+    const uint32_t inactive = 0;
+    [rgb setConstantValue:&inactive type:MTLDataTypeUInt atIndex:1];
+    rgbSurfacePipeline_ = buildSurface(rgb);
+    if (!rgbSurfacePipeline_) {
+        const char *message = error.localizedDescription.UTF8String;
+        setError(-42, message ? message : "Metal RGB surface pipeline failed");
+        pipeline_ = nil;
+        return;
+    }
+    // Legacy and independent 3BAND draws specialize both selectors eagerly.
     const uint32_t modes[] = {0u, 0u, 3u};
     const uint32_t bands[] = {0u, 1u, 1u};
     for (size_t index = 0; index < surfacePipelines_.size(); ++index) {

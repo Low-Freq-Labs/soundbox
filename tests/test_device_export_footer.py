@@ -373,8 +373,8 @@ class DeviceFooterAppearance(unittest.TestCase):
         footer = get_device_export_footer(window)
         assert_surface()
         for key, caption in ((('same', 'ipod', 'epoch1'), 'iPod copying'),
-                             (('same', 'ipod_usb', 'epoch1'), 'USB copying')):
-            if key[1] == 'ipod_usb':
+                             (('usb', 'generic_usb', 'epoch2'), 'USB copying')):
+            if key[1] == 'generic_usb':
                 from desktop.cdj_exports import CdjExports
                 controller = CdjExports(window)
                 window._cdj_exports = controller
@@ -391,7 +391,7 @@ class DeviceFooterAppearance(unittest.TestCase):
             footer.select(key)
             self.assertIs(footer.stack.currentWidget(), panel)
             assert_surface()
-            if key[1] == 'ipod_usb':
+            if key[1] == 'generic_usb':
                 for widget, x, expected in ((controller.progress, 40, theme.PURPLE_LIGHT),
                                              (controller.cancel, 4, theme.PANEL)):
                     self.assertTrue(widget.isVisible())

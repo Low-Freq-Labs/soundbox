@@ -42,7 +42,7 @@ class UsbSetupController(QObject):
         if w._device_mount_tokens.get(offer.path,0)!=offer.token:return False
         profile=device_target_profile(w._device_profiles.get(offer.path),
             '' if offer.role=='generic_usb' else offer.role)
-        if profile is None or profile.kind not in {'generic_usb','ipod_usb'} or not profile.cdj_export:return False
+        if profile is None or profile.kind != 'generic_usb' or not profile.cdj_export:return False
         facts=device_facts(offer.path,cached_only=True)
         return facts.writable is True and facts.volume_uuid==offer.volume_uuid
 
@@ -64,7 +64,7 @@ class UsbSetupController(QObject):
             if not isinstance(value,(tuple,list)) or len(value)!=5:continue
             path,token,volume_uuid,role,proof=value
             if (type(path)is not str or type(token)is not int or token<=0 or type(volume_uuid)is not str
-                    or not volume_uuid or type(role)is not str or role not in {'generic_usb','ipod_usb'}):continue
+                    or not volume_uuid or type(role)is not str or role != 'generic_usb'):continue
             identity=self.window._device_coordinator.mounts.get(path)
             if identity is None:continue
             offer=_Offer(identity,path,token,volume_uuid,role,proof)

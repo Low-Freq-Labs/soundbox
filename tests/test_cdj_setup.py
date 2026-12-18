@@ -101,9 +101,11 @@ class CdjSetup(unittest.TestCase):
             protected.append(self.put(name,name.encode()))
         before={p:(p.read_bytes(),p.stat().st_ino,p.stat().st_mtime_ns) for p in protected}
         self.assertEqual(self.probe().state,'unavailable')
-        proof=self.probe('ipod_usb');self.assertEqual(proof.state,'missing')
-        plan=self.plan(proof,'ipod_usb');tx.commit(plan)
-        self.assertEqual(plan.ipod_control_identity,proof.ipod_control_identity)
+        proof=self.probe('ipod_usb')
+        self.assertEqual(proof.state,'unavailable')
+        with self.assertRaises(ValueError):
+            self.plan(proof,'ipod_usb')
+        self.assert_no_catalog()
         self.assertEqual({p:(p.read_bytes(),p.stat().st_ino,p.stat().st_mtime_ns) for p in before},before)
 
     def test_changed_profile_after_question_refuses_without_initializing(self):

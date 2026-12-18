@@ -146,7 +146,7 @@ class UsbSettingsController(QObject):
                 for key in ('operation_id','device','role','uuid','mount_epoch','source','source_kind','library_id','error'):
                     if type(job[key]) is not str or len(job[key])>4096:raise ValueError()
                 if (not job['operation_id'] or job['operation_id'] in seen or not job['uuid'] or not job['mount_epoch']
-                        or job['role'] not in ('generic_usb','ipod_usb') or not Path(job['device']).is_absolute()
+                        or job['role'] not in ('generic_usb', 'ipod_usb') or not Path(job['device']).is_absolute()
                         or not Path(job['source']).is_absolute() or not job['source_kind']
                         or type(job['token']) is not int or job['token']<=0
                         or type(job['repository_generation']) is not int or job['repository_generation']<0):raise ValueError()
@@ -159,7 +159,7 @@ class UsbSettingsController(QObject):
     def _capture(self,binding):
         if type(binding) is not tuple or len(binding)!=2:return None
         snapshot,role=binding;w=self.window
-        if not isinstance(snapshot,UsbSnapshot) or role not in ('generic_usb','ipod_usb') or snapshot.native is None or snapshot.error or snapshot.notice:return None
+        if not isinstance(snapshot,UsbSnapshot) or role != 'generic_usb' or snapshot.native is None or snapshot.error or snapshot.notice:return None
         dev=str(snapshot.target);mount=w._device_coordinator.mounts.get(dev)
         pages=vars(w).get('usb_device_pages')
         held=getattr(pages,'settings_binding',None) if pages is not None else None

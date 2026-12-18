@@ -200,7 +200,7 @@ class StockExportSyncBatch(unittest.TestCase):
         host._row_for=self.host._row_for
         stock=dict(path=self.dev,name='Stock',token=self.f.ipod.stat().st_dev,
             uuid=self.facts.volume_uuid,kind='stock_ipod',role='')
-        usb={**stock,'name':'USB','kind':'ipod_usb','role':'ipod_usb'}
+        usb={**host._export_batch['pending'][0],'role':''}
         host._device_profiles[self.dev]=self.host._device_profiles[self.dev]
         host._device_mount_tokens[self.dev]=stock['token']
         for field in ('_stock_view_cache','_stock_catalog_witness_cache','_drift_cache',
@@ -222,8 +222,8 @@ class StockExportSyncBatch(unittest.TestCase):
             host._exporting=False;host._maybe_finish_export_target()
             for _ in range(4):self.app.processEvents()
             self.assertEqual([row.pid for row in host.calls[1][1]],[self.c.pid])
-            self.assertEqual(host.calls[1][2]['target_role'],'ipod_usb')
-            self.assertEqual(host.calls[1][2]['drop_target'],(stock['token'],stock['uuid']))
+            self.assertEqual(host.calls[1][0],usb['path'])
+            self.assertEqual(host.calls[1][2]['drop_target'],(usb['token'],usb['uuid']))
             self.assertEqual(host._export_batch['keys'],[self.c.pid])
             host._exporting=False;host._maybe_finish_export_target()
             for _ in range(4):self.app.processEvents()
