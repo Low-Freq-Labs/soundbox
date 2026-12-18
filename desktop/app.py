@@ -26,7 +26,6 @@ from collections import Counter
 
 import logging
 import json
-import hashlib
 from math import cos, isfinite, pi, sin
 import os
 import random
@@ -1755,6 +1754,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return super().eventFilter(obj, ev)
         if event_type in (QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.MouseButtonDblClick,
                           QEvent.Wheel, QEvent.ApplicationDeactivate, QEvent.ApplicationActivate):
+            if vars(self).get('_typed_search') is not None and (
+                    event_type != QEvent.KeyPress or obj is not self.search
+                    or ev.key() in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Tab)):
+                self._flush_typed_search()
             drafts = vars(self).get('_inline_drafts')
             if drafts is not None:
                 drafts.gesture += 1
@@ -2022,24 +2025,31 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
     def _browser_selection_diagnostic(self):
         selected=self._selected_ids()
         tracks=self.lib.tracks_by_id if self.lib else {}
-        bindings=tuple(sorted({(track.native_id,track.source_uuid or '') for identity in selected
-                              if (track:=tracks.get(identity)) is not None}))
+        from .browser_queries import selection_fingerprint
+        prepared = getattr(vars(self).get('_browser_queries'), 'selection_summary', None)
+        if prepared is not None and prepared.matches(tracks, selected):
+            bindings = prepared.bindings
+            digest = prepared.fingerprint
+        else:
+            bindings = tuple(sorted({(track.native_id, track.source_uuid or '') for identity in selected
+                                     if (track := tracks.get(identity)) is not None}))
+            digest = selection_fingerprint(bindings)
         return dict(view=str(getattr(self,'_view_key','') or ''),
                     full=len(self.model._all_rows),visible=len(self.model._rows),selected=len(selected),
-                    filtered=bool(self.model._filter),bindings=bindings)
+                    filtered=bool(self.model._filter),bindings=bindings, fingerprint=digest)
 
     def _log_browser_selection(self, action, *, before=None, tag_id=None, present=None):
         current=self._browser_selection_diagnostic()
         bindings=current['bindings']
-        fingerprint=lambda values:hashlib.sha256(json.dumps(values,separators=(',',':')).encode()).hexdigest()
+        from .browser_queries import selection_fingerprint
         lost=tuple(sorted(set(before['bindings'])-set(bindings))) if before is not None else ()
         LOG.info('Browser selection: action=%s view=%s full=%d visible=%d selected=%d '
                  'native_targets=%d filtered=%s selection_sha256=%s tag_id=%s present=%s '
                  'before_selected=%s lost=%d lost_sha256=%s lost_ids=%s',
                  action,json.dumps(current['view'][:256]),current['full'],current['visible'],
-                 current['selected'],len(bindings),current['filtered'],fingerprint(bindings),
+                 current['selected'],len(bindings),current['filtered'],current['fingerprint'],
                  tag_id,present,before['selected'] if before is not None else 'unknown',
-                 len(lost),fingerprint(lost),json.dumps([identity for identity,_uuid in lost[:8]]))
+                 len(lost),selection_fingerprint(lost),json.dumps([identity for identity,_uuid in lost[:8]]))
 
     def _set_next_cue(self):
         panel=self.player_bar.cue_panel
@@ -2138,6 +2148,29 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 self.table.setCurrentIndex(self.model.index(r, col))
                 self.table.scrollTo(self.model.index(r, 0))
                 return
+
+    def _queue_typed_search(self, text):
+        # QLineEdit emits textEdited before textChanged for user input.
+        # Collapse only text that arrives within one GUI turn. Large libraries
+        # already coalesce through BrowserQueries and tiny ones stay immediate.
+        if text and 1000 <= len(vars(self).get('_artists_rows', ())) < 10_000:
+            self._typed_search = text
+            self._search_timer.start(0)
+
+    def _search_changed(self, text):
+        if self._typed_search == text:
+            return
+        self._typed_search = None
+        self._search_timer.stop()
+        self._on_search(text)
+
+    def _flush_typed_search(self):
+        if self._typed_search is None:
+            return
+        self._typed_search = None
+        self._search_timer.stop()
+        if not self._shutting_down:
+            self._on_search(self.search.text())
 
     def _on_search(self, text: str):
         """Filter EVERY track browser at once — the table (Collection/playlist
@@ -2838,7 +2871,13 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         # focus at launch, so the app opened "typing into search" instead of
         # ready to browse (transport keys, arrows). Startup focus goes to the table.
         self.search.setFocusPolicy(Qt.ClickFocus)
-        self.search.textChanged.connect(self._on_search)
+        self._search_timer = QTimer(self.search)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.timeout.connect(self._flush_typed_search)
+        self._typed_search = None
+        self.search.textEdited.connect(self._queue_typed_search)
+        self.search.textChanged.connect(self._search_changed)
+        self.search.editingFinished.connect(self._flush_typed_search)
         gear = SettingsButton()
         self.settings_btn = gear
         gear.clicked.connect(self._open_settings)
@@ -3091,7 +3130,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                            or device_blocks_library_work(self)):
             reason = "Library operation in progress"
         lib = controller.lib
-        assigned = controller.selected_tags(ids)
+        assigned = controller.selected_tags(ids, for_display=True)
         creation_reason = self.tag_definition_controller.reason()
         if not creation_reason and (self._refresh_worker is not None or device_blocks_library_work(self)):
             creation_reason = 'Library operation in progress'
@@ -3583,6 +3622,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.table.files_dropped.connect(
             lambda name, paths: self._import_files(paths, name or None))
         hh = self.table.horizontalHeader()
+        # Row selection never selects a column independently. Highlighting
+        # forces Qt to visit every selected cell during each header paint.
+        hh.setSelectionModel(QItemSelectionModel(self.model, hh))
+        hh.setHighlightSections(False)
         hh.setSectionResizeMode(QHeaderView.Interactive)  # all columns drag-resizable
         hh.setSectionsMovable(True)
         hh.setStretchLastSection(False)
@@ -5840,9 +5883,13 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 self._browser_queries = BrowserQueries(self)
             self.model.query_request = self._browser_queries.request
             self._browser_queries.configure(self._browser_views)
-        elif self._browser_queries is not None:
-            self._browser_queries.configure(None)
-            self.model.query_request = None
+        else:
+            from soundbox.browser_values import _haystack
+            for row in rows.values():
+                _haystack(row)
+            if self._browser_queries is not None:
+                self._browser_queries.configure(None)
+                self.model.query_request = None
 
     def _activate_prepared_view(self, key, *, path=None, custom=None):
         views = self._browser_views
@@ -10231,6 +10278,13 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
 
     def _selected_ids(self) -> list[str]:
         sm = self.table.selectionModel()
+        projection = self.model._projection
+        if projection is not None and self.model._rows is projection.rows:
+            spans = sm.selection()
+            if (len(spans) == 1 and spans[0].top() == 0 and spans[0].left() == 0
+                    and spans[0].right() == self.model.columnCount() - 1
+                    and spans[0].bottom() == len(projection.order_ids) - 1):
+                return list(projection.order_ids)
         rows = selected_track_rows(sm)
         return [i for i in (self.model._rows[r].get("id") for r in rows) if i]
 

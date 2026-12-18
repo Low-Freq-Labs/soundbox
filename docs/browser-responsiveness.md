@@ -14,6 +14,14 @@ edit retains any unfinished structural refresh obligation. Changed organization
 constructs fresh projections; sparse edits replace only affected musical cells.
 Artists uses a model with lightweight group/track handles allocated on access.
 
+With 1,000 to 9,999 artist rows, typing within one Qt event turn applies
+the latest query once. Finishing the edit flushes pending input. Clearing
+and programmatic changes still dispatch immediately.
+
+The query worker prepares full-Collection selection diagnostics. Reuse requires
+the exact distinct membership and matching native IDs and source UUIDs.
+These diagnostics confer no authority to publish edits.
+
 For inventories of at least 10,000 tracks, `BrowserQueries` owns a resident Qt-free
 helper with bounded search/sort caches and compact occurrence offsets. All existing
 searchable display fields and every matching row remain available. No result cap,
@@ -22,6 +30,12 @@ sorting and selection retain the latest source/view owner and inline drafts.
 Clearing search anchors the highlighted occurrence at its current screen row
 within normal scroll bounds; surrounding tracks follow the active playlist or
 header-sort order. Deferred query publication preserves the latest selection.
+
+The track table selects rows. Its horizontal header keeps a separate empty
+selection so painting a sort or resize handle never checks every selected cell.
+My Tags counts memberships in one pass over selected occurrences. Equal sets
+can share immutable display values within a refresh when no pending assignment
+changes them. Edit requests still capture each track and its own preconditions.
 
 Prepared playback gestures at every library size reserve their transport/navigation intent immediately.
 `PlaybackPreparation` freezes the complete supplying order and checks selected
@@ -47,52 +61,40 @@ wakeups still request an immediate review; no pending-save or native guard is
 bypassed. Ordering tests observe the actual canonical/request/native/ACK phases
 individually rather than treating several durable transactions as one timer tick.
 
-`scripts/benchmark_responsiveness.py` measures isolated generated 10k/100k sources,
-first use and distinct plus repeated queries, complete Qt paint proxies, event
-gaps and desktop/helper RSS. `benchmark_prep_responsiveness.py` retains full prep
-witnesses on a bounded background evidence lane and independently replays them
-after timing. The original edit-pipeline stress probe retains its stronger historic
-heap workload. Target violations stay explicit; a successful script exit alone is
-not a responsiveness qualification. No probe operates live sources or devices.
+## Measuring responsiveness
 
-The current implementation remains Python/Qt with its existing native components.
-Rust porting is a separate request; the pure projection/query and ownership
-boundaries do not change source protocols, persisted formats or native ABI.
+Use isolated workloads for the interaction being investigated.
 
-## Current measurements and limits
+| Probe | What to inspect |
+| --- | --- |
+| [Browser](../scripts/benchmark_responsiveness.py) | Generated 10k and 100k collections, authored duplicate occurrences, fresh and repeated queries, complete Qt paints, event gaps and memory use |
+| [Input bursts](../scripts/benchmark_input_bursts.py) | Seeded key, wheel, click and controller sequences without waiting for each result. Inspect each dispatch, the longest event gap and final state |
+| [Prep](../scripts/benchmark_prep_responsiveness.py) | Full prep data captured on a bounded worker queue and independently replayed after timing |
+| [Edit pipeline](../scripts/benchmark_edit_pipeline.py) | Cue, grid and metadata bursts, queue pressure and durable completion under load |
 
-The retained 30-repeat generated-source run uses source `d87f8c25…` and
-keeps first use separately. The focused build-200 hotfix does not repeat this
-performance workload. At
-100,000 tracks, the repeated p95 observations are:
+Run a burst replay in a fresh Cocoa process with a generated library.
 
-| Interaction | Handler return | Complete paint proxy |
-| --- | ---: | ---: |
-| Collection | 1.24 ms | 36.52 ms |
-| All Local, including authored duplicates | 1.15 ms | 36.31 ms |
-| Custom playlist | 0.62 ms | 31.83 ms |
-| Distinct new search | 0.70 ms | 87.24 ms |
-| Track menu | 7.16 ms | 11.32 ms |
-| Title sort | 1.95 ms | 91.57 ms |
-| Track Info | 16.02 ms | 58.85 ms |
+```sh
+.venv/bin/python -m scripts.benchmark_input_bursts --tracks 10000 --tags 100 --rounds 10 --seed 1500 --out build/input-stress/replay-1500.json
+```
 
-The paired menu/index improvement reduces the 100k track-menu handler p95 from
-38.46 to 7.16 ms and title-sort complete paint from 106.68 to 91.57 ms. Both
-runs use the same probe, interpreter and native library; operating-system caches
-are not flushed. These observations are not compositor or physical-input timing.
+Each round shuffles the actions within a group. The probe gives Qt 5 ms
+between dispatches and checks the final view after outstanding queries settle.
+`gap_after` counts dispatches completed before the delayed timer callback.
+The selection and filtered groups exercise Select All with diagnostics.
+`gaps_over_50_ms` records each long timer interval and its dispatch count.
+The preceding input helps locate a stall, but a delayed callback can also
+include other queued work. Settings and generated device pages exercise local
+presentation. Device discovery, live storage, native playback and source
+writes stay outside this probe. The USB editor can be cold on first open.
 
-The strict 8 ms handler / 50 ms prepared paint / 100 ms search / 50 ms event-gap
-targets are not universally met. Artists, keyboard Settings, some dialogs and
-large sorting still have violations. In the separate 15,360-beat two-hour fixture,
-existing-grid handlers return at p95 2.26 ms, complete preparation/paint reaches
-287.91 ms and canonical durability reaches 551.25 ms. Its maximum measured event
-gap is 468.16 ms. All full-value replay oracles pass, with one queued evidence
-frame at peak and no writer backpressure; evidence capture/serialization remains
-part of that fixture's measured load. These results do not qualify arbitrary
-rapid bursts, physical audio latency, live-source writes or real device exports.
+Report first use separately from repeated samples. Record handler return,
+complete paint and the longest GUI event gap. A handler can return while rows
+are still being prepared. A Qt paint callback cannot establish physical display
+timing. For writes, measure canonical durability and native acknowledgement
+separately from visible feedback.
 
-The compact summary is `build/source-review/responsiveness/receipt.json`;
-intermediate runs and old installation observations have been retired.
-Installed identity remains authoritative
-in [HANDOFF](HANDOFF.md); source measurements do not replace package or actual
-curated-state handoff checks.
+Keep the source fingerprint, fixture size and sample count with each result.
+A successful run alone does not establish responsiveness on another machine
+or qualify writes to a live library or device. See [player measurements](player-performance.md)
+and [controls during background writes](control-write-reliability.md).

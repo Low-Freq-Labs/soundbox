@@ -14,7 +14,7 @@ from .grid_edit_intents import GridOwner, GridSelector, DurableGridWitness, bind
 from .mutation_domain import (
     ObservedDict, ObservedList, FrozenDict, FrozenList,
     freeze_private_json as _freeze_private_json,
-    freeze_private_json_with_alias_check, observe,
+    freeze_private_json_with_alias_check, numeric_triple, observe,
 )
 from .rekordbox_write import WriteProofError
 from .state_io import StateChangedError
@@ -65,6 +65,8 @@ def _exclusive_component(queue, selected, component):
         if not isinstance(value, (dict, list)) or id(value) in identities:
             continue
         identities.add(id(value))
+        if type(value) is ObservedList and numeric_triple(value) is not None:
+            continue
         pending.extend(value.values() if isinstance(value, dict) else value)
     visited = set()
     pending = [queue]
@@ -75,6 +77,8 @@ def _exclusive_component(queue, selected, component):
         if id(value) in identities:
             return False
         visited.add(id(value))
+        if type(value) is ObservedList and numeric_triple(value) is not None:
+            continue
         if value is selected:
             pending.extend(child for key, child in value.items() if key != component)
         else:

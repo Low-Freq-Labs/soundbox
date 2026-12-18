@@ -1,6 +1,6 @@
 # Collaboration for authorized work
 
-There is no standing work queue. Build 191 is the baseline; Sonny chooses new work.
+Sonny chooses the scope of each change. See the [installed baseline](HANDOFF.md) for current behavior.
 
 For an authorized change, a coordinator defines its concrete scope and reserves
 exact files. Implementation and independent validation use separate agents when

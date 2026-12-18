@@ -95,7 +95,7 @@ prephysical refusals reveal rows, while possible physical effects remain pending
 
 ## Trace cue and grid edits
 
-`PrepController` and `prep_state.PrepStateLane` retain ordered, track-bound RAM
+`prep_controller.PrepEditController` and `prep_state.PrepStateLane` retain ordered, track-bound RAM
 commands across mixed cue/grid gestures and cross-track revisits. Pending cues
 and grid previews remain separate from durable state. Prepared grid commands
 carry issued observed-queue captures; other admissions compose against current
@@ -132,16 +132,25 @@ records and same-physical aliases with unfinished recovery block publication.
 
 ## Trace device publication
 
-`desktop/cdj.py` captures explicit selection/target, drains required source work
-and calls `cdj_export`. `cdj_source` takes native metadata/cue/tag snapshots;
-`cdj_transaction` binds candidate hashes, affected old objects and the manifest.
-The USB pending journal and matching Mac receipt precede mutation; the manifest
-publishes last. Recovery preserves changed/ambiguous foreign objects.
+1. [Device classification](../soundbox/device_profile.py) selects a single
+   route from the mounted layout. [Connection preparation](../desktop/device_connections.py)
+   reads the USB browser snapshot before the sidebar exposes the target.
+2. For generic USB playlist exports, `MainWindow._begin_cdj_export` calls
+   [CdjExports.enqueue](../desktop/cdj_exports.py). Settings requests use
+   [CdjDeviceMixin](../desktop/cdj.py). The export controller waits for the
+   required source edits, then plans or extends the selection through
+   [cdj_export](../soundbox/cdj_export.py).
+3. [cdj_transaction](../soundbox/cdj_transaction.py) checks the mount and
+   candidate hashes. The USB journal and matching Mac receipt precede mutation.
+   The manifest publishes last. Both generic and legacy CDJ requests must
+   refuse an iPod layout before publication.
+4. [IpodExports](../desktop/ipod_exports.py) owns iPod sessions. Stock, dual
+   and Rockbox exports use durable checkpoints and firmware-specific writers.
+   Dual boot coordinates the stock database and Rockbox files in one transaction.
 
-Stock/dual/Rockbox use selected durable export checkpoints and separate transaction
-engines. Dual boot coordinates inner stock and outer files as one operation.
-`transaction_outcome` owns affected rollback-payload retirement. A device role,
-physical attachment and a remembered identity are distinct.
+The [device guide](DEVICES.md) describes cancellation and recovery.
+`transaction_outcome` owns retirement of affected rollback payloads. Changed
+or ambiguous foreign objects stay protected.
 
 ## Worker and state boundaries
 

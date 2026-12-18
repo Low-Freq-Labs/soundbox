@@ -78,6 +78,25 @@ class TagInterface(unittest.TestCase):
             button.popup.close()
             button.deleteLater()
 
+    def test_bulk_display_counts_each_selected_occurrence_in_one_pass(self):
+        class Selection(list):
+            passes = 0
+
+            def __iter__(self):
+                self.passes += 1
+                return super().__iter__()
+
+        button = MyTagsButton()
+        self.addCleanup(button.deleteLater)
+        tags = [LibraryTag(str(i), f'Tag {i}') for i in range(100)]
+        selection = Selection([frozenset(('0', '1')), frozenset(('0',))] * 500)
+        button.set_state(tags, selection)
+        self.assertEqual(selection.passes, 1)
+        self.assertEqual(button.checkboxes['0'].checkState(), Qt.Checked)
+        self.assertEqual(button.checkboxes['1'].checkState(), Qt.PartiallyChecked)
+        self.assertEqual(button.checkboxes['2'].checkState(), Qt.Unchecked)
+        self.assertIn('500 of 1000', button._membership_tips['1'])
+
     def test_mixed_checkbox_checks_all_then_clears_without_closing_the_menu(self):
         button = MyTagsButton()
         emitted=[]

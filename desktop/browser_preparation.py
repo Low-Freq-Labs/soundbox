@@ -28,6 +28,8 @@ def presentation_ready(window):
     Older small-window hosts do not need to manufacture these optional owners.
     """
     owned = vars(window)
+    if owned.get('_typed_search') is not None:
+        return False
     for name in ('_browser_queries', '_browser_refresh', '_playback_preparation'):
         if getattr(owned.get(name), 'pending', False):
             return False

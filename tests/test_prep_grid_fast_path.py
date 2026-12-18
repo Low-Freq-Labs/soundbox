@@ -189,7 +189,7 @@ class PrepGridFastPath(unittest.TestCase):
         for path, expected in self.original_audio.items():
             self.assertEqual(path.read_bytes(), expected)
 
-    def open_track(self, tid='7'):
+    def open_track(self, tid='7', *, occurrence=None):
         pb = self.window.player_bar
         def load(identity, path, **kwargs):
             pb._analysis_generation += 1
@@ -205,7 +205,7 @@ class PrepGridFastPath(unittest.TestCase):
             pb.refresh_live_cues(identity, path, kwargs['cues'])
             kwargs['on_started']()
         with mock.patch.object(pb, 'play_track', side_effect=load):
-            self.assertTrue(self.window._open_track(self.library.tracks_by_id[tid], False))
+            self.assertTrue(self.window._open_track(self.library.tracks_by_id[tid], False, occurrence=occurrence))
 
     def wait(self, condition, *, pump=False):
         deadline = time.monotonic() + 8
@@ -338,6 +338,154 @@ class PrepGridFastPath(unittest.TestCase):
         self.assertEqual(self.window.player_bar.current_track(), '8')
         self.assertEqual(self.window.player_bar._analysis_parts['beats'], self.jobs[1]['grid'])
         self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [self.jobs[1]])
+
+    def test_ordinary_save_cannot_rebind_changed_or_replaced_bulk_intentions(self):
+        self.open_track('7')
+        controller = self.window.prep_controller
+        lane = controller.state_lane
+        original = controller._owned_queue_capture()
+        with mock.patch('desktop.prep_state._BULK_GRID_ROWS', 64):
+            self.assertTrue(controller.request_grid('7', 'shift', 1))
+        row = lane.queue[-1]
+        self.assertEqual(row['kind'], 'bulk')
+        changed = deepcopy(original.owned.queue)
+        changed[0]['operations'][0]['id'] = str(UUID(int=7300))
+        altered = admission.capture_queue(admission.prepare_owned_queue(changed, self.repository))
+        replacement = admission.capture_queue(admission.prepare_owned_queue(
+            deepcopy(original.owned.queue), self.repository))
+        with mock.patch.object(controller, '_owned_queue_capture', return_value=altered):
+            lane._advance_unchanged_bulk('8', original)
+        self.assertIs(row['admission_capture'].owned, original.owned)
+        with mock.patch.object(controller, '_owned_queue_capture', return_value=replacement):
+            lane._advance_unchanged_bulk('7', original)
+            lane._advance_unchanged_bulk('8', altered)
+        self.assertIs(row['admission_capture'].owned, original.owned)
+        self.wait(lambda: not controller.admission_pending)
+        self.assertFalse(lane.failed)
+
+    def test_bulk_collection_policy_restores_on_idle_stop_and_destruction(self):
+        import gc
+        from PySide6.QtCore import QEvent, QObject
+        from desktop.prep_state import _GridCollections
+
+        original = gc.get_threshold()
+        enabled = gc.isenabled()
+        controller = self.window.prep_controller
+        policy = controller.state_lane.grid_collections
+        normal = (2000, 10, 10)
+        burst = (2000, 10, 100)
+        parent = QObject()
+        temporary = _GridCollections(parent)
+        try:
+            gc.enable()
+            gc.set_threshold(*normal)
+            self.open_track('7')
+            samples = []
+            controller.state_lane.gesture_prepared.connect(
+                lambda *_: samples.append((gc.isenabled(), gc.get_threshold())))
+            with mock.patch('desktop.prep_state._BULK_GRID_ROWS', len(self.rows)):
+                self.assertTrue(controller.request_grid('7', 'shift', 1))
+                self.wait(lambda: not controller.admission_pending)
+            self.assertEqual(samples, [(True, burst)])
+            self.wait(lambda: not policy.timer.isActive())
+            self.assertEqual(gc.get_threshold(), normal)
+
+            policy.activity()
+            self.assertEqual(gc.get_threshold(), burst)
+            controller.stop()
+            self.assertEqual(gc.get_threshold(), normal)
+
+            temporary.activity()
+            self.assertEqual(gc.get_threshold(), burst)
+            parent.deleteLater()
+            self.app.sendPostedEvents(parent, QEvent.DeferredDelete)
+            self.assertEqual(gc.get_threshold(), normal)
+            self.assertTrue(gc.isenabled())
+        finally:
+            policy.restore()
+            temporary.restore()
+            gc.set_threshold(*original)
+            (gc.enable if enabled else gc.disable)()
+
+    def test_bulk_collection_policy_respects_external_configuration(self):
+        import gc
+
+        original = gc.get_threshold()
+        enabled = gc.isenabled()
+        policy = self.window.prep_controller.state_lane.grid_collections
+        normal = (2000, 10, 10)
+        custom = (1273, 17, 42)
+        try:
+            gc.disable()
+            gc.set_threshold(*normal)
+            policy.activity()
+            self.assertFalse(gc.isenabled())
+            self.assertEqual(gc.get_threshold(), normal)
+            gc.enable()
+            for settings in (custom, (2000, 10, 100)):
+                gc.set_threshold(*settings)
+                policy.activity()
+                policy.restore()
+                self.assertEqual(gc.get_threshold(), settings)
+            gc.set_threshold(*normal)
+            policy.activity()
+            self.assertEqual(gc.get_threshold(), (2000, 10, 100))
+            gc.set_threshold(*custom)
+            policy.restore()
+            self.assertEqual(gc.get_threshold(), custom)
+        finally:
+            policy.restore()
+            gc.set_threshold(*original)
+            (gc.enable if enabled else gc.disable)()
+
+    def test_deferred_noop_requires_the_entire_captured_queue_even_on_sibling_drift(self):
+        self.open_track('7')
+        controller = self.window.prep_controller
+        lane = controller.state_lane
+        durable = []
+        lane.gesture_durable.connect(durable.append)
+        with mock.patch('desktop.prep_state._BULK_GRID_ROWS', len(self.rows)):
+            self.assertTrue(controller.request_cue('7', 'hot', 0, 'delete', None))
+            first = lane.queue[-1]['gesture'].operation_id
+            self.wait(lambda: not controller.admission_pending)
+            self.assertEqual(durable, [first])
+            self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], self.jobs)
+
+            self.assertTrue(controller.request_cue('7', 'hot', 0, 'delete', None))
+            second = lane.queue[-1]['gesture'].operation_id
+            changed = deepcopy(self.jobs)
+            changed[1]['error'] = 'Attention on other song'
+            patch = self.repository.prepare_patch({('settings', prep_edits.KEY): changed})
+            self.repository.commit_patch(patch)
+            self.wait(lambda: not controller.admission_pending)
+        self.assertEqual(durable, [first])
+        self.assertEqual([row['gesture'].operation_id for row, _ in lane.failed], [second])
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], changed)
+        self.assertEqual(self.native.applied, [])
+
+    def test_short_cue_then_long_grid_across_tracks_keeps_both_intentions(self):
+        self.close_window()
+        long_job = self.initial['settings'][prep_edits.KEY][1]
+        long_job['error'] = ''
+        long_job['duration'] = 960
+        long_job['grid'] = [[i % 4 + 1, 40 + round(i * 60000 / 128), 128.0]
+                            for i in range(2048)]
+        self.repository.save(self.initial)
+        self.window = self.make_window()
+        controller = self.window.prep_controller
+        lane = controller.state_lane
+        self.open_track('7')
+        self.assertTrue(controller.request_cue('7', 'hot', 0, 'add', 1000))
+        self.open_track('8')
+        self.assertTrue(controller.request_grid('8', 'shift', 1))
+        self.assertEqual([row['kind'] for row in lane.queue], ['admit', 'bulk'])
+        gesture = lane.queue[-1]['gesture']
+        self.wait(lambda: not controller.admission_pending)
+        self.assertFalse(lane.failed, controller.errors)
+        saved = read_state(self.repository.path)['settings'][prep_edits.KEY]
+        self.assertEqual(saved[0]['cues'][0]['slot'], 0)
+        self.assertEqual(saved[1]['operations'][-1]['id'], gesture.operation_id)
+        self.assertEqual(saved[1]['grid'], prep_edits.operation(long_job, 'grid', 'shift', 1)['grid'])
 
     def test_rapid_opposing_shift_intentions_keep_separate_ids_and_ordered_arithmetic(self):
         self.ready_selection()

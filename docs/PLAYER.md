@@ -153,6 +153,10 @@ ownership independently of later modifier/page changes.
   Later mouse releases cannot undo a newer Play command.
 - Only the accepted left-button waveform gesture controls scrubbing/zoom. A
   secondary press/release must not commit or cancel its pending seek.
+  When zoom changes during a detail drag, the last pointer position and held
+  timestamp become the new origin. The overview remains absolute. App
+  deactivation finishes an active grab at the last preview exactly once.
+  A superseding transport command cancels the old grab and owns playback.
 
 ## Cue and grid presentation
 
@@ -228,6 +232,16 @@ the dedicated grid/BPM actions. These controllers never grant arbitrary source S
 - A gesture arriving across a save inherits the pending selection's verified
   acknowledgement chain and latest component base. Retiring the last earlier
   native operation does not reset that chain or restore an old grid/cue preview.
+- If an ordinary cue or grid save replaces the queue while another track's
+  long-grid gesture waits, the waiting gesture can follow that publication only
+  from its exact prior queue and revision. Its source, repository, job identity
+  and complete job contents must still match. A changed target remains fenced.
+- Long-grid previews can reuse the selected immutable job. Canonical admission
+  still checks the complete queue and exact numeric beat data.
+- During deferred grid preparation, the desktop temporarily spaces out full
+  Python heap scans. Only the default thresholds (2000, 10, 10) change to
+  (2000, 10, 100). Collection stays enabled. The lane restores its change
+  after one second of inactivity or on shutdown, preserving other settings.
 - A supported native gesture requires prepared version/source readiness. Its
   canonical intention and exact request precede native publication.
 - First-use permission binding occurs only for that existing durable intention;
@@ -279,14 +293,16 @@ pose, colour reconstruction and the limits of motion diagnostics.
   to the current playback command before submitting moving frames. Audio
   starts immediately. A pause captures the last scheduled pose under the same
   lock that admits moving frames. Manual preview retains its own clock.
-- RGB red-dominant foreground below 128 points/second uses the +5/128-point
-  occupied-area reference over the same source interval. Linear RGB scaling
-  preserves foreground hue; mixed red hues follow softly. Main +5–+12, BLUE and
-  3BAND bypass this brightness correction; geometry and coverage stay unchanged.
-- The RGB main lane softens horizontal edges before overlays. A three-pixel
-  filter widens to five pixels at 576 points/second and seven at 92, 128,
-  864, 1152 and 1500.
-  Play and pause share the same weights. Each frame uses only its own pixels.
+- Below 128 points/second, red-dominant RGB foreground uses the occupied
+  area at 128 points/second as a reference for the same source interval.
+  Linear RGB scaling preserves hue. Mixed reds receive a smaller correction.
+  At 128 points/second and above the correction is off. BLUE and 3BAND
+  bypass it at every zoom.
+- The RGB main lane filters horizontal edges before drawing overlays. At
+  92 and 128 points/second, the filter blends from three to seven pixels
+  as red becomes more dominant in the surrounding pixels. It uses five pixels
+  at 576, seven at 864, 1152 and 1500, and three elsewhere. Play and pause
+  follow the same rule. Each frame uses only its own pixels.
 - The RGB overview derives its own source/width/scale gains independently of
   main zoom. Immutable gains publish on the tracked render queue with their
   captured source; failed work cannot satisfy readiness. Its existing zero-height
@@ -307,8 +323,9 @@ pose, colour reconstruction and the limits of motion diagnostics.
   cells at every zoom. A physical pixel's source footprint expands the queried
   interval by its excess over one finest cell; interpolated endpoints and all
   interior knots determine exact signed extrema. The nested window changes
-  continuously with zoom, without per-stop gains, kernel switches or coarser
-  detail overrides. Finest knot timestamps and original palette fields remain fixed.
+  continuously with zoom. Finest knot timestamps and original palette fields
+  remain fixed. The [RGB horizontal filter](waveform-rendering.md#geometry-colour-and-output)
+  runs separately after this geometry step.
 - Their vertical padding is always two points, so zoom changes time/detail rather
   than vertical gain. Quiet and one-sided intervals keep their signed geometry;
   genuine close carrier gaps remain visible. 3BAND and overview retain their own

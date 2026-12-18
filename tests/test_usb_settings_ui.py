@@ -106,6 +106,101 @@ class UsbSettingsUI(unittest.TestCase):
         return next((pair,control) for pair,control in self.pages.my_settings.controls.items()
                     if control.isEnabled() and control.count()>1)
 
+    def test_first_open_during_profile_replacement_keeps_current_options_and_drafts(self):
+        from desktop.usb_preferences import MySettingsEditor
+        editor = MySettingsEditor(deferred=True, auto_apply=True)
+        self.addCleanup(editor.deleteLater)
+        applied = []
+        editor.auto_apply_requested.connect(applied.append)
+        original = my_settings.values(tuple(my_settings.new_files({}).items()))
+        editor.set_profile(original)
+        while not editor.prepared and len(editor.controls) < 2:
+            editor.prepare_step(0)
+        self.assertFalse(editor.prepared)
+        first, second = editor.controls.items()
+        (name, key), control = first
+        (other, field), unavailable = second
+        self.assertGreater(control.count(), 1)
+        index = (control.currentIndex() + 1) % control.count()
+        desired = control.itemData(index)
+        control.setCurrentIndex(index)
+        replacement = deepcopy(original)
+        del replacement[other][field]
+        editor.set_profile(replacement, preserve_edits=True)
+        editor.finish_preparation()
+        self.assertEqual(control.currentData(), desired)
+        self.assertFalse(unavailable.isEnabled())
+        self.assertIsNone(unavailable.currentData())
+        self.assertEqual(editor.delta(), {name: {key: desired}})
+        editor.set_profile(original, preserve_edits=True)
+        self.assertTrue(unavailable.isEnabled())
+        self.assertEqual(unavailable.currentData(), original[other][field])
+        registry = my_settings.catalogue()['formats']
+        for (filename, setting), combo in editor.controls.items():
+            options = registry[filename]['fields'][setting]['values']
+            self.assertEqual([combo.itemData(i) for i in range(combo.count())], list(options))
+        self.assertEqual(applied, [])
+        editor.set_profile(original)
+        self.assertEqual(editor.current(), original)
+        self.assertEqual(editor.delta(), {})
+        self.assertEqual(applied, [])
+
+    def test_same_attachment_refresh_retains_name_selection_and_updates_color_without_activation(self):
+        pages = self.pages
+        name = pages.controls['device_name']
+        color = pages.controls['background_plus']
+        changed = (color.currentIndex() + 1) % 9
+        activated = []
+        color.activated.connect(activated.append)
+        self.hold(0)
+        self.name('Night Club', flush=False)
+        name.setSelection(2, 4)
+        original = pages._snapshot
+        replacement = replace(original, native=replace(original.native, background_plus=changed))
+        pages.set_snapshot(replacement, name='Device', profile=pages._delete_profile,
+                           free=None, drift=None, attachment=pages._presentation_attachment)
+        self.assertIs(pages.controls['device_name'], name)
+        self.assertIs(pages.controls['background_plus'], color)
+        self.assertEqual(name.text(), 'Night Club')
+        self.assertEqual(name.selectedText(), 'ght ')
+        self.assertEqual(color.currentIndex(), changed)
+        self.assertEqual(activated, [])
+        self.wait(lambda: bool(self.started))
+        self.holds[0].set()
+        self.wait(self.settled)
+        self.assertEqual(self.written, [{'device_name': 'Night Club'}])
+
+    def test_usb_overview_replaces_unavailable_choices_and_resets_on_reattachment(self):
+        pages = self.pages
+        original = pages._snapshot
+
+        def publish(value, token=original.mount_token):
+            native = replace(original.native, display=(('waveform_color', value),))
+            pages.set_snapshot(replace(original, mount_token=token, native=native),
+                               name='Device', profile=pages._delete_profile, free=None, drift=None,
+                               attachment=pages._presentation_attachment)
+            return pages.controls['waveform_color']
+
+        control = publish('RGB')
+        self.assertTrue(control.isEnabled())
+        self.assertEqual(control.currentText(), 'RGB')
+        updated = publish('BLUE')
+        self.assertIs(control, updated)
+        self.assertEqual(updated.currentText(), 'BLUE')
+        missing = publish('Unknown mode')
+        self.assertFalse(missing.isEnabled())
+        self.assertEqual(missing.currentText(), 'Unknown mode')
+        restored = publish('3Band')
+        self.assertTrue(restored.isEnabled())
+        self.assertEqual(restored.currentText(), '3Band')
+        self.assertEqual(restored.findText('Unknown mode'), -1)
+        restored.setCurrentIndex(restored.findText('BLUE'))
+        remounted = publish('3Band', original.mount_token + 1)
+        self.assertIsNot(remounted, restored)
+        self.assertEqual(remounted.currentText(), '3Band')
+        self.assertFalse(self.started)
+        self.assertFalse(self.written)
+
     def test_failed_ack_keeps_newer_return_to_baseline_through_each_publication(self):
         w,p,c=self.w,self.pages,self.controller
         pair,control=self.player_choice();baseline=control.currentData()

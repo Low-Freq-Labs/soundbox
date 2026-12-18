@@ -1014,6 +1014,7 @@ class PlayerBar(QWidget):
 
     def release_input_holds(self):
         """Retire pointer holds on application departure, preserving latched Play."""
+        self.wave.finish_drag()
         self.cue_btn.setDown(False)
         self._cue_release()
         panel = self.cue_panel

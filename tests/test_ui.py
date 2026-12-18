@@ -516,6 +516,9 @@ class ArtColumn(unittest.TestCase):
 
 class SortAndSearch(unittest.TestCase):
     def setUp(self):
+        # A prior focus case can show Collection while the tree still points
+        # to this playlist. Trigger the real transition even in that order.
+        _win.tree.setCurrentItem(None)
         _win.tree.setCurrentItem(_win._find_tree_item("CRATES / SET ONE"))
         _app.processEvents()
 
@@ -527,6 +530,104 @@ class SortAndSearch(unittest.TestCase):
         self.assertEqual([r["id"] for r in _win.model._rows], ["1", "3"])
         _win.table.sortByColumn(-1, Qt.AscendingOrder)
         self.assertEqual([r["id"] for r in _win.model._rows], ["3", "1"])
+
+    def test_rapid_search_then_changed_metadata_matches_table_and_artist_children(self):
+        from desktop.artists_browser import ArtistsBrowser
+        from desktop.model import TrackModel
+        from desktop.trees import ArtistsTree
+        view = ArtistsTree()
+        self.addCleanup(view.deleteLater)
+        artists = ArtistsBrowser(view)
+        table = TrackModel()
+        rows = [dict(id='1', title='Écho', artist='DJ', genre='House', bpm='132.50',
+                     format='AIFF', key='8A'),
+                dict(id='2', title='Singer', artist='Écho', genre='Rap', bpm='98.00',
+                     format='WAV', key='6B')]
+        artists.replace(rows)
+        table.set_rows(rows)
+
+        def check(query, expected):
+            table.set_filter(query)
+            artists.filter(query.lower().split())
+            self.assertEqual([r['id'] for r in table._rows], expected, query)
+            self.assertCountEqual([r['id'] for group in artists.model._visible.values()
+                                   for r in group], expected, query)
+
+        for query, expected in (('ÉCH', ['1', '2']), ('132', ['1']), ('aiff', ['1']),
+                                ('Écho 6b', ['2']), ('xx', []), ('', ['1', '2'])):
+            check(query, expected)
+        changed = dict(artists.children['DJ'][0], genre='Disco', bpm='146.25')
+        self.assertTrue(table.patch_rows({'1': changed}))
+        artists.update_rows([changed])
+        for query in ('house', '132'):
+            check(query, [])
+        check('disco', ['1'])
+        check('146 ÉCHO', ['1'])
+
+    def test_select_all_and_filter_keep_each_visible_playlist_occurrence(self):
+        from types import SimpleNamespace
+        from PySide6.QtWidgets import QTableView
+        from desktop.app import MainWindow
+        from desktop.model import TrackModel
+        from soundbox.browser_views import ViewProjection
+
+        table = QTableView()
+        self.addCleanup(table.deleteLater)
+        model = TrackModel()
+        rows = [dict(id=str(i % 5), title=f'Pick {i % 5}') for i in range(241)]
+        model.set_projection(ViewProjection(rows))
+        table.setModel(model)
+        host = SimpleNamespace(table=table, model=model)
+        for text in ('', 'pick 2', 'no-match', ''):
+            model.set_filter(text)
+            table.selectAll()
+            expected = [str(i % 5) for i in range(241) if text in f'pick {i % 5}']
+            self.assertEqual(MainWindow._selected_ids(host), expected)
+
+    def test_burst_input_flushes_before_click_and_superseded_timers_stay_inert(self):
+        from PySide6.QtTest import QTest
+
+        # The active two-song playlist belongs to a larger collection.
+        inventory = dict(getattr(_win, '_artists_rows', {}))
+        inventory.update({str(i): dict(id=str(i), title=f'Song {i}', artist='Group')
+                          for i in range(100, 1100)})
+        self.addCleanup(_win.search.clear)
+        with mock.patch.object(_win, '_artists_rows', inventory, create=True), \
+                mock.patch.object(_win, '_on_search', wraps=_win._on_search) as search:
+            _win.search.clear()
+            search.reset_mock()
+            QTest.keyClicks(_win.search, 'brav')
+            search.assert_not_called()
+            _win.search.clear()
+            self.assertEqual(_win.model.rowCount(), 2)
+            _app.processEvents()
+            search.assert_called_once_with('')
+
+            search.reset_mock()
+            QTest.keyClicks(_win.search, 'brav')
+            _win.search.setText('char')
+            self.assertEqual([r['id'] for r in _win.model._rows], ['3'])
+            _app.processEvents()
+            search.assert_called_once_with('char')
+
+            _win.search.clear()
+            search.reset_mock()
+            QTest.keyClicks(_win.search, 'bravo')
+            QTest.keyClick(_win.search, Qt.Key_Backspace)
+            _app.processEvents()
+            search.assert_called_once_with('brav')
+            self.assertEqual([r['id'] for r in _win.model._rows], ['1'])
+
+            _win.search.clear()
+            search.reset_mock()
+            pos = _win.table.visualRect(_win.model.index(0, _win.table.columnAt(10))).center()
+            QTest.keyClicks(_win.search, 'brav')
+            QTest.mouseClick(_win.table.viewport(), Qt.LeftButton, pos=pos)
+            search.assert_called_once_with('brav')
+            self.assertEqual(_win._selected_ids(), ['1'])
+            _app.processEvents()
+            self.assertEqual(_win._selected_ids(), ['1'])
+            search.assert_called_once_with('brav')
 
     def test_search_filters_titles(self):
         _win.search.setText("brav")
@@ -4998,6 +5099,27 @@ class BrowserColumnInteraction(unittest.TestCase):
         _win.setVisible(visible)
         _app.processEvents()
 
+    def test_header_paint_does_not_walk_all_selected_tracks(self):
+        from PySide6.QtCore import QItemSelectionModel
+        from desktop.model import TrackModel, selected_track_rows
+        selection = _win.table.selectionModel()
+        previous = selection.selection()
+        self.addCleanup(selection.select, previous, QItemSelectionModel.ClearAndSelect)
+        _win.table.selectAll()
+        self.assertGreater(_win.model.rowCount(), 0)
+        self.assertEqual(selected_track_rows(selection), list(range(_win.model.rowCount())))
+        flags = TrackModel.flags
+        seen = []
+
+        def record(model, index):
+            if model is _win.model:
+                seen.append(index.row())
+            return flags(model, index)
+
+        with mock.patch.object(TrackModel, 'flags', record):
+            self.assertFalse(self.header.grab().isNull())
+        self.assertEqual(seen, [])
+
     def test_column_drags_are_independent_and_stop_at_scrollbar(self):
         from PySide6.QtTest import QTest
         def widths():
@@ -7270,6 +7392,33 @@ class PlayerHardening(unittest.TestCase):
         # One exact decoder seek at the timestamp under the hand. There is no
         # release-time magnet that can make the waveform slip several pixels.
         self.assertAlmostEqual(hits[0] * 30_000, 8_043.478, places=3)
+
+    def test_scrub_across_every_zoom_preserves_the_held_time(self):
+        from PySide6.QtTest import QTest
+        from desktop.waveform_view import WaveformBar, _ZOOM_LEVELS
+
+        wave = WaveformBar()
+        wave.resize(900, 180)
+        wave.set_active(True)
+        wave.set_timing(30_000, 60_000)
+        wave.set_zoom(92)
+        hits = []
+        wave.seeked.connect(hits.append)
+        QTest.mousePress(wave, Qt.LeftButton, pos=QPoint(200, 100))
+        QTest.mouseMove(wave, QPoint(292, 100))
+        expected = 29_000.0
+        self.assertAlmostEqual(wave._position_ms, expected)
+        x = 292
+        for zoom in (*reversed(_ZOOM_LEVELS), *_ZOOM_LEVELS):
+            wave.set_zoom(zoom)
+            x += 1
+            QTest.mouseMove(wave, QPoint(x, 100))
+            expected -= 1000 / zoom
+            self.assertAlmostEqual(wave._position_ms, expected)
+        self.assertEqual(hits, [])
+        QTest.mouseRelease(wave, Qt.LeftButton, pos=QPoint(x, 100))
+        self.assertEqual(len(hits), 1)
+        self.assertAlmostEqual(hits[0] * 60_000, expected)
 
     def test_native_drag_preview_is_forwarded_before_release(self):
         from desktop.player import PlayerBar

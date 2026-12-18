@@ -22,8 +22,14 @@ from .native_timing import phase
 from .task_owner import TaskOwner
 from soundbox import prep_grid_admission as grid_admission
 from soundbox.grid_edit_intents import GridOwner
+from soundbox.mutation_domain import ObservedList
 from soundbox.state_io import StateChangedError
 from soundbox.state_repository import VerificationChanged
+
+
+def _preview_rows(rows):
+    """Share only the frozen revision of an owned prep grid with playback."""
+    return rows.frozen_snapshot() if type(rows) is ObservedList else rows
 
 
 def _headline_bpm(track, fallback):
@@ -575,7 +581,8 @@ class PrepEditController(QObject):
                 pb._analysis_parts['provenance']={k:v for k,v in provenance.items() if k!='user_data'}
                 pb._analysis_parts['provenance']['grid']='rekordbox'
                 pb.refresh_live_grid(tid,track.path,result['beats'],result['row']['BPM']/100)
-            elif view:pb.refresh_live_grid(tid,track.path,*view)
+            elif view:
+                pb.refresh_live_grid(tid, track.path, _preview_rows(view[0]), view[1])
             pb.refresh_live_cues(tid,track.path,self.cue_rows(tid) if self.handles(tid) else track.source_cues)
         if not cue_only:w._sync_grid()
         w._sync_cue_editing()
@@ -1099,3 +1106,4 @@ class PrepEditController(QObject):
         self._grid_capture_tasks.drain()
         self.state_lane.timer.stop()
         self.state_lane._bulk_owner.drain()
+        self.state_lane.grid_collections.restore()

@@ -248,6 +248,7 @@ class UsbDevicePages(QWidget):
         grid.addWidget(self.general, 0, 0, 1, 2)
         self.controls = {}
         self._general_identity = None
+        self._general_shape = None
         self.detail_trees = {}
         for i, title in enumerate(('Identity', 'Storage', 'Playlists', 'SoundBox')):
             tree = StockIpodPages._detail_tree(title)
@@ -915,10 +916,6 @@ class UsbDevicePages(QWidget):
         if not reset and identity == self._general_identity and self.controls:
             return
         self._general_identity = identity
-        while self.general_layout.count():
-            item=self.general_layout.takeAt(0)
-            if item.widget():item.widget().deleteLater()
-        self.controls.clear()
         colors = ('Default', 'Pink', 'Red', 'Orange', 'Yellow', 'Green', 'Aqua', 'Blue', 'Purple')
         fields = [('device_name', 'Device Name', None, native.name if native else ''),
                   ('background_plus', 'Device Library Plus color', colors,
@@ -929,29 +926,56 @@ class UsbDevicePages(QWidget):
         labels = ('Waveform color', 'Current position', 'Overview waveform', 'Key display')
         for (key, (_, choices)), label in zip(DISPLAY_FIELDS.items(), labels):
             fields.append((key, label, tuple(c[0] for c in choices), display.get(key, 'Unavailable')))
+        # An unrelated readback must not tear down a focused name editor or
+        # an open dropdown. Reuse only this attachment's identical option sets.
+        shape = {}
+        selected = {}
+        for key, _, choices, value in fields:
+            if choices is None:
+                selected[key] = str(pending.get(key, value or ''))
+                continue
+            chosen = choices[value] if isinstance(value, int) and 0 <= value < len(choices) else value
+            available = chosen in choices
+            options = choices if available else (*choices, str(chosen or 'Unavailable'))
+            shape[key] = (options, available)
+            index = choices.index(chosen) if available else len(choices)
+            if key in pending:
+                if key.startswith('background_'):
+                    index = pending[key]
+                elif pending[key] in options:
+                    index = options.index(pending[key])
+            selected[key] = index
+        if not reset and native is not None and shape == self._general_shape:
+            for key, control in self.controls.items():
+                if key == 'device_name':
+                    if control.text() != selected[key]:
+                        control.setText(selected[key])
+                elif control.currentIndex() != selected[key]:
+                    control.setCurrentIndex(selected[key])
+            return
+
+        self._general_shape = shape if native is not None else None
+        while self.general_layout.count():
+            item=self.general_layout.takeAt(0)
+            if item.widget():item.widget().deleteLater()
+        self.controls.clear()
         for at,(key, label, choices, value) in enumerate(fields):
             col = 0 if at<3 else 1
             row = at if at<3 else at-3
             host=QWidget();layout=QVBoxLayout(host);layout.setContentsMargins(0,0,0,0);layout.setSpacing(4)
             text=QLabel(label);text.setObjectName('SettingsSub');layout.addWidget(text)
             if choices is None:
-                control = QLineEdit(str(value or ''))
+                control = QLineEdit(selected[key])
                 control.setMaxLength(128)
-                if key in pending:control.setText(str(pending[key]))
                 control.textEdited.connect(lambda _text,k=key:self._queue_general_auto(k))
                 control.editingFinished.connect(self.flush_auto_settings)
             else:
                 control = QComboBox()
-                control.addItems(choices)
-                chosen = choices[value] if isinstance(value, int) and 0 <= value < len(choices) else value
-                if chosen not in choices:
-                    control.addItem(str(chosen or 'Unavailable'))
-                control.setCurrentText(str(chosen or 'Unavailable'))
-                if key in pending:
-                    if key.startswith('background_'):control.setCurrentIndex(pending[key])
-                    else:control.setCurrentText(str(pending[key]))
+                options, available = shape[key]
+                control.addItems(options)
+                control.setCurrentIndex(selected[key])
                 control.activated.connect(lambda _index,k=key:self._apply_general_auto(k))
-                control.setEnabled(native is not None and chosen in choices)
+                control.setEnabled(native is not None and available)
             if native is None:
                 control.setEnabled(False)
             control.setFixedHeight(28)

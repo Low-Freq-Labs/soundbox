@@ -1,8 +1,8 @@
 # Runtime contracts
 
-Current engineering and operating rules for SoundBox. Build 191 remains the
-accepted ground-zero baseline. These contracts describe implemented behavior; they are not a work list or permission to operate a real
-application, source library or device.
+These rules describe the current implementation. They grant no permission to
+operate a live application, source library or device. See the [installed baseline](HANDOFF.md)
+for the package identity and verification scope.
 
 ## Ownership boundaries
 
@@ -266,7 +266,7 @@ for concrete implementation and test traps.
   additions immediately update the count while the percentage is recalculated.
   Displayed counts include retained audio. Transfer receipts count copies separately.
   Native iPod playlist names use leaf names without folder prefixes.
-- Finalizing may hold at 100%; terminal completion waits for joined readback and
+- Reserve 100% and the completion message for successful joined readback and
   durable request acknowledgement. Intake during acknowledgement extends the
   same session. A failed acknowledgement preserves its full source intention;
   a current verified no-op can acknowledge it without copying media again.

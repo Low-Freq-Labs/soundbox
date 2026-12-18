@@ -109,7 +109,7 @@ _RIGHT_ALIGNMENT = int(Qt.AlignRight | Qt.AlignVCenter)
 # Fields the search bar looks in — the whole musically-meaningful row, not just
 # the title. Matching an artist, genre, key, BPM or format is the whole point
 # (searching "rezz" must find Rezz's sets even when her name isn't in the title).
-from soundbox.browser_values import row_matches, _sort_value
+from soundbox.browser_values import _haystack, row_matches, _sort_value
 
 
 # Art status ("art" row key) → glyph + tooltip. Status set by the app from the
@@ -356,7 +356,11 @@ class TrackModel(QAbstractTableModel):
             rows = cached
         elif self._filter:
             terms = self._filter.split()
-            rows = [r for r in self._all_rows if row_matches(r, terms)]
+            if len(terms) == 1:
+                term = terms[0]
+                rows = [r for r in self._all_rows if term in _haystack(r)]
+            else:
+                rows = [r for r in self._all_rows if row_matches(r, terms)]
         else:
             rows = self._all_rows if not self._sort else list(self._all_rows)
         if self._sort and (cached is None or self._sort_dirty):

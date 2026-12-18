@@ -13,7 +13,7 @@ from typing import ClassVar
 from uuid import UUID
 
 from . import prep_edits
-from .mutation_domain import FrozenDict, FrozenList
+from .mutation_domain import FrozenDict, FrozenList, numeric_triple
 from .state_repository import StateReadPath, StateRepository, StateVerification
 from .state_io import StateChangedError
 
@@ -148,6 +148,8 @@ def _require_frozen(value, active=None, visited=None):
         return
     if type(value) not in (FrozenDict, FrozenList):
         raise ValueError('Durable grid capture requires recursively frozen JSON')
+    if type(value) is FrozenList and numeric_triple(value) is not None:
+        return
     active = set() if active is None else active
     visited = set() if visited is None else visited
     identity = id(value)

@@ -30,12 +30,15 @@ def compile_frame_runner(directory):
     return binary
 
 
-def render_mode_frames(binary, source, directory, *, rgb_only=False, varied_bands=False, verify_specialization=False):
+def render_mode_frames(binary, source, directory, *, rgb_only=False, varied_bands=False,
+                       verify_specialization=False, red_stripes=False):
     """Drive unchanged production kernel/vertex/fragment entrypoints headlessly."""
     directory.mkdir()
     shader = directory / 'source.metal'
     shader.write_text(waveform_shader(source))
     kind='specialized' if verify_specialization else 'rgb' if rgb_only else 'all-variable-bands' if varied_bands else 'all'
+    if red_stripes:
+        kind = 'red-stripes'
     result = subprocess.run([str(binary), str(shader), str(directory), kind],
                             capture_output=True, text=True, timeout=120)
     if result.returncode:
@@ -62,11 +65,18 @@ class WaveformModeGeometry(unittest.TestCase):
     def test_rgb_horizontal_filter_matches_display_codes_at_every_zoom(self):
         checked = set()
         distinguishes_medium = set()
-        for (scale, zoom, phase, mode, detail), row in self.cases.items():
-            if mode != 2:
-                continue
-            with self.subTest(scale=scale, zoom=zoom, phase=phase, detail=detail):
-                path = self.frames / row['pixels']
+        distinguishes_blend = set()
+        stripes = self.directory / 'red-stripes'
+        red_cases = render_mode_frames(self.directory / 'frame-runner', native_deck_source(),
+                                       stripes, red_stripes=True)
+        self.assertEqual(len(red_cases), 2 * 2 * len(PHASES) * 2)
+        cases = [(self.frames, row) for row in self.cases.values() if row['mode'] == 2]
+        cases.extend((stripes, row) for row in red_cases)
+        for directory, row in cases:
+            scale, zoom = row['scale'], row['zoom']
+            with self.subTest(scene=directory.name, scale=scale, zoom=zoom,
+                              phase=row['phase'], detail=row['detail']):
+                path = directory / row['pixels']
                 shape = (row['height'], row['width'], 4)
                 raw = np.fromfile(path, dtype='u1').reshape(shape)
                 output = np.fromfile(path.with_suffix('.resolved.bgra'), dtype='u1').reshape(shape)
@@ -85,6 +95,16 @@ class WaveformModeGeometry(unittest.TestCase):
                 else:
                     expected = {128: box, 576: medium}.get(zoom, baseline)
                 actual = output[top:, :, :3].astype(float)
+                if zoom in (92, 128):
+                    # BGRA bytes. Compute the smooth transition independently
+                    # from the pre-resolve pixels in display code space.
+                    red = expected[..., 2] - expected[..., :2].max(axis=2)
+                    t = np.clip((red / 255 - .025) / .165, 0, 1)
+                    weight = (t * t * (3 - 2 * t))[..., None]
+                    if (np.abs(actual - baseline).max() > 2
+                            and np.abs(actual - expected).max() > 2):
+                        distinguishes_blend.add((scale, zoom))
+                    expected = baseline + weight * (expected - baseline)
                 # Compare quantized BGRA8 codes. Hardware sRGB conversion
                 # may round a boundary to the adjacent code.
                 error = np.abs(actual - np.rint(expected))
@@ -93,12 +113,13 @@ class WaveformModeGeometry(unittest.TestCase):
                 # Verify that applying the 576 filter at other zooms (or
                 # keeping the default at 576) would fail the pixel check.
                 alternate = baseline if zoom == 576 else medium
-                if np.max(np.abs(actual - np.rint(alternate))) > 1:
+                if directory == self.frames and np.max(np.abs(actual - np.rint(alternate))) > 1:
                     distinguishes_medium.add((scale, zoom))
-                if min(np.max(np.abs(baseline - wide)), np.max(np.abs(box - wide))) > 4:
+                if directory == self.frames and min(np.max(np.abs(baseline - wide)), np.max(np.abs(box - wide))) > 4:
                     checked.add((scale, zoom))
         self.assertEqual(checked, {(scale, zoom) for scale in (1, 2) for zoom in ZOOMS})
         self.assertEqual(distinguishes_medium, checked)
+        self.assertEqual(distinguishes_blend, {(1, 92), (2, 92), (1, 128), (2, 128)})
 
     def test_specialized_legacy_and_three_band_fragments_match_generic_pixels(self):
         directory = self.directory / 'specialized'

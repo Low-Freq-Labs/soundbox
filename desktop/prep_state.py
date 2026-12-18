@@ -1,6 +1,7 @@
 """Ordered native prep intentions and acknowledgements on the shared state worker."""
 from collections import deque
 from dataclasses import dataclass
+import gc
 from pathlib import Path
 from uuid import uuid4
 
@@ -58,6 +59,35 @@ def _binding(window, tid):
              track.native_id,track.source_uuid,str(track.path),str(track.native_path)) if track else None)
 
 
+class _GridCollections:
+    """Space full-heap scans during bursts of short-lived beat rows.
+
+    The collector is interpreter-wide. Only borrow the pinned interpreter's
+    default thresholds. Never disable collection or change its younger cycles.
+    """
+    _normal = (2000, 10, 10)
+    _burst = (2000, 10, 100)
+
+    def __init__(self, parent):
+        self._owned = False
+        self.timer = QTimer(parent)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.restore)
+        parent.destroyed.connect(self.restore)
+
+    def activity(self):
+        if not self._owned and gc.isenabled() and gc.get_threshold() == self._normal:
+            gc.set_threshold(*self._burst)
+            self._owned = True
+        if self._owned:
+            self.timer.start(1000)
+
+    def restore(self):
+        if self._owned and gc.get_threshold() == self._burst:
+            gc.set_threshold(*self._normal)
+        self._owned = False
+
+
 class PrepStateLane(QObject):
     """Immediate track-bound cue overlays, then ordered durable intentions."""
     gesture_prepared = Signal(str, object)
@@ -74,6 +104,7 @@ class PrepStateLane(QObject):
         self.controller.tags.idle.connect(self.schedule)
         self.controller.tags.changed.connect(self.schedule)
         self._bulk_owner = TaskOwner(self)
+        self.grid_collections = _GridCollections(self)
         self._native_seeds = {}
 
     @property
@@ -364,6 +395,7 @@ class PrepStateLane(QObject):
             if not controller.tags.reserve_state_commit(token):
                 self.timer.start(25)
                 return
+            self.grid_collections.activity()
             row['preparation_token'] = token
             w._state_publication = True
             issued_selection = controller.prepared_grid_selection(row['tid']) if not bootstrap else None
@@ -375,15 +407,13 @@ class PrepStateLane(QObject):
             def prepare():
                 if capture is not None and not grid_admission.capture_current(capture):
                     raise StateChangedError('Long-grid queue changed before preparation')
-                # Explicitly prepare this large immutable component once. A
-                # later job/cue snapshot can reuse it through the existing
-                # alias-aware memo without caching every scalar beat row.
-                if current is not None:
+                # Only the selected job feeds this preview. Canonical
+                # composition still proves the full queue before publication.
+                if current is None:
+                    job = _native_seed_job(row['seed'], gesture.kind)
+                else:
                     current['grid'].frozen_snapshot()
-                base_queue = (capture.owned.queue.frozen_snapshot() if capture is not None
-                              else freeze_private_json([]))
-                job = (_native_seed_job(row['seed'], gesture.kind) if current is None else
-                       next(job for job in base_queue if job['track_id'] == row['tid']))
+                    job = current.frozen_snapshot()
                 if gesture.kind == 'grid' and not job['grid']:
                     if row['seed'] is None:
                         raise StateChangedError('First grid edit lost its captured immutable timeline')
@@ -393,13 +423,12 @@ class PrepStateLane(QObject):
                 original = row.get('base_job')
                 if original is not None and original != job:
                     raise StateChangedError('Long-grid retry retained its original predecessor')
-                # A cue owns no grid transform. Its unchanged deeply immutable
-                # grid retains the same rows instead of thawing/refreezing every
-                # beat merely to append a bounded cue operation.
+                # Grid transforms read the input and produce fresh rows.
+                # Detach the mutable operation history, keeping the immutable
+                # timeline intact until the transform replaces it.
                 copied = grid_admission._plain({key: value for key, value in job.items()
-                    if key != 'grid'}) if gesture.kind == 'cue' else grid_admission._plain(job)
-                if gesture.kind == 'cue':
-                    copied['grid'] = []
+                                                if key != 'grid'})
+                copied['grid'] = job['grid'] if gesture.kind == 'grid' else []
                 operation, value = gesture.operation, gesture.value
                 if gesture.kind == 'grid' and operation == 'double':
                     from soundbox.grid_tempo_intents import resolve_grid_gesture
@@ -412,10 +441,13 @@ class PrepStateLane(QObject):
                 if gesture.kind == 'cue':
                     after['grid'] = job['grid']
                 if after == job:
+                    # No commit follows, so this is the only queue-wide proof.
+                    base_queue = (capture.owned.queue.frozen_snapshot() if capture is not None
+                                  else freeze_private_json([]))
                     path = ('settings', edits.KEY)
                     repository.verify_selected_values({path: base_queue} if row['queue_present'] else {},
                         missing=() if row['queue_present'] else (path,))
-                    return base_queue, job, None, None
+                    return job, None, None
                 after['operations'][-1]['id'] = gesture.operation_id
                 if gesture.kind == 'cue':
                     frozen = dict.__new__(FrozenDict)
@@ -443,7 +475,7 @@ class PrepStateLane(QObject):
                     prepare_grid_geometry(frozen['grid'])
                 if capture is not None and not grid_admission.capture_current(capture):
                     raise StateChangedError('Long-grid queue changed during preparation')
-                return base_queue, job, frozen, request
+                return job, frozen, request
 
             from .workers import OneShotTask
             worker = OneShotTask(prepare)
@@ -459,8 +491,7 @@ class PrepStateLane(QObject):
                         or capture is None and controller.pending):
                     self._bulk_failed(row, StateChangedError('Long-grid preparation belongs to an older source or Restore'))
                     return
-                baseline, original, after, request = result
-                row['base_queue'] = baseline
+                original, after, request = result
                 row['base_job'] = original
                 if after is None:
                     if self.overlays.get(row['tid']) is row:
@@ -661,6 +692,37 @@ class PrepStateLane(QObject):
                 and not row.get('native_notified', False)):
             row['native_notified'] = True
             row['failed'](error)
+
+    def _advance_unchanged_bulk(self, committed_tid, previous):
+        """Carry untouched tracks across our own ordinary edit publication."""
+        from soundbox.state_repository import _same_json
+
+        if not grid_admission.capture_current(previous):
+            return
+        current = self.controller._owned_queue_capture()
+        if current is None or current.owned.repository is not previous.owned.repository:
+            return
+        before = {job['id']: job for job in previous.owned.queue}
+        after = {job['id']: job for job in current.owned.queue}
+        unchanged = set()
+        for pending in self.queue:
+            if pending['kind'] != 'bulk' or pending['tid'] == committed_tid:
+                continue
+            if pending['phase'] != 'captured' or not self._bound(pending):
+                continue
+            if not grid_admission._same_capture(pending['admission_capture'], previous):
+                continue
+            identity = pending['job_id']
+            if identity not in unchanged:
+                job = before.get(identity)
+                if job is None or job['track_id'] != pending['tid']:
+                    continue
+                # The worker reuses unchanged grid and cue owners. Check the
+                # entire job, including its ordered operation history.
+                if not _same_json(job, after.get(identity)):
+                    continue
+                unchanged.add(identity)
+            pending['admission_capture'] = current
 
     def _advance_issued_requests(self, ack):
         """Advance captured work only through this exact durable queue edge."""
@@ -945,7 +1007,11 @@ class PrepStateLane(QObject):
                         replacements[(*path,'cue_draft')]=draft
         except (ValueError,OSError) as exc:
             failed(exc);return
+        prior_capture = controller._owned_queue_capture() if row['kind'] == 'admit' else None
+
         def committed():
+            if prior_capture is not None and len(self.queue) > 1:
+                self._advance_unchanged_bulk(row['tid'], prior_capture)
             if row['kind']=='admit' and self.overlays.get(row['tid']) is row:
                 self.overlays.pop(row['tid'],None)
             self._retire(row)

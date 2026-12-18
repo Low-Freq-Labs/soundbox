@@ -12,9 +12,15 @@ and detecting a mount grants no permission to rewrite it.
 | Custom iPod (dual iTunes/Rockbox) | Stock database plus Rockbox files/playlists | One coordinated transaction |
 | Rockbox | Managed files, M3U playlists and SoundBox manifest | Filesystem Sync/Delete |
 
-Each device appears once in the sidebar and export chooser. iPods use their
-firmware export only. Use a separate generic USB for CDJ export. Existing CDJ
-files on an iPod are left alone. Up to five physical devices can export in parallel.
+Each device appears once in the sidebar and export chooser. Use a separate
+generic USB drive for CDJ export. SoundBox leaves existing CDJ files on an iPod
+alone. Up to five physical devices can export in parallel.
+
+The mounted layout determines the route. A `.rockbox` directory selects Rockbox
+or, with `iPod_Control/iTunes`, the coordinated dual-boot route. Even an incomplete
+`iPod_Control` directory blocks CDJ export. Generic FAT32 and exFAT drives use
+the CDJ route. Setup and publication also reject hidden `.PIONEER` layouts.
+Firmware support and write permissions are checked separately.
 
 Generic USB has no automatic Sync, idle source comparison or background catalog
 verification. Connection reads the first USB browser snapshot on a worker before
@@ -28,21 +34,22 @@ different audio filename and matching analysis location before rendering. This
 checks candidate paths only. Existing catalog bindings and interrupted copies
 retain their ownership and byte checks.
 
-Eject starts no final catalog scan. If a mount disappears first, its device
-access ends immediately. Disabled sidebar rows remain until the eject result
-updates the footer and removes the rows together. When mount discovery removes a device before
-the eject command returns, a normal successful exit and a fresh mount table
-confirming absence allow the success message. A replacement stays untouched.
+Eject starts no final catalog scan. If the mount disappears first, device access
+ends immediately. The sidebar row stays disabled until the eject result updates
+the footer and removes the row. Success requires a normal command exit and a
+fresh mount table confirming absence. A replacement stays untouched.
 
 ## Lifecycle and source capture
 
-`DeviceOperationCoordinator` serializes conflicting device roles through joined
-completion. Each target/role/attachment has its own expandable export session,
-progress, cancellation and result; stock plus Rockbox remain one iPod transaction.
-Different physical devices copy concurrently. Each discovery/status worker claims only its idle target before
-probing and skips active physical devices. Healthy targets publish and refresh
-without waiting for a blocked sibling; callbacks do not repeatedly probe them. Cached kernel attachment changes still revoke
-disconnected or replaced owners without opening their filesystems.
+`DeviceOperationCoordinator` serializes conflicting work on each physical disk
+until the worker joins. Each attached target owns its export session, progress,
+cancellation and result. Stock and Rockbox remain one transaction on a dual-boot
+iPod. Different physical devices can copy concurrently.
+
+Discovery and status workers claim idle targets before probing and skip active
+devices. Healthy targets refresh independently of blocked ones. Cached kernel
+attachment changes revoke disconnected or replaced owners without opening
+their filesystems.
 Captured volume identity, mount path, attachment epoch and filesystem capabilities
 must still match before mutation. A remembered serial/model is a hint, never write
 authority. Disconnect, mount replacement, source departure and cancellation retain
@@ -88,6 +95,9 @@ objects or preserves ambiguity; it cannot roll back over a later coherent native
 export. Unknown journals and changed baselines stop writes.
 
 USB tabs expose Overview, Playlists, Category, Sort, Column, Color and My Settings.
+Overview readback reuses fields while the attachment, available controls and
+offered choices match. Refreshing values preserves drafts without activating
+controls. Remounts, changed choices and explicit resets rebuild the fields.
 Preference changes use a durable queue; failed drafts remain for Retry/Discard.
 Eject drains accepted settings saves. Track activation reads device audio and
 analysis rather than substituting the desktop source.
@@ -290,14 +300,13 @@ catalog boundaries do not announce completion or reset the continuous session.
 Pending dashboard counts use existing transfer/verification events, including
 artwork activity, without additional media reads or per-song journal writes.
 Cancellation waits for its active capture/delta worker and finalization to join.
-Finalizing may hold at 100% while joined readback and the durable request
-acknowledgement finish. Playlist Export Completed belongs to the successfully acknowledged
-session. An addition accepted during acknowledgement extends that same session.
-Failed acknowledgement retains the full request; Sync verifies an unchanged
-catalog without copying audio again. Failures and attention
-stay actionable, and an older completion cannot clear a successor. An empty or
-stale cache cannot announce authoritative device success. Unchanged Sync can
-reuse proven current metadata without touching retained media payloads.
+During finalization the bar stays below 100% until readback and durable
+acknowledgement succeed. Only then can the footer show Playlist Export Completed.
+An addition accepted during acknowledgement extends that same session.
+If acknowledgement fails, the iPod retains its full request. Sync can verify
+an unchanged catalog without copying audio again. On generic USB, continue
+through Export. An older completion cannot clear a newer request. An empty or
+stale cache cannot establish success.
 
 Retain only minimal in-flight recovery and compact outcomes. Once a transaction
 is verified complete, retire its copied catalog/art/media rollback payloads.

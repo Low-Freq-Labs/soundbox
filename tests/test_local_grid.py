@@ -259,6 +259,23 @@ class LiveGridPreparedTimes(_LocalGridFixture, unittest.TestCase):
         self.assertEqual(host.wave._beats, original)
         self.assertEqual(native_rows, original)
 
+    def test_observed_grid_uses_exact_prepared_revision_after_reopening(self):
+        from desktop.prep_controller import _preview_rows
+        from desktop.player import PlayerBar
+        from soundbox.mutation_domain import observe
+
+        host = self.host(result=True)
+        beats = observe([[1, 10, 128.0], [2, 480, 128.0]])
+        for position in (10, 20):
+            beats[0][1] = position
+            prepared = beats.frozen_snapshot()
+            rows = _preview_rows(beats)
+            self.assertTrue(PlayerBar.refresh_live_grid(host, 'generated', self.audio, rows, 128))
+            self.assertIs(host.wave._beats, prepared)
+            self.assertIs(host.player.calls[-1][0], prepared)
+            self.assertEqual(host.wave._beat_times[0], position)
+        self.assertEqual(host.player.calls[0][0][0][1], 10)
+
     def test_successive_refresh_replaces_times_and_preserves_exact_generation_and_native_success(self):
         from desktop.player import PlayerBar
         host = self.host(result=True)

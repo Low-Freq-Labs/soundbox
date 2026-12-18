@@ -485,7 +485,7 @@ fragment float4 rgb_resolve_fragment(
     const float3 a = surface.read(uint2(left, p.y)).rgb;
     const float3 b = surface.read(uint2(right, p.y)).rgb;
     // Wider horizontal filters reduce shimmer in alternating lines.
-    // Use the same seven-tap binomial filter at 92 and the three closest zooms.
+    // At 92 the binomial result also supplies the red protection below.
     const bool wide = u.pixelsPerSecond == 92.0 || u.pixelsPerSecond >= 864.0;
     if (wide || u.pixelsPerSecond == 128.0 || u.pixelsPerSecond == 576.0) {
         const uint last = surface.get_width() - 1u;
@@ -506,6 +506,13 @@ fragment float4 rgb_resolve_fragment(
         const float3 filtered = wide
             ? (endpoints + 6.0 * nextPair + 15.0 * nearPair + 20.0 * middle) / 64.0
             : (endpoints + 2.0 * (nextPair + nearPair + middle)) / 12.0;
+        if (u.pixelsPerSecond == 92.0 || u.pixelsPerSecond == 128.0) {
+            // Measure red across the neighborhood so dark gaps within a
+            // red stripe pattern receive the same protection as its peaks.
+            const float3 precise = (nearPair + 2.0 * middle) * 0.25;
+            const float protect = smoothstep(0.025, 0.19, filtered.r - max(filtered.g, filtered.b));
+            return float4(display_srgb_to_linear(mix(precise, filtered, protect)), 1.0);
+        }
         return float4(display_srgb_to_linear(filtered), 1.0);
     }
     if (all(a == center.rgb) && all(b == center.rgb)) return center;

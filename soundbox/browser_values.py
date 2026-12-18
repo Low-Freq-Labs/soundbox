@@ -11,6 +11,8 @@ def row_matches(r: dict, terms: list[str]) -> bool:
     Shared by the table filter and the Artists-tree filter so both browsers
     search identically."""
     hay = _haystack(r)
+    if len(terms) == 1:
+        return terms[0] in hay
     return all(t in hay for t in terms)
 
 

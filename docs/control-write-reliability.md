@@ -31,9 +31,8 @@ media availability still gate audible starts; newer transport intentions remain
 owned while preparation runs. Storage/permission/conflict failures must remain
 visible and recoverable instead of being acknowledged as successful writes.
 
-The original intermittent player-only stall has not been independently reproduced
-in these controlled holds. Source improvements and isolated checks do not replace
-testing the newly packaged app with Sonny's actual curation.
+The transport checks cover controls during writes. For scrolling cadence,
+see the [waveform diagnostics](waveform-rendering.md#what-the-checks-establish).
 
 See [player behavior](PLAYER.md), [browser responsiveness](browser-responsiveness.md)
 and [runtime contracts](runtime-contracts.md).

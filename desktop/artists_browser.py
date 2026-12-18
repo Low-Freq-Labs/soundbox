@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QTreeWidgetItem
 
 from .artists_model import ArtistItem
 
-from .model import row_matches
+from soundbox.browser_values import _haystack, row_matches
 from .trees import ARTIST_ROLE, ARTIST_TRACK_ROLE
 
 
@@ -90,6 +90,10 @@ class ArtistsBrowser:
             self._headers = self.model.headers
             self._positions = self.model.positions
             self.children = {name: [dict(row) for row in tracks] for name, tracks in self._groups.items()}
+            if len(rows) < 10_000:
+                for tracks in self.children.values():
+                    for row in tracks:
+                        _haystack(row)
             if structural:
                 self._restore(seat)
         finally:
@@ -108,9 +112,10 @@ class ArtistsBrowser:
         """Refresh fields of songs whose artist/title and order are unchanged."""
         prepared = [_clean(row) for row in rows]
         self.model.update_rows(prepared)
-        for row in rows:
+        for row in prepared:
             name, at = self._positions[row['id']]
-            self.children[name][at] = dict(row)
+            child = dict(row)
+            self.children[name][at] = child
 
     def refresh_art(self, kinds: dict[str, str]) -> dict[str, str]:
         """Update prepared status cells without constructing any track handles."""
@@ -133,6 +138,8 @@ class ArtistsBrowser:
 
     def filter_matches(self, matches) -> None:
         """Apply shared prepared results without another metadata search."""
+        if matches == self.model._matches:
+            return
         seat = self._seat()
         blocked = self.view.blockSignals(True)
         try:

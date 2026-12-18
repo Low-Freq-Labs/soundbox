@@ -842,10 +842,9 @@ class TagEditController(TagAssignmentIntents, QObject):
         worker = _TagTask(check)
         self._start_source_task(worker, finished)
 
-    def selected_tags(self, ids):
+    def selected_tags(self, ids, *, for_display=False):
         lib = self.lib
-        if not lib or any(tid not in lib.tracks_by_id
-                          or lib.tracks_by_id[tid].source_tag_ids is None for tid in ids):
+        if not lib or not ids:
             return []
         result = []
         requests = ([restore_request(job['request']) for job in self.pending
@@ -856,9 +855,26 @@ class TagEditController(TagAssignmentIntents, QObject):
         for request in requests:
             for target in request.tracks:
                 projected.setdefault((target.track_id, target.source_uuid), []).append((request.tag_id, request.present))
+        # A busy Select All can otherwise allocate a set for every song.
+        # Share only immutable display values within this one projection.
+        if for_display and not projected:
+            memberships = {(): frozenset()}
+            tracks = lib.tracks_by_id
+            for tid in ids:
+                track = tracks.get(tid)
+                if track is None or track.source_tag_ids is None:
+                    return []
+                key = tuple(track.source_tag_ids)
+                assigned = memberships.get(key)
+                if assigned is None:
+                    assigned = memberships[key] = frozenset(key)
+                result.append(assigned)
+            return result
         for tid in ids:
-            track = lib.tracks_by_id[tid]
-            tags = set(track.source_tag_ids or [])
+            track = lib.tracks_by_id.get(tid)
+            if track is None or track.source_tag_ids is None:
+                return []
+            tags = set(track.source_tag_ids)
             for tag_id, present in projected.get((track.native_id, track.source_uuid), ()):
                 if present:tags.add(tag_id)
                 else:tags.discard(tag_id)

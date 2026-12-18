@@ -32,7 +32,7 @@ is the source build default; public is explicit. Development may select a public
 profile before startup, while packaged admission comes from the bundle.
 
 ```sh
-./build_app.sh personal 191
+./build_app.sh personal
 ./build_app.sh public
 ```
 

@@ -49,6 +49,7 @@ int main(int argc, const char **argv) {
         if (![[NSFileManager defaultManager] createDirectoryAtPath:directory
                 withIntermediateDirectories:YES attributes:nil error:&error]) return 6;
         const bool rgbOnly = std::string(argv[3]) == "rgb";
+        const bool redStripes = std::string(argv[3]) == "red-stripes";
         const bool verifySpecialization = std::string(argv[3]) == "specialized";
         const bool variedBands = verifySpecialization || std::string(argv[3]) == "all-variable-bands";
         id<MTLRenderPipelineState> resolve = nil;
@@ -83,7 +84,11 @@ int main(int argc, const char **argv) {
             // Distinct palettes/heights catch accidental use of selected-mode
             // data as the common RGB geometry source.
             waves[0].push_back({height*.75f, .08f, .80f, .86f});
-            waves[1].push_back({height, .35f+.2f*std::sin(i*.09f), .35f, .7f});
+            if (redStripes && (i/12)%2) {
+                waves[1].push_back({height, .95f, .05f, .1f});
+            } else {
+                waves[1].push_back({height, .35f+.2f*std::sin(i*.09f), .35f, .7f});
+            }
             if (variedBands) {
                 const float low=.28f+.23f*std::sin(i*.037f);
                 const float mid=.24f+.21f*std::cos(i*.091f);
@@ -178,6 +183,7 @@ int main(int argc, const char **argv) {
                 if (mode == 1) continue;
             } else if (mode == 0 || mode == 4) continue;
             if (rgbOnly && mode != 2) continue;
+            if (redStripes && (mode != 2 || (zoom != 92 && zoom != 128))) continue;
             // Test kind 4 exercises legacy transport with active band data.
             const uint32_t stream = mode == 0 ? 1 : mode == 4 ? 2 : mode-1;
             Uniforms u = shape;

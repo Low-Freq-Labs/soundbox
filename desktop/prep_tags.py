@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from itertools import chain
 import json
 
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QSize, Qt, Signal
@@ -203,7 +204,7 @@ class MyTagsButton(QToolButton):
                                        QPointF(x + 3, y - 1.5), QPointF(x, y + 2)]))
         painter.end()
 
-    def set_state(self, tags, selected_tags: list[set[str]], reason: str = "", *,
+    def set_state(self, tags, selected_tags: list[set[str] | frozenset[str]], reason: str = "", *,
                   creation_reason: str | None = None, deletion_reason: str | None = None,
                   deletion_context=None, order_context=None, order_reason='',
                   rename_reason: str | None = None, rename_context=None, assignment_reasons=None,
@@ -266,8 +267,9 @@ class MyTagsButton(QToolButton):
             self.setAccessibleDescription(self.summary.text() + (': ' + reason if reason else ''))
             self.create_tag.setEnabled(creation_reason == '')
             self.create_tag.setToolTip(creation_reason or 'Create a new My Tag')
+            totals = Counter(chain.from_iterable(selected_tags))
             for tid, box in self.checkboxes.items():
-                count = sum(tid in assigned for assigned in selected_tags)
+                count = totals[tid]
                 state = (Qt.Unchecked if not count else
                          Qt.Checked if count == len(selected_tags) else Qt.PartiallyChecked)
                 box.setCheckState(state)

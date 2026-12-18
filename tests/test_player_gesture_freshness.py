@@ -162,6 +162,24 @@ class PlayerGestureFreshness(_PlayerFixture, unittest.TestCase):
                 self.release(pb)
                 self.assertEqual((deck.state, deck.pos, deck.positions, deck.plays), before)
 
+    def test_focus_loss_commits_once_even_if_mouse_up_arrives_late(self):
+        for playing in (False, True):
+            for overview in (False, True):
+                with self.subTest(playing=playing, overview=overview):
+                    pb, deck = self.player(playing)
+                    self.grab(pb, overview)
+                    pb.wave.mouseMoveEvent(mouse(QEvent.MouseMove, x=348, y=10 if overview else 100))
+                    held = pb.wave._position_ms
+                    pb.release_input_holds()
+                    self.assertFalse(pb.wave.is_dragging())
+                    self.assertFalse(pb._deck_drag_active)
+                    pb.release_input_holds()
+                    self.release(pb, overview)
+                    self.assertEqual(len(deck.positions), 1)
+                    self.assertAlmostEqual(deck.positions[0], held)
+                    self.assertEqual(deck.plays, int(playing))
+                    self.assertEqual(deck.state == PlaybackState.PLAYING, playing)
+
     def test_ordinary_drag_seeks_once_and_retains_play_intent_without_beat_snap(self):
         for playing in (False, True):
             for overview in (False, True):

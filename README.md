@@ -1,9 +1,8 @@
 # SoundBox
 
-Native macOS music-library app: rekordbox to USB, stock iPod and Rockbox, with a CoreAudio/Metal player.
-
-**Build 191 is ground zero.** New work comes from Sonny's testing and explicit decisions.
-There is no standing roadmap or backlog.
+SoundBox is a native macOS app for browsing, preparing and playing a rekordbox library.
+Export selected playlists to a generic USB drive for CDJs or use the firmware-specific
+iPod route for stock, Rockbox and dual-boot players.
 
 - [Installed baseline](docs/HANDOFF.md) · [Next session](docs/NEXT_SESSION.md) · [Instructions](AGENTS.md)
 - [Start and build](docs/getting-started.md) · [Current documentation](docs/README.md)
@@ -13,9 +12,9 @@ There is no standing roadmap or backlog.
 - [Tests](tests/README.md) · [Tooling](scripts/README.md)
 - [Contributing](CONTRIBUTING.md) · [Naming and structure](docs/code-style.md)
 
-Use Python 3.14, Apple Silicon/macOS 14+, pinned requirements and .venv.
-Choose local checks with ./check.sh --list-suites or --focus.
-Before commit/push or wrap-up, run complete bare ./check.sh --render.
+Use Apple Silicon, macOS 14+, Python 3.14.10 and the pinned requirements in `.venv`.
+Run `./check.sh --list-suites` to select local checks. Run `./check.sh --render` before
+commit, push or wrap-up. See the [release checks](docs/test-release-gate.md).
 
 Preserve complete UI readiness, source audio, curation, durable saves and recovery.
 Native source and device mutations retain separate exact permissions and guards.

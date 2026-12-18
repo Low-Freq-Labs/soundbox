@@ -1,8 +1,8 @@
 # Getting started
 
 SoundBox browses and prepares a rekordbox library, plays tracks and exports
-selected playlists to USB or supported iPods. These guides describe the 191
-baseline; [HANDOFF](HANDOFF.md) identifies the actual installed artifact.
+selected playlists to supported iPods or generic CDJ USB drives.
+See the [installed baseline](HANDOFF.md) for the verified build and known limits.
 
 ## Install
 
@@ -58,13 +58,13 @@ formatting. [DEVICES](DEVICES.md) describes media/firmware and transaction limit
 ./check.sh --suite metadata rb-db --level recovery --plan
 ./check.sh --focus tests/test_sidebar_layout.py
 ./check.sh --render
-./build_app.sh personal 191
+./build_app.sh personal
 ./build_app.sh public
 ```
 
-The full gate runs directly before publication/wrap-up. Focused results are not a
-full gate. A local personal build number labels the actual new artifact; it does
-not change Git revision, dirty state or an installed binary's identity.
+Use the complete gate before publishing or wrapping up. Focused checks cover
+only the selected cases. For a numbered local build, pass a fresh positive integer
+after `personal`. The package records Git revision and local edits separately.
 
 Build outputs are `dist/personal/Soundbox.app` and `dist/public/Soundbox.app`.
 Building does not install or authorize real-app/native/device control.

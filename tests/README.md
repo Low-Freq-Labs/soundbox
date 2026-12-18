@@ -12,7 +12,7 @@ Behavioral, property, recovery, UI, native audio and Metal contracts.
 
 List areas with `./check.sh --list-suites`; combine `--suite AREA... --level quick|integration|recovery`.
 Use `--plan` for selectors/platforms without loading tests; USB and iPod have separate suites.
-Exact small fixes: `./check.sh --focus tests/test_name.py` plus affected integration/static checks.
+Exact small fixes: `./check.sh --focus tests/test_sidebar_layout.py` plus affected integration/static checks.
 Use `--cocoa` for selected macOS UI/native cases. Only selected modules load; Qt state stays private.
 Before publication: `./check.sh --render`; identical inputs can retain complete proof through `--verify`.
 The full gate runs every discovered case once; focused runs execute each selected case once.

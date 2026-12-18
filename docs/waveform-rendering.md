@@ -1,11 +1,11 @@
 # Scrolling waveform implementation
 
-This maps the current player and the boundary of its colour/motion checks.
-Real-track comparisons identified residual RGB shimmer at 92 and 128
-points/second. Wider filtering helped at 92 and stopped the visible shimmer
-at 128 in the tested passage. A lighter five-pixel filter helped at 576.
-The same filter as 92 was preferred at 864–1500. A perceived change in red brightness between play
-and pause remains. Other tracks and BLUE require separate visual judgment.
+The scrolling RGB lane filters horizontal edges before drawing cues and
+guides. [Filter weights](#geometry-colour-and-output) vary by zoom and stay
+the same during playback and pause. Reds can still look brighter when paused.
+A skipped refresh can make scrolling hitch even when the colors are stable.
+See [presentation cadence](player-performance.md#presentation-cadence) for
+the separate timing check.
 
 ## Ownership and data flow
 
@@ -45,8 +45,8 @@ Headless checks compare all output bytes against the generic path at every zoom,
 ## Three coordinates with separate purposes
 
 `predictedFrame()` supplies the exact fractional source position for a target
-presentation time. It remains the audio/prediction observation and frame-trace
-source position. Presentation rounding does not seek or alter that clock.
+presentation time. The trace records that observation rounded to the nearest
+source frame. Rounding the display position does not seek or alter the clock.
 
 `waveformPresentationPose()` chooses the displayed frame and global attribute
 coordinate together. Playing RGB/BLUE round once to a whole backing pixel at all
@@ -111,10 +111,16 @@ in display codes. The same weights apply in playback and preview.
 
 | Points/second | Weights from left to right | Divisor |
 | --- | --- | --- |
-| 92, 864, 1152, 1500 | 1, 6, 15, 20, 15, 6, 1 | 64 |
-| 128 | 1, 2, 2, 2, 2, 2, 1 | 12 |
+| 92 (red regions), 864, 1152, 1500 | 1, 6, 15, 20, 15, 6, 1 | 64 |
+| 128 (red regions) | 1, 2, 2, 2, 2, 2, 1 | 12 |
 | 576 | 1, 4, 6, 4, 1 | 16 |
-| All others | 1, 2, 1 | 4 |
+| Other zooms and non-red regions at 92 and 128 | 1, 2, 1 | 4 |
+
+At 92 and 128, the seven-tap result determines how much smoothing to apply.
+Measure `R - max(G, B)` in its normalized display codes. Values at or below
+0.025 use the three-tap result. Values at or above 0.19 use the seven-tap
+result. Between them, `smoothstep` blends the two. This keeps fine detail
+outside the red stripes that shimmer during motion.
 
 The horizontal taps clamp at the edges. Overview and diagnostic marker rows
 pass through unchanged. Guides/cues use their separate
@@ -127,8 +133,8 @@ Changing these choices changes the accepted paused appearance.
 `test_waveform_motion_phase.py` compiles the production pose and compares moving
 and paused results across modes, zooms, 1×/1.5×/2×/3× scales, three sample rates,
 six time origins through six hours and 65 phases. It also checks the draw path
-consumes that pose and detects removal of its moving policy. The older offset
-checks specifically cover paused behaviour.
+consumes that pose and detects removal of its moving policy. Separate offset
+checks cover paused behaviour.
 
 `test_native_deck.py` additionally captures actual playing RGB/BLUE drawables at
 every zoom, checks whole-pixel offsets and unchanged broad-body RGB across six
@@ -147,12 +153,15 @@ catch a stale colour field.
 
 `test_waveform_gpu_math.py` and `test_waveform_mode_geometry.py` check actual Metal
 colour/coverage against independent numerical references and preserve each mode's
-geometry. `test_waveform_overlay_upload.py` covers immutable oversized overlays
+geometry. At 92 and 128, alternating red and blue stripes exercise the blend at
+1× and 2×. The expected pixels distinguish the blend from either fixed filter.
+`test_waveform_overlay_upload.py` covers immutable oversized overlays
 and allocation-failure repaint debt.
 
-Frame-trace `source_frame` records the exact source observation, whereas
-`attribute_offset` records the displayed offset relative to its tile. Comparing
-moving images requires the displayed pose and overlapping source regions. Merely
+In a frame trace, `source_frame` is the predicted or preview position rounded
+to an integer audio frame. `attribute_offset` is the displayed offset relative
+to the current tile. Compare moving images using the displayed pose and
+overlapping source regions. Merely
 interpolating screenshots by an assumed continuous audio displacement can add
 colour differences to a whole-pixel sequence. Preview sweeps alone do not test
 the playing branch. GPU pixels, positive presentation and window capture each

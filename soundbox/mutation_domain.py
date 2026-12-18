@@ -107,6 +107,21 @@ def _attach(value,parent):
     return value
 
 
+def numeric_triple(value):
+    """Exact finite numeric leaf common to beat grids, preserving scalar types.
+
+    The caller checks the container type and owns its memo entry. Capture
+    the actual cells once so that validation and copying use the same values.
+    """
+    if len(value) != 3:
+        return None
+    first, second, third = value
+    if (type(first) is int and type(second) is int
+            and (type(third) is int or type(third) is float and math.isfinite(third))):
+        return first, second, third
+    return None
+
+
 def _build(value,stack,memo,parent=None):
     if isinstance(value,(ObservedDict,ObservedList)):
         return _attach(value,parent) if parent is not None else value
@@ -125,6 +140,8 @@ def _build(value,stack,memo,parent=None):
     try:
         if isinstance(value,dict):
             for key,child in dict.items(value):dict.__setitem__(result,_key(key),_build(child,stack,memo,result))
+        elif type(value) is list and (cells := numeric_triple(value)) is not None:
+            list.extend(result, cells)
         else:
             for child in list.__iter__(value):list.append(result,_build(child,stack,memo,result))
     finally:stack.remove(identity)
@@ -183,7 +200,7 @@ def _cached_freeze_memo(value, cached, memo):
                 if key != frozen_key:
                     return None
                 pending.append((child, frozen_child))
-        else:
+        elif type(source) is not ObservedList or numeric_triple(source) is None:
             pending.extend(zip(list.__iter__(source), list.__iter__(frozen)))
     return additions
 
@@ -207,6 +224,8 @@ def _freeze(value,memo):
     memo[identity]=result
     if isinstance(value,dict):
         for key,child in dict.items(value):dict.__setitem__(result,key,_freeze(child,memo))
+    elif type(value) in (list, ObservedList) and (cells := numeric_triple(value)) is not None:
+        list.extend(result, cells)
     else:
         for child in list.__iter__(value):list.append(result,_freeze(child,memo))
     return result
@@ -235,7 +254,7 @@ def _validate_private_json(value, active, visited):
                     raise ValueError('Private JSON dictionary keys must be text')
                 if not _validate_private_json(child, active, visited):
                     alias_free = False
-        else:
+        elif numeric_triple(value) is None:
             for child in list.__iter__(value):
                 if not _validate_private_json(child, active, visited):
                     alias_free = False

@@ -18,7 +18,7 @@ from typing import Any
 
 from .state_io import StateChangedError, atomic_bytes, state_area
 from . import state_records
-from .mutation_domain import FrozenDict, FrozenList, ObservedDict, ObservedList
+from .mutation_domain import FrozenDict, FrozenList, ObservedDict, ObservedList, numeric_triple
 from .prep_record_update import (
     PrepRecordUpdate, PrepRecordCommit, _new_record_update, _is_record_update,
     _new_record_commit, _owns_record_commit,
@@ -332,8 +332,20 @@ def _same_json(left: Any, right: Any) -> bool:
                 return False
         return all(_same_json(value, other) for value, other in nested)
     if left_type is list:
-        return len(left) == len(right) and all(
-            _same_json(a, b) for a, b in zip(left, right))
+        if len(left) != len(right):
+            return False
+        if len(left) == 3:
+            # Beat rows dominate large prep comparisons. Only bypass recursion
+            # for exact numeric leaves, after the normal ownership checks.
+            first = numeric_triple(left)
+            second = numeric_triple(right)
+            if first is not None and second is not None:
+                if type(first[2]) is not type(second[2]) or first != second:
+                    return False
+                if type(first[2]) is float and first[2] == 0:
+                    return bool(first[2].hex() == second[2].hex())
+                return True
+        return all(_same_json(a, b) for a, b in zip(left, right))
     if left_type is float:
         # JSON preserves the sign on zero and the numeric representation.
         return bool(left.hex() == right.hex())

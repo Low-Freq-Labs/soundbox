@@ -1,9 +1,9 @@
 # SoundBox architecture
 
 SoundBox separates desktop interaction, canonical user state, native library
-transactions, playback and device exporters. This guide describes current
-responsibilities; build 191 remains the accepted behavior baseline.
-[HANDOFF](HANDOFF.md) records the actual installed artifact separately.
+transactions, playback and device exports. See the [installed baseline](HANDOFF.md)
+for the verified package and [runtime contracts](runtime-contracts.md) for
+ownership and recovery rules.
 
 ## Layers
 

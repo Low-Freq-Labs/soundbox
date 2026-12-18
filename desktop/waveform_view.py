@@ -122,6 +122,7 @@ class WaveformBar(QWidget):
         self._overview_drag = False
         self._zoom_level = _ZOOM_LEVELS.index(_PIXELS_PER_SECOND)
         self._drag_origin_x = 0.0
+        self._drag_last_x = 0.0
         self._drag_origin_ms: float | None = None
         self._drag_preview_ms: float | None = None
         self._drag_moved = False
@@ -166,6 +167,10 @@ class WaveformBar(QWidget):
             range(len(_ZOOM_LEVELS)),
             key=lambda i: abs(_ZOOM_LEVELS[i] - value))
         changed = index != self._zoom_level
+        if changed and self.is_dragging() and not self._overview_drag:
+            # Only future pointer travel uses the new scale.
+            self._drag_origin_x = self._drag_last_x
+            self._drag_origin_ms = self._drag_preview_ms
         self._zoom_level = index
         self.PIXELS_PER_SECOND = _ZOOM_LEVELS[index]
         self._repaint()
@@ -469,7 +474,7 @@ class WaveformBar(QWidget):
             return
         if not self._active or not self._duration_ms:
             return
-        self._drag_origin_x = ev.position().x()
+        self._drag_origin_x = self._drag_last_x = point.x()
         self._drag_origin_ms = self._position_ms
         self._drag_preview_ms = self._position_ms
         self._drag_moved = False
@@ -496,12 +501,13 @@ class WaveformBar(QWidget):
             self._preview_to_ms(self._overview_time_at_x(ev.position().x()))
             ev.accept()
             return
-        delta_x = ev.position().x() - self._drag_origin_x
+        self._drag_last_x = ev.position().x()
+        delta_x = self._drag_last_x - self._drag_origin_x
         if delta_x != 0:
             self._drag_moved = True
         if self._drag_moved:
             # Grab semantics: drag the waveform right to reveal earlier audio,
-            # left to reveal later audio. Always calculate from mouse-down so
+            # left to reveal later audio. Use a fixed origin per zoom so
             # repeated move events never compound or accelerate. This is a
             # VISUAL preview only: asking the decoder to seek on every mouse
             # event made the hand interaction stutter and queued stale seeks.
@@ -517,24 +523,21 @@ class WaveformBar(QWidget):
             return
         if self._drag_origin_ms is None:
             return
-        overview = self._overview_drag
-        if overview:
-            target = self._overview_time_at_x(ev.position().x())
-        else:
-            target = (self._drag_preview_ms
-                      if self._drag_preview_ms is not None
-                      else self._drag_origin_ms)
-        self._drag_origin_ms = None
-        self._drag_preview_ms = None
-        self._drag_moved = False
-        self._overview_drag = False
-        self.setCursor(Qt.OpenHandCursor if self._active else Qt.ArrowCursor)
+        self.finish_drag(ev.position().x() if self._overview_drag else None)
+        ev.accept()
+
+    def finish_drag(self, overview_x: float | None = None):
+        """Commit the last preview if focus leaves before the button comes up."""
+        if not self.is_dragging():
+            return
+        target = (self._overview_time_at_x(overview_x)
+                  if overview_x is not None else self._drag_preview_ms)
+        self.cancel_drag()
         if target is not None:
             # Every completed grab lands on the exact held timestamp. A
             # playing deck resumes only after its one authoritative seek.
             self._seek_to_ms(target, snap=False)
             self.drag_finished.emit()
-        ev.accept()
 
     def _overview_time_at_x(self, x: float) -> int:
         """Absolute song timestamp under the whole-track overview."""

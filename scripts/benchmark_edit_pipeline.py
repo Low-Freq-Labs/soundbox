@@ -322,7 +322,13 @@ def gui_component(args):
         w.resize(1240, 800)
         w.show()
         case.app.processEvents()
-        case.ready_selection()
+        # Pin both generated occurrences before the burst. A deferred browser
+        # lookup can outlive the fixture decoder and open the sentinel as audio.
+        cursors = {tid: w._browser_cursor(tid) for tid in ('7', '8')}
+        if any(cursor is None for cursor in cursors.values()):
+            raise RuntimeError('Missing generated browser occurrence')
+        case.open_track('7', occurrence=cursors['7'])
+        case.wait(lambda: w.prep_controller.prepared_grid_selection('7') is not None)
         if w.prep_controller.prepared_grid_selection('7') is None:
             raise RuntimeError('Prepared fast-prefix fixture is not ready')
         install_inert_load_grid(case, '7')
@@ -383,7 +389,7 @@ def gui_component(args):
             tid = action['track']
             if w.player_bar.current_track() != tid:
                 at = time.perf_counter()
-                case.open_track(tid)
+                case.open_track(tid, occurrence=cursors[tid])
                 install_inert_load_grid(case, tid)
                 switches.append(dict(track=tid, elapsed_ms=(time.perf_counter() - at) * 1000))
             pb = w.player_bar
@@ -521,7 +527,7 @@ def gui_component(args):
                     'Async prepared paint proxies exist only while that gesture\'s track is still selected; other tracks retain complete model-preparation evidence without a display-latency claim.',
                     'Metadata feedback captures actual controller.display_fields(track) at handler return; observer cost is separately recorded, and Qt paint remains a proxy rather than screen OCR.',
                     'Native prep source is an inert sentinel; only local durable intentions are measured here.',
-                    'The inert decoder skips waveform delivery; simulated loads install actual prep.grid_view, with installation/verification included in switch time.',
+                    'The inert decoder skips waveform delivery; simulated loads use pinned browser occurrences and install actual prep.grid_view, with installation/verification included in switch time.',
                     'Metadata has generated prepared cells and held source dispatch; real native SQL is separate.'])
     finally:
         for close in holds:close()

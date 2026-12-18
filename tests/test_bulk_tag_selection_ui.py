@@ -52,6 +52,52 @@ class BulkTagSelection(unittest.TestCase):
         w._publish_created_library(fresh)
         return fresh
 
+    def test_prepared_selection_digest_tracks_exact_live_bindings_and_occurrences(self):
+        import hashlib
+        from types import SimpleNamespace
+        from desktop.browser_queries import SelectionSummary
+
+        w = self.window
+        tracks = w.lib.tracks_by_id
+        ids = list(tracks)
+        summary = SelectionSummary(tracks, ids)
+        query = SimpleNamespace(selection_summary=summary)
+
+        def check(identities, *, reuse):
+            expected = tuple(sorted({(tracks[tid].native_id, tracks[tid].source_uuid or '')
+                                     for tid in identities if tid in tracks}))
+            digest = hashlib.sha256(json.dumps(expected, separators=(',', ':')).encode()).hexdigest()
+            self.assertEqual(w._selected_ids(), identities)
+            self.assertIs(summary.matches(tracks, identities), reuse)
+            with mock.patch.object(w, '_browser_queries', query):
+                observed = w._browser_selection_diagnostic()
+            self.assertEqual(observed['bindings'], expected)
+            self.assertEqual(observed['fingerprint'], digest)
+            self.assertEqual(observed['selected'], len(identities))
+            if reuse:
+                self.assertIs(observed['bindings'], summary.bindings)
+
+        w.table.selectAll()
+        check(ids, reuse=True)
+        w._on_search('included')
+        w.table.selectAll()
+        check([tid for tid in ids if int(tid) not in self.changed], reuse=False)
+        w._on_search('')
+        rows = [dict(row) for row in reversed(w.model._rows)]
+        w.model.set_rows(rows)
+        w.table.selectAll()
+        reverse = list(reversed(ids))
+        check(reverse, reuse=True)
+        for fields in (dict(source_uuid='replacement-uuid'), dict(source_native_id='replacement-id')):
+            with self.subTest(fields=fields), mock.patch.dict(tracks, {'0': replace(tracks['0'], **fields)}):
+                check(reverse, reuse=False)
+        w.model.set_rows([*rows[:-1], rows[0]])
+        w.table.selectAll()
+        check([*reverse[:-1], reverse[0]], reuse=False)
+        w.model.set_rows([*rows, rows[0]])
+        w.table.selectAll()
+        check([*reverse, reverse[0]], reuse=False)
+
     def test_select_all_then_definition_publication_captures_all_37_native_targets(self):
         w=self.window
         with self.assertLogs('soundbox',level='INFO') as logs:

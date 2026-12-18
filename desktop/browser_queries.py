@@ -1,6 +1,8 @@
 """Joined background search/sort over complete disposable browser inventories."""
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
 from contextlib import nullcontext
@@ -15,6 +17,34 @@ from .workers import OneShotTask
 
 LOG = logging.getLogger('soundbox')
 ASYNC_ROWS = 10_000
+
+
+def selection_fingerprint(bindings):
+    data = json.dumps(bindings, separators=(',', ':')).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+class SelectionSummary:
+    """Prepared log data only. Saved targets always come from live selection."""
+    def __init__(self, tracks, identities):
+        self.by_id = {identity: (track.native_id, track.source_uuid or '')
+                      for identity in identities if (track := tracks.get(identity)) is not None}
+        self.order = list(self.by_id)
+        self.bindings = tuple(sorted(set(self.by_id.values())))
+        self.fingerprint = selection_fingerprint(self.bindings)
+
+    def matches(self, tracks, selected):
+        if len(selected) != len(self.order):
+            return False
+        # The ordinary full Collection is already in this exact order. For
+        # sorted views, also prove membership without accepting duplicates.
+        if selected != self.order and self.by_id.keys() != set(selected):
+            return False
+        for identity, (native_id, uuid) in self.by_id.items():
+            track = tracks.get(identity)
+            if track is None or native_id != track.native_id or uuid != (track.source_uuid or ''):
+                return False
+        return True
 
 
 class BrowserQueries(QObject):
@@ -35,6 +65,7 @@ class BrowserQueries(QObject):
         self._service_views = None
         self._service_generation = None
         self.indices = None
+        self.selection_summary = None
         self._patches = {}
 
     def _scope(self):
@@ -52,6 +83,7 @@ class BrowserQueries(QObject):
         if self.closed:
             return
         self.views = views
+        self.selection_summary = None
         self.scope = self._scope()
         self.generation += 1
         self.indexed = None
@@ -179,6 +211,8 @@ class BrowserQueries(QObject):
                 worker = OneShotTask(patch)
                 self.owner.start(worker, patched)
                 return
+            tracks = window.lib.tracks_by_id
+
             def build():
                 unique = {}
                 for projection in projections.values():
@@ -192,14 +226,16 @@ class BrowserQueries(QObject):
                     orders[key] = [indices[row['id']] for row in projection.rows]
                     time.sleep(0)
                 self.service.replace(generation, rows, orders, tuple(key for key, _label, _hidden in COLUMNS))
-                return identities, indices
+                return identities, indices, SelectionSummary(tracks, views.collection.order_ids)
             def indexed(task):
                 self.active = False
                 if isinstance(task.result, Exception):
                     if self.views is views and not self.closed:
                         self._failed(task.result)
                     return
-                self.identities, self.indices = task.result
+                self.identities, self.indices, summary = task.result
+                if self.views is views and not self.closed:
+                    self.selection_summary = summary
                 self._service_views = views
                 self._service_generation = generation
                 self.indexed = generation

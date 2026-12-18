@@ -265,12 +265,11 @@ Entry points and focused checks are listed in the [engine](../soundbox/README.md
 
 ## Profiling and runtime qualification
 
-A cross-thread live-frame sampling diagnostic crashed its isolated Python 3.14.4
-process in `mark_stacks` during GC. The cause is unconfirmed; this does not prove
-an ordinary product defect, an introspection API misuse, or a sampler-only fault.
-Do not repeat that diagnostic method or disable GC to obtain passing evidence.
-Use finite ordinary workloads and primitive phase timings; qualify a patch-runtime
-change separately and compare source performance under the same interpreter.
+Use finite workloads and simple phase timings for profiling. Cross-thread
+sampling of live Python frames has crashed an isolated process during garbage
+collection. The cause remains unconfirmed. Keep garbage collection enabled,
+avoid that sampling method and compare runs under the same interpreter.
+Qualify interpreter changes separately.
 
 The personal requirements explicitly pin the Requests adapter and its dependencies.
 A clean environment must retain that adapter's HTTP/decompression regressions;

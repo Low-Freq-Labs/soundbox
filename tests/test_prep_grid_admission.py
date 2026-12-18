@@ -52,6 +52,51 @@ class PrepGridAdmission(unittest.TestCase):
         self.capture = admission.capture_queue(self.owned)
         return ack
 
+    def test_grid_row_json_equality_preserves_exact_scalar_and_revision_rules(self):
+        from soundbox.state_repository import _same_json
+
+        class Tempo(float):
+            pass
+
+        for a, b, expected in (
+                (128, 128, True), (128.0, 128.0, True), (128, 128.0, False),
+                (True, 1, False), (-0.0, 0.0, False), (0.0, -0.0, False),
+                (Tempo(128), 128.0, False), (Tempo(128), Tempo(128), False),
+                (float('inf'), float('-inf'), False), (float('nan'), float('nan'), True)):
+            # The existing JSON comparator uses float.hex() for scalar values.
+            # Nonfinite values still fail validation before any publication.
+            with self.subTest(a=a, b=b):
+                self.assertIs(_same_json([1, 12, a], [1, 12, b]), expected)
+        observed = observe([1, 12, 128.0])
+        frozen = observed.frozen_snapshot()
+        self.assertTrue(_same_json(frozen, observed))
+        self.assertFalse(_same_json([True, 12, 128.0], observed))
+        self.assertFalse(_same_json([1, 12.0, 128.0], frozen))
+        with mutation_domain._changing(observed):
+            self.assertFalse(_same_json(observed, frozen))
+            self.assertFalse(_same_json(frozen, observed))
+            self.assertFalse(_same_json(observed, observed))
+
+    def test_cached_beat_triples_preserve_nested_aliases_and_reject_nonfinite_values(self):
+        shared = [1, 10, 128.0]
+        grid = observe([shared, [2, 480, 128.0], shared])
+        first = grid.frozen_snapshot()
+        for source in ({'grid': grid, 'alias': grid[0]}, {'alias': grid[0], 'grid': grid}):
+            wrapper = observe(source)
+            snap = wrapper.frozen_snapshot()
+            self.assertIs(snap['alias'], snap['grid'][0])
+            self.assertIs(snap['alias'], snap['grid'][2])
+        grid[2][1] = 11
+        self.assertEqual(first[0][1], 10)
+        self.assertEqual(wrapper.frozen_snapshot()['alias'][1], 11)
+        for bpm in (float('nan'), float('inf'), float('-inf')):
+            row = [1, 10, bpm]
+            with self.subTest(bpm=bpm):
+                with self.assertRaises(ValueError):
+                    observe([row])
+                with self.assertRaises(ValueError):
+                    mutation_domain.freeze_private_json([row])
+
     def test_real_owned_capture_binds_same_frozen_whole_job_and_selected_rows(self):
         selected = self.selection
         self.assertIsInstance(self.owned.queue, ObservedList)
