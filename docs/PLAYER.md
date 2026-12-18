@@ -202,6 +202,10 @@ letter. Memory ordering and equal-time identity/color information stay exact.
   grid editing is not quantized. No snapping gesture performs source I/O.
 - Five grid controls set bar start, shift left/right, double and halve. Shift
   amounts follow zoom and are captured as exact integer deltas before queueing.
+  Nudging a regular constant-tempo grid continues its count back to 0:00.
+  Earlier beats can reappear as 2–3–4–1, 3–4–1 or 4–1 without resetting beat 1.
+  Only Set bar start relabels the bar during placement. Variable-tempo grids
+  retain their existing rows without extrapolation.
   BPM entry uses the dedicated manual-BPM path and its separate capability.
 - If halving or an existing late anchor leaves Double outside the qualified
   native short-lead transform, the gesture becomes an actual manual-BPM intention
@@ -308,6 +312,9 @@ pose, colour reconstruction and the limits of motion diagnostics.
   captured source; failed work cannot satisfy readiness. Its existing zero-height
   authored-preview fallback retains its original colours.
 - BLUE shares RGB's geometric footprint and motion while retaining its own palette.
+  Both modes use [audio detail](waveform-rendering.md#geometry-colour-and-output)
+  to time sharp colour changes independently of the beatgrid. If all PWV4
+  columns lack BLUE colour data, the overview falls back to PWV3 levels.
   3BAND uses its own PWV7 contours/detail and main-lane gain 1.35. Do not replace
   one mode's shapes with another mode's colors.
 - Optional PWV4/PWV6 preview packets are selected-track worker inputs. The 3BAND

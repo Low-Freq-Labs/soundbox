@@ -900,6 +900,13 @@ class PrepEditController(QObject):
             if (request.track_id,request.track_uuid)!=(track.native_id,track.source_uuid):
                 raise WriteProofError('Prepared prep target changed; intentions preserved')
             if snapshot.revision==request.revision:
+                if op['kind'] == 'grid' and request.operation == 'shift':
+                    # A prepared nudge from an earlier build may have omitted
+                    # opening rows. Never apply a different grid on retry.
+                    rows = result['beats']
+                    desired = edits.grid_edit(rows, 'shift', request.value, job['duration'], native=True)
+                    if edits.digest(rows) != op['before'] or edits.digest(desired) != op['after']:
+                        raise WriteProofError('Prepared nudge differs from the saved grid intention')
                 with phase('prep_grid_apply' if op['kind']=='grid' else 'prep_cue_apply'):
                     if job.get('analysis_audio'):
                         from soundbox.reanalysis import check_audio_epoch

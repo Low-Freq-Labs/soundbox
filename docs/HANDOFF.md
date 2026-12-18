@@ -1,15 +1,21 @@
-# Installed SoundBox 241
+# Installed SoundBox 243
 
-Personal build 241 is installed at `/Applications/Soundbox.app`. Build 191 remains
+Personal build 243 is installed at `/Applications/Soundbox.app`. Build 191 remains
 the accepted ground-zero baseline. Guarded installation preserved canonical state,
 referenced records, preferences, permissions and the icon. Normal launch loaded
-3,282 tracks and 86 playlists. The executable and native deck mapped from
+3,284 tracks and 86 playlists. The executable and native deck mapped from
 the installed bundle. Saved titles, artists, aliases and other curation matched
-the pre-install capture. Only the application preference file changed at launch.
-Previous apps and completed installation captures were moved to Trash.
+the pre-install capture. Launch updated the application preference file.
+The previous app, completed captures and duplicate packaging were moved to Trash.
 
 ## Playback and export
 
+- Regular constant-tempo grid nudges restore earlier counts across 0:00.
+  The first visible beat can be 2, 3 or 4. Automatic detection is unchanged.
+- The main RGB and BLUE lanes use cached audio detail to align sharp colour
+  changes with sustained attacks, including softer hits and attacks at colour
+  row boundaries. The BLUE overview uses detailed blue levels
+  when every native preview column lacks the two BLUE fields.
 - [Playback](PLAYER.md) follows the CoreAudio clock. Play and resume start audio
   immediately. The [RGB filters](waveform-rendering.md) reduce shimmer across
   all 13 zooms. At 92 and 128 pt/s, red regions receive stronger smoothing
@@ -25,23 +31,22 @@ Previous apps and completed installation captures were moved to Trash.
 
 ## Qualification and limits
 
-Bare `./check.sh --render` passed all 8,689 tests, including 8,537 offscreen
-and 152 native Cocoa cases, rendering and nine mandatory fault checks.
+Bare `./check.sh --render` passed all 8,699 tests, including 8,545 offscreen
+and 154 native Cocoa cases, rendering and nine mandatory fault checks.
 The steady playback check uses one continuous audio clock across all 13 zooms.
-Play/pause while zooming has separate coverage. The packaged deck matched the
-approved preview at two positions across all 13 zooms in the isolated
-In Da Club fixture. All 26 overview captures matched the prior installation.
-Only the 92 and 128 pt/s main lanes changed. These captured frames establish
-pixel agreement at the sampled positions. They do not measure live audio.
+Play/pause while zooming has separate coverage. The packaged deck matched
+the approved main waveform previews pixel for pixel at 47 positions in each
+of RGB and BLUE at 1,500 points per second. These frame comparisons do not
+measure live audio.
 
 Cold USB My Settings opens and very large selections can still delay a frame.
 Rapid edits on two-hour grids can queue previews for several seconds.
 
 The personal package verified 349 runtime modules, 135 notices, signing, the
 private path inventory and isolated native, process, SQL and AES checks.
-Build 241 records local changes relative to its base revision `affd6a8`. Its runtime source
-fingerprint is `b04d9d75c6b91ae45405633d44db27a62600cecca79018243291a785ec7b76ce`.
-Local installation and launch receipts are in `build/source-review/detail241`.
+Build 243 was packaged from base revision `4cf57e3` with local changes. Its runtime source
+fingerprint is `39e3d3aa14db6b885fc4cdaf6037677d96ae97b7903f34973929c90c3ba14313`.
+Local installation and launch receipts are in `build/source-review/detail243`.
 
 Preserve the older partial-cancel recovery evidence. A remount may change the
 filesystem device number. A matching directory number and old committed plan

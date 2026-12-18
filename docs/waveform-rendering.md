@@ -87,6 +87,30 @@ and the upload-owned range index. Authored colour comes from the resident mode
 packets; BLUE maps the common colour field through its independent native palette.
 3BAND keeps separate PWV7 contours and bypasses the RGB audio geometry.
 
+The BLUE overview uses the native PWV4 palette when available. SoundBox's
+analyzer writes zeros in bytes two and three of every six-byte PWV4 column.
+When both fields are empty throughout, the upload clears the optional palette
+and the overview uses its resident PWV3 blue levels. The first frame retains
+the same contour without rewriting analysis or the waveform cache.
+
+For the main RGB and BLUE lanes with 150 Hz colour and 1 kHz signed detail, a sharp
+colour change can precede the audible attack. `rgb_attack_local` in
+`native/shaders/Palette.h` checks adjacent colour rows for a sustained change.
+It searches the next 11 ms for a rise in waveform width that lasts at least
+5 ms. When both compact heights are near zero, it checks absolute peaks
+against the quiet lead-in instead. A slow oscillation can have a high peak
+and little width in a single millisecond. Both rows must have colour.
+When the strongest qualifying rise comes later, the lookup holds the
+earlier colour and crosses the existing palette over 2 ms around the rise.
+A pronounced rise at the colour row boundary can also trigger a hold.
+If the main search misses, four strong widths and one smaller rise can
+qualify within 8 ms. Softer attacks within 7 ms require five sustained widths
+and a low preceding absolute peak to exclude rolling bass. These additional
+cases cross the palette over 1 ms along the interpolated leading edge.
+This estimate uses the stored audio ranges independently of beats, cues and
+BPM. No grid or cache write is involved. Without matching evidence, the usual
+colour interpolation applies. The overview and 3BAND keep their timing.
+
 The shader stores premultiplied encoded colour with its original colour weight.
 The fragment interpolates those attributes, recovers conditional colour using
 that weight, and integrates every attribute knot inside the physical pixel.

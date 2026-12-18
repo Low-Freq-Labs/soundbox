@@ -105,7 +105,7 @@ class LocalGridDrafts(_LocalGridFixture, unittest.TestCase):
         changed = {**self.record, 'sha256':'0'*64}
         self.assertNotIn('grid_draft', analysis.merge_result(latest, changed, dict(bpm=True, key=True)))
 
-    def test_fractional_input_variable_grid_and_ordered_clipping_are_preserved(self):
+    def test_fractional_input_variable_grid_and_reversible_opening_are_preserved(self):
         fractional = local_grid.edit(self.record, 'bpm', 12013)
         self.assertEqual(local_grid.effective_result(fractional)['bpm'],120.13)
         variable = deepcopy(self.record); variable['beats'][100][2] = 121
@@ -113,8 +113,8 @@ class LocalGridDrafts(_LocalGridFixture, unittest.TestCase):
             local_grid.edit(variable, 'bpm',12000)
         shifted = local_grid.edit(self.record, 'shift', -228)
         restored = local_grid.edit(shifted, 'shift', 228)
-        self.assertEqual(local_grid.effective_result(restored)['beats'][0][0], 2)
-        self.assertNotEqual(local_grid.effective_result(restored)['beats'], self.record['beats'])
+        self.assertEqual(local_grid.effective_result(shifted)['beats'][0][0], 2)
+        self.assertEqual(local_grid.effective_result(restored)['beats'], self.record['beats'])
         downbeat = local_grid.edit(self.record, 'downbeat', 250)
         self.assertEqual(local_grid.effective_result(downbeat)['beats'][0], [1,250,119.85])
         doubled = local_grid.edit(self.record, 'double')

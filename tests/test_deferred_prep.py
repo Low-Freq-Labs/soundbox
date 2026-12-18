@@ -495,6 +495,22 @@ class DurablePrep(unittest.TestCase):
         self.assertEqual(self.writes,[]);self.assertEqual(self.controller.pending[0]['cues'][0]['position_ms'],777)
         self.assertFalse(self.controller.pending[0]['error'])
 
+    def test_pickup_returns_after_separately_acknowledged_nudges(self):
+        rows = tuple(Beat((i + 1) % 4 + 1, 9000, 1 + i * 2000 // 3) for i in range(252))
+        self.native.dat = replace_grid(self.native.dat, rows)
+        self.native.ext = grid_fixture.GridPlanningTests.metadata_snapshot(rows).ext
+        self.native.file = grid_fixture.content_file(self.native.state.track, self.native.dat)
+        self.window.player_bar._analysis_parts['beats'] = [[b.number, b.time_ms, 90.0] for b in rows]
+        for delta, expected in ((-2, tuple(replace(b, time_ms=b.time_ms - 2) for b in rows[1:])),
+                                (2, rows)):
+            self.assertTrue(self.controller.request_grid(self.tid, 'shift', delta))
+            preview = [[b.number, b.time_ms, 90.0] for b in expected]
+            self.assertEqual(self.controller.grid_view(self.tid)[0], preview)
+            self.wait(lambda: not self.controller.pending and not self.native.shared.busy)
+            self.assertEqual(read_grid(self.native.dat), expected)
+            self.assertEqual(self.controller.grid_view(self.tid)[0], preview)
+        self.assertEqual([request.value for _, request in self.writes], [-2, 2])
+
     def test_variable_native_grid_clipping_preserves_display_and_saved_headline_bpm(self):
         rows=(Beat(1,9000,39),Beat(2,16000,706),Beat(3,16000,1081),Beat(4,16000,1456))
         self.native.dat=replace_grid(self.native.dat,rows)

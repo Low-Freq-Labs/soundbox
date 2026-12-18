@@ -6,7 +6,7 @@ These headers are literal fragments, intentionally without include guards or hos
 
 - `Types.h`: GPU packet layouts, transfer functions and full-screen vertex entry point.
 - `Sampling.h`: waveform/detail interpolation, finest signed-range queries and occupancy.
-- `Palette.h`: BLUE palette and existing RGB red-reference calibration.
+- `Palette.h`: BLUE palette, shared RGB/BLUE transition timing and red-reference calibration.
 - `Attributes.h`: attribute evaluation and main/overview compute kernels.
 - `Coverage.h`: pixel-area integration, signed intervals and independent 3BAND composition.
 - `Waveform.h`: overview sampling, waveform composition and RGB horizontal filtering.

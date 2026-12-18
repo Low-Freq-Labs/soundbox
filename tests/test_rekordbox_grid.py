@@ -171,6 +171,44 @@ class GridPlanningTests(unittest.TestCase):
                                           Beat(1, 18000, 705), Beat(2, 18000, 1038),
                                           Beat(3, 18000, 1372)))
 
+    def test_nudge_recovers_every_pickup_without_relabeling_the_downbeat(self):
+        for count in (1, 2, 3, 4):
+            with self.subTest(count=count):
+                rows = tuple(Beat((i - count) % 4 + 1, 12000, i * 500) for i in range(24))
+                clipped = shift_grid(rows, 1 - count * 500)
+                self.assertEqual(clipped[0], Beat(1, 12000, 1))
+                for _ in range(count):
+                    clipped = shift_grid(clipped, 499)
+                    clipped = shift_grid(clipped, 1)
+                self.assertEqual(shift_grid(clipped, -1), rows)
+
+    def test_fractional_nudge_recovers_missing_two_and_preserves_all_later_times(self):
+        # A 145 BPM grid whose first retained row is beat 3 at 415 ms.
+        rows = tuple(Beat((i + 2) % 4 + 1, 14500, 415 + round(i * 60000 / 145))
+                     for i in range(418))
+        at_zero = shift_grid(rows, -1)
+        self.assertEqual(at_zero[:4], (Beat(2, 14500, 0), Beat(3, 14500, 414),
+                                      Beat(4, 14500, 828), Beat(1, 14500, 1242)))
+        self.assertEqual(at_zero[1:], tuple(replace(b, time_ms=b.time_ms - 1) for b in rows))
+        for _ in range(8):
+            self.assertEqual(shift_grid(shift_grid(at_zero, -1), 1), at_zero)
+            at_zero = shift_grid(shift_grid(at_zero, -1655), 1655)
+        self.assertEqual(at_zero, shift_grid(rows, -1))
+
+    def test_half_millisecond_ties_keep_their_original_rounding_across_nudges(self):
+        rows = tuple(Beat(i % 4 + 1, 12800, round(i * 60000 / 128)) for i in range(64))
+        shifted = rows
+        for delta in [-47] * 40 + [47] * 40:
+            shifted = shift_grid(shifted, delta)
+        self.assertEqual(shifted, rows)
+
+    def test_opening_extension_does_not_infer_variable_or_irregular_beats(self):
+        for rows in ((Beat(1, 12000, 499), Beat(2, 12100, 999)),
+                     (Beat(1, 12000, 499), Beat(2, 12000, 1100))):
+            self.assertEqual(shift_grid(rows, 1), tuple(replace(b, time_ms=b.time_ms + 1) for b in rows))
+        regular = (Beat(1, 12000, 499), Beat(2, 12000, 999))
+        self.assertEqual(set_bar_start(regular, 500), (Beat(1, 12000, 500), Beat(2, 12000, 1000)))
+
     def test_negative_boundary_drops_only_negative_rows_and_preserves_phase(self):
         beats = (Beat(1, 9000, 0), Beat(2, 9100, 666), Beat(3, 8900, 1333))
         self.assertEqual(shift_grid(beats, -1),

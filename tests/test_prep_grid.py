@@ -199,16 +199,20 @@ class GridInterface(unittest.TestCase):
             self.assertEqual(self.shared.update_status_text, '')
         self.assertEqual(self.errors, [])
 
-    def test_grouped_opposite_nudges_preserve_zero_boundary_clipping(self):
+    def test_grouped_opposite_nudges_restore_zero_boundary(self):
         self.dat = primary(tuple(Beat(i % 4 + 1, 9000, i * 2000 // 3) for i in range(252)))
         self.grid.configure()
         self.wait_for(lambda: not self.grid.reason('7') and not self.shared.busy)
-        self.grid.request('7', 'shift', -1)
-        self.grid.request('7', 'shift', 1)
+        original = self.dat
+        self.assertTrue(self.grid.request('7', 'shift', -1))
         self.assertEqual(len(self.grid.view('7')[0]), 251)
+        self.assertEqual(self.grid.view('7')[0][0][:2], [2, 665])
+        self.assertTrue(self.grid.request('7', 'shift', 1))
+        self.assertEqual(len(self.grid.view('7')[0]), 252)
+        self.assertEqual(self.grid.view('7')[0][0][:2], [1, 0])
         self.grid.shutdown()
-        self.assertEqual(len(read_grid(self.dat)), 251)
-        self.assertEqual(read_grid(self.dat)[0], Beat(2, 9000, 666))
+        self.assertEqual(self.dat, original)
+        self.assertEqual(self.errors, [])
 
     def test_discrete_edits_are_immediate_and_rebase_on_verified_predecessor(self):
         self.release.clear()

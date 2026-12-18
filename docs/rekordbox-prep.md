@@ -109,6 +109,16 @@ track revisits; a gesture does not synchronously drain an earlier save. Native
 commands are recomputed and verified on their worker. Local grid/cue drafts and
 their queue publish atomically through the same canonical worker.
 
+A nudge moves existing beats by the requested amount. On a regular
+constant-tempo grid, it also restores any earlier beats that fit between
+0:00 and the first surviving beat. The count can begin on 2, 3 or 4.
+Set bar start changes the numbering separately. Variable-tempo grids do
+not gain extra rows. Opening a track leaves its saved grid alone.
+
+When a prepared nudge still targets the original revision, the worker
+checks both the starting rows and the proposed result against the saved
+intention before applying it. A mismatch preserves the pending edit.
+
 Primary DAT/PQTZ edits preserve unrelated sections. EXT secondary-grid invalidation
 has its own exact native form; other EXT/2EX/XML/audio stay intact. Nudges/downbeat
 do not rewrite DB musical fields. BPM and manual BPM have separate bookkeeping;

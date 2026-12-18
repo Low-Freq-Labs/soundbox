@@ -180,6 +180,31 @@ class NativePrepJourneys(unittest.TestCase):
             self.assertEqual(grid.AnalysisImage.parse(self.ext_path.read_bytes()).section(kind).raw,
                              grid.AnalysisImage.parse(self.ext_before).section(kind).raw)
 
+    def test_nudge_buttons_restore_pickup_after_reopen_without_touching_cues(self):
+        # The fixture starts on 4 at 600 ms. Move right past one beat at
+        # 90 BPM, then reverse after a cold read of the added beat 3.
+        self.window.player_bar.wave.set_zoom(32, emit=False)
+        self.assertEqual(self.window.player_bar.grid_nudge_ms(), 50)
+        for button, expected in (
+            (2, [[3, 33, 90.0]] + [[n, ms + 100, bpm] for n, ms, bpm in self.initial_rows]),
+            (1, self.initial_rows),
+        ):
+            self.window.player_bar.wave.set_zoom(32, emit=False)
+            for _ in range(2):
+                control = self.window.grid_edit_buttons[button]
+                self.assertTrue(control.isEnabled())
+                QTest.mouseClick(control, Qt.LeftButton)
+            self.wait(lambda: not self.window.prep_controller.admission_pending)
+            self.settle()
+            actual = [[b.number, b.time_ms, b.tempo / 100] for b in grid.read_grid(self.dat_path.read_bytes())]
+            self.assertEqual(actual, expected)
+            self.assert_unrelated_preserved({'djmdContent', 'agentRegistry', 'contentFile'})
+            self.close_window()
+            self.repository = StateRepository(self.root / 'app/library.json')
+            self.open_window()
+            self.assertEqual(self.window.player_bar.wave._beat_times, [row[1] for row in expected])
+            self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [])
+
     def test_rapid_grid_controls_overlap_real_cue_write_and_reopen_preserves_both(self):
         window=self.window
         if window.player_bar.quantize_enabled:

@@ -177,13 +177,59 @@ def clear_secondary_grid(raw: bytes) -> bytes:
     return image.replacing(b'PQT2', bytes(header))
 
 
-def shift_grid(beats: tuple[Beat, ...], delta_ms: int) -> tuple[Beat, ...]:
-    """Native nudges omit beats shifted before the audio origin."""
+def _translate(beats: tuple[Beat, ...], delta_ms: int) -> tuple[Beat, ...]:
+    """Translate existing rows only, including for explicit bar placement."""
     _validated(beats)
     if type(delta_ms) is not int:
         raise WriteProofError('Grid offset must be integer milliseconds')
     return _validated(tuple(Beat(b.number, b.tempo, b.time_ms + delta_ms)
                             for b in beats if b.time_ms + delta_ms >= 0))
+
+
+def shift_grid(beats: tuple[Beat, ...], delta_ms: int) -> tuple[Beat, ...]:
+    """Continue a regular grid back to zero without moving its surviving rows."""
+    shifted = _translate(beats, delta_ms)
+    first = shifted[0]
+    tempo = first.tempo
+    period = 6_000_000  # milliseconds scaled by hundredths of BPM
+    if not delta_ms or first.time_ms < period // tempo or len(shifted) < 2:
+        return shifted
+    if any(beat.tempo != tempo for beat in beats):
+        return shifted
+
+    # Rounded timestamps constrain the true phase to within half a millisecond
+    # of each residual. Use the midpoint of their overlap so fractional periods
+    # like 60000/145 do not accumulate rounding errors across repeated nudges.
+    low = high = first.time_ms * tempo
+    low_time = first.time_ms
+    for index, beat in enumerate(shifted):
+        residual = beat.time_ms * tempo - index * period
+        if max(high, residual) - min(low, residual) > tempo:
+            if index == 1:
+                return shifted
+            # Later anchors can start a separate timing segment.
+            break
+        if residual < low:
+            low = residual
+            low_time = beat.time_ms
+        high = max(high, residual)
+    # A full millisecond of spread means exact half-ms ties round both
+    # ways. Keep their observed parity even after an odd-ms translation.
+    phase = low + high + tempo
+    count = phase // (2 * period)
+    if not count:
+        return shifted
+    if len(shifted) + count > 400_000:
+        raise WriteProofError('Grid nudge exceeds the supported row count')
+    prefix = []
+    for step in range(1, count + 1):
+        time_ms, remainder = divmod(phase - 2 * step * period, 2 * tempo)
+        if high - low == tempo and remainder == 0 and (time_ms - low_time) % 2:
+            time_ms -= 1
+        if time_ms < 0:
+            break
+        prefix.append(Beat((first.number - 1 - step) % 4 + 1, tempo, time_ms))
+    return _validated(tuple(reversed(prefix)) + shifted)
 
 
 def set_bar_start(beats: tuple[Beat, ...], position_ms: int) -> tuple[Beat, ...]:
@@ -197,7 +243,7 @@ def set_bar_start(beats: tuple[Beat, ...], position_ms: int) -> tuple[Beat, ...]
     if distances.count(nearest) != 1:
         raise WriteProofError('Equidistant downbeat anchor has no native reference')
     anchor = beats[distances.index(nearest)]
-    shifted = shift_grid(beats, position_ms - anchor.time_ms)
+    shifted = _translate(beats, position_ms - anchor.time_ms)
     return _validated(tuple(Beat((b.number - anchor.number) % 4 + 1,
                                   b.tempo, b.time_ms) for b in shifted))
 

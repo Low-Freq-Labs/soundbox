@@ -222,6 +222,7 @@ kernel void wave_attribute_kernel(
             / max(1.0, u.pixelsPerSecond * scale * max(1.0, u.waveAttributeSamplesPerPixel));
         // Reuse the accepted, resident song-color field. PWV5 ratios are
         // display proxies for the native filters; no extra audio DSP is needed.
+        // Share RGB attack timing before applying the independent BLUE palette.
         const BluePalette palette = native_blue_palette(reference_wave_color(
             geometrySamples, audioDetailSamples, geometryUniforms,
             clock, secondOffset, scale, false));

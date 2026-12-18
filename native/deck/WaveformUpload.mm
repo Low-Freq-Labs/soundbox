@@ -720,6 +720,17 @@ bool SBDeck::setWaveformStreams(
 bool SBDeck::setBlueOverview(const uint8_t *rows, size_t count, uint64_t generation) {
     if (generation && generation != renderGeneration_.load(std::memory_order_acquire)) return false;
     if ((count && (!rows || count != 1200)) || (!count && rows)) return false;
+    // SoundBox-generated PWV4 leaves both BLUE fields empty. Interpreting
+    // those zeros as a ratio selects the palest entry across the whole song.
+    // Publish the normal PWV3 fallback, clearing any previous preview.
+    bool hasBlueFields = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (rows[6 * i + 1] || rows[6 * i + 2]) {
+            hasBlueFields = true;
+            break;
+        }
+    }
+    if (!hasBlueFields) count = 0;
     constexpr uint8_t palette[8][3] = {
         {16,96,152}, {16,128,184}, {8,144,248}, {16,184,232},
         {120,192,224}, {144,192,248}, {144,192,248}, {208,232,248},

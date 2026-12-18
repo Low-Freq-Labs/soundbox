@@ -2164,6 +2164,41 @@ class NativeDeckContract(unittest.TestCase):
         self.assertEqual(self.deck._snapshot.duration_frames, 0)
         self.assertNotEqual(self.deck.playbackState(), PlaybackState.PLAYING)
 
+    def test_blue_overview_empty_colour_fields_restore_detailed_blues_after_native_preview(self):
+        import numpy as np
+
+        self.host.resize(800, 166)
+        self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
+        self._wait_until(lambda: self.deck.duration() > 0)
+        self.deck.set_analysis({'heights': [.5] * 300, 'colors': [[255, 0, 0]] * 300,
+                                'sample_rate': 150.0})
+        self.assertTrue(self.deck._set_waveform_streams({
+            '_blue_detail': bytes([31]) * 150 + bytes([95]) * 150,
+            '_rgb_detail': bytes.fromhex('e07c') * 300,
+            '_detail_bands': bytes([60, 45, 30]) * 300}, 150.0))
+        self.deck.set_waveform_mode('BLUE')
+        self.deck.set_visual_position(1000, True)
+
+        def overview(name, preview):
+            self.assertTrue(self.deck._set_blue_preview(preview))
+            self.deck.diagnostic_begin_frame_trace(1, 256, include_overview=True)
+            self.deck.request_display()
+            self._wait_until(lambda: self.deck.diagnostic_frame_trace_status()[
+                'presentation_completed_frames'] == 1)
+            output = Path(self.temp.name) / name
+            self.deck.diagnostic_finish_frame_trace(output)
+            frame = np.frombuffer((output / 'frames.bgra').read_bytes(), dtype='u1').reshape(-1, 256, 4)
+            center = round(14 * self.host.devicePixelRatioF())
+            return frame[center, [32, 224], :3].astype(int)
+
+        fallback = overview('absent', b'')
+        self.assertTrue(np.all(fallback[:, 0] - fallback[:, 2] > 100))
+        self.assertGreater(fallback[1, 0] - fallback[0, 0], 60)
+        native = overview('native', bytes([127, 128, 0, 80, 45, 12]) * 1200)
+        self.assertTrue(np.all(native[:, 2] > 180))
+        empty = overview('empty', bytes([127, 0, 0, 80, 45, 12]) * 1200)
+        np.testing.assert_array_equal(empty, fallback)
+
     def test_progressive_overview_draws_both_halves_before_detail_arrives(self):
         import numpy as np
 

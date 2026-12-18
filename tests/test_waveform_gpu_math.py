@@ -167,6 +167,12 @@ kernel void audit_math(device const float *inputs [[buffer(0)]],
     } else if (op == 18) {
         out[0]=three_band_layer_area(a[1],a[2],a[3],a[4],a[5]);
         out[1]=mean_clamped_linear(a[6],a[7]);
+    } else if (op == 20) {
+        // Pairs of 64-float records provide the four RGB rows and 32 ms
+        // of signed detail. The second record starts with a zero opcode.
+        const device WaveSample *rows = (const device WaveSample *)(a+8);
+        const device AudioEnvelopeSample *detail = (const device AudioEnvelopeSample *)(a+64);
+        out[0] = rgb_attack_local(rows, 4u, detail, uint(a[3]), uint(a[1]), a[2]);
     } else if (op == 19) {
         const device uchar4 *pixels=(const device uchar4 *)(a+8);
         float4 v=three_band_preview_image(pixels,uint(a[1]),a[2],a[3]);
@@ -408,6 +414,78 @@ class WaveformGPUMath(unittest.TestCase):
         self.assertNotIn(11, actual[1:1+int(actual[0])])
         fixed = self.execute(row)[0]
         self.assertIn(11, fixed[1:1+int(fixed[0])])
+
+    def test_rgb_timing_follows_sustained_audio_attack_without_grid_or_palette_change(self):
+        phases = np.array([-1.75, -1, 0, .5, 1, 1.25, 1.5, 1.75, 2.5], dtype=np.float32)
+
+        def sample(attack, *, anchor=2, spike=False, flash=False, count=32):
+            packets = np.zeros((len(phases), 2, 64), dtype=np.float32)
+            packets[:, 0, 0] = 20
+            packets[:, 0, 1] = anchor
+            packets[:, 0, 2] = phases + 2 - anchor
+            packets[:, 0, 3] = count
+            pink, blue = [1, .9, .3, .75], [1, .1, .3, 1]
+            packets[:, 0, 8:24] = pink * 2 + blue + (pink if flash else blue)
+            signed = packets[:, 1, :].view(np.int16).reshape(len(phases), 32, 4)
+            signed[:, :, 2:] = [-5000, 5000]
+            # The third RGB row starts at 13.33 ms on the audio clock.
+            start = 13 + attack
+            signed[:, start:start + (1 if spike else 12), 2:] = [-25000, 25000]
+            return self.execute(packets.reshape(-1, 64))[::2, 0] + anchor - 2
+
+        delayed = sample(9)
+        np.testing.assert_allclose(delayed[:5], [-1.75, -1.5, -1.5, -1.5, -1.5], atol=1e-5)
+        np.testing.assert_allclose(delayed[6:], phases[6:], atol=1e-5)
+        self.assertTrue(np.all(np.diff(delayed) >= 0))
+        np.testing.assert_allclose(sample(9, anchor=0), delayed, atol=1e-5)
+        np.testing.assert_allclose(sample(4)[4:], phases[4:], atol=1e-5)
+        for unchanged in (sample(0), sample(9, spike=True), sample(9, flash=True), sample(9, count=27)):
+            np.testing.assert_allclose(unchanged, phases, atol=1e-5)
+
+    def test_attack_recovery_preserves_lead_in_and_releases_by_first_loud_sample(self):
+        packets = []
+        expected = []
+        for delay, lead, widths, hold in (
+                (0, (-2000, 2000), [24000] * 5, -2),
+                (7, (-2400, 2400), [22000, 22000, 4500, 22000, 22000], -1.5),
+                (4, (-900, 900), [5000] * 5, -2),
+                (4, (15000, 16800), [5000] * 5, None),
+                (7, (-2400, 2400), [22000, 4500, 4500, 22000, 22000], None)):
+            # Row 2 is at 13 1/3 ms. Its first detail cell is at 13 ms.
+            onset = delay * .15 - .05
+            for phase in (onset - .25, onset, onset + .15):
+                pair = np.zeros((2, 64), dtype=np.float32)
+                pair[0, :4] = [20, 2, phase, 32]
+                pair[0, 8:24] = [1, .9, .3, .75] * 2 + [1, .1, .3, 1] * 2
+                signed = pair[1].view(np.int16).reshape(32, 4)
+                signed[:, 2:] = lead
+                for index, width in enumerate(widths, 13 + delay):
+                    signed[index, 2:] = [-width, width]
+                packets.extend(pair)
+                expected.append(hold if hold is not None and phase < onset else phase)
+        np.testing.assert_allclose(self.execute(packets)[::2, 0], expected, atol=1e-5)
+
+    def test_quiet_rgb_pickups_follow_signed_peaks_for_any_channel_order(self):
+        from itertools import permutations
+        packets = []
+        expected = []
+        for order in permutations(range(3)):
+            early = np.array([0.1, 0.7, 1.0])[list(order)]
+            late = np.array([1.0, 0.7, 0.1])[list(order)]
+            for height in (0.0, 0.04):
+                for duration, baseline, phase, target in (
+                        (5, 1200, .6, -2), (5, 1200, 1.5, 1.5),
+                        (1, 1200, .6, .6), (5, 8000, .6, .6)):
+                    pair = np.zeros((2, 64), dtype=np.float32)
+                    pair[0, :4] = [20, 2, phase, 32]
+                    pair[0, 8:24] = [height, *early] * 2 + [height, *late, .7, *late]
+                    signed = pair[1].view(np.int16).reshape(32, 4)
+                    signed[:, 2:] = [-baseline, baseline]
+                    # One-sided cells have small width even at high amplitude.
+                    signed[20:20 + duration, 2:] = [16000, 18000]
+                    packets.extend(pair)
+                    expected.append(target)
+        np.testing.assert_allclose(self.execute(packets)[::2, 0], expected, atol=1e-5)
 
     def test_color_weight_recovery_survives_signed_crossings_and_silence(self):
         rng = np.random.default_rng(705)

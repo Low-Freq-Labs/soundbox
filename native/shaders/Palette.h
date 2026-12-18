@@ -93,6 +93,104 @@ inline float3 blue_interval_color(float3 outer, float3 inner, float2 radii,
     return color;
 }
 
+// A compact RGB row covers 20/3 ms. When its hue jumps ahead of a
+// sustained attack, use the existing 1 ms signed ranges to time the change.
+// Only the palette lookup moves. Geometry and occupancy keep the audio clock.
+inline float rgb_attack_local(
+        const device WaveSample *rows, uint count,
+        const device AudioEnvelopeSample *detail, uint detailCount,
+        uint anchor, float local) {
+    const int whole = int(floor(local));
+    const int cell = int(anchor) + whole;
+    float delay = 0.0;
+    for (int offset = -2; offset <= 2; ++offset) {
+        const int edge = cell + offset;
+        if (edge < 2 || edge + 1 >= int(count)) continue;
+        const WaveSample a = rows[edge - 1], b = rows[edge];
+        const float3 jump = float3(b.r - a.r, b.g - a.g, b.b - a.b);
+        if (dot(jump, jump) < 0.25) continue;
+        // Compact height can round to zero while both authored hues and
+        // the independent signed signal are still present.
+        if (max(max(a.r, a.g), a.b) == 0.0 || max(max(b.r, b.g), b.b) == 0.0) continue;
+        // Ignore single-row flashes and rapid alternation.
+        const WaveSample prior = rows[edge - 2], next = rows[edge + 1];
+        const float3 sustained = float3(next.r - prior.r, next.g - prior.g, next.b - prior.b);
+        if (dot(jump, sustained) < 0.15) continue;
+
+        const uint start = (uint(edge) * 20u + 1u) / 3u;
+        if (start < 5u || start + 16u > detailCount) continue;
+        const bool quiet = max(a.height, b.height) < 0.05;
+        if (!quiet && min(a.height, b.height) == 0.0) continue;
+        float bestRise = 0.16;
+        int attack = 0;
+        int fallback = -1;
+        bool softRise = false;
+        bool atBoundary = false;
+        // Require the new width to last five milliseconds. A lone spike
+        // in the preceding sound must not trigger the colour transition.
+        for (int ms = 0; ms <= 11; ++ms) {
+            float before = 0.0, after = 1.0;
+            float second = 1.0, first = 0.0;
+            float priorPeak = 0.0, leadLevel = 0.0;
+            for (int k = 0; k < 5; ++k) {
+                const AudioEnvelopeSample l = detail[start + ms + k - 5];
+                const AudioEnvelopeSample r = detail[start + ms + k];
+                if (quiet) {
+                    // A slow oscillation can be loud with little span inside
+                    // one cell. Require a sustained peak above a quiet lead-in.
+                    before += max(abs(float(l.minimum)), abs(float(l.maximum))) / (5.0 * 32767.0);
+                    after = min(after, max(abs(float(r.minimum)), abs(float(r.maximum))) / 32767.0);
+                } else {
+                    const float previous = float(int(l.maximum) - int(l.minimum)) / 65535.0;
+                    priorPeak = max(priorPeak, previous);
+                    leadLevel = max(leadLevel, max(abs(float(l.minimum)), abs(float(l.maximum))));
+                    before += previous * 0.2;
+                    const float span = float(int(r.maximum) - int(r.minimum)) / 65535.0;
+                    if (k == 0) first = span;
+                    // Keep the second-smallest width for four-of-five evidence.
+                    second = min(second, max(after, span));
+                    after = min(after, span);
+                }
+            }
+            if (quiet && (before >= 0.10 || after < 0.20)) continue;
+            if (!quiet && ms == 0)
+                atBoundary = before < 0.10 && after > 0.35 && priorPeak < 0.20;
+            if (!quiet && fallback < 0 && ms <= 8) {
+                const bool strong = before < 0.11 && first > before + 0.16
+                    && second > before + 0.16 && after > before + 0.035;
+                const bool soft = leadLevel < 0.20 * 32767.0 && ms <= 7 && before < 0.055 && after > before + 0.085
+                    && after > 3.0 * before && first > before + 0.11 && priorPeak < after * 0.8;
+                if (strong || soft) {
+                    fallback = ms;
+                    softRise = soft && (!strong || ms == 0);
+                }
+            }
+            if (after - before > bestRise) {
+                bestRise = after - before;
+                attack = ms;
+            }
+        }
+        const bool boundary = attack == 0 && atBoundary;
+        const bool recovered = (bestRise == 0.16 && (fallback > 0 || softRise)) || boundary;
+        if (bestRise == 0.16 && recovered) attack = fallback;
+        if (attack == 0 && !recovered) continue;
+        const float phase = local - float(whole + offset);
+        const float onset = float(attack) * 0.15;
+        // Sample farther back only for stable lead-ins or near-silent rows.
+        const bool steady = prior.r == a.r && prior.g == a.g && prior.b == a.b;
+        const bool extend = steady && (boundary || (recovered && softRise));
+        const float hold = max(0.0, phase + ((quiet || extend) ? 2.0 : 1.5));
+        // The detail interpolator rises between the previous and first loud sample.
+        // Round the 150 Hz cell to the same millisecond clock used by the scan.
+        const float aligned = onset + float(int(start * 3u) - edge * 20) * 0.05;
+        const float release = recovered
+            ? smoothstep(aligned - 0.21, aligned - 0.06, phase)
+            : smoothstep(onset - 0.15, onset + 0.15, phase);
+        delay = max(delay, hold * (1.0 - release));
+    }
+    return local - delay;
+}
+
 inline float3 reference_wave_color(
         const device WaveSample *samples,
         const device AudioEnvelopeSample *detail,
@@ -103,7 +201,14 @@ inline float3 reference_wave_color(
     // Neither wider peak bins nor close-detail occupancy may brighten/dim it.
     const float referencePixels = 92.0;
     const uint level = detail_lod(u.samplesPerSecond / (referencePixels * scale), u.waveMipCount);
-    const float local = clock.wavePhase + secondOffset * u.samplesPerSecond;
+    float local = clock.wavePhase + secondOffset * u.samplesPerSecond;
+    if (u.waveformMode == 2u && u.samplesPerSecond == 150.0
+            && u.audioDetailSamplesPerSecond == 1000.0 && u.audioDetailMipCount > 0u
+            && u.audioDetailMipDivisors[0] == 1u && u.audioDetailSampleCount > 0u) {
+        local = rgb_attack_local(samples + u.waveMipOffsets[0], u.waveMipCounts[0],
+            detail + u.audioDetailMipOffsets[0], u.audioDetailMipCounts[0],
+            clock.waveIndex, local);
+    }
     const float offset = 0.5 * u.samplesPerSecond / (referencePixels * scale);
     const WaveTap center = wave_tap(samples,u.waveMipOffsets[level],u.waveMipCounts[level],clock.waveIndex,local,level);
     const WaveTap left = wave_tap(samples,u.waveMipOffsets[level],u.waveMipCounts[level],clock.waveIndex,local-offset,level);
