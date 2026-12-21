@@ -9,6 +9,8 @@ from .rekordbox_write import WriteProofError
 
 KEY = 'shared_import_jobs'
 BINDINGS = 'native_track_bindings'
+# Ephemeral owner for an absent key. None already denotes unprepared readback.
+NO_BINDINGS = object()
 
 
 def import_preferences(value):

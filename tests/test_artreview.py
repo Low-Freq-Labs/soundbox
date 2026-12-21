@@ -453,6 +453,63 @@ class ReviewUI(unittest.TestCase):
             time.sleep(.001)
         self.assertEqual(dialog._tasks.pending, 0)
 
+    def test_unknown_offers_managed_default_without_search_and_undo_survives_restart(self):
+        from desktop.artreview import ArtReviewDialog
+        self.wait_idle()
+        self.calls.clear()
+        photo = Path(self.temp.name) / "pool.jpg"
+        photo.write_bytes(image("green"))
+        self.cache.configure_default_tracks(["1", "2"])
+        self.cache.import_default_photos([photo])
+        rows = [("1", "Unknown Artist", "Song", "Unrecorded history")]
+        dialog = ArtReviewDialog(self.cache, rows, provider=self.provider)
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.shutdown)
+        self.wait_idle(dialog)
+        self.assertEqual(dialog._suggested, {"1"})
+        self.assertIn("Default photos", dialog.evidence.text())
+        self.assertFalse(dialog.find.isEnabled())
+        self.assertTrue(dialog.use.isEnabled())
+        self.assertEqual(self.cache.cover_snapshot("1"), self.before)
+        preview = dialog._default_preview
+        dialog._approve()
+        self.wait_idle(dialog)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.cache.status_kind("1"), "default")
+        self.assertIsNone(self.cache.canonical_image_path("1"))
+        self.assertEqual(self.cache.image_path("1").read_bytes(), preview)
+        restarted = ArtCache(self.cache.root)
+        restarted.configure_default_tracks(["1", "2"])
+        other = ArtReviewDialog(restarted, rows, provider=None)
+        self.addCleanup(other.deleteLater)
+        self.addCleanup(other.shutdown)
+        self.wait_idle(other)
+        self.assertFalse(other._suggested)
+        other.tabs.setCurrentIndex(1)
+        self.wait_idle(other)
+        self.assertTrue(other.undo.isEnabled())
+        self.assertFalse(other.undo.isHidden())
+        other.undo.click()
+        self.wait_idle(other)
+        self.assertEqual(restarted.cover_snapshot("1"), self.before)
+        self.assertFalse(restarted.has_review_undo("1"))
+        self.assertIsNone(restarted.default_image_path("1"))
+
+    def test_default_preview_does_not_authorize_changed_pool_or_changed_cover(self):
+        photo = Path(self.temp.name) / "pool.jpg"
+        photo.write_bytes(image("green"))
+        self.cache.import_default_photos([photo])
+        preview = self.cache.default_review_preview("1")
+        self.cache.remove_default_photos([row["id"] for row in self.cache.default_photos()])
+        with self.assertRaises(ValueError):
+            self.cache.apply_review_default("1", self.before, preview)
+        self.assertEqual(self.cache.cover_snapshot("1"), self.before)
+        self.cache.import_default_photos([photo])
+        self.cache.store_ok("1", result("yellow"))
+        with self.assertRaises(ValueError):
+            self.cache.apply_review_default("1", self.before, preview)
+        self.assertFalse(self.cache.has_review_undo("1"))
+
     def test_open_search_compare_keep_and_close_never_change_art(self):
         self.assertEqual(self.calls, [])
         self.wait_idle()
@@ -673,3 +730,28 @@ class ReviewUI(unittest.TestCase):
             dialog.shutdown()
         self.assertEqual(len(dialog._cached), 0)
         self.assertEqual(dialog._checked, set())
+
+    def test_local_likes_review_drops_identical_preview_but_keeps_failed_download_retryable(self):
+        from desktop.artreview import ArtReviewDialog
+        self.dialog.shutdown()
+        candidate = dict(title="Song", uploader="Artist", thumb="liked-thumb",
+                         url="https://soundcloud.com/artist/another", score=.95, liked=True)
+        self.provider.prepare_liked_review = lambda cancel: lambda a, t: [candidate]
+        for data in (None, self.before.data):
+            with self.subTest(available=bool(data)), patch.object(self.provider, "preview_image", return_value=data):
+                dialog = ArtReviewDialog(self.cache, [("1", "Artist", "Song", "Manual")], provider=self.provider)
+                self.addCleanup(dialog.deleteLater)
+                self.addCleanup(dialog.shutdown)
+                self.wait_idle(dialog)
+                self.assertEqual(dialog.candidates.count(), 0)
+                self.assertFalse(dialog.use.isEnabled())
+                if data:
+                    self.assertNotIn("1", dialog._suggested)
+                    self.assertIs(dialog._views.currentWidget(), dialog._empty_page)
+                else:
+                    self.assertIn("1", dialog._suggested)
+                    self.assertTrue(dialog._metadata["1"]["candidates"])
+                    self.assertIs(dialog._views.currentWidget(), dialog._review_page)
+                dialog.shutdown()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.cache.cover_snapshot("1"), self.before)

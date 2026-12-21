@@ -12,9 +12,10 @@ from PySide6.QtCore import QObject,QTimer
 from soundbox import alias_intents,engine,metadata,metadata_cleanup_policy,metadata_provenance as provenance,mutation_domain,shared_imports,source_truth
 from soundbox import rekordbox_metadata_store as native
 from soundbox.rekordbox_write import WriteProofError,assert_rekordbox_closed
-from soundbox.state_repository import StateChangedError, VerificationChanged
+from soundbox.state_repository import StateChangedError, VerificationChanged, _same_json
 from .task_owner import TaskOwner
 from .workers import OneShotTask
+from soundbox import metadata_transaction
 from .metadata_batch import MetadataReadbackGroup, prefix as batch_prefix, staged_patch
 from .metadata_queue import MetadataQueueTurn, pending_initial_analysis
 from .tag_controller import device_blocks_library_work
@@ -109,6 +110,8 @@ class MetadataController(QObject):
             profile_selector=profile_selector, permission_preparer=permission_preparer)
         self.batch_size=(8 if store_factory is None else 1) if batch_size is None else batch_size
         if type(self.batch_size) is not int or not 1<=self.batch_size<=32:raise ValueError('Invalid metadata group size')
+        self.cleanup_batch_size = (metadata_transaction.MAX_FIELDS
+                                   if batch_size is None and self._production_source_admission else self.batch_size)
         self._readback_group=None
         self.closing=False;self.not_before=0.0
         self.tasks=TaskOwner(self);self._truth_index=None
@@ -304,7 +307,8 @@ class MetadataController(QObject):
             return
         if self.tasks.pending:return
         selected=[]
-        for row in ledger[:self.batch_size]:
+        limit = self.cleanup_batch_size if self.migration_pending else self.batch_size
+        for row in ledger[:limit]:
             if row['error'] or (row['entry']['source'],row['entry']['library_id'])!=(ledger[0]['entry']['source'],ledger[0]['entry']['library_id']):break
             selected.append(row)
         if len(selected)>1:
@@ -623,6 +627,18 @@ class MetadataController(QObject):
         worker=OneShotTask(build,log_label='Changed native metadata derivation')
         self.tasks.adopt(worker,completed);worker.start();return True
 
+    def bulk_in_progress(self):
+        """Cheap interaction hint only. Never used for save admission."""
+        plan = self.window.settings.get(source_truth.MIGRATION)
+        if self.planning_pending:
+            return True
+        if not isinstance(plan, dict) or self.background_paused:
+            return False
+        order = plan.get('order')
+        cursor = plan.get('cursor')
+        return (plan.get('format') == _BUILDING or plan.get('active') is not None
+                or (isinstance(order, list) and type(cursor) is int and cursor < len(order)))
+
     @property
     def migration_pending(self):
         if self.planning_pending:return True
@@ -931,22 +947,35 @@ class MetadataController(QObject):
                 if edits and (edits['uuid'],edits['path'])==(row['uuid'],row['path']):
                     row.update(title=edits['title'],artist=edits['artist'],display_artist=edits['display_artist'])
                     row['fields']=list(dict.fromkeys([*row['fields'],*edits['fields']]))
-            previous_targets=w.settings[source_truth.TARGETS]
-            previous_origins=w.settings.get(alias_intents.ORIGINS)
-            w.settings[source_truth.MIGRATION]=descriptor;w.settings[source_truth.TARGETS]=targets
-            w.settings[alias_intents.ORIGINS]=alias_intents.merge_origins(origins,captured_origins,
+            merged=alias_intents.merge_origins(origins,captured_origins,
                 w.settings.get(alias_intents.ORIGINS,{}))
-            if not w._save_state():
+            plan={source_truth.MIGRATION:descriptor,source_truth.TARGETS:targets,alias_intents.ORIGINS:merged}
+            message='Frozen metadata plan needs storage attention'
+
+            def saved():
+                # Seed the desktop's detached registry before the first native
+                # readback needs to reconcile every new origin on the GUI.
+                prepare=getattr(w,'_start_metadata_registry',None)
+                if callable(prepare) and descriptor['order']:
+                    prepare()
+                unresolved=len(descriptor['unresolved'])
+                self.status('Frozen SoundBox metadata pending' if descriptor['order'] else
+                    f'No available native changes; {unresolved} unresolved saved entries preserved' if unresolved else
+                    'Native metadata already matches SoundBox',attention=bool(unresolved))
+                self.schedule()
+
+            def failed():
                 w.settings[source_truth.MIGRATION]={**current,'error':'Frozen metadata plan could not be saved'}
-                w.settings[source_truth.TARGETS]=previous_targets
-                if previous_origins is None:w.settings.pop(alias_intents.ORIGINS,None)
-                else:w.settings[alias_intents.ORIGINS]=previous_origins
-                self.status('Frozen metadata plan needs storage attention',attention=True);return
-            unresolved=len(descriptor['unresolved'])
-            self.status('Frozen SoundBox metadata pending' if descriptor['order'] else
-                f'No available native changes; {unresolved} unresolved saved entries preserved' if unresolved else
-                'Native metadata already matches SoundBox',attention=bool(unresolved))
-            self.schedule()
+                self.status(message,attention=True)
+
+            # Thousands of target and provenance records must be durable together.
+            # Keep the building inputs visible until the state worker publishes them.
+            before=w.settings
+            if not callable(getattr(w,'_commit_metadata_state',None)):
+                w.settings={**before,**plan}
+            self._commit_background_state({'settings':before},
+                {('settings',key):value for key,value in plan.items()},
+                committed=saved,failed=failed,message=message)
         self.tasks.adopt(worker,completed);worker.start()
 
     @property
@@ -967,6 +996,19 @@ class MetadataController(QObject):
             result.update(admission.display_fields(track))
         return result
 
+    def _publish_ack_rows(self,library,changed_ids,**projection):
+        """Validate the retirement ledger once for this synchronous browser refresh."""
+        w=self.window
+        previous=getattr(self,'_display_receipts',None)
+        ledger=w.settings.get(ACKS)
+        self._display_receipts=None
+        try:
+            if ledger and not self._retirement_error():
+                self._display_receipts=deepcopy(ledger)
+            w._publish_metadata_library(library,changed_ids,**projection)
+        finally:
+            self._display_receipts=previous
+
     def _durable_display_fields(self,track):
         """Show a frozen pair until both fields acknowledge, then newer edits."""
         w=self.window;result={};descriptor=w.settings.get(source_truth.MIGRATION)
@@ -980,7 +1022,11 @@ class MetadataController(QObject):
         try:pending=save_jobs.presentation_queue(self,track)
         except (ValueError,TypeError,KeyError,AttributeError,WriteProofError):return result
         if pending is None:
-            if self.queue_error() or self._migration_error():return result
+            receipts=getattr(self,'_display_receipts',None)
+            if (receipts is not None and type(pending_owner) is list and not pending_owner
+                    and _same_json(receipts,w.settings.get(ACKS))):
+                if self._state_commit_error or self._migration_error():return result
+            elif self.queue_error():return result
             pending=self.pending
         if (descriptor and descriptor.get('format')!=_BUILDING and w.lib
                 and descriptor.get('scope')==source_truth.scope(w.lib)):
@@ -1283,7 +1329,7 @@ class MetadataController(QObject):
             queue=[];operations={}
             for selected_key in descriptor['order'][descriptor['cursor']:]:
                 selected=targets[selected_key]
-                if selected['info'] or queue and len(queue)+len(selected['fields'])>self.batch_size:break
+                if selected['info'] or queue and len(queue)+len(selected['fields'])>self.cleanup_batch_size:break
                 for field in selected['fields']:
                     _intent_value(selected[field],field);identity=uuid4().hex
                     if selected_key==target_key:operations[field]=identity
@@ -1292,7 +1338,7 @@ class MetadataController(QObject):
                         field=field,value=selected[field],request=None,retry=False,error=''))
                     if selected.get('curation',{}).get(field) is not None:
                         queue[-1]['curation']=selected['curation'][field]
-                if self.batch_size==1:break
+                if self.cleanup_batch_size==1:break
             if not queue:raise ValueError('Frozen metadata target has no supported changes')
             before=w.settings;active=dict(target=target_key,operations=operations)
             w.settings={**before,source_truth.MIGRATION:{**descriptor,'active':active},KEY:queue}
@@ -1981,7 +2027,8 @@ class MetadataController(QObject):
         if time.monotonic()<self.not_before:self.schedule();return
         if group is None and self.batch_size>1:
             jobs=[]
-            for candidate in batch_prefix(self.pending,self.batch_size):
+            limit = self.cleanup_batch_size if self.migration_pending else self.batch_size
+            for candidate in batch_prefix(self.pending,limit):
                 if self._path_change_pending(candidate['local_id']):break
                 jobs.append(candidate)
             if len(jobs)>1:
@@ -1996,7 +2043,13 @@ class MetadataController(QObject):
             # can reconcile those receipts before a blocked later song.
             self._release_readback_group();self.timer.start(2000);return
         bindings_owner=w.settings.get(shared_imports.BINDINGS)
-        captured_bindings=deepcopy(bindings_owner) if bindings_owner is not None else None
+        if self._production_source_admission and shared_imports.BINDINGS not in w.settings:
+            # Fresh libraries still need a detached projection. Do the track
+            # copies here on the readback worker and fence later registrations.
+            bindings_owner = shared_imports.NO_BINDINGS
+            captured_bindings = []
+        else:
+            captured_bindings=deepcopy(bindings_owner) if bindings_owner is not None else None
         if (str(lib.source),lib.source_library_id)!=(job['source'],job['library_id']):
             self.status('Switch to the original library to finish its metadata saves',attention=True);return
         if job['request'] is None and pending_initial_analysis(w.settings, job):
@@ -2036,12 +2089,26 @@ class MetadataController(QObject):
             current,truth_targets=observed_truth
             truth_context=(current,{**current,'active':deepcopy(current.get('active'))},truth_targets,
                            self._truth_stamp(current,truth_targets),self._truth_epoch(),self._truth_source_context())
+        # Only an intact, unstarted frozen prefix may share a transaction.
+        # Restarts, manual changes and retries use individual receipt replay.
+        bulk = None
+        if (self._production_source_admission and not self.factory and group is not None
+                and group.continuation and not group.applied and truth_context is not None
+                and not index and group.current(self.pending,self._truth_epoch(),self._truth_source_context())):
+            candidates = deepcopy(self.pending[:len(group.jobs)])
+            requests = [item['request'] for item in candidates]
+            if ((all(r is None for r in requests) or requests == group.prepared_requests)
+                    and all(not self._path_change_pending(item['local_id'])
+                            and not pending_initial_analysis(w.settings,item) for item in candidates)):
+                bulk = candidates
+        selected_jobs = ({('settings',KEY,i):item for i,item in enumerate(bulk)}
+                         if bulk else {('settings',KEY,index):job})
         permission = None
         requires_permission = getattr(self.tags, 'native_permission_intent_required', None)
         if (self._production_source_admission and not self.factory and callable(requires_permission)
                 and requires_permission(lib, 'metadata')):
             permission = self.tags.capture_native_permission_intent(lib, ('metadata',),
-                {('settings', KEY, index): job})
+                selected_jobs)
         def work():
             if truth_context is not None:
                 owner,current,truth_targets,stamp,epoch,source_context=truth_context
@@ -2057,7 +2124,10 @@ class MetadataController(QObject):
                 if checked is None or not same_domain():
                     raise WriteProofError('Saved metadata intentions changed before writing; retry to verify the preserved values')
                 frozen,detached=checked
-                try:verification=epoch[0].verify_selected_values(self._truth_saved_values(frozen,detached))
+                saved_values = self._truth_saved_values(frozen,detached)
+                if bulk:
+                    saved_values.update(selected_jobs)
+                try:verification=epoch[0].verify_selected_values(saved_values)
                 except VerificationChanged:return dict(validation_retry=True)
                 if not epoch[0].current_verification(verification):return dict(validation_retry=True)
                 if not same_domain():
@@ -2083,15 +2153,25 @@ class MetadataController(QObject):
                 except StateChangedError:
                     return dict(permission_attention=True)
             self.tags._recover_pending(lib);store=self._store(lib)
-            if job['request'] is None:
-                return dict(request=store.capture_request(job['native_id'],job['track_uuid'],job['path'],
-                    job['field'],job['value'],operation_id=job['id']))
-            if job['retry']:return dict(request=store.retry_request(job['request']))
-            store.apply(job['request'])
-            retirement=getattr(store,'retirement_entry',None)
-            entry=retirement(job['request']) if retirement else None
-            if group is not None and len(group.applied)+1<len(group.jobs):
-                return dict(batch_applied=True,retirement=entry)
+            retirements = None
+            if bulk:
+                if not same_domain() or not epoch[0].current_verification(verification):
+                    return dict(validation_retry=True)
+                if job['request'] is None:
+                    return dict(requests=metadata_transaction.capture(store,bulk))
+                metadata_transaction.apply(store,requests)
+                retirements = [store.retirement_entry(request) for request in requests]
+                entry = retirements[0]
+            else:
+                if job['request'] is None:
+                    return dict(request=store.capture_request(job['native_id'],job['track_uuid'],job['path'],
+                        job['field'],job['value'],operation_id=job['id']))
+                if job['retry']:return dict(request=store.retry_request(job['request']))
+                store.apply(job['request'])
+                retirement=getattr(store,'retirement_entry',None)
+                entry=retirement(job['request']) if retirement else None
+                if group is not None and len(group.applied)+1<len(group.jobs):
+                    return dict(batch_applied=True,retirement=entry)
             library=self._readback(lib)
             if captured_bindings is not None:library=shared_imports.project(library,captured_bindings,unavailable={})
             if job['local_id'] in library.source_binding_issues:
@@ -2117,11 +2197,12 @@ class MetadataController(QObject):
             pin_index=source_truth.prepare_pin_index(library,rows=indexed_rows())
             return dict(library=library,selected=selected,match_count=match_count,
                         curation_pin_index=pin_index,
-                        retirement=entry,group_readback=group is not None,
+                        retirement=entry,retirements=retirements,group_readback=group is not None,
                         group_selections={binding:tuple(values) for binding,values in group_selections.items()},
                         projected_bindings_owner=bindings_owner,
                         projected_scope=(str(lib.source),lib.source_library_id))
-        def completed(worker,job=job,grouped_ack=False):
+        def stage_result(worker, job, grouped_ack):
+            """Return the next durable group head, or finish this source turn."""
             if not worker.error and worker.result.get('permission_attention'):
                 self._state_commit_error = 'Saved library changed; reload before retrying metadata edits'
                 self.timer.stop()
@@ -2145,10 +2226,28 @@ class MetadataController(QObject):
             if not w.lib or (str(w.lib.source),w.lib.source_library_id)!=(job['source'],job['library_id']):
                 self.fail(job,'Saved in the original library; switch back to finish metadata');return
             if worker.result.get('projected_bindings_owner') is not None and (
-                    w.settings.get(shared_imports.BINDINGS) is not worker.result['projected_bindings_owner']
+                    w.settings.get(shared_imports.BINDINGS, shared_imports.NO_BINDINGS) is not worker.result['projected_bindings_owner']
                     or worker.result.get('projected_scope')!=(str(w.lib.source),w.lib.source_library_id)):
                 self.fail(job,'Song registration identities changed while saving; retry to verify the saved metadata');return
             before=w.settings[KEY];queue=list(before)
+            if 'requests' in worker.result:
+                if (self._readback_group is not group or queue[:len(bulk)] != bulk
+                        or not group.current(queue,self._truth_epoch(),self._truth_source_context())):
+                    self._release_readback_group()
+                    self.schedule()
+                    return
+                prepared = worker.result['requests']
+                for i,request in enumerate(prepared):
+                    queue[i] = {**queue[i],'request':request}
+                prior = w.settings
+                w.settings = {**prior,KEY:queue}
+                def ready():
+                    group.prepared_requests = prepared
+                    self.schedule()
+                self._commit_background_state({'settings':prior},{('settings',KEY):queue},
+                    committed=ready,failed=lambda:self.fail(job,'The metadata requests could not be saved'),
+                    message='The metadata requests need storage attention')
+                return
             if 'request' in worker.result:
                 queue[expected_index]={**queue[expected_index],'request':worker.result['request'],'retry':False}
                 prior=w.settings;w.settings={**prior,KEY:queue}
@@ -2159,18 +2258,23 @@ class MetadataController(QObject):
             if group is not None and not grouped_ack:
                 if self._readback_group is not group or not group.current(self.pending,self._truth_epoch(),self._truth_source_context()):
                     self._release_readback_group();return
-                try:group.record(job,worker.result.get('retirement'))
+                try:
+                    if worker.result.get('retirements') is not None:
+                        if queue[:len(bulk)] != bulk:
+                            self._release_readback_group()
+                            self.schedule()
+                            return
+                        for item,entry in zip(bulk,worker.result['retirements'],strict=True):
+                            group.record(item,entry)
+                    else:
+                        group.record(job,worker.result.get('retirement'))
                 except ValueError as exc:self._release_readback_group();self.fail(job,str(exc));return
                 self._reserve_readback_group(group)
                 if worker.result.get('batch_applied'):
                     self.schedule();return
                 if worker.result.get('group_readback'):
                     group.library=worker.result['library'];group.readback=dict(worker.result)
-                    from types import SimpleNamespace
-                    head=deepcopy(self.pending[0])
-                    try:completed(SimpleNamespace(error='',result=group.result_for(head)),job=head,grouped_ack=True)
-                    except Exception as exc:self.fail(head,'Metadata acknowledgement needs reconciliation: '+str(exc))
-                    return
+                    return deepcopy(self.pending[0])
             library=worker.result['library']
             selected=worker.result.get('selected');matches=[]
             if isinstance(selected,tuple) and len(selected)==6 and worker.result.get('match_count')==1:
@@ -2265,7 +2369,7 @@ class MetadataController(QObject):
                     group.acknowledged.update(group.staged);self._release_readback_group()
                 projected=worker.result.get('projected_bindings_owner')
                 scope=worker.result.get('projected_scope')
-                if projected is not None and (w.settings.get(shared_imports.BINDINGS) is not projected
+                if projected is not None and (w.settings.get(shared_imports.BINDINGS, shared_imports.NO_BINDINGS) is not projected
                         or not w.lib or scope!=(str(w.lib.source),w.lib.source_library_id)):
                     self._state_commit_error='Saved metadata needs a fresh song-registration check before continuing'
                     self.status(self._state_commit_error,attention=True)
@@ -2282,21 +2386,15 @@ class MetadataController(QObject):
                 self.not_before=0;self.status('Metadata saves pending' if self.pending else
                     BACKGROUND_PAUSED_STATUS if self.background_paused else '')
                 if not self.closing and not w._shutting_down:
-                    if projected is not None:
-                        w._publish_metadata_library(library,changed_ids,
-                            projected_bindings_owner=projected,projected_scope=scope)
-                    else:w._publish_metadata_library(library,changed_ids)
+                    options = {} if projected is None else dict(projected_bindings_owner=projected,projected_scope=scope)
+                    self._publish_ack_rows(library,changed_ids,**options)
                 self.schedule()
             before=dict(settings=prior_settings,titles=prior_titles,overrides=prior_artists)
             changed_ids=(job['local_id'],)
             if group is not None:
                 group.stage_paths.update((*replacements,*removals));group.staged.add(job['id'])
                 if len(group.staged)<len(group.jobs):
-                    next_job=deepcopy(self.pending[0])
-                    from types import SimpleNamespace
-                    try:completed(SimpleNamespace(error='',result=group.result_for(next_job)),job=next_job,grouped_ack=True)
-                    except Exception as exc:self.fail(next_job,'Metadata acknowledgement needs reconciliation: '+str(exc))
-                    return
+                    return deepcopy(self.pending[0])
                 replacements,removals=staged_patch(w,group.stage_paths)
                 before=group.stage_before;group.staging=False;group.stage_before=None
                 changed_ids=tuple(dict.fromkeys(row['local_id'] for row in group.jobs))
@@ -2304,9 +2402,26 @@ class MetadataController(QObject):
                 replacements,removals=removals,committed=acknowledged,verified_library=library,
                 failed=lambda:self.fail(job,'Metadata saved in rekordbox; local acknowledgement failed. Retry after fixing storage.'),
                 message='Metadata saved in rekordbox; local acknowledgement needs storage attention. Retry to finish.')
-        if group is not None and group.library is not None:
+
+        def stage_group(head):
+            # Do not retain an entire readback through a recursive callback
+            # cycle. Each staged field can release its temporary state now.
             from types import SimpleNamespace
-            completed(SimpleNamespace(error='',result=group.result_for(job)),grouped_ack=True)
+            while head is not None:
+                try:
+                    result = SimpleNamespace(error='', result=group.result_for(head))
+                    head = stage_result(result, head, True)
+                except Exception as exc:
+                    self.fail(head, 'Metadata acknowledgement needs reconciliation: ' + str(exc))
+                    return
+
+        def completed(worker):
+            head = stage_result(worker, job, False)
+            if head is not None:
+                stage_group(head)
+
+        if group is not None and group.library is not None:
+            stage_group(job)
             return
         options={'source_ack_token':group.token} if group is not None and group.reserved else {}
         if not self.tags._run_source_job('metadata',work,completed,**options):self.timer.start(2000)

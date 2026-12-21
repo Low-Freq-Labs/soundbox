@@ -76,6 +76,17 @@ curation roots, repository epochs and row-generation guards. Sparse pending-cell
 updates retain occurrence, selection and draft owners; artwork retry follows
 local durability and the prepared artist context, preserving existing covers.
 
+## Trace a bulk cleanup
+
+[First launch](first-launch.md#cleanup) records the cleanup choice.
+When cleanup starts, `soundbox/source_truth.py` prepares the frozen targets.
+`desktop/metadata_controller.py` selects eligible groups and
+`desktop/metadata_batch.py` tracks the ordered requests and shared readback.
+`soundbox/metadata_transaction.py` rehearses each group and verifies its
+journal against the recovery copy. The controller stages acknowledgements
+in order and publishes the group after the state worker commits it.
+See [browser responsiveness](browser-responsiveness.md) for view reuse.
+
 ## Trace a Graveyard Delete
 
 `removal.RemovalController` opens one immediate cached-selection confirmation.

@@ -183,6 +183,7 @@ from .mount_watch import mounted_volume_snapshot
 from .artpicker import ArtPickerDialog
 from .task_owner import DeferredCall, TaskOwner
 from .artists_browser import ArtistsBrowser, artist_rows
+from .browser_scrollbar import BrowserRows
 from .tag_controller import TagEditController
 from .shared_imports import SharedImportController
 from .media_conversion import MediaConversionController
@@ -2067,6 +2068,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
 
     def _defer_library_prep(self, seconds: float = 0.75):
         self._background_library_not_before=time.monotonic()+seconds
+        metadata = getattr(self, 'metadata_controller', None)
+        if metadata is not None and metadata.bulk_in_progress():
+            self.prep_controller.state_lane.grid_collections.activity(quiet_ms=2500)
         worker = getattr(self, "_wf_fill_worker", None)
         if worker is not None:
             worker.defer_for_interaction(seconds)
@@ -2264,8 +2268,12 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     capture_autoplay=capture_autoplay, audition=audition, autoplay_index=autoplay_index)
                 if not accepted and self._navigation().cancel(result.reservation.sequence):
                     self._update_player_navigation()
+        def failed(message):
+            if message == 'File not on disk':
+                self._browser_observations.schedule()
+            self._flash_status(message, 5)
         callbacks = dict(current=current, ready=ready,
-            failed=lambda message: self._flash_status(message, 5), changed=self._update_player_navigation)
+            failed=failed, changed=self._update_player_navigation)
         rows = self._browser_playback_rows()
         if relative is not None:
             return preparation.submit_relative(self.lib, session, rows,
@@ -2335,7 +2343,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         return track if str(track.path) == self.player_bar._src_path else None
 
     def _rebind_playback_path(self, track_id, old_path, new_path, *, previous,native_reference=None):
-        """Publish only the exact path mutation already accepted by conversion."""
+        """Publish only an accepted conversion or recording relocation."""
         from .playback_navigation import rebind_path
         if previous[1][0] != track_id or old_path == new_path:
             return
@@ -2491,6 +2499,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             except OSError:
                 ok = False
         if not ok:
+            if hasattr(self, "_browser_observations"):
+                self._browser_observations.schedule()
             self._flash_status("File not on disk", 5)
             return False
         from .playback_navigation import capture, song_pin
@@ -3131,13 +3141,13 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             reason = "Library operation in progress"
         lib = controller.lib
         assigned = controller.selected_tags(ids, for_display=True)
-        creation_reason = self.tag_definition_controller.reason()
+        creation_reason = self.tag_definition_controller.reason(for_display=True)
         if not creation_reason and (self._refresh_worker is not None or device_blocks_library_work(self)):
             creation_reason = 'Library operation in progress'
-        deletion_reason = self.tag_definition_controller.deletion_reason()
+        deletion_reason = self.tag_definition_controller.deletion_reason(for_display=True)
         if not deletion_reason and (self._refresh_worker is not None or device_blocks_library_work(self)):
             deletion_reason = 'Library operation in progress'
-        rename_reason = self.tag_definition_controller.rename_reason()
+        rename_reason = self.tag_definition_controller.rename_reason(for_display=True)
         if not rename_reason and (self._refresh_worker is not None or device_blocks_library_work(self)):
             rename_reason = 'Library operation in progress'
         from .tag_order import ordered_tags
@@ -3147,7 +3157,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         tags = (project_tags(lib.source_tags)
                 if lib and lib.source_kind=='rekordbox-db' else
                 ordered_tags(lib.source_tags, self.settings, context) if lib else [])
-        order_reason=(self.tag_definition_controller.order_reason()
+        order_reason=(self.tag_definition_controller.order_reason(for_display=True)
                       if lib and lib.source_kind=='rekordbox-db' else '')
         pending_creation=getattr(self.tag_definition_controller,'pending_creation',None)
         pending_creations=({tag.tag_id for tag in tags if pending_creation(tag.tag_id,tag.source_uuid)}
@@ -3488,6 +3498,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         header.customContextMenuRequested.connect(lambda pos:self._rb_header_menu(header,pos))
         pv.addWidget(header)
         self.tree = UnifiedPlaylistTree()
+        BrowserRows(self.tree)
         self.sb_tree = self.tree  # compatibility names refer to the same model/scrollbar
         self.tree.setHeaderHidden(True)
         self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
@@ -3512,6 +3523,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         pv.addWidget(self.tree)
 
         self.device_tree = DeviceTree()
+        BrowserRows(self.device_tree)
         self.device_tree.setHeaderHidden(True)
         self.device_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
         self.device_tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -3583,6 +3595,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.model.metadata_context = lambda track_id, field: inline_metadata.capture(self, track_id, field)
         self.model.metadata_context_current = lambda context: inline_metadata.current(self, context)
         self.table.setModel(self.model)
+        self.table.relocate_requested.connect(self._relocate_missing)
         self.model.modelReset.connect(self._update_player_navigation)
         self.model.layoutChanged.connect(self._update_player_navigation)
         self.model.cell_edited.connect(self._on_cell_edited)
@@ -3596,16 +3609,12 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.table.doubleClicked.connect(self._play_row)  # double-click preserves playback
         # Rename and transport shortcuts share the configurable keyboard router.
         self.table.setAlternatingRowColors(True)
-        # Per-ITEM scrolling keeps table rows phase-locked to the sidebar's 24px
-        # grid at every scroll position (top, bottom, anywhere) — pixel scrolling
-        # let the two panes drift out of alignment.
-        self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerItem)
+        BrowserRows(self.table)
         # Keep the scrollbar beside the rows, below the capped header gutter.
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.table.setShowGrid(False)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(24)
         self.table.setSelectionBehavior(QTableView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setDragEnabled(True)
@@ -3704,10 +3713,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.fs_view.setItemDelegate(CellEditDelegate(self.fs_view))  # pre-filled inline edit
         self.fs_view.setSelectionMode(QAbstractItemView.ExtendedSelection)  # shift/cmd-click
         self.fs_view.setAlternatingRowColors(True)
-        self.fs_view.setUniformRowHeights(True)
+        BrowserRows(self.fs_view)
         self.fs_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.fs_view.customContextMenuRequested.connect(self._browser_menu)
         fh = self.fs_view.header()
+        fh.setFixedHeight(26)
         fh.setDefaultAlignment(Qt.AlignCenter)
         fh.setStretchLastSection(False)
         fh.setSectionResizeMode(0, QHeaderView.Stretch)  # Name grows with the window
@@ -3727,12 +3737,16 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         # page 2: Artists browser — folder rows per artist, songs on expand
         self.artists_view = ArtistsTree()
         self.artists_view.setObjectName("ArtistsBrowser")
+        # Apply the accent while the tree is empty. A stylesheet change on the
+        # first visit otherwise lays out every artist again during the reveal.
+        from .theme_controller import install
+        install(QApplication.instance()).polish(self.artists_view)
         self.artists_view.setHeaderLabels([
             "Artist / Track",
             *(label for _key, label, _hidden in COLUMNS[1:]),
         ])
         self.artists_view.setAlternatingRowColors(True)
-        self.artists_view.setUniformRowHeights(True)
+        BrowserRows(self.artists_view)
         self.artists_view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.artists_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         ah = self.artists_view.header()
@@ -3750,6 +3764,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         # Editing works like Collection: no stray double-click editing — the
         # right-click menu / ⌘R open the editor (pre-filled, cursor at end).
         self.artists_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.artists_view.relocate_requested.connect(self._relocate_missing)
         self.artists_view.setItemDelegate(CellEditDelegate(self.artists_view))
         # Drag tracks (or a whole artist) out to a SoundBox playlist — same as
         # the Collection table; the playlist accepts the `trk` mime already.
@@ -4172,6 +4187,13 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self.media_controller.discover()
             if reset_navigation:self._default_to_collection(force=True)
             else:self._default_to_collection()
+        if had_view and collection_refresh is not None:
+            from .prepared_browser import unchanged_table
+            if unchanged_table(self):
+                if self._view_key == 'sb:Collection':
+                    self._collection_prepared = (self._browser_collection_context, self._cache_gen,
+                                                 self.model._all_rows, self._browser_collection_sort_keys)
+                return
         self._prepared_collection_refresh=collection_refresh
         try:
             if had_view:self._reload_current_view()
@@ -4595,7 +4617,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         try:
             if projected_scope is not None:
                 if (projected_bindings_owner is None
-                        or self.settings.get(shared_imports.BINDINGS) is not projected_bindings_owner
+                        or self.settings.get(shared_imports.BINDINGS, shared_imports.NO_BINDINGS) is not projected_bindings_owner
                         or projected_scope!=(str(lib.source),lib.source_library_id)):
                     raise ValueError('Song registration identities changed during metadata refresh')
             else:
@@ -5590,6 +5612,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             if folder:
                 self._fix_links([Path(folder)])
 
+    def _relocate_missing(self, track_id):
+        from .import_locations import relocate_missing
+        relocate_missing(self, track_id)
+
     def _locate_import_file(self, track_id):
         from .import_locations import locate_selected
         locate_selected(self, track_id)
@@ -5852,7 +5878,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         from soundbox.browser_views import prepare_views
         prepared = prepare_views(presentation, self._cache_gen, rows, tracks, self.custom,
             previous_inputs=before, landed_cache=self._landed_cache, recency=recency,
-            occurrence_aliases=aliases)
+            occurrence_aliases=aliases, updates=updates,
+            synchronous_previous=(retained if len(rows) < 10_000 and self._browser_refresh is None
+                and getattr(self, '_browser_refresh_compatible', False)
+                and self._browser_prepared_structure_revision == self._browser_structure_revision else None))
         self._publish_browser_views(prepared.views, prepared.inputs, prepared.collection_sort_keys)
         if len(rows) >= 10_000:
             self._browser_refresh.remember(prepared.views,
@@ -5948,6 +5977,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 sub.addAction(name, self._playlist_menu_action(binding, name,
                     lambda n=name, i=list(ids): self._on_tracks_dropped(n, i)))
         self._add_track_file_actions(menu, ids, reveal=bool(tid), binding=binding)
+        if tid and tid in self.artists_view.missing_tracks:
+            menu.addAction('Relocate Missing File…', self._track_menu_action(
+                capture_tracks(self, (tid,)), lambda: self._relocate_missing(tid)))
         add_recovery_actions(self, menu)
         exec_transient_menu(menu, self.artists_view.viewport().mapToGlobal(pos))
 
@@ -5984,6 +6016,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         from .prepared_browser import clean_row, artists_context
         prepared=getattr(self,'_prepared_collection_refresh',None)
         baseline=getattr(self,'_collection_prepared',None)
+        if (prepared is not None and self._browser_views is not None
+                and self.model._projection is self._browser_views.collection
+                and self._activate_prepared_view('sb:Collection')):
+            return
         if (prepared is not None and baseline is not None
                 and prepared[1]==baseline[1] and prepared[2]==baseline[0]
                 and baseline[2] is self.model._all_rows):
@@ -10333,6 +10369,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                         menu.addAction('Locate this file…', self._track_menu_action(
                             clicked, lambda: self._locate_import_file(tid)))
         self._add_track_reanalysis_action(menu, ids, binding=binding)
+        if tid in self.table.missing_tracks:
+            menu.addAction('Relocate Missing File…', self._track_menu_action(
+                clicked, lambda: self._relocate_missing(tid)))
         menu.addSeparator()
         menu.addAction("Choose cover art…", self._track_menu_action(clicked, lambda: self._art_pick(tid)))
         if self.providers.allows("artwork.search"):
@@ -10636,18 +10675,22 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 removed, reclaimed / 1024 ** 2)
         return removed, reclaimed
 
+    def _artist_avatar_ids(self):
+        """Group eligible profile photos by the exact displayed artist."""
+        if self.lib is None:
+            return {}
+        groups: dict[str, list[str]] = {}
+        kinds = self.art_cache.status_kinds(self.lib.tracks_by_id)
+        for tid, track in self.lib.tracks_by_id.items():
+            if kinds[tid] == "avatar":
+                _, artist = engine.effective_pair(track, self.overrides, self.titles, library=self.lib)
+                groups.setdefault(artist, []).append(tid)
+        return groups
+
     def _artist_avatar_groups(self) -> list:
         """[(artist, [tids], sample_image_path)] for every artist whose tracks
         currently wear an AVATAR (auto-selected fallback) — the catalog data."""
-        if self.lib is None:
-            return []
-        groups: dict[str, list[str]] = {}
-        kinds = self.art_cache.status_kinds(self.lib.tracks_by_id)
-        for tid in self.lib.tracks_by_id:
-            if kinds[tid] == "avatar":
-                t = self.lib.tracks_by_id[tid]
-                _title,artist=engine.effective_pair(t,self.overrides,self.titles,library=self.lib)
-                groups.setdefault(artist, []).append(tid)
+        groups = MainWindow._artist_avatar_ids(self)
         out = []
         for artist in sorted(groups, key=str.casefold):
             tids = groups[artist]
@@ -10703,7 +10746,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return
         rows = []
         for tid, track in self.lib.tracks_by_id.items():
-            if tid in self.lib.hidden_ids or self.art_cache.status(tid) != "ok":
+            if tid in self.lib.hidden_ids:
+                continue
+            if self.art_cache.status(tid) != "ok" and not self.art_cache.index.get(tid, {}).get("review_default"):
                 continue
             title,artist=engine.effective_pair(track,self.overrides,self.titles,library=self.lib)
             origin = self.art_cache.index[tid].get("origin")
@@ -11015,14 +11060,38 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         artist=artist_for(track)
         if not artist or artist==metadata.UNKNOWN_ARTIST:
             self._flash_status('Set the track’s artist before choosing its profile picture',8);return
-        def snapshot():
-            try:return self.art_cache.cover_snapshot(tid)
-            except ValueError:return None
-        before=snapshot()
+        def snapshot(track_id):
+            try:
+                return self.art_cache.cover_snapshot(track_id)
+            except (ValueError, FileNotFoundError):
+                return None
+
+        before = snapshot(tid)
+
         def current():
-            candidate=self.lib.tracks_by_id.get(tid) if self.lib else None
-            return bool(candidate and artist_for(candidate)==artist and snapshot()==before)
-        self._run_oneshot(tid,lambda:fetch(artist),guard=current)
+            candidate = self.lib.tracks_by_id.get(tid) if self.lib else None
+            return bool(candidate and artist_for(candidate) == artist and snapshot(tid) == before)
+
+        # Use the same sample and ordering as Artist pictures, even offline.
+        for source_id in self._artist_avatar_ids().get(artist, ()):
+            photo = snapshot(source_id)
+            if not photo:
+                continue
+            entry = photo.entry
+            mime = 'image/png' if entry.get('ext') == 'png' else 'image/jpeg'
+            result = ArtResult(photo.data, mime, entry.get('conf', 1.0), entry['src'], artist)
+
+            def still_current():
+                if not current():
+                    return False
+                source = self.lib.tracks_by_id.get(source_id)
+                return bool(source and artist_for(source) == artist
+                            and self.art_cache.status_kind(source_id) == 'avatar'
+                            and snapshot(source_id) == photo)
+
+            self._run_oneshot(tid, lambda: result, guard=still_current, local=True)
+            return
+        self._run_oneshot(tid, lambda: fetch(artist), guard=current)
 
     @_provider_action("artwork.url")
     def _art_from_url(self, tid):

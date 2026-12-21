@@ -527,5 +527,75 @@ class ReviewCoverPreparation(unittest.TestCase):
         self.assertIn('policy unreadable', dialog.status.text())
 
 
+    def test_shutdown_invalidates_items_before_deferred_dialog_deletion(self):
+        from shiboken6 import isValid
+        dialog = self.dialog()
+        candidate = dict(title="Suggestion", uploader="Artist", score=.95,
+                         url="https://soundcloud.com/artist/song")
+        dialog._found(candidate, picture("blue"), comparison=dialog._selected_comparison())
+        items = (dialog.tracks.currentItem(), dialog.candidates.currentItem())
+        self.assertTrue(all(item is not None and isValid(item) for item in items))
+        dialog.reject()
+        dialog.shutdown()
+        self.assertFalse(any(isValid(item) for item in items))
+        self.assertFalse(dialog._tasks.pending)
+        self.assertTrue(isValid(dialog))
+
+    def test_picker_streams_likes_before_public_search_and_downloads_in_parallel(self):
+        from soundbox_personal import discovery
+        from threading import Barrier
+        first = dict(title="Glow", uploader="North", webpage_url="https://soundcloud.com/north/glow",
+                     thumbnail="https://images.invalid/one.jpg")
+        second = dict(first, webpage_url="https://soundcloud.com/north/glow2",
+                      thumbnail="https://images.invalid/two.jpg")
+        duplicate = dict(first, webpage_url=first["webpage_url"] + "?sharing=1",
+                         thumbnail="https://images.invalid/alias.jpg")
+        arrivals = Barrier(2, timeout=2)
+        searched, release = Event(), Event()
+        def search(*args):
+            searched.set()
+            release.wait(3)
+            return [duplicate]
+        def preview(candidate):
+            arrivals.wait()
+            return b"preview"
+        worker = _CandidateSearch("North", "Glow", discovery)
+        found = []
+        worker.found.connect(lambda c, img: found.append(c["url"]))
+        with mock.patch("soundbox_personal.connection.liked_entries", return_value=[first, second]), \
+                mock.patch.object(discovery, "_flat_search", side_effect=search), \
+                mock.patch.object(discovery, "preview_image", side_effect=preview) as download:
+            worker.start()
+            try:
+                self.assertTrue(searched.wait(3))
+                self.app.processEvents()
+                self.assertCountEqual(found, [first["webpage_url"], second["webpage_url"]])
+            finally:
+                release.set()
+                self.assertTrue(worker.wait(3000))
+            self.assertEqual(download.call_count, 2)
+
+    def test_picker_fits_four_columns_and_reflows_in_a_narrow_window(self):
+        from desktop.artpicker import ArtPickerDialog
+        from PySide6.QtWidgets import QScrollArea
+        dialog = ArtPickerDialog("North", "Glow", provider=SimpleNamespace(search_candidates=lambda *_: []))
+        self.addCleanup(dialog.shutdown)
+        self.addCleanup(dialog.close)
+        dialog.setAttribute(Qt.WA_DontShowOnScreen)
+        dialog.show()
+        for i in range(12):
+            dialog._add_candidate(dict(title="Wide & Very Long Title " * 4, uploader="North", url=str(i)),
+                                  picture("green"))
+        scroll = dialog.findChild(QScrollArea)
+        for width, columns in ((810, 4), (630, 3), (810, 4)):
+            dialog.resize(width, 580)
+            QTest.qWait(30)
+            self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+            for i in range(12):
+                button = dialog.grid.itemAtPosition(*divmod(i, columns)).widget()
+                self.assertEqual(button.toolTip().splitlines()[-1], str(i))
+                self.assertLess(button.geometry().right(), scroll.viewport().width())
+
+
 if __name__ == '__main__':
     unittest.main()

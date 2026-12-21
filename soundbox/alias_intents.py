@@ -124,7 +124,7 @@ def origins(payload,existing,owned,owned_titles=None):
     existing=relocated_origins(payload['scope'],payload['tracks'],existing)
     cleanup=payload.get('cleanup_mode','clean')=='clean'
     scope=payload['scope'];bases=[];trusted=[];reusable={}
-    for track in payload['tracks']:
+    for track in truth.planning_tracks(payload['tracks']):
         identity=key(scope,track);prior=existing.get(identity)
         if prior and track['artist'] in [prior['native_artist'],*owned.get(identity,[])]:
             reusable[identity]=prior['automatic'];base=prior['automatic']
@@ -139,7 +139,7 @@ def origins(payload,existing,owned,owned_titles=None):
     display_registry=metadata.build_registry(bases,trusted,payload['aliases'],cleanup_enabled=cleanup)
     junk=metadata.junk_patterns(payload['rules_off'],payload['words'])
     result=deepcopy(existing)
-    for track in payload['tracks']:
+    for track in truth.planning_tracks(payload['tracks']):
         identity=key(scope,track)
         automatic=reusable.get(identity)
         if automatic is None:

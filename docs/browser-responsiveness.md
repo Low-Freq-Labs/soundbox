@@ -3,6 +3,8 @@
 Browser visits select retained complete projections. `soundbox.browser_views`
 prepares Collection order, custom memberships and native authored occurrences
 when presentation inputs change. Duplicate native membership pins remain distinct.
+Each playlist keeps the first membership for a track directly and queues only
+its additional occurrences in track-number order.
 `browser_rows.RowStore` shares scalar musical cells through stable acyclic handles;
 an exact structural fingerprint permits a prepared cell-store pointer swap while
 retaining projections. These caches provide display data, never write authority.
@@ -12,7 +14,27 @@ joined `BrowserPreparation` workers. Source, repository, Restore, row generation
 structure revision and source-session ownership fence publication. A newer scalar
 edit retains any unfinished structural refresh obligation. Changed organization
 constructs fresh projections; sparse edits replace only affected musical cells.
+On compatible synchronous readbacks the browser rechecks the exact order,
+membership pins and aliases. Unchanged occurrences retain their handles. Only
+projections containing changed display cells lose their cached searches. An
+unchanged active projection can keep its current table, selection and scroll.
+Native metadata readback prepares the logical track IDs on its worker even
+before the first import. Adding a binding invalidates that unbound result.
+My Tags uses prepared support for enabled controls during selection changes.
+Uncertain cases still check legacy grants. Edits keep their own permission checks.
+
+Multi-song publication and grid edits space full-heap scans for one second.
+Navigation during active cleanup extends that interval to 2.5 seconds after
+input. Shorter bursts cannot cut it short. Full scans remain enabled, younger
+collections run normally and custom collector settings remain untouched.
 Artists uses a model with lightweight group/track handles allocated on access.
+The empty tree receives its accent before the first library is attached. Group
+and track flags are constant. Restoring an offset flushes pending layout work
+without requesting a second full layout.
+
+Header sorting and occurrence reordering notify Qt of a vertical permutation.
+Persistent indexes follow each occurrence. Track drags and inline draft capture
+read complete selection ranges in order, falling back to Qt for partial cells.
 
 With 1,000 to 9,999 artist rows, typing within one Qt event turn applies
 the latest query once. Finishing the edit flushes pending input. Clearing
@@ -51,7 +73,9 @@ Native playlist activation still rejects a changed source catalog revision.
 Local playlist changes enter an ordered RAM lane and show pending feedback before
 background canonical publication. RAM acceptance does not mean durability. Failed
 saves retain their captured retry/discard ownership. Track Info prepares the
-selected complete dialog and artwork outside its opening gesture; browser missing
+selected complete dialog and artwork outside its opening gesture. During bulk
+metadata changes the hidden editor waits for the navigation burst to settle.
+An explicit open requests preparation immediately. Browser missing
 file hints are background observations and do not authorize filesystem mutations.
 
 Removal review preserves earlier accepted metadata/prep saves and their durable

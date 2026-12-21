@@ -363,6 +363,37 @@ class PrepGridFastPath(unittest.TestCase):
         self.wait(lambda: not controller.admission_pending)
         self.assertFalse(lane.failed)
 
+    def test_multi_song_publication_borrows_the_existing_collection_owner(self):
+        from desktop.tag_creation import TagCreationMixin
+        window = self.window
+        policy = window.prep_controller.state_lane.grid_collections
+        with mock.patch.object(window, '_publish_created_library', create=True) as publish, \
+                mock.patch.object(policy, 'activity', wraps=policy.activity) as activity:
+            TagCreationMixin._publish_metadata_library(window, window.lib, ('7',))
+            activity.assert_not_called()
+            TagCreationMixin._publish_metadata_library(window, window.lib, ('7','8'))
+            activity.assert_called_once_with()
+            self.assertEqual(publish.call_count, 2)
+
+    def test_bulk_navigation_keeps_quiet_window_across_shorter_publications(self):
+        import gc
+        from soundbox import source_truth
+        w = self.window
+        policy = w.prep_controller.state_lane.grid_collections
+        previous = gc.get_threshold()
+        self.addCleanup(gc.set_threshold, *previous)
+        self.addCleanup(policy.restore)
+        gc.set_threshold(*policy._normal)
+        with mock.patch.dict(w.settings, {source_truth.MIGRATION: dict(order=['a'], cursor=0)}):
+            w._defer_library_prep()
+            self.assertEqual(gc.get_threshold(), policy._burst)
+            policy.activity()
+            self.assertGreater(policy.timer.remainingTime(), 1000)
+            policy.restore()
+            w.settings[source_truth.MIGRATION]['cursor'] = 1
+            w._defer_library_prep()
+            self.assertEqual(gc.get_threshold(), policy._normal)
+
     def test_bulk_collection_policy_restores_on_idle_stop_and_destruction(self):
         import gc
         from PySide6.QtCore import QEvent, QObject

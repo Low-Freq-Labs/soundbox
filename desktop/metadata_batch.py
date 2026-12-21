@@ -1,6 +1,6 @@
 """Bounded RAM continuations over existing durable single-field intentions.
 
-No new source protocol: loss of this owner falls back to ordinary receipt replay.
+Loss of this owner falls back to ordered single-field receipt reconciliation.
 Only the final complete fresh Library supplies acknowledgement values.
 """
 from copy import deepcopy
@@ -18,6 +18,7 @@ class MetadataReadbackGroup:
         self.scope = scope
         self.token = object()
         self.reserved = False
+        self.prepared_requests = None
         self.applied = {}
         self.library = None
         self.readback = None

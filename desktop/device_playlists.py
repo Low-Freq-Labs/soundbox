@@ -7,6 +7,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget, QStyle,
 )
 
+from .browser_scrollbar import BrowserRows
+
 
 @dataclass(frozen=True)
 class DevicePlaylistPage:
@@ -26,7 +28,7 @@ def create_playlist_page(tree: QTreeWidget, *, selection_mode=QAbstractItemView.
     tree.setObjectName('StockDevicePlaylists')
     tree.setHeaderLabels(['Playlist / Track', 'Tracks', 'Type'])
     tree.setAlternatingRowColors(True)
-    tree.setUniformRowHeights(True)
+    BrowserRows(tree)
     tree.setSelectionMode(selection_mode)
     tree.setContextMenuPolicy(Qt.CustomContextMenu)
     tree.setEditTriggers(QAbstractItemView.NoEditTriggers)

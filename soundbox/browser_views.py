@@ -203,19 +203,37 @@ class ViewProjection:
         return self._order_ids
 
 
+def _same_rows(projection, rows):
+    return len(projection.rows) == len(rows) and all(
+        left is right for left, right in zip(projection.rows, rows))
+
+
 class BrowserViews:
     """One source-generation display inventory with bounded query retention."""
     def __init__(self, library, generation, rows, collection_ids, custom, *, sort_keys, recency=None,
-                 occurrence_aliases=None):
-        self.row_store = RowStore(rows)
+                 occurrence_aliases=None, previous=None, updates=None):
+        # Synchronous presentation owner only. Re-derive all ordering and
+        # membership decisions before publishing any changes to shared cells.
+        if previous is not None and rows.keys() != previous.rows_by_id.keys():
+            previous = None
+        self.row_store = previous.row_store if previous else RowStore(rows)
+        replacement = None
+        if previous and updates is None:
+            replacement = self.row_store.prepare_replace(rows)
+
         rows = self.row_store.rows
         self.library = library
         self.generation = generation
         self.signature = None
         self.rows_by_id = rows
-        self.collection = ViewProjection([rows[identity] for identity in collection_ids])
-        self.custom = {name: ViewProjection([rows[key] for key in keys if key in rows])
-                       for name, keys in custom.items()}
+        collection = [rows[identity] for identity in collection_ids]
+        self.collection = (previous.collection if previous and
+                           _same_rows(previous.collection, collection) else ViewProjection(collection))
+        self.custom = {}
+        for name, keys in custom.items():
+            selected = [rows[key] for key in keys if key in rows]
+            prior = previous.custom.get(name) if previous else None
+            self.custom[name] = prior if prior and _same_rows(prior, selected) else ViewProjection(selected)
         self.native = {}
         self.paths: dict[str, ViewProjection] = {}
         self.native_paths = {}
@@ -245,6 +263,7 @@ class BrowserViews:
                     members[playlist_id].append(member)
         occurrence_aliases = occurrence_aliases or {}
         for playlist in library.playlists:
+            prior = previous.native.get(playlist.pid) if previous else None
             node = nodes.get(playlist.pid)
             tracks = library.resolve(playlist)
             attribute = node.get('Attribute') if node else None
@@ -257,18 +276,26 @@ class BrowserViews:
                     and type(library.source_library_id) is str and library.source_library_id
                     and member_catalog_complete
                     and playlist.pid not in incomplete_memberships):
-                by_track: dict[str, deque] = defaultdict(deque)
+                # Most tracks appear once. Only allocate a FIFO when a second
+                # occurrence needs to wait behind the first authored slot.
+                first = {}
+                repeats: defaultdict[str, deque[dict]] = defaultdict(deque)
                 for member in sorted(members[playlist.pid], key=lambda row: row['TrackNo']):
                     identity = aliases.get(member['ContentID'], member['ContentID'])
                     if type(identity) is str:
-                        by_track[identity].append(member)
+                        if identity in first:
+                            repeats[identity].append(member)
+                        else:
+                            first[identity] = member
                 occurrences = []
                 for row in selected:
-                    choices = by_track[row['id']]
-                    if not choices:
-                        occurrences.append(row)
-                        continue
-                    member = choices.popleft()
+                    member = first.pop(row['id'], None)
+                    if member is None:
+                        choices = repeats.get(row['id'])
+                        if not choices:
+                            occurrences.append(row)
+                            continue
+                        member = choices.popleft()
                     track = library.tracks_by_id.get(row['id'])
                     if (not all(type(member.get(key)) is str and member[key]
                                 for key in ('ID', 'UUID', 'PlaylistID', 'ContentID'))
@@ -284,24 +311,42 @@ class BrowserViews:
                                ContentID=member['ContentID'], track_uuid=track.source_uuid)
                     identity = ('native-membership', pin['source'], pin['library_id'], pin['playlist_id'],
                                 pin['playlist_uuid'], pin['ID'], pin['UUID'], pin['ContentID'], pin['track_uuid'])
-                    occurrences.append(OccurrenceRow(row, pin, occurrence_aliases.get(identity)))
+                    alias = occurrence_aliases.get(identity)
+                    index = len(occurrences)
+                    old = prior.rows[index] if prior and index < len(prior.rows) else None
+                    if (isinstance(old, OccurrenceRow) and old.base is row
+                            and old.get('_native_membership') == pin
+                            and old.get('_native_occurrence') == alias):
+                        occurrences.append(old)
+                    else:
+                        occurrences.append(OccurrenceRow(row, pin, alias))
                 selected = occurrences
             selected = smart_playlist_order.order_rows(selected, library, playlist.pid, recency)
-            projection = ViewProjection(selected)
+            projection = prior if prior and _same_rows(prior, selected) else ViewProjection(selected)
             projection.native_playlist_id = playlist.pid
             self.native[playlist.pid] = projection
             self.native_paths[playlist.pid] = playlist.display_path
             self.paths.setdefault(playlist.display_path, projection)
         complete = all((track := library.tracks_by_id.get(identity)) is not None
                        and track.track_id == identity for identity in rows)
+        if previous:
+            if replacement is not None:
+                self.row_store.replace(replacement)
+                previous.invalidate_queries()
+            else:
+                changed = self.row_store.patch_changed(updates)
+                if changed:
+                    previous.invalidate_queries(changed)
         for projection in (self.collection, *self.custom.values(), *self.native.values()):
             projection.complete = complete
 
     def playlist(self, path, identity=None):
         return self.native[identity] if self.native_paths.get(identity) == path else self.paths.get(path)
 
-    def invalidate_queries(self):
+    def invalidate_queries(self, changed=None):
         for projection in (self.collection, *self.custom.values(), *self.native.values()):
+            if changed is not None and changed.isdisjoint(projection.positions):
+                continue
             projection.revision += 1
             projection.filtered.clear()
             projection.filtered_positions.clear()
@@ -344,7 +389,7 @@ class PreparedViews:
 def prepare_views(library, generation, rows, tracks, custom, *, previous_inputs=None,
                   landed_cache=None, recency=None, occurrence_aliases=None,
                   retained_signature=None, updates=None, capture_signature=False,
-                  retained_views=None):
+                  retained_views=None, synchronous_previous=None):
     """Prepare pure display inputs on the caller's owned preparation lane."""
     from .paths import file_landed_time
     previous_inputs = previous_inputs or {}
@@ -391,7 +436,8 @@ def prepare_views(library, generation, rows, tracks, custom, *, previous_inputs=
         views = None
     else:
         views = BrowserViews(library, generation, rows, collection_ids, custom,
-                             sort_keys=sort_keys, recency=recency, occurrence_aliases=occurrence_aliases)
+                             sort_keys=sort_keys, recency=recency, occurrence_aliases=occurrence_aliases,
+                             previous=synchronous_previous if not capture_signature else None, updates=updates)
         views.signature = signature
     if capture_signature:
         after = structure_signature(library, custom, collection_ids=collection_ids,

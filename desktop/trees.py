@@ -12,7 +12,7 @@ import weakref
 from dataclasses import dataclass
 from uuid import UUID
 
-from PySide6.QtCore import QEvent, QMimeData, QModelIndex, QPersistentModelIndex, QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QMimeData, QModelIndex, QPersistentModelIndex, QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QDrag, QFontMetrics, QIcon, QPainter, QPainterPath, QPainterPathStroker, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QLineEdit, QStyledItemDelegate, QTableView,
@@ -42,6 +42,29 @@ CUSTOM_FOLDER_ROLE = Qt.UserRole + 11  # local folder UUID, independent of playl
 class CellEditDelegate(QStyledItemDelegate):
     """Opens the cell editor pre-filled with the existing text, cursor at the end
     (no select-all) — so you can tweak a word instead of retyping."""
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        view = self.parent()
+        if not isinstance(view, MissingTrackView) or not view.missing_id(index):
+            return
+        if not hasattr(self, '_warning_icon'):
+            image = QPixmap(32, 32)
+            image.fill(Qt.transparent)
+            painter = QPainter(image)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor('#ff9500'))
+            painter.drawRoundedRect(QRectF(13, 2, 6, 18), 3, 3)
+            painter.drawEllipse(QRectF(12.5, 23, 7, 7))
+            painter.end()
+            image.setDevicePixelRatio(2)
+            self._warning_icon = QIcon()
+            for mode in (QIcon.Normal, QIcon.Selected, QIcon.Active):
+                self._warning_icon.addPixmap(image, mode)
+        option.features |= QStyleOptionViewItem.HasDecoration
+        option.icon = self._warning_icon
+        option.decorationSize = QSize(16, 16)
 
     def createEditor(self, parent, option, index):
         from .model import TrackModel, _METADATA_EDITABLE, COLUMNS
@@ -295,9 +318,9 @@ class BrowserDetailTree(NoTypeAhead, QTreeWidget):
         painter = QPainter(viewport)
         painter.setClipRegion(event.region())
         while y < viewport.height():
-            painter.fillRect(0, y, viewport.width(), 24,
+            painter.fillRect(0, y, viewport.width(), theme.BROWSER_ROW_HEIGHT,
                              QColor(theme.ROW_ALT if row % 2 else theme.ROW))
-            y += 24
+            y += theme.BROWSER_ROW_HEIGHT
             row += 1
 
 
@@ -346,11 +369,41 @@ class GraveyardTree(NoTypeAhead, QTreeWidget):
     """Read-only audition selection; native text entry must not claim held C."""
 
 
-class ArtistsTree(NoTypeAhead, QTreeView):
+class MissingTrackView:
+    missing_tracks = frozenset()
+
+    def missing_id(self, index):
+        if not self.missing_tracks or not index.isValid() or index.column() != 0:
+            return None
+        from .model import TrackModel
+        model = index.model()
+        tid = (model._rows[index.row()].get('id') if isinstance(model, TrackModel)
+               else index.data(ARTIST_TRACK_ROLE))
+        return tid if tid in self.missing_tracks else None
+
+    def viewportEvent(self, event):
+        if event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick, QEvent.ToolTip):
+            point = event.pos() if event.type() == QEvent.ToolTip else event.position().toPoint()
+            index = self.indexAt(point)
+            tid = self.missing_id(index)
+            if tid and 0 <= point.x() - self.visualRect(index).left() < 24:
+                if event.type() == QEvent.ToolTip:
+                    from PySide6.QtWidgets import QToolTip
+                    QToolTip.showText(event.globalPos(), 'File not on disk. Click to relocate.', self)
+                    return True
+                if event.button() == Qt.LeftButton:
+                    if event.type() == QEvent.MouseButtonPress:
+                        self.relocate_requested.emit(tid)
+                    return True
+        return super().viewportEvent(event)
+
+
+class ArtistsTree(MissingTrackView, NoTypeAhead, QTreeView):
     """The Artists browser page (artist folders → song rows). Drag source: a
     track row carries its own id; an artist row carries ALL its tracks — drop
     either onto a SoundBox playlist to add them (same `trk` mime the track table
     uses, so the existing SoundBoxTree drop handling works unchanged)."""
+    relocate_requested = Signal(str)
 
     itemChanged = Signal(object, int)
     itemDoubleClicked = Signal(object, int)
@@ -1343,7 +1396,7 @@ class DeviceTree(NoTypeAhead, QTreeWidget):
             e.ignore()
 
 
-class TrackTable(NoTypeAhead, QTableView):
+class TrackTable(MissingTrackView, NoTypeAhead, QTableView):
     """Track table — drag source (trk). Uses the chip drag ghost (the track title on
     a bordered box) instead of Qt's default transparent floating text.
 
@@ -1353,6 +1406,7 @@ class TrackTable(NoTypeAhead, QTableView):
     which returns a custom playlist, Collection, a regular native playlist, or
     None. Native destinations accept registered track IDs through their guarded
     writer; source-only file imports remain a separate registration protocol."""
+    relocate_requested = Signal(str)
     tracks_dropped = Signal(str, list)  # custom playlist name, [track_ids]
     rekordbox_tracks_dropped = Signal(str, list)
     rekordbox_files_dropped = Signal(str, list)
@@ -1366,7 +1420,8 @@ class TrackTable(NoTypeAhead, QTableView):
     def startDrag(self, actions):  # type: ignore[override]
         m = self.model()
         sm = self.selectionModel()
-        sel = sm.selectedRows() if sm else []
+        from .model import selected_track_rows
+        sel = [m.index(row, 0) for row in selected_track_rows(sm)] if m is not None else []
         if not m or not sel:
             return
         label = str(m.data(sel[0]) or "track")  # title column (col 0)

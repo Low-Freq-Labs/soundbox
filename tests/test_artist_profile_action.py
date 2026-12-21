@@ -57,6 +57,38 @@ class ArtistProfileAction(unittest.TestCase):
         self.assertEqual(w.art_cache.index[tid]['origin'],'manual');self.assertEqual(w.art_cache.status_kind(tid),'avatar')
         w.art_cache.retry_weak();self.assertEqual(w.art_cache.index[tid]['origin'],'manual')
 
+    def test_artist_pictures_sample_works_offline_and_changes_only_selected_cover(self):
+        w = self.window
+        for tid, artist in [('other', 'Correct Artist.'), ('sample', 'Correct Artist')]:
+            w.lib.tracks_by_id[tid] = Track(tid, 'Song', artist, f'file:///synthetic/{tid}.wav')
+        w.art_cache.store_ok('other', ArtResult(self.old.data, 'image/png', 1,
+                                               'https://soundcloud.com/other', 'Other'))
+        w.art_cache.store_ok('sample', self.new, origin='auto')
+        original = w.art_cache.cover_snapshot('sample')
+        self.provider.fetch_profile_art.return_value = None
+        w._art_artist_profile('chosen')
+        for _ in range(100):
+            QTest.qWait(10)
+            if w.art_cache.status_kind('chosen') == 'avatar':
+                break
+        self.provider.fetch_profile_art.assert_not_called()
+        saved = w.art_cache.cover_snapshot('chosen')
+        self.assertEqual(saved.data, original.data)
+        self.assertEqual(saved.entry['src'], self.new.source_url)
+        self.assertEqual(saved.entry['origin'], 'manual')
+        self.assertEqual(w.art_cache.cover_snapshot('sample'), original)
+
+    def test_changed_catalog_photo_invalidates_pending_copy(self):
+        w = self.window
+        w.lib.tracks_by_id['sample'] = Track('sample', 'Song', 'Correct Artist', 'file:///sample.wav')
+        w.art_cache.store_ok('sample', self.new)
+        with mock.patch.object(w, '_run_oneshot') as run:
+            w._art_artist_profile('chosen')
+        guard = run.call_args.kwargs['guard']
+        self.assertTrue(guard())
+        w.art_cache.store_ok('sample', self.old)
+        self.assertFalse(guard())
+
     def test_late_profile_result_cannot_overwrite_a_newer_remove_or_artist_edit(self):
         w=self.window;started=threading.Event();release=threading.Event();self.addCleanup(release.set)
         def fetch(_artist):started.set();release.wait(3);return self.new

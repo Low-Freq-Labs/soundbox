@@ -68,7 +68,11 @@ class ArtistsBrowser:
             item = find(token)
             if item is not None:
                 item.setSelected(True)
-        self.view.doItemsLayout()
+        # Model reset schedules layout. Expanding or restoring the current
+        # item may already have run it. Only force pending work for a saved
+        # offset that needs the new scrollbar range immediately.
+        if scroll or horizontal:
+            self.view.executeDelayedItemsLayout()
         self.view.verticalScrollBar().setValue(scroll)
         self.view.horizontalScrollBar().setValue(horizontal)
 

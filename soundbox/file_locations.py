@@ -309,3 +309,107 @@ def repair_locations(imported: dict[str, dict]) -> LocationRepair:
         missing_count=missing_count,
         unresolved_count=len(unresolved),suggestions=spotlight,
     )
+
+
+def is_missing(path: Path) -> bool:
+    """Only a missing path is actionable. Offline providers can deny stat."""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return path.is_absolute()
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def relocation_candidates(old: Path, size: int, bookmark=None, *, title="", limit=20000):
+    """Suggest nearby moves and indexed matches. Never approve by name or size."""
+    from .operation_control import checkpoint
+
+    found = set()
+    names = {old.name.casefold()}
+    if title:
+        names.add((title + old.suffix).casefold())
+
+    def suggest(path):
+        if path is None or path == old or not path.is_absolute():
+            return
+        try:
+            if stat.S_ISREG(path.lstat().st_mode):
+                found.add(path)
+        except OSError:
+            pass
+
+    if bookmark:
+        suggest(resolve_bookmark(bookmark))
+    # Breadth first so a large sibling tree cannot hide a nearby move.
+    from collections import deque
+    root = next((p for p in old.parents if p.is_dir()), None)
+    if root and root not in (Path.home(), Path('/'), Path('/Volumes'), Path('/Users')):
+        pending = deque([(root, 0)])
+        while pending and limit > 0:
+            folder, depth = pending.popleft()
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        checkpoint()
+                        limit -= 1
+                        if limit < 0:
+                            break
+                        if entry.name.startswith('.'):
+                            continue
+                        if entry.name.casefold() in names:
+                            suggest(Path(entry.path))
+                        elif depth < 3 and entry.is_dir(follow_symlinks=False):
+                            pending.append((Path(entry.path), depth + 1))
+            except OSError:
+                continue
+    checkpoint()
+    if sys.platform == 'darwin':
+        try:
+            terms = [f'kMDItemFSName == "{_md_escape(name)}"cd' for name in sorted(names)]
+            if title:
+                terms.append(f'(kMDItemTitle == "{_md_escape(title)}"cd && kMDItemContentTypeTree == "public.audio")')
+            result = subprocess.run(['/usr/bin/mdfind', '-0', ' || '.join(terms)],
+                                    capture_output=True, timeout=_SPOTLIGHT_TIMEOUT_SECONDS)
+            for raw in result.stdout.split(b'\0')[:500]:
+                checkpoint()
+                path = Path(os.fsdecode(raw))
+                if path.name.casefold() in names or (title and path.suffix.lower() == old.suffix.lower()):
+                    suggest(path)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    def rank(path):
+        try:
+            return (path.stat().st_size != size, str(path))
+        except OSError:
+            return (True, str(path))
+    return sorted(found, key=rank)
+
+
+def recording_matches(path: Path, *, title, artist, seconds, sample_rate):
+    """Compare musical identity hints, independent of file size or tag padding."""
+    from mutagen import File, MutagenError
+    from .media_probe import read_media_header
+    from .rockbox_media import _riff_info_values, RockboxMediaError
+
+    def normalized(text):
+        return ' '.join(str(text).casefold().split())
+
+    header = read_media_header(path)
+    if not seconds or abs(float(header.duration) - seconds) >= 1:
+        return False
+    if not sample_rate or header.sample_rate != int(sample_rate):
+        return False
+    embedded = ''
+    try:
+        if path.suffix.lower() == '.wav':
+            embedded = _riff_info_values(path)[0]
+        if not embedded:
+            audio = File(path, easy=True)
+            if audio is not None and audio.tags:
+                embedded = (audio.tags.get('title') or audio.tags.get('TIT2') or [''])[0]
+    except (MutagenError, RockboxMediaError, KeyError, IndexError, TypeError):
+        return False
+    candidate = normalized(embedded or path.stem)
+    return bool(title) and candidate in {normalized(title), normalized(f'{artist} - {title}')}

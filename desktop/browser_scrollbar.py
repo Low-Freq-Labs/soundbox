@@ -1,6 +1,39 @@
 """Shared overlay thumb for browser rows, dialog lists and scrolling hosts."""
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
-from PySide6.QtWidgets import QScrollBar
+from PySide6.QtWidgets import QAbstractItemView, QScrollBar, QTableView
+
+from .theme import BROWSER_ROW_HEIGHT
+
+
+class BrowserRows(QObject):
+    """Keep the viewport on whole rows without changing the outer layout."""
+
+    def __init__(self, view):
+        super().__init__(view)
+        view.setVerticalScrollMode(QAbstractItemView.ScrollPerItem)
+        if isinstance(view, QTableView):
+            view.verticalHeader().setDefaultSectionSize(BROWSER_ROW_HEIGHT)
+        else:
+            view.setUniformRowHeights(True)
+        for widget in (view, view.viewport(), view.horizontalScrollBar()):
+            widget.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Resize, QEvent.Move, QEvent.Show, QEvent.Hide, QEvent.LayoutRequest):
+            view = self.parent()
+            # A child Hide can arrive after the view has begun QWidget teardown.
+            if not isinstance(view, QAbstractItemView):
+                return False
+            viewport = view.viewport()
+            # The viewport already starts below any visible column header.
+            available = view.contentsRect().bottom() + 1 - viewport.y()
+            horizontal = view.horizontalScrollBar()
+            if horizontal.isVisibleTo(view):
+                available -= horizontal.parentWidget().height()
+            height = max(0, available // BROWSER_ROW_HEIGHT) * BROWSER_ROW_HEIGHT
+            if viewport.maximumHeight() != height:
+                viewport.setFixedHeight(height)
+        return False
 
 
 class BrowserScrollBar(QObject):

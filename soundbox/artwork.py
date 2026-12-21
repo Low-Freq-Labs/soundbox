@@ -946,6 +946,51 @@ class ArtCache:
             {"schema": 1, "accounts": accounts}, ensure_ascii=False).encode())
         self._selection_exclusions = tuple(accounts)
 
+    def _review_recovery(self, track_id: str, expected: CoverSnapshot):
+        receipt, original = self._review_paths(track_id)
+        if receipt.exists():
+            recovery = json.loads(receipt.read_text())
+            if (recovery["after"] != expected.entry or
+                    recovery["after_sha256"] != expected.digest or
+                    hashlib.sha256(original.read_bytes()).hexdigest() != recovery["before_sha256"]):
+                raise ValueError("An earlier review recovery no longer matches. No artwork was changed.")
+        else:
+            recovery = {"before": expected.entry, "before_sha256": expected.digest}
+            self._write(original, expected.data)
+        return receipt, recovery
+
+    @_art_read
+    def default_review_preview(self, track_id: str) -> bytes | None:
+        """Predict the balanced assignment without writing a cover or pool manifest."""
+        preview = copy.copy(self)
+        preview.index = {**self.index, track_id: {"status": "blocked"}}
+        preview._defaults = dict(self._defaults)
+        preview._rebuild_default_assignments(persist=False)
+        path = preview.default_image_path(track_id)
+        return path.read_bytes() if path else None
+
+    @_art_mutation
+    def apply_review_default(self, track_id: str, expected: CoverSnapshot, preview: bytes) -> None:
+        """Return this track to the managed pool with the usual one-step recovery."""
+        self._require_cover(track_id, expected)
+        if not preview or self.default_review_preview(track_id) != preview:
+            raise ValueError("The default photo changed. Select the track again.")
+        receipt, recovery = self._review_recovery(track_id, expected)
+        self.block(track_id)
+        self.index[track_id] = {"status": "blocked", "review_default": True}
+        self._save()
+        recovery.update(after=self.index[track_id], after_sha256=hashlib.sha256(b"").hexdigest())
+        self._write(receipt, json.dumps(recovery, ensure_ascii=False).encode())
+
+    @_art_read
+    def review_snapshot(self, track_id: str) -> CoverSnapshot:
+        # The pool is mutable. Undo binds the deliberate absence of canonical
+        # artwork, never the bytes of a shared photo that might be rebalanced.
+        entry = self.index.get(track_id)
+        if entry == {"status": "blocked", "review_default": True}:
+            return CoverSnapshot(dict(entry), b"")
+        return self.cover_snapshot(track_id)
+
     @_art_mutation
     def apply_review(self, track_id: str, expected: CoverSnapshot, res: ArtResult, *,
                      context: tuple[str, str] | None = None) -> None:
@@ -960,16 +1005,7 @@ class ArtCache:
         safe = artencode.ensure_device_safe(res.data)
         if not artencode.is_device_safe(safe):
             raise ValueError("The suggested image could not be decoded")
-        receipt, original = self._review_paths(track_id)
-        if receipt.exists():
-            recovery = json.loads(receipt.read_text())
-            if (recovery["after"] != expected.entry or
-                    recovery["after_sha256"] != expected.digest or
-                    hashlib.sha256(original.read_bytes()).hexdigest() != recovery["before_sha256"]):
-                raise ValueError("An earlier review recovery no longer matches. No artwork was changed.")
-        else:
-            recovery = {"before": expected.entry, "before_sha256": expected.digest}
-            self._write(original, expected.data)
+        receipt, recovery = self._review_recovery(track_id, expected)
         self.store_ok(track_id, ArtResult(safe, "image/jpeg", res.confidence,
                                          res.source_url, res.matched_title))
         if expected.entry.get("ext", "jpg") != "jpg":
@@ -986,7 +1022,8 @@ class ArtCache:
     @_art_mutation
     def undo_review(self, track_id: str, expected: CoverSnapshot) -> None:
         """Restore the exact pre-review bytes/metadata; refuse stale recovery."""
-        self._require_cover(track_id, expected)
+        if self.review_snapshot(track_id) != expected:
+            raise ValueError("The cover changed since it was displayed. Select the track again.")
         receipt, original = self._review_paths(track_id)
         recovery = json.loads(receipt.read_text())
         data = original.read_bytes()
@@ -1001,6 +1038,8 @@ class ArtCache:
             self._write(self._image_file(track_id, expected.entry.get('ext', 'jpg')), None)
         self.index[track_id] = before
         self._save()
+        if expected.entry.get("review_default"):
+            self._rebuild_default_assignments()
         self._write(receipt, None)
         self._write(original, None)
 

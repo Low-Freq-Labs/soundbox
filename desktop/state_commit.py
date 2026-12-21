@@ -42,6 +42,12 @@ class _GuiPublication:
 def _prepare_gui_publication(repository, commit, *, prepare_prep=False, prep_capture=None):
     """Decode committed leaves on the worker, retaining exact result custody."""
     replacements, removals = commit.patch.edits()
+    # A complete cleanup plan has one nested target per changed track. Build
+    # revision tracking on this detached publication before waking the GUI.
+    from soundbox import mutation_domain, source_truth
+    targets = ('settings', source_truth.TARGETS)
+    if ('settings', source_truth.MIGRATION) in replacements and targets in replacements:
+        replacements[targets] = mutation_domain.observe(replacements[targets])
     owned = None
     if prepare_prep:
         from soundbox import prep_edits

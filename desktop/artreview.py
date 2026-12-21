@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from threading import Lock, Event
 
-from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon, QImage, QPixmap, QPainter, QColor
 from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -21,12 +21,17 @@ from .choices import ComboBox as QComboBox, Menu as QMenu
 
 from soundbox.art_sources import account_name, excluded_source, same_art_source, profile_source
 from soundbox.artwork import ArtResult, CoverSnapshot
+from soundbox.metadata import UNKNOWN_ARTIST
 from soundbox.art_review_scan import ReviewScanStore, context_stamp
 from soundbox.providers import provider_operation
 from .artpicker import ArtPickerDialog, _CandidateSearch
 from .task_owner import TaskOwner
 from .image_decode import read_image
 from . import theme
+
+
+def _unknown(artist):
+    return not artist or artist == UNKNOWN_ARTIST
 
 
 def _art_sample(data):
@@ -74,6 +79,11 @@ def _usable(candidate, snapshot, exclusions):
             not same_art_source(candidate.get("url", ""), snapshot.entry.get("src", "")))
 
 
+def _alternative(provider, artist, title, snapshot, candidate):
+    policy = getattr(provider, "review_alternative", None)
+    return not callable(policy) or policy(artist, title, snapshot.entry.get("src", ""), candidate)
+
+
 class _PreviewComparison:
     """One worker's exact selected original, reused across its small previews."""
     def __init__(self, snapshot, exclusions, previous=None):
@@ -100,12 +110,14 @@ class _ReviewScan(QThread):
     restored = Signal(int, int, int, int)
     DELAY = .6  # only new online checks; resume/Keep/cache hits never sleep
 
-    def __init__(self, cache, provider, rows, *, fresh=False):
+    def __init__(self, cache, provider, rows, *, fresh=False, online=False):
         super().__init__()
         self.cache, self.provider, self.rows = cache, provider, rows
         self._stop = False
         self._cancel = Event()
         self.fresh = fresh
+        self.online = online or fresh
+        self.likes = None
         self.error = ""
         self.reused = self.kept = self.failed = self.policy_skips = 0
         self._pending = deque()
@@ -131,6 +143,9 @@ class _ReviewScan(QThread):
             store = ReviewScanStore(self.cache.root.parent / "art_review_scan")
             if self.fresh:
                 store.invalidate()
+            prepare = getattr(self.provider, "prepare_liked_review", None)
+            if not self.online and callable(prepare):
+                self.likes = prepare(lambda: self._stop)
             self._run_checks(store)
         except Exception as exc:
             self.error = str(exc)
@@ -140,21 +155,46 @@ class _ReviewScan(QThread):
 
     def _saved_check(self, row, store, kept):
         tid, artist, title, _ = row
-        snapshot = self.cache.cover_snapshot(tid)
+        snapshot = self.cache.review_snapshot(tid)
         exclusions = self.cache.source_exclusions()
         stamp = context_stamp(snapshot.entry, snapshot.digest, artist, title, exclusions)
         baseline = dict(entry=snapshot.entry, digest=snapshot.digest)
         decision = dict(**baseline, artist=artist, title=title)
         result = None
-        if self.cache.source_excluded(tid):
+        if snapshot.entry.get("review_default"):
+            result = dict(**baseline, choices=[], skipped="default")
+        elif self.cache.source_excluded(tid):
             self.policy_skips += 1
             result = dict(**baseline, choices=[], skipped="excluded")
         elif kept.get(tid) == decision:
             self.kept += 1
             result = dict(**baseline, choices=[], skipped="kept")
-        elif (cached := store.get(tid, stamp)) is not None:
-            self.reused += 1
-            result = dict(**baseline, choices=[(c, store.preview_get(c) or b"") for c in cached["candidates"]], reused=True)
+        elif _unknown(artist):
+            result = dict(**baseline, choices=[], offer_default=bool(self.cache.default_photos()))
+        else:
+            cached = store.get(tid, stamp)
+            if cached is not None:
+                self.reused += 1
+            if self.likes is not None or cached is not None:
+                # Combine a fresh local lookup and saved public alternatives. Never
+                # record a local miss as a completed online search.
+                candidates = self.likes(artist, title) if self.likes is not None else []
+                if cached:
+                    candidates.extend(c for c in cached["candidates"]
+                                      if self.likes is None or not c.get("liked"))
+                choices = []
+                for candidate in candidates:
+                    if not _usable(candidate, snapshot, exclusions):
+                        continue
+                    if not _alternative(self.provider, artist, title, snapshot, candidate):
+                        continue
+                    if any(same_art_source(candidate["url"], c["url"]) for c, _ in choices):
+                        continue
+                    preview = store.preview_get(candidate) or b""
+                    if self.likes is not None and preview and _same_art(snapshot.data, preview):
+                        continue
+                    choices.append((candidate, preview))
+                result = dict(**baseline, choices=choices, reused=True)
         return result, snapshot, exclusions, stamp
 
     def _run_checks(self, store):
@@ -162,7 +202,9 @@ class _ReviewScan(QThread):
         # Otherwise a new first row can block ready comparisons later in the list.
         kept = self.cache.kept_covers()
         pending = []
-        for row in self.rows:
+        for number, row in enumerate(self.rows, 1):
+            if self.likes is not None and number % 50 == 0:
+                self.progress.emit(number, len(self.rows))
             if self._stop:
                 return
             try:
@@ -227,6 +269,8 @@ class _ReviewScan(QThread):
                 break
             if not _usable(candidate, snapshot, exclusions):
                 continue
+            if not _alternative(self.provider, artist, title, snapshot, candidate):
+                continue
             preview = self.provider.preview_image(candidate)
             if preview and compare(candidate, preview):
                 choices.append((candidate, preview))
@@ -243,6 +287,7 @@ class _ReviewPreview(QThread):
         self.accept_preview = accept_preview
         self._stop = False
         self.preview_root = preview_root
+        self.filtered = 0
         self.error = ""
 
     def stop(self):
@@ -267,9 +312,10 @@ class _ReviewPreview(QThread):
                     continue
                 if data and not self._stop:
                     data = bytes(data)
-                    if self.accept_preview is None or self.accept_preview(candidate, data):
-                        if not self._stop:
-                            self.found.emit(candidate, data)
+                    if self.accept_preview is not None and not self.accept_preview(candidate, data):
+                        self.filtered += 1
+                    elif not self._stop:
+                        self.found.emit(candidate, data)
         except Exception as exc:
             self.error = str(exc)
         finally:
@@ -419,6 +465,7 @@ class ArtReviewDialog(QDialog):
         self._prepare_worker = None
         self._preparing = False
         self._last_changed = None
+        self._default_preview = None
         self._generation = 0
         self._cover_generation = 0
         self._cover_worker = None
@@ -501,10 +548,15 @@ class ArtReviewDialog(QDialog):
         self.stop_scan.clicked.connect(self._stop_scan)
         self.stop_scan.hide()
         lv.addWidget(self.stop_scan)
+        # Keep the Python wrappers alive until Qt has removed the underlying
+        # items. Delayed dialog teardown can otherwise recycle their addresses.
+        self._track_items = []
+        self._candidate_items = []
         for row in rows:
             item = QListWidgetItem(row[2])
             item.setData(Qt.UserRole, row)
             item.setToolTip(row[2])
+            self._track_items.append(item)
             self.tracks.addItem(item)
         split.addWidget(left)
         right = QWidget()
@@ -570,6 +622,7 @@ class ArtReviewDialog(QDialog):
         note = QLabel("Originals stay recoverable. More contains artist pictures and manual artwork choices.")
         note.setWordWrap(True)
         foot.addWidget(note, 1)
+        foot.addWidget(self.undo)
         self.more = QPushButton("More…")
         self.more.setObjectName("ReviewMoreButton")
         self.more.setAutoDefault(False)
@@ -577,8 +630,8 @@ class ArtReviewDialog(QDialog):
         self._choose_action = menu.addAction("Choose another cover…", self._choose_other)
         self._profile_action = menu.addAction("Use artist profile…", self._use_profile)
         self._refresh_action = menu.addAction("Refresh this comparison", self._search)
-        self._resume_action = menu.addAction("Resume library check", self._scan)
-        self._rescan_action = menu.addAction("Recheck whole library", lambda: self._scan(fresh=True))
+        self._resume_action = menu.addAction("Check remaining covers online", lambda: self._scan(online=True))
+        self._rescan_action = menu.addAction("Recheck whole library online", lambda: self._scan(fresh=True))
         self._stop_action = menu.addAction("Stop preparing comparisons", self._stop_scan)
         self._exclude_action = menu.addAction("Exclude Uploader…", self._manage_exclusions)
         self.more.setMenu(menu)
@@ -600,8 +653,9 @@ class ArtReviewDialog(QDialog):
         browse_empty = QPushButton("Browse All covers")
         browse_empty.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
         empty.addWidget(browse_empty, 0, Qt.AlignCenter)
-        retry = QPushButton("Check again / resume")
-        retry.clicked.connect(self._scan)
+        retry = QPushButton("Check remaining covers online")
+        retry.setVisible(provider is not None)
+        retry.clicked.connect(lambda: self._scan(online=True))
         empty.addWidget(retry, 0, Qt.AlignCenter)
         empty.addStretch()
         close_empty = QPushButton("Close")
@@ -616,7 +670,7 @@ class ArtReviewDialog(QDialog):
         self.tabs.currentChanged.connect(self._browse_filter)
         self._filter()
         self._controls()
-        if self._targets and self.provider is not None:
+        if self._targets and (self.provider is not None or any(_unknown(row[1]) for row in rows)):
             self._loading_spinner.set_running(True)
             self._views.setCurrentWidget(self._loading_page)
             QTimer.singleShot(0, self._scan)
@@ -750,7 +804,9 @@ class ArtReviewDialog(QDialog):
         self._start_cover()
 
     def _clear_comparison(self):
+        self._default_preview = None
         self.candidates.clear()
+        self._candidate_items.clear()
         self.options.clear()
         self.options.hide()
         self.current.clear()
@@ -773,7 +829,7 @@ class ArtReviewDialog(QDialog):
         self._cover_pending = None
         try:
             artwork = self.cache.selection_token((row[0],))
-            snapshot = self.cache.cover_snapshot(row[0])
+            snapshot = self.cache.review_snapshot(row[0])
             if not self.cache.selection_current(artwork):
                 raise ValueError("The cover changed. Select the track again.")
             selected = _CoverSelection(generation, row, self.cache, artwork, snapshot,
@@ -835,16 +891,36 @@ class ArtReviewDialog(QDialog):
         origin = {"manual": "Manual", "auto": "Automatic"}.get(
             self._snapshot.entry.get("origin"), "Unrecorded history")
         self._clear_comparison()
-        self.title.setText(title)
         self.title.setTextFormat(Qt.PlainText)
+        self.title.setText(title)
         self.audition.set_track(tid)
+        if self._snapshot.entry.get("review_default"):
+            self.source.setText("Default photos")
+            path = self.cache.default_image_path(tid)
+            if path:
+                self._show_pixmap(self.current, QPixmap(str(path)))
+            self.status.setText("Using Default photos. Undo restores the original cover.")
+            self._controls()
+            self._reveal()
+            return
         if excluded:
             self.current.setText("Excluded source\nArtist profile art is being prepared")
         else:
             self._show_pixmap(self.current, QPixmap.fromImage(image))
-        self.source.setText(f"{origin} · protected" + (f"\n{reason}" if reason else "") + "\nCurrent source: "
+        credit = "" if _unknown(artist) else f"{artist} · "
+        self.source.setText(f"{credit}{origin} · protected" + (f"\n{reason}" if reason else "") + "\nCurrent source: "
                             f"{self._snapshot.entry.get('src') or 'Not recorded'}")
-        if choices is not None:
+        if _unknown(artist):
+            preview = self.cache.default_review_preview(tid) if not excluded else None
+            if preview:
+                self._show_image(self.proposed, preview)
+                self._default_preview = preview
+                self.evidence.setText("Default photos · No artist assigned")
+                self.status.setText("Replace returns this track to the managed photo pool. Its photo can change as the pool rebalances.")
+            else:
+                self.status.setText("No artist assigned. No online artwork search was run.")
+            self._reveal()
+        elif choices is not None:
             for cand, data in choices:
                 self._found(cand, data, comparison=comparison)
             if self.candidates.count():
@@ -881,33 +957,38 @@ class ArtReviewDialog(QDialog):
 
     def _controls(self):
         selected = self._snapshot is not None
+        using_default = selected and self._snapshot.entry.get("review_default")
+        searchable = selected and not using_default and not _unknown(self._row[1])
         replacing = isinstance(self._worker, _ReviewFetch)
         self.tracks.setEnabled(not replacing)
         self.filter.setEnabled(not replacing)
         self.tabs.setEnabled(not replacing)
         self.candidates.setEnabled(selected and not self._busy)
         self.options.setEnabled(selected and not self._busy)
-        self.find.setEnabled(selected and not self._busy and self.provider is not None)
+        self.find.setEnabled(searchable and not self._busy and self.provider is not None)
         self.scan.setEnabled(not self._busy and self.provider is not None)
         self.more.setEnabled(not replacing)
         self.use.setEnabled(selected and not self._busy and not self.cache.read_only and
-                            self.candidates.currentItem() is not None)
+                            (self._default_preview is not None or self.candidates.currentItem() is not None))
         self.next.setEnabled(not replacing and self._row is not None)
-        self.keep.setEnabled(selected and not replacing and not self.cache.read_only)
-        undo_tid = self._last_changed or (self._row[0] if selected and self._row else None)
+        self.keep.setEnabled(selected and not using_default and not replacing and not self.cache.read_only)
+        self.undo.setVisible(bool(using_default))
+        undo_tid = self._undo_target()
         self.undo.setEnabled(not self._busy and not self.cache.read_only and
                              undo_tid is not None and self.cache.has_review_undo(undo_tid))
         self._exclude_action.setEnabled(not replacing)
         self._stop_action.setEnabled(self._preparing or isinstance(self._worker, (_CandidateSearch, _ReviewPreview)))
-        self._choose_action.setEnabled(selected and not self._busy)
-        self._profile_action.setEnabled(selected and not self._busy and not self.cache.read_only and
+        self._choose_action.setEnabled(selected and not using_default and not self._busy)
+        self._profile_action.setEnabled(searchable and not self._busy and not self.cache.read_only and
                                        callable(getattr(self.provider, "fetch_profile_art", None)))
-        self._refresh_action.setEnabled(selected and not self._busy and self.provider is not None)
+        self._refresh_action.setEnabled(searchable and not self._busy and self.provider is not None)
         self._rescan_action.setEnabled(not self._preparing and not self._busy and self.provider is not None)
-        self._resume_action.setEnabled(not self._preparing and self.provider is not None)
+        self._resume_action.setEnabled(not self._preparing and not self._busy and self.provider is not None)
 
     def _search(self):
         if self._tasks.stopping or self._busy or not self._snapshot or self.provider is None:
+            return
+        if _unknown(self._row[1]) or self._snapshot.entry.get("review_default"):
             return
         if self.cache.source_excluded(self._row[0]):
             self._selected(self.tracks.currentItem())
@@ -920,7 +1001,9 @@ class ArtReviewDialog(QDialog):
         except (OSError, ValueError) as exc:
             self.status.setText(str(exc))
             return
+        self._default_preview = None
         self.candidates.clear()
+        self._candidate_items.clear()
         self.options.clear()
         self.options.hide()
         self.proposed.setText("—")
@@ -955,6 +1038,8 @@ class ArtReviewDialog(QDialog):
             return
         if len(data) > 512 * 1024:
             return
+        if not _alternative(self.provider, self._row[1], self._row[2], self._snapshot, cand):
+            return
         if not _usable(cand, self._snapshot, self.cache.source_exclusions()):
             return
         pix = QPixmap()
@@ -964,6 +1049,7 @@ class ArtReviewDialog(QDialog):
         item = QListWidgetItem(QIcon(pix), f"{liked}{cand['title']}\n{cand['uploader']}")
         item.setData(Qt.UserRole, (cand, data))
         item.setToolTip(cand["url"])
+        self._candidate_items.append(item)
         self.candidates.addItem(item)
         self.options.addItem(f"{cand['title']} — {cand['uploader']}")
         self.options.setVisible(self.candidates.count() > 1)
@@ -984,6 +1070,9 @@ class ArtReviewDialog(QDialog):
         self._tasks.adopt(worker, lambda w, t=token, c=comparison: self._search_retired(w, t, comparison=c))
         self._controls()
         self.status.setText("Loading the prepared comparison…")
+        # The current cover is decoded. A slow remote thumbnail need not
+        # block navigation, playback or Keep on the loading page.
+        self._reveal()
         worker.start()
 
     def _search_retired(self, _worker, token=None, *, comparison=None):
@@ -991,7 +1080,7 @@ class ArtReviewDialog(QDialog):
             return
         self._busy = False
         self._worker = None
-        self.stop_scan.hide()
+        self.stop_scan.setVisible(self._preparing)
         if token is not None and token != self._generation:
             self._controls()
             if self._row and self._row[0] not in self._cached:
@@ -1006,16 +1095,20 @@ class ArtReviewDialog(QDialog):
         if self._row and self._snapshot:
             tid = self._row[0]
             choices = [self.candidates.item(i).data(Qt.UserRole) for i in range(self.candidates.count())]
-            self._remember(tid, dict(entry=self._snapshot.entry, digest=self._snapshot.digest, choices=choices))
-            if choices or not isinstance(_worker, _ReviewPreview):
+            preview_only = isinstance(_worker, _ReviewPreview)
+            all_filtered = preview_only and _worker.filtered == len(_worker.candidates) and not _worker._stop
+            if choices or not preview_only or all_filtered:
+                self._remember(tid, dict(entry=self._snapshot.entry, digest=self._snapshot.digest, choices=choices))
                 self._metadata[tid] = dict(entry=self._snapshot.entry, digest=self._snapshot.digest,
                                            candidates=[c for c, _ in choices])
             if not getattr(_worker, "_stop", False):
                 self._checked.add(tid)
             if choices:
                 self._suggested.add(tid)
+            elif all_filtered:
+                self._suggested.discard(tid)
         self._search_status()
-        if isinstance(_worker, _ReviewPreview) and not self.candidates.count():
+        if isinstance(_worker, _ReviewPreview) and not self.candidates.count() and _worker.filtered < len(_worker.candidates):
             self.status.setText("The comparison is saved, but its preview could not load. Use More → Refresh to retry.")
         self._filter()
         if self.candidates.count():
@@ -1026,8 +1119,11 @@ class ArtReviewDialog(QDialog):
 
     def _search_status(self):
         n = self.candidates.count()
-        self.status.setText(f"{n} different matches to compare. Nothing has changed." if n else
-                            "No safe, different match found, or search is unavailable. Current cover kept.")
+        if n:
+            message = "1 alternative" if n == 1 else f"{n} alternatives"
+            self.status.setText(f"{message} to compare. Your current cover stays until you choose Replace.")
+        else:
+            self.status.setText("No different cover to compare. Use More to refresh this comparison.")
 
     def _remember(self, tid, result):
         self._cached[tid] = result
@@ -1036,10 +1132,10 @@ class ArtReviewDialog(QDialog):
                 len(data) for row in self._cached.values() for _, data in row["choices"]) > 16 * 1024**2:
             self._cached.popitem(last=False)
 
-    def _scan(self, _checked=False, *, fresh=False):
-        if self._preparing or self.provider is None or self._tasks.stopping:
+    def _scan(self, _checked=False, *, fresh=False, online=False):
+        if self._preparing or self._tasks.stopping:
             return
-        rows = list(self._rows.values())
+        rows = [row for row in self._rows.values() if self.provider is not None or _unknown(row[1])]
         if not rows:
             self.status.setText("This list has been checked this session. Open All to check other covers.")
             return
@@ -1056,11 +1152,12 @@ class ArtReviewDialog(QDialog):
             self._views.setCurrentWidget(self._loading_page)
             self._loading_spinner.set_running(True)
         self._inline_spinner.set_running(True)
+        self.stop_scan.show()
         self._controls()
         self.status.setText("Restoring saved review progress… Your covers stay unchanged.")
         self._loading_progress.setText("Restoring saved checks and decisions…")
         self._library_progress.setText("Restoring saved checks and decisions…")
-        worker = _ReviewScan(self.cache, self.provider, rows, fresh=fresh)
+        worker = _ReviewScan(self.cache, self.provider, rows, fresh=fresh, online=online)
         worker.scanned.connect(self._scanned)
         worker.restored.connect(self._scan_restored)
         worker.progress.connect(self._scan_progress)
@@ -1076,10 +1173,13 @@ class ArtReviewDialog(QDialog):
             return  # failed searches remain eligible for retry and are never cached as misses
         self._checked.add(tid)
         self._metadata[tid] = dict(entry=result["entry"], digest=result["digest"],
-                                   candidates=[c for c, _ in result["choices"]])
-        if not result.get("reused") or any(data for _, data in result["choices"]):
+                                   candidates=[c for c, _ in result["choices"]],
+                                   offer_default=result.get("offer_default", False))
+        if all(data for _, data in result["choices"]):
             self._remember(tid, result)
-        if result["choices"]:
+        else:
+            self._cached.pop(tid, None)
+        if result["choices"] or result.get("offer_default"):
             if tid not in self._dismissed:
                 self._suggested.add(tid)
         else:
@@ -1102,6 +1202,8 @@ class ArtReviewDialog(QDialog):
             self._last_progress = (i, n)
             saved = f"{self._saved_count:,} saved checks · {self._reviewed_count:,} reviewed"
             work = f"Checking remaining covers: {i:,} / {n:,}" if n else "No remaining checks"
+            if self._prepare_worker and self._prepare_worker.likes is not None:
+                work = f"Checking Likes and saved results · {i:,} / {n:,}" if n else "Likes checked"
             text = f"{saved} · {work} · {len(self._suggested - self._dismissed):,} suggestions"
             self._loading_progress.setText(text)
             self._library_progress.setText(text)
@@ -1127,7 +1229,13 @@ class ArtReviewDialog(QDialog):
         else:
             self.status.setText(f"Library check finished: {len(self._checked):,} checked, {worker.kept:,} already reviewed, "
                                 f"{self._failures:,} could not complete. Choose Keep or Replace.")
+            if worker.likes is not None:
+                self._library_progress.setText(
+                    f"Likes and saved results · {len(self._checked):,} checked · {worker.kept:,} reviewed")
+                self.status.setText("Likes checked. Use More to search SoundCloud for other covers.")
             if not self._suggested - self._dismissed:
+                if worker.likes is not None:
+                    self.status.setText("No new suggestions from your Likes or saved checks. You can continue online.")
                 self._show_empty(self.status.text())
         self._controls()
 
@@ -1142,9 +1250,11 @@ class ArtReviewDialog(QDialog):
         if item and self._snapshot is not None:
             cand, data = item.data(Qt.UserRole)
             self._show_image(self.proposed, data)
-            evidence = "From your public likes" if cand.get("liked") else "General SoundCloud search"
+            evidence = "From your public likes on SoundCloud" if cand.get("liked") else "General SoundCloud search"
             if cand.get("possible"):
-                evidence = cand.get("reason") or "Possible match — please compare"
+                evidence += " · " + (cand.get("reason") or "Possible match — please compare")
+            elif cand.get("liked") and cand.get("reason"):
+                evidence += " · " + cand["reason"]
             if cand.get("version_upload"):
                 evidence += " · Uploader matches the credited version artist"
             elif cand.get("artist_upload"):
@@ -1186,7 +1296,7 @@ class ArtReviewDialog(QDialog):
         # only sources the user just blocked. Publication checks exclusions again.
         for tid, metadata in self._metadata.items():
             metadata["candidates"] = [c for c in metadata["candidates"] if allowed(c)]
-            if not metadata["candidates"]:
+            if not metadata["candidates"] and not metadata.get("offer_default"):
                 self._suggested.discard(tid)
         for value in self._cached.values():
             value["choices"] = [(c, data) for c, data in value["choices"] if allowed(c)]
@@ -1196,6 +1306,15 @@ class ArtReviewDialog(QDialog):
 
     def _approve(self):
         if self._busy or not self.use.isEnabled():
+            return
+        if self._default_preview is not None:
+            tid = self._row[0]
+            try:
+                self.cache.apply_review_default(tid, self._snapshot, self._default_preview)
+            except (OSError, ValueError) as exc:
+                self.status.setText(f"Cover unchanged: {exc}")
+                return
+            self._replacement_complete(tid)
             return
         cand, _ = self.candidates.currentItem().data(Qt.UserRole)
         # Replace is the explicit individual approval. A second modal would
@@ -1300,6 +1419,9 @@ class ArtReviewDialog(QDialog):
             self.status.setText(f"Cover unchanged: {exc}")
             self._controls()
             return
+        self._replacement_complete(tid)
+
+    def _replacement_complete(self, tid):
         self.changed.emit(tid)
         self._last_changed = tid
         self._dismissed.add(tid)
@@ -1310,12 +1432,20 @@ class ArtReviewDialog(QDialog):
         self._controls()
         self.status.setText("Cover replaced. The original picture is kept for recovery.")
 
+    def _undo_target(self):
+        selected = self._row[0] if self._snapshot and self._row else None
+        if selected and self._snapshot.entry.get("review_default"):
+            return selected
+        return self._last_changed or selected
+
     def _undo(self):
         if self._busy or not self.undo.isEnabled():
             return
-        tid = self._last_changed or self._row[0]
+        tid = self._undo_target()
+        if tid is None:
+            return
         try:
-            self.cache.undo_review(tid, self.cache.cover_snapshot(tid))
+            self.cache.undo_review(tid, self.cache.review_snapshot(tid))
         except (OSError, ValueError, KeyError) as exc:
             self.status.setText(f"Cover unchanged: {exc}")
             return
@@ -1376,3 +1506,10 @@ class ArtReviewDialog(QDialog):
     def shutdown(self):
         self.audition.shutdown()
         self._tasks.drain()
+        # Drain first, then invalidate items while both lists are still live.
+        # A selection callback here would start a new cover request.
+        with QSignalBlocker(self.tracks), QSignalBlocker(self.candidates):
+            self.tracks.clear()
+            self.candidates.clear()
+        self._track_items.clear()
+        self._candidate_items.clear()

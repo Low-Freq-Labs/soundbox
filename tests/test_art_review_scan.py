@@ -239,3 +239,25 @@ class FullLibraryScan(unittest.TestCase):
         resumed=self.provider()
         self.scan(cache,rows,resumed)
         self.assertEqual(resumed.calls,8)
+
+    def test_likes_pass_combines_saved_alternates_without_fetching_or_marking_an_online_miss(self):
+        from desktop.artreview import _ReviewScan
+        cache, rows = self.fixture(3)
+        self.scan(cache, rows[:1], self.provider())
+        cache.keep_review("1", cache.cover_snapshot("1"), "Artist", "Song 1")
+        provider = self.provider()
+        liked = dict(url="https://soundcloud.com/artist/liked", liked=True, score=.95,
+                     title="Song 0", uploader="Artist", thumb="alternate")
+        provider.prepare_liked_review = lambda cancelled: lambda artist, title: [liked] if title == "Song 0" else []
+        worker = _ReviewScan(cache, provider, rows)
+        checked = {}
+        worker.scanned.connect(lambda tid, result: checked.update({tid: result}))
+        worker.run()
+        self.assertEqual((worker.error, worker.failed, worker.kept), ("", 0, 1))
+        self.assertEqual((provider.calls, provider.previews), (0, 0))
+        self.assertEqual([c["url"] for c, _ in checked["0"]["choices"]],
+                         [liked["url"], "https://soundcloud.com/artist/proposed-Song-0"])
+        self.assertEqual(checked["1"]["skipped"], "kept")
+        self.assertEqual(checked["2"]["choices"], [])
+        self.scan(cache, rows, provider, online=True)
+        self.assertEqual(provider.calls, 1)

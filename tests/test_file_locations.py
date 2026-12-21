@@ -140,3 +140,33 @@ class LocationRepair(unittest.TestCase):
             spotlight.assert_not_called()
             self.assertEqual(repaired.updates, {})
             self.assertEqual(repaired.missing_count, 0)
+
+
+class ReconnectSearch(unittest.TestCase):
+    def test_nearby_exact_names_are_suggestions_even_with_metadata_changes(self):
+        with tempfile.TemporaryDirectory() as root:
+            old = Path(root) / 'song.wav'
+            moved = old.parent / 'Old Ver' / old.name
+            moved.parent.mkdir()
+            moved.write_bytes(b'new metadata')
+            with mock.patch.object(file_locations.sys, 'platform', 'other'):
+                self.assertEqual(file_locations.relocation_candidates(old, 99), [moved])
+                self.assertTrue(file_locations.is_missing(old))
+                self.assertFalse(file_locations.is_missing(moved))
+
+    def test_title_duration_and_sample_rate_match_despite_extra_wave_tags(self):
+        import struct
+        from tests.support.audio import wave
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'renamed.wav'
+            wave(path)
+            data = path.read_bytes()
+            title = b'Artist - Track\0\0'
+            info = b'INFOINAM' + struct.pack('<I', len(title)) + title
+            tagged = data + b'LIST' + struct.pack('<I', len(info)) + info
+            path.write_bytes(tagged[:4] + struct.pack('<I', len(tagged)-8) + tagged[8:])
+            self.assertEqual(path.stat().st_size, len(data)+36)
+            facts = dict(title='track', artist='Artist', seconds=1, sample_rate='44100')
+            self.assertTrue(file_locations.recording_matches(path, **facts))
+            for change in (dict(title='Different'), dict(seconds=2), dict(sample_rate='48000')):
+                self.assertFalse(file_locations.recording_matches(path, **{**facts, **change}))

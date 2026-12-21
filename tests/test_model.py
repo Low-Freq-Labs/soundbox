@@ -130,6 +130,26 @@ class SortBehavior(unittest.TestCase):
         m.set_filter("lt")  # only delta
         self.assertEqual(self._titles(m), ["delta"])
 
+    def test_sort_and_restore_large_range_preserve_row_and_partial_cell_selections(self):
+        from PySide6.QtCore import QItemSelection, QItemSelectionModel
+        rows = [dict(id=str(i), title=str((i*71) % 3700)) for i in range(3700)]
+        model = TrackModel(rows)
+        selection = QItemSelectionModel(model)
+        selected = QItemSelection(model.index(100, 0), model.index(3000, model.columnCount()-1))
+        selected.select(model.index(3100, 2), model.index(3101, 4))
+        selection.select(selected, QItemSelectionModel.ClearAndSelect)
+        hints = []
+        model.layoutChanged['QList<QPersistentModelIndex>', 'QAbstractItemModel::LayoutChangeHint'].connect(
+            lambda parents, hint: hints.append(hint))
+        for column in (_col('title'), -1):
+            model.sort(column)
+            self.assertEqual(hints[-1], model.LayoutChangeHint.VerticalSortHint)
+            self.assertEqual({model._rows[i.row()]['id'] for i in selection.selectedRows()},
+                             {str(i) for i in range(100, 3001)})
+            partial = next(i for i, row in enumerate(model._rows) if row['id']=='3100')
+            self.assertEqual([selection.isSelected(model.index(partial, c)) for c in range(6)],
+                             [False, False, True, True, True, False])
+
     def test_sort_preserves_multiple_selected_occurrences_and_current_column(self):
         from PySide6.QtCore import QItemSelectionModel, QPersistentModelIndex
         rows=[dict(id='same',title='Zulu',occurrence='first'),dict(id='other',title='Middle'),
@@ -191,6 +211,14 @@ class ArtColumn(unittest.TestCase):
 
 
 class DisplayRoles(unittest.TestCase):
+    def test_unknown_artist_is_blank_only_for_display(self):
+        m = TrackModel([dict(id="u", artist="Unknown Artist", title="Untitled")])
+        cell = m.index(0, _col("artist"))
+        self.assertEqual(m.data(cell), "")
+        self.assertEqual(m.data(cell, Qt.EditRole), "Unknown Artist")
+        self.assertEqual(m.data(m.index(0, _col("title"))), "Untitled")
+
+
     def test_display_edit_alignment_and_default_paint_roles_retain_their_meaning(self):
         from PySide6.QtCore import QModelIndex
         m = TrackModel(_rows())

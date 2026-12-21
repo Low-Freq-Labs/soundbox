@@ -3,6 +3,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer
 
+from soundbox.file_locations import is_missing
 from .task_owner import TaskOwner
 from .workers import OneShotTask
 
@@ -26,6 +27,7 @@ class BrowserObservations(QObject):
         self.scope = None
         self.closed = False
         self.serial = 0
+        self.idle_ticks = 10
 
     def _scope(self):
         window = self.window
@@ -34,16 +36,19 @@ class BrowserObservations(QObject):
         return (repository, repository.generation, repository.area.generation,
                 (str(library.source), library.source_kind, library.source_library_id) if library else None)
 
-    def schedule(self):
+    def schedule(self, *, idle=False):
+        if not idle:
+            self.idle_ticks = 10
         if not self.closed:
             self.serial += 1
             self.requested = True
             self.timer.start(0)
 
     def _observe_idle(self):
-        if (not self.closed and self.window.imported and not self.requested
+        self.idle_ticks += 1
+        if (not self.closed and (self.window.imported or (self.window.lib and self.idle_ticks >= 10)) and not self.requested
                 and not self.owner.pending and not self.window._state_maintenance):
-            self.schedule()
+            self.schedule(idle=True)
 
     def _pump(self):
         if self.closed or not self.requested or self.owner.pending:
@@ -53,16 +58,33 @@ class BrowserObservations(QObject):
             return
         self.requested = False
         serial, scope, imported = self.serial, self._scope(), window.imported
+        library = window.lib
+        scan_library = library is not None and self.idle_ticks >= 10
+        tracks = tuple((tid, t.path) for tid, t in getattr(library, 'tracks_by_id', {}).items()) if scan_library else ()
         paths = tuple((identity, str(record.get('path', ''))) for identity, record in imported.items())
         def observe():
-            return frozenset(identity for identity, path in paths if not Path(path).is_file())
+            from soundbox.operation_control import checkpoint
+            lost = set()
+            for tid, path in tracks:
+                checkpoint()
+                if is_missing(path):
+                    lost.add(tid)
+            return frozenset(identity for identity, path in paths if not Path(path).is_file()), frozenset(lost)
         def completed(task):
             if (self.closed or self.serial != serial or window.imported is not imported
                     or self._scope() != scope or isinstance(task.result, Exception)):
                 return
             self.imported = imported
             self.scope = scope
-            self.missing_ids = task.result
+            self.missing_ids, missing = task.result
+            if window.lib is library and (scan_library or library is None):
+                self.idle_ticks = 0
+                for view in (getattr(window, 'table', None), getattr(window, 'artists_view', None)):
+                    if view is None:
+                        continue
+                    if getattr(view, 'missing_tracks', None) != missing:
+                        view.missing_tracks = missing
+                        view.viewport().update()
         worker = OneShotTask(observe)
         self.owner.start(worker, completed)
 

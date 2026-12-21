@@ -58,22 +58,69 @@ cancellation between receives; connect/header waits retain their bounded timeout
 
 ## Artwork matching
 
-Confident artist-upload matches rank ahead of general results, with likes helping
-within the eligible tier. Likes are an optional ranking aid, not the entire search
-universe. Ambiguous or unusable matches fall back to general search. Cached
-accountable likes remain useful when online search fails.
+Automatic discovery tries an unambiguous liked upload with matching artist or
+complete credits first. When no strong match exists, a unique liked upload with
+the same plain title and full artist prefix can qualify despite reordered
+collaborators or promotional suffixes. Search still prefers an artist or editor
+over a repost with only a matching title. Conflicting volume numbers and event
+years rule out a match. Named versions, VIPs and excerpts retain separate checks.
 
-Artist, song, Unicode credit and named remix/VIP boundaries still apply. A like
-does not justify substituting a different edition, and uploader-name matching
-does not certify an official account. Review can offer labeled alternatives;
-unattended fetching keeps the stronger threshold. This connection reads metadata
-only: it never likes/unlikes, reposts or edits tracks.
+**Review covers** indexes synced Likes once per check and combines matches with
+saved comparisons. Previews load as needed. A local miss leaves online checks
+available. Without synced Likes the normal online scan continues. **More**
+can refresh a single comparison, check remaining covers online or recheck the
+whole library. Existing Keep decisions remain tied to their cover and metadata.
+
+When a current cover comes from a synced Like, Review filters out public
+alternatives even if the local title has changed. It compares upload URLs
+without sharing parameters. Only uploads present in the connected index
+receive this protection. A heart on the website can be absent from that index.
+
+An identical plain title and a partial uploader name alone cannot qualify a
+match. Review can suggest a named edit for a plain local title when the song
+name matches and the uploader and editor both match the local artist. This
+works when either side omits the original artist prefix and with stylized Ø/O
+credits. If both name different originals, the inferred edit does not qualify.
+The matching editor’s upload ranks ahead of a repost with only song credits.
+Review also checks for an original artist after the edit credit, long group
+credits and omitted featured artists when the uploader matches the editor.
+When an exact match is missing, Review compares the named editor, original
+artist, featured credits and song wording against synced Likes. A change from
+Flip to Remix can qualify when the uploader, local artist and named editor
+agree. Different recording tags such as live, instrumental and extended mix
+are checked before cleaning the search query. These suggestions require review
+and never authorize an automatic replacement.
+
+**Choose cover art** shows synced matches first, then public search results.
+It loads up to four previews together and folds duplicate upload links and
+thumbnail URLs into one choice. The grid wraps to fit narrower windows.
+
+Tracks without an assigned artist have a blank artist cell. Background
+discovery skips them. If an existing cover and a managed Default photo are
+available, Suggested offers a local comparison. Keep preserves the current
+cover. Replace returns the track to the balanced pool and blocks automatic
+refetching. Under All, select that track and use Undo review change to restore
+the original. Pool changes can reassign the displayed photo.
+
+When the current track source looks like a credited artist account, suggestions
+need evidence of a credited uploader or a fully credited Like. The comparison
+is specific to that recording. The same uploader can be a good match elsewhere.
+Review recognizes common handle decorations such as `musicby`, `dubs`,
+`bass`, `dnb` and `official`, including one prefix and suffix together.
+They are hints for comparing uploads. For profile lookup, a decorated display
+name can raise confidence only when the underlying handle matches the plain
+artist name. Handle matching does not verify ownership or change artist tags.
+**Choose another cover** still supports manual searches. Every replacement
+requires approval and keeps the original available for undo. SoundCloud access
+reads metadata and images only. It never changes the connected account.
 
 Connecting does not clear misses, blocks or manual artwork and does not force a
 library-wide fetch. Automatic artwork is an independent option, initially off.
 Per-track Fetch and Choose stay explicit. Source-policy exclusions apply across
-likes, search, suggestions, previews and cache publication. Seller/dealer/shop/
-trader handles are excluded; a song title containing “dubplate” alone is not.
+likes, search, suggestions, previews and cache publication. Automatic exclusions
+look for seller terms in account names or handles, including combinations such
+as “pl8 trader” and “dubplate seller”. A plate reference alone, a song title or
+an account describing itself as an archive does not trigger that rule.
 Custom exclusions live in `art/source-policy.json` and follow ordinary backup.
 Preserved images remain recoverable without making an excluded source eligible.
 

@@ -108,7 +108,6 @@ def registry_inputs(library, origins, overrides, previous=None):
             row=before
             manual=manual_before.get(key)
         else:
-            changed.add(key)
             name,artist,fulfilled=(metadata_provenance.display_registry_inputs(track,scope,origin)
                 if library.metadata_cleanup_enabled else (track.name,track.artist,None))
             votes=tuple(([artist] if artist else [])
@@ -118,9 +117,40 @@ def registry_inputs(library, origins, overrides, previous=None):
                 base=(overrides.get(key) or '').strip() or fulfilled or base
             row=(scalar,deepcopy(origin),base,votes,deepcopy(track.info))
             manual=metadata_context.prepare_row(track,source,origin)
+            # First cleanup seeds provenance for every song. Keep the detached
+            # record, but a new origin alone need not invalidate a painted row.
+            if (before is None or before[1] is not None or before[0]!=scalar
+                    or before[2:]!=row[2:] or manual_before.get(key)!=manual):
+                changed.add(key)
         if manual is not None:manual_rows[key]=manual
         rows[key]=row;bases.append(row[2]);trusted.extend(row[3])
     trusted.extend(value for value in overrides.values() if value.strip())
     library.metadata_context=metadata_context.ManualContext(source,manual_rows)
     return bases,trusted,dict(scope=scope,rows=rows,manual_rows=manual_rows,changed_ids=frozenset(changed),
                              cleanup_enabled=library.metadata_cleanup_enabled)
+
+
+def unchanged_table(window):
+    """Only skip a synchronous readback repaint for the exact published view."""
+    views = getattr(window, '_browser_views', None)
+    if (views is None or window._browser_views_owner is not window.lib
+            or window._browser_refresh is not None or window.stack.currentIndex() != 0
+            or views.generation != window._cache_gen or window._browser_views_artwork_owner is not window.art_cache):
+        return False
+    model = window.model
+    key = window._view_key or ''
+    if key != model.view_key or model._pending_projection is not None or model._sort_dirty:
+        return False
+    if key == 'sb:Collection':
+        projection = views.collection
+    elif key.startswith('rb:'):
+        projection = views.playlist(key[3:], getattr(window, '_active_native_playlist_id', None))
+    elif key.startswith('sb:') and key != 'sb:Artists':
+        projection = views.custom.get(key[3:])
+    else:
+        return False
+    if (projection is None or projection is not model._projection or model._all_rows is not projection.rows
+            or model._published_revision != projection.revision):
+        return False
+    from .tag_selection_view import rows
+    return rows(window, projection.rows) is projection.rows

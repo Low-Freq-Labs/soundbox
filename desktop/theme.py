@@ -13,6 +13,7 @@ PANEL = "#16171d"
 PANEL2 = "#1b1d24"
 ROW = "#111319"
 ROW_ALT = "#14161d"
+BROWSER_ROW_HEIGHT = 24
 BORDER = "#2a2d37"
 CONTROL_BORDER = "#454a59"
 TEXT = "#c7ccd6"
@@ -194,6 +195,10 @@ QPushButton#FooterCancel {{ padding: 0 10px; }}
 QPushButton#Primary {{ background: {PURPLE}; border: 1px solid {PURPLE}; color: @ON_ACCENT@; font-weight: 600; }}
 QPushButton#Primary:hover {{ background: {PURPLE_LIGHT}; border: 1px solid {PURPLE_LIGHT}; }}
 QPushButton#Ghost {{ background: transparent; }}
+QPushButton#LocationDisclosure {{
+    border: none; background: transparent; padding: 0; text-align: left;
+}}
+QPushButton#LocationDisclosure:hover {{ color: {TEXT_HI}; }}
 #CuePanel {{ background: transparent; border-left: 1px solid {BORDER}; }}
 #CueColumn, #CuePages, #CuePage {{ background: transparent; }}
 QPushButton#CueSlot {{
@@ -285,7 +290,7 @@ QListWidget#SmartTagChoices::indicator:checked {{ background: {PURPLE_LIGHT}; bo
 
 /* sidebar tree */
 QTreeView {{ background: {PANEL}; alternate-background-color: {ROW_ALT}; border: none; }}
-QTreeView::item {{ padding: 0px 2px; height: 24px; color: {TEXT}; }}  /* 24px = table row height: sidebar + table share one grid */
+QTreeView::item {{ padding: 0px 2px; height: {BROWSER_ROW_HEIGHT}px; color: {TEXT}; }}
 QTreeView::item:selected {{ background: {PURPLE}; color: @ON_ACCENT@; }}
 QTreeView::indicator {{ width: 14px; height: 14px; border: 1px solid {BORDER};
                           border-radius: 3px; background: {BG}; }}
@@ -300,14 +305,13 @@ QTreeWidget#ExportDevices::indicator {{ width: 20px; height: 20px; }}
 /* device file browser — styled like the track table */
 #DeviceBrowser {{ background: {ROW}; alternate-background-color: {ROW_ALT};
                   border: none; selection-background-color: {PURPLE}; selection-color: @ON_ACCENT@; }}
-#DeviceBrowser::item {{ padding: 3px 6px; color: {TEXT}; }}
 #DeviceBrowser::item:selected {{ background: {PURPLE}; color: @ON_ACCENT@; }}
 #StockDeviceDetails, #StockDevicePlaylists, #StockDeviceMusic {{
     background: {ROW}; alternate-background-color: {ROW_ALT}; border: none;
     selection-background-color: {PURPLE}; selection-color: @ON_ACCENT@;
 }}
-#StockDeviceDetails::item, #StockDevicePlaylists::item {{
-    height: 24px; padding: 0px 6px; color: {TEXT};
+#DeviceBrowser::item, #StockDeviceDetails::item, #StockDevicePlaylists::item {{
+    height: {BROWSER_ROW_HEIGHT}px; padding: 0px 6px; color: {TEXT};
 }}
 
 /* track table */

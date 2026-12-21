@@ -10,6 +10,7 @@ from collections import defaultdict, deque
 
 from PySide6.QtCore import QAbstractTableModel, QMimeData, Qt, Signal
 
+from soundbox.metadata import UNKNOWN_ARTIST
 from soundbox.paths import ARTIST_MAX, TITLE_MAX
 
 # Manual edits are clamped to the DEVICE budgets so the title/artist shown in
@@ -134,6 +135,8 @@ def row_display_value(row: dict, key: str):
     val = row.get(key, "")
     if key == "art":
         return _ART_GLYPH.get(val, "")
+    if key == "artist" and val == UNKNOWN_ARTIST:
+        return ""
     if key == "artist" and not val:
         return "—"
     if key == 'size' and str(val).isdigit():
@@ -391,7 +394,7 @@ class TrackModel(QAbstractTableModel):
         if not prepared_reorder and unchanged_ok and len(rows)==len(self._rows) and all(a is b for a,b in zip(rows,self._rows)):
             return
         if prepared_reorder:
-            self.layoutAboutToBeChanged.emit()
+            self._row_layout_change(self.layoutAboutToBeChanged)
             previous = self.persistentIndexList()
             revised = []
             for index in previous:
@@ -403,12 +406,18 @@ class TrackModel(QAbstractTableModel):
                 revised.append(self.index(position, index.column()))
             self._rows = rows
             self.changePersistentIndexList(previous, revised)
-            self.layoutChanged.emit()
+            self._row_layout_change(self.layoutChanged)
             return
         if reorder and self._reorder_rows(rows):return
         self.beginResetModel()
         self._rows=rows
         self.endResetModel()
+
+    def _row_layout_change(self, signal):
+        # Both reorder paths preserve columns. Qt can retain vertical selection
+        # ranges without expanding thousands of selected rows into every cell.
+        signal['QList<QPersistentModelIndex>', 'QAbstractItemModel::LayoutChangeHint'].emit(
+            [], self.LayoutChangeHint.VerticalSortHint)
 
     def _reorder_rows(self, rows, *, identity=id) -> bool:
         """A view-only permutation keeps persistent selection/editor indices."""
@@ -420,12 +429,12 @@ class TrackModel(QAbstractTableModel):
             indices=positions.get(identity(row))
             if not indices:return False
             permutation.append(indices.popleft())
-        self.layoutAboutToBeChanged.emit()
+        self._row_layout_change(self.layoutAboutToBeChanged)
         previous=self.persistentIndexList()
         self._rows=rows
         self.changePersistentIndexList(previous,[self.index(permutation[index.row()],index.column())
                                                   for index in previous])
-        self.layoutChanged.emit()
+        self._row_layout_change(self.layoutChanged)
         return True
 
     def reorder_occurrences(self, rows, identity) -> bool:

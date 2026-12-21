@@ -96,7 +96,12 @@ class MetadataBatch(unittest.TestCase):
             self.applies+=1;return original(request)
         self.enterContext(mock.patch.object(self.writer,'apply',side_effect=apply))
 
-    def publish(self,library,changed_ids):
+    def publish(self,library,changed_ids,*,projected_bindings_owner=None,projected_scope=None):
+        if projected_scope is not None:
+            from soundbox import shared_imports
+            self.assertIs(projected_bindings_owner, shared_imports.NO_BINDINGS)
+            self.assertNotIn(shared_imports.BINDINGS, self.w.settings)
+            self.assertEqual(projected_scope, (str(library.source), library.source_library_id))
         saved=read_state(self.w._state_repository.path)
         self.assertEqual(saved['settings'][KEY],self.w.settings[KEY])
         self.assertEqual(saved['settings'][ACKS],self.w.settings[ACKS])
@@ -145,6 +150,22 @@ class MetadataBatch(unittest.TestCase):
         self.w.settings=metadata_cleanup_policy.with_choice(self.w.settings,self.w.lib,mode)
         self.w.lib.metadata_cleanup_enabled=mode=='clean';self.w.lib.artist_registry=None
         self.w._save_state()
+
+    def test_failed_plan_publication_keeps_building_inputs_until_retry(self):
+        self.choose_manual_mode('clean')
+        with mock.patch.object(self.w._state_repository,'commit_patch',side_effect=OSError('Storage full')):
+            self.assertTrue(self.controller.begin_source_truth())
+            self.wait(lambda:bool(self.controller._state_commit_error))
+        self.assertEqual((self.applies,self.reads,len(self.published)),(0,0,0))
+        saved=read_state(self.w._state_repository.path)['settings']
+        self.assertEqual(saved[source_truth.MIGRATION]['format'],'soundbox-source-truth-building-v1')
+        for key in (source_truth.MIGRATION,source_truth.TARGETS):
+            self.assertEqual(self.w.settings[key],saved[key])
+        self.wait(lambda:not self.coordinator.pending)
+        self.assertTrue(self.controller.retry())
+        self.wait(lambda:self.w.settings[source_truth.MIGRATION].get('cursor') is not None)
+        self.wait(self.done)
+        self.assertEqual((self.applies,self.reads),(6,1))
 
     def test_first_keep_title_edit_ack_and_clear_restore_exact_raw_title_with_cold_registry(self):
         self.choose_manual_mode('original');raw=self.w.lib.tracks_by_id['1'].name
@@ -219,6 +240,149 @@ class MetadataBatch(unittest.TestCase):
         self.assertEqual(next(row['value'] for row in self.controller.pending if row['field']=='artist'),'nova')
         self.wait(self.manual_idle)
         self.assertEqual(self.w.lib.tracks_by_id['1'].artist,'nova')
+
+    def test_fresh_plan_uses_state_worker_before_dispatch_and_one_receipt_check_per_refresh(self):
+        from soundbox import alias_intents
+        self.choose_manual_mode('clean')
+        self.assertTrue(self.controller.begin_source_truth())
+        building=read_state(self.w._state_repository.path)['settings'][source_truth.MIGRATION]
+        self.assertEqual(building['format'],'soundbox-source-truth-building-v1')
+        checks=[]
+        def publish(library,changed_ids):
+            self.publish(library,changed_ids)
+            with mock.patch.object(self.controller,'_retirement_error',
+                                   wraps=self.controller._retirement_error) as validate:
+                for track in library.tracks_by_id.values():
+                    self.controller.display_fields(track)
+                checks.append(validate.call_count)
+                ledger=self.w.settings[ACKS]
+                previous=ledger[0]['error']
+                try:
+                    ledger[0]['error']=False
+                    self.controller.display_fields(next(iter(library.tracks_by_id.values())))
+                    checks.append(validate.call_count)
+                finally:
+                    ledger[0]['error']=previous
+        self.w._publish_metadata_library=publish
+        with mock.patch.object(self.w,'_save_state',side_effect=AssertionError('GUI saved the full plan')):
+            self.wait(lambda: self.w.settings[source_truth.MIGRATION].get('cursor') is not None)
+            # The first queue patch may already be publishing. Read the
+            # canonical file and its referenced records as one generation.
+            repository = self.w._state_repository
+            with repository.area.lock:
+                saved = read_state(repository.path)['settings']
+            self.assertEqual(saved[source_truth.MIGRATION]['id'],building['id'])
+            self.assertEqual(len(saved[source_truth.TARGETS]),self.track_count)
+            self.assertEqual(len(saved[alias_intents.ORIGINS]),self.track_count)
+            self.wait(self.done)
+        self.assertEqual(checks[0],0)
+        self.assertGreater(checks[1],0)
+        self.assertIsNone(self.controller._display_receipts)
+        self.assertEqual((self.applies,self.reads),(6,1))
+
+    def test_bulk_cleanup_commits_six_durable_requests_with_one_baseline(self):
+        self.controller.factory = None
+        self.controller._production_source_admission = True
+        self.enterContext(mock.patch.object(self.tags,'native_version_reason',return_value=''))
+        self.enterContext(mock.patch.object(self.tags,'native_permission_intent_required',return_value=False))
+        self.enterContext(mock.patch.object(native,'load_authority',return_value=self.writer.authority))
+        self.enterContext(mock.patch.object(self.controller,'_store',return_value=self.writer))
+        phases = []
+        def observe(phase):
+            if phase == 'before-commit':
+                queue = read_state(self.w._state_repository.path)['settings'][KEY]
+                record = native._read_json(self.writer.journal)
+                self.assertEqual(record['requests'],[item['request'] for item in queue])
+            phases.append(phase)
+        with mock.patch.object(native,'_fault',side_effect=observe), mock.patch.object(
+                self.writer.lease,'_backup',wraps=self.writer.lease._backup) as backup:
+            self.controller.schedule()
+            self.wait(self.done)
+        self.assertEqual((backup.call_count,self.reads,len(self.published)),(1,1,1))
+        self.assertEqual(phases.count('before-commit'),1)
+        self.assertEqual(phases.count('batch-field'),6)
+        self.assertEqual(phases.count('batch-receipt'),6)
+        for key,track in self.w.lib.tracks_by_id.items():
+            self.assertEqual((track.name,track.artist),(f'Song {key}','Artist'))
+
+    def _batch_requests(self):
+        from soundbox import metadata_transaction
+        jobs = [dict(native_id=key,track_uuid=track.source_uuid,path=str(track.path),
+                     field=field,value=value,id=f'{2*int(key)+index:032x}')
+                for key,track in self.w.lib.tracks_by_id.items()
+                for index,(field,value) in enumerate([('title','New '+key),('artist','Shared')])]
+        return metadata_transaction.capture(self.writer,jobs)
+
+    def test_batch_process_loss_replays_only_a_complete_commit(self):
+        self.check_process_loss()
+
+    def check_process_loss(self):
+        from dataclasses import asdict
+        import json, subprocess, sys
+        script = """import json,os,sys
+from pathlib import Path
+from soundbox import metadata_transaction as batch,rekordbox_metadata_store as m,rekordbox_cue_store as c,rekordbox_tags as t
+c._closed=lambda:None
+c._installed_version=lambda:t.NATIVE_VERSION
+a=json.loads(sys.argv[1])
+a['pilot_operation_ids']=tuple(a['pilot_operation_ids'])
+w=m.SourceMetadataStore(m.MetadataAuthority(**a),Path(sys.argv[2]))
+connect=w.lease._connect
+def small():
+    conn=connect()
+    conn.execute('PRAGMA cache_size=1')
+    return conn
+w.lease._connect=small
+m._fault=lambda phase:os._exit(73) if phase==sys.argv[4] else None
+batch.apply(w,json.loads(sys.argv[3]))
+"""
+        requests=self._batch_requests()
+        for phase in ('batch-field','before-commit','batch-receipt'):
+            with self.subTest(phase=phase):
+                run=subprocess.run([sys.executable,'-c',script,json.dumps(asdict(self.writer.authority)),
+                    str(self.root/'data'),json.dumps(requests),phase],capture_output=True,timeout=30)
+                self.assertEqual(run.returncode,73,run.stderr.decode())
+                writer=native.SourceMetadataStore(self.writer.authority,self.root/'data')
+                committed=phase=='batch-receipt'
+                self.assertEqual(writer.recover(),'committed' if committed else 'rolled-back')
+                self.assertIsNone(writer.recover())
+                fresh=self.reader.read_metadata(self.w.lib)
+                for key,t in fresh.tracks_by_id.items():
+                    old=self.w.lib.tracks_by_id[key]
+                    self.assertEqual((t.name,t.artist),('New '+key,'Shared') if committed else (old.name,old.artist))
+                for request in requests:
+                    self.assertEqual(bool(writer.retirement_entry(request)),committed)
+                    if committed:writer.apply(request)
+
+    def test_late_field_conflict_keeps_every_earlier_field_untouched(self):
+        from soundbox import metadata_transaction
+        requests=self._batch_requests()
+        with self.assertRaises(native.WriteProofError):
+            metadata_transaction.apply(self.writer,[requests[0],requests[0]])
+        requests[-1]['expected']='Other artist'
+        with self.assertRaises(native.ConflictError):
+            metadata_transaction.apply(self.writer,requests)
+        self.assertFalse(self.writer.journal.exists())
+        self.assertFalse(any(self.writer.retirement_entry(r) for r in requests))
+        fresh=self.reader.read_metadata(self.w.lib)
+        for key,t in fresh.tracks_by_id.items():
+            old=self.w.lib.tracks_by_id[key]
+            self.assertEqual((t.name,t.artist),(old.name,old.artist))
+
+    def test_batch_modified_journal_refuses_recovery_and_preserves_evidence(self):
+        from soundbox import metadata_transaction
+        requests=self._batch_requests()
+        def stop(phase):
+            if phase=='after-commit':raise OSError('interruption')
+        with mock.patch.object(native,'_fault',side_effect=stop),self.assertRaises(OSError):
+            metadata_transaction.apply(self.writer,requests)
+        record=native._read_json(self.writer.journal)
+        record['requests'][0]['value']='Other'
+        self.writer.journal.write_bytes(native._json(record))
+        with self.assertRaises(native.RecoveryRequired):
+            native.SourceMetadataStore(self.writer.authority,self.root/'data').recover()
+        self.assertTrue(self.writer.journal.exists())
+        self.assertFalse(any(self.writer.retirement_entry(r) for r in requests))
 
     def test_six_existing_single_field_writes_share_one_complete_readback_and_durable_acks(self):
         self.controller.schedule();self.wait(self.done)
@@ -440,3 +604,19 @@ class MetadataBatch(unittest.TestCase):
         self.assertEqual(self.w.lib.tracks_by_id['1'].name,'Later explicit title')
         self.assertEqual(self.writer.capture_request('1',self.w.lib.tracks_by_id['1'].source_uuid,
             '/synthetic/song-1.wav','title','Later explicit title')['expected'],'Later explicit title')
+
+class FullCleanupRecovery(unittest.TestCase):
+    def test_maximum_group_recovers_and_larger_group_is_refused(self):
+        from soundbox import metadata_transaction
+        from soundbox.rekordbox_write import WriteProofError
+        case = MetadataBatch()
+        case.track_count = 32
+        case.setUpClass()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        requests = case._batch_requests()
+        self.assertEqual(len(requests), metadata_transaction.MAX_FIELDS)
+        with self.assertRaisesRegex(WriteProofError, 'Invalid bulk metadata scope'):
+            metadata_transaction.apply(case.writer, requests + requests[:1])
+        self.assertFalse(case.writer.journal.exists())
+        case.check_process_loss()

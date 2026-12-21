@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import time
 
 from PySide6.QtCore import QObject, QTimer
 
@@ -157,6 +158,14 @@ class TrackInfoPreparation(QObject):
             return
         if self.requested is not None and not self._request_current():
             self.requested = None
+        # During bulk edits, avoid constructing a hidden editor for every
+        # transient selection. Explicit opens still take the immediate route.
+        if self.requested is None:
+            remaining = getattr(self.window, '_background_library_not_before', 0) - time.monotonic()
+            controller = getattr(self.window, 'metadata_controller', None)
+            if remaining > 0 and controller is not None and controller.migration_pending:
+                self.timer.start(int(remaining * 1000) + 1)
+                return
         track = self._selected()
         if track is None:
             self._retire()

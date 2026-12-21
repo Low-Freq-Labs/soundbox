@@ -54,6 +54,29 @@ class MetadataWorkerProjection(unittest.TestCase):
         self.assertIs(proof['projected_bindings_owner'],self.owner)
         self.assertEqual(proof['projected_scope'],(str(self.w.lib.source),self.w.lib.source_library_id))
 
+    def test_retired_callback_releases_readback_without_waiting_for_collection(self):
+        import weakref
+        result, completed = self.worker_result()
+        retired = weakref.ref(completed)
+        completed(SimpleNamespace(error='', result=result))
+        self.controller.timer.stop()
+        self.assertFalse(self.controller.pending)
+        self.w.tag_controller.admitted.clear()
+        del completed
+        self.assertIsNone(retired())
+
+    def test_first_registration_during_unbound_worker_readback_blocks_publication(self):
+        del self.w.settings[shared_imports.BINDINGS]
+        self.controller._production_source_admission = True
+        result, completed = self.worker_result()
+        self.assertIs(result['projected_bindings_owner'], shared_imports.NO_BINDINGS)
+        self.assertIn('1', result['library'].tracks_by_id)
+        self.w.settings[shared_imports.BINDINGS] = self.owner
+        completed(SimpleNamespace(error='', result=result))
+        self.controller.timer.stop()
+        self.assertIn('registration identities changed', self.controller.pending[0]['error'])
+        self.assertFalse(self.publications)
+
     def test_changed_binding_owner_retains_exact_native_request_without_ack_or_stale_alias_publication(self):
         result,completed=self.worker_result();request=self.controller.pending[0]['request']
         self.w.settings[shared_imports.BINDINGS]=list(self.owner)

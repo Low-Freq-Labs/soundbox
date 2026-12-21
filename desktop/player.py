@@ -502,6 +502,19 @@ class PlayerBar(QWidget):
             self._live_grid = None
             self._analysis_parts.pop('_beat_times', None)
 
+    def review_overview(self, track_id):
+        """Sample the active deck's prepared overview for a small review scrubber."""
+        if track_id != self._track_id or not self._waveform_ready:
+            return ()
+        raw = self._analysis_parts.get('_overview_heights')
+        if not raw:
+            return ()
+        wide = self._analysis_parts.get('_height_encoding') == 'linear-u16le'
+        values = memoryview(raw).cast('H') if wide else raw
+        step = max(1, len(values) // 512)
+        scale = 65535 if wide else 255
+        return [(values[i] / scale) ** 0.5 for i in range(0, len(values), step)]
+
     def review_transport_state(self) -> dict:
         """Read-only compact transport view over the same native playback source."""
         # Transient PAUSED/refill observations retain ordinary Play intent.
@@ -1563,7 +1576,8 @@ class PlayerBar(QWidget):
         w = WaveformWorker(
             path, analysis_path=analysis_path,
             track_id=self._track_id or "",
-            track_analysis_dir=self.track_analysis_dir,
+            track_analysis_dir=(None if (self._track_id or '').startswith('relocate:')
+                                else self.track_analysis_dir),
             generation=self._analysis_generation,
             detected_analysis=self.detected_analysis,
             native_backend=(

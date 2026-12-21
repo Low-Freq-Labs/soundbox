@@ -93,6 +93,26 @@ class BrowserContextTargets(unittest.TestCase):
         self.window.deleteLater()
         self.settle()
 
+    def test_relocate_follows_analyze_only_for_clicked_missing_song(self):
+        w = self.window
+        w._relocate_missing = mock.Mock()
+        w.table.missing_tracks = {'A'}
+        label = 'Relocate Missing File…'
+        for row, missing in ((1, False), (0, True), (0, False)):
+            def execute(menu, _position):
+                actions = menu.actions()
+                names = [action.text() for action in actions]
+                self.assertEqual(names.count(label), int(missing))
+                if missing:
+                    index = names.index('Analyze Track') + 1
+                    self.assertEqual(names[index], label)
+                    actions[index].trigger()
+            with mock.patch('desktop.app.exec_transient_menu', side_effect=execute):
+                w._table_context(w.table.visualRect(w.model.index(row, 0)).center())
+            if missing:
+                w.table.missing_tracks = set()
+        w._relocate_missing.assert_called_once_with('A')
+
     def table_menu(self, clicked='A', *, column=0, during=None, action='Edit', occurrence=0):
         w = self.window
         rows = [at for at, row in enumerate(w.model._rows) if row['id'] == clicked]

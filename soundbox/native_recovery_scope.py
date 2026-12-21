@@ -30,7 +30,7 @@ _FORMATS = frozenset((
     'soundbox-native-tag-definition-delete-v1',
     'soundbox-native-tag-definition-rename-v1',
     'soundbox-native-tag-order-v1',
-    'soundbox-native-metadata-v1',
+    'soundbox-native-metadata-v1', 'soundbox-native-metadata-batch-v1',
     'soundbox-native-metadata-field-v1',
     'soundbox-native-metadata-field-v2',
     'soundbox-native-metadata-field-v3',

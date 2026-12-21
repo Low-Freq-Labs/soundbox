@@ -29,6 +29,31 @@ class EncryptedCaptureBackup(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_full_check_uses_connection_local_cache_for_both_snapshot_paths(self):
+        source = writer._connect(self.source)
+        self.addCleanup(source.close)
+        def cache(conn):
+            return conn.execute('PRAGMA main.cache_size').fetchone()[0]
+        original = cache(source)
+        check = writer._integrity
+        seen = []
+        def inspect(conn):
+            seen.append(cache(conn))
+            check(conn)
+        with mock.patch.object(writer, '_integrity', side_effect=inspect):
+            for wal in (False, True):
+                if wal:
+                    source.execute('PRAGMA journal_mode=WAL')
+                    source.execute("UPDATE djmdContent SET Title='Changed' WHERE ID='1'")
+                with writer.encrypted_backup(self.source) as path:
+                    self.assertEqual(cache(source), original)
+                    reopened = writer._connect(path, readonly=True)
+                    try:
+                        self.assertEqual(cache(reopened), original)
+                    finally:
+                        reopened.close()
+        self.assertEqual(seen, [-65536, -65536])
+
     def test_absent_and_zero_wal_adopt_exact_encrypted_bytes_without_reencrypting(self):
         for empty in (False, True):
             with self.subTest(empty_wal=empty):

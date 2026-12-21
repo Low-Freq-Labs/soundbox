@@ -111,3 +111,20 @@ class ReviewTransport(unittest.TestCase):
         self.deck.state["available"]=False
         self.widget._sync()
         self.assertFalse(self.widget.play.isEnabled())
+
+    def test_follow_playback_only_while_requested_and_owned(self):
+        self.widget.owns_source = lambda: True
+        self.widget._toggle()
+        self.widget.set_track('second', follow_playback=True)
+        self.assertEqual(self.deck.calls, [('load','review'), 'pause', ('load','second')])
+        self.widget._toggle()
+        self.widget.set_track('third', follow_playback=True)
+        self.assertNotIn(('load','third'), self.deck.calls)
+        self.widget._toggle()
+        self.widget.owns_source = lambda: False
+        self.deck.state.update(track_id='newer', requested=True)
+        previous = self.deck.calls.copy()
+        self.widget.set_track('fourth', follow_playback=True)
+        self.widget.shutdown()
+        self.assertEqual(self.deck.calls, previous)
+        self.assertTrue(self.deck.state['requested'])

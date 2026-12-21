@@ -382,6 +382,10 @@ A native initialization failure disables playback and reports the failure while
 library management stays usable. Qt Multimedia may decode analysis input; it is
 not a playback fallback. Artwork-review audition uses the same deck and cancels
 its own pending commands on row/close changes without acquiring autoplay context.
+The [missing recording dialog](rekordbox-prep.md#missing-recordings) uses that
+review transport with a temporary source ID and disposable waveform analysis.
+Its scrubber samples the selected deck overview. A change of row follows active
+playback, and closing pauses only a preview the dialog still owns.
 
 ## Analysis and cache ownership
 

@@ -140,6 +140,17 @@ class SelectedInfoPreparation(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return entered
 
+    def test_bulk_browsing_coalesces_hidden_dialog_but_open_uses_latest_selection(self):
+        self.window.metadata_controller = SimpleNamespace(migration_pending=True)
+        self.window._background_library_not_before = time.monotonic() + 60
+        self.preparation._prepare()
+        self.assertIsNone(self.preparation.dialog)
+        self.assertTrue(self.preparation.timer.isActive())
+        self.window.selected = 'B'
+        self.assertTrue(self.preparation.open(self.window.lib.tracks_by_id['B']))
+        self.until(lambda: bool(self.reveals))
+        self.assertEqual(self.reveals[0][1]['title'], 'Title B')
+
     def test_selection_warms_hidden_complete_dialog_and_ready_open_builds_nothing(self):
         self.preparation.schedule()
         self.assertIsNone(self.preparation.dialog)

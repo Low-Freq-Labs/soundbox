@@ -1,4 +1,4 @@
-"""Identity-preserving locator/type updates for verified converted desktop audio.
+"""Identity-preserving locator/type updates for converted or explicitly reconnected desktop audio.
 
 This is a separate write domain. Registration's INSERT permission is never used.
 The explicit authority binds either named tracks or an accepted native profile.
@@ -120,8 +120,45 @@ class LocatorStore:
         s=self.database.stat();self.file_id=[s.st_dev,s.st_ino];self.lease=_Lease(self)
         self._verified_recovery_record_key: tuple[str,LocatorAuthority]|None=None
 
+    def reconnect(self, native_id, uuid, old_path, media):
+        """One user-confirmed missing recording, never a conversion receipt."""
+        media.revalidate()
+        track = dict(id=native_id, uuid=uuid, before_path=old_path,
+                     target=media.path, reconnect=asdict(media),
+                     sample_rate=self._sample_rate(media))
+        return self.apply(self.prepare([track]))
+
+    @staticmethod
+    def _sample_rate(media):
+        from .media_probe import read_media_header
+        rate = read_media_header(media.path).sample_rate
+        media.revalidate()
+        return rate
+
+    def _check_reconnection(self, track):
+        from .file_locations import is_missing
+        from .native_media import MediaIdentity, capture_media
+        media = MediaIdentity.from_dict(track['reconnect'])
+        path = Path(media.path)
+        if (media.path != track['target'] or list(media.epoch) != track['epoch']
+                or path.is_relative_to(self.data_root) or path.is_relative_to(self.database.parent)
+                or path.is_relative_to('/Volumes') or path.stat().st_uid != os.getuid()
+                or not is_missing(Path(track['before_path']))):
+            raise ConflictError('The old location returned or the selected file is no longer eligible')
+        media.revalidate()
+        if self._sample_rate(media) != track['sample_rate']:
+            raise ConflictError('Selected sample rate changed')
+        with tempfile.TemporaryDirectory(prefix='soundbox-reconnect-') as scratch:
+            if capture_media(path, scratch, expected_sha256=media.sha256) != media:
+                raise ConflictError('Selected recording changed')
+
     def _media(self,tracks):
         for t in tracks:
+            if 'reconnect' in t:
+                if len(tracks) != 1:
+                    raise WriteProofError('Reconnect one missing track at a time')
+                self._check_reconnection(t)
+                continue
             for field,digest in (('target','after_sha256'),('original','before_sha256')):
                 path=Path(t[field]);_regular(path)
                 if (path.resolve()!=path or path.is_relative_to('/Volumes') or path.is_relative_to(self.database.parent)
@@ -145,8 +182,18 @@ class LocatorStore:
                 raise ConflictError('Locator track identity or source state changed')
             occupied=conn.execute('SELECT ID FROM djmdContent WHERE FolderPath=? AND rb_local_deleted=0',(t['target'],)).fetchall()
             if any(v[0] not in {x['id'] for x in tracks} for v in occupied):raise ConflictError('Replacement path belongs to another track')
+            file_type = 11
+            if 'reconnect' in t:
+                from .native_media import MediaIdentity
+                media = MediaIdentity.from_dict(t['reconnect'])
+                file_type = media.file_type
+                duration = media.duration_numerator / media.duration_denominator
+                if (file_type != row['FileType'] or not row['Length']
+                        or abs(duration - row['Length']) >= 1
+                        or (row['SampleRate'] and row['SampleRate'] != t['sample_rate'])):
+                    raise ConflictError('Select the same recording with matching format, duration and sample rate')
             target=Path(t['target']);after={**row,'FolderPath':str(target),'FileNameL':target.name,
-                'FileType':11,'rb_file_id':str(t['epoch'][1])}
+                'FileType':file_type,'rb_file_id':str(t['epoch'][1])}
             # analysis.identity is device/inode/size/mtime/ctime; retain exact inode.
             if after==row:continue
             clock+=1;after.update(rb_local_usn=clock,updated_at=timestamp)
@@ -248,7 +295,12 @@ class LocatorStore:
 
     def _recover_locked(self):
         if not self.journal.exists():return None
-        r=self._record();self._media(r['tracks'])
+        r = self._record()
+        # Reconnection changes only the SQL locator. Once the journal exists,
+        # a file returning or moving again cannot change which SQL side won.
+        # Conversion still owns its original and replacement media evidence.
+        if not (len(r['tracks']) == 1 and 'reconnect' in r['tracks'][0]):
+            self._media(r['tracks'])
         if _sha(self.xml)!=r['payload_sha256']['before.xml']:raise RecoveryRequired('Locator XML changed')
         conn=self.lease._connect()
         try:
@@ -316,6 +368,9 @@ class LocatorStore:
                 conn.execute('BEGIN IMMEDIATE');self.lease._guard()
                 if not _matches(conn,record['changes'],'before') or _sha(self.xml)!=record['payload_sha256']['before.xml']:
                     raise ConflictError('Locator source changed before save')
+                if any('reconnect' in t for t in record['tracks']):
+                    if self._plan(conn, record['tracks'], record['timestamp']) != record['changes']:
+                        raise ConflictError('Selected recording or library changed')
                 atomic_bytes(self.journal,_json(record));_fault('journal')
                 _apply(conn,record['changes'])
                 if not _matches(conn,record['changes'],'after'):raise WriteProofError('Locator source readback differs')

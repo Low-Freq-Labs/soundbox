@@ -15,7 +15,7 @@ import urllib.request
 from functools import lru_cache
 from typing import cast
 
-from soundbox.art_sources import excluded_source
+from soundbox.art_sources import account_name, excluded_source, profile_source
 from soundbox.metadata import editor_credits
 from . import operations
 from .operations import ScopedResponse, bounded_operation, checkpoint, read_response, request_timeout
@@ -78,8 +78,15 @@ def _publisher_rank(artist: str, title: str, uploader: str, score: float) -> int
                    for name in dict.fromkeys([artist, *_split_artists(artist)])))
 
 
-def _artist_upload(artist: str, uploader: str, score: float, title: str = "") -> bool:
-    return _publisher_rank(artist, title, uploader, score) > 0
+def _review_publisher_rank(artist, title, entry, score):
+    """An inferred editor can be the best publisher without authorizing automatic use."""
+    uploader = entry.get("uploader") or ""
+    if 0 < score < MIN_CONFIDENCE:
+        candidate = _clean_search_title(entry.get("title") or "")
+        if (_implicit_edit(title, artist, candidate, uploader)
+                or _same_editor_song(title, candidate, uploader)):
+            return 2
+    return _publisher_rank(artist, title, uploader, score)
 
 
 # Version / format / annotation junk DJs add to working files (v7, FINAL, [140 BPM],
@@ -264,6 +271,57 @@ def _credited_title_score(clean: str, cand: str, artist: str) -> float:
     return max(_ratio(a, b) for a in forms(clean, core) for b in forms(cand, other))
 
 
+# Whole decorations only. Never strip a tag from stored artist metadata or
+# recursively reduce one account name until it resembles a different artist.
+_ACCOUNT_PREFIXES = (
+    "dj", "iam", "its", "musicby", "official", "officialdj", "prod", "prodby",
+    "producedby", "real", "soundsby", "theofficial", "thereal", "thisis", "weare", "whois",
+)
+_ACCOUNT_SUFFIXES = (
+    "aif", "audio", "bass", "bassmusic", "beats", "beatz", "dbz", "dj", "dnb", "dotwav",
+    "drumandbass", "dub", "dubs", "dubstep", "dubstepper", "dubz", "edm", "flp", "mp3",
+    "music", "musicc", "musicofficial", "musik", "musix", "muzic", "muzik", "mvsic",
+    "official", "officialmusic", "productions", "riddim", "scmusic", "sound", "soundproject",
+    "sounds", "soundz", "thedj", "tunes", "tunez", "ukg", "wav", "wubs", "wubz",
+)
+_SHORT_NAME_SUFFIXES = ("official", "music", "sounds", "audio", "beats", "dj", "dubz", "dubstep")
+
+
+@lru_cache(maxsize=8192)
+def _tagged_names(value: str) -> frozenset[str]:
+    """Return possible normalized credits for a decorated account, never proof."""
+    key = _norm(value)
+    names = set()
+    for prefix in _ACCOUNT_PREFIXES:
+        if key.startswith(prefix) and len(key) >= len(prefix) + 4:
+            base = key[len(prefix):]
+            names.add(base)
+            # Allow one tag at each end, as in its<artist>music.
+            for suffix in _ACCOUNT_SUFFIXES:
+                if base.endswith(suffix) and len(base) >= len(suffix) + 4:
+                    names.add(base[:-len(suffix)])
+    for suffix in _ACCOUNT_SUFFIXES:
+        minimum = 2 if suffix in _SHORT_NAME_SUFFIXES else 3
+        if key.endswith(suffix) and len(key) >= len(suffix) + minimum:
+            names.add(key[:-len(suffix)])
+    for region in ("uk", "aus", "nz"):
+        if key.endswith(region) and len(key) >= len(region) + 4:
+            names.add(key[:-len(region)])
+    if re.match(r"im[-_.\s]", value, re.I):
+        names.add(key[2:])
+    return frozenset(name for name in names if len(name) >= 2)
+
+
+def _credit_handle(url, credits):
+    """A ranking hint only. Compare whole names, never arbitrary short prefixes."""
+    raw = account_name(url)
+    if not raw:
+        return False
+    if _norm(raw) in credits or not credits.isdisjoint(_tagged_names(raw)):
+        return True
+    return any(_norm(raw[:m.start()]) in credits for m in re.finditer(r"[-_]", raw))
+
+
 def _artist_hint(name: str, uploader: str) -> bool:
     """Human-review evidence for branded/alternate accounts, not verification."""
     if _ratio(name, uploader) >= _UPLOADER_SAME:
@@ -271,7 +329,7 @@ def _artist_hint(name: str, uploader: str) -> bool:
     key = _norm(name)
     words = [_norm(word) for word in re.findall(r"[^\W_]+", uploader)]
     # Word boundaries matter: Mport's Xports contains Mport, Randomport does not.
-    return len(key) >= 4 and key in words
+    return len(key) >= 4 and (key in words or key in _tagged_names(uploader))
 
 
 def _song_words(title: str) -> tuple[str, ...]:
@@ -288,7 +346,75 @@ def _song_words(title: str) -> tuple[str, ...]:
     return tuple(words)
 
 
-def _review_score(clean: str, core: str, artist: str, entry: dict) -> tuple[float, str]:
+@lru_cache(maxsize=8192)
+def _editor_song(title: str):
+    """Extract a named edit's song and optional original credits for review.
+
+    In 'Song (Editor Remix) - Original' the edit is attached to the left
+    side. Keep hyphens inside names intact and leave multi-part titles alone.
+    """
+    if not _edit_signature(title):
+        return None
+    parts = re.split(r"\s+[-–—]\s+", title)
+    original = ""
+    if len(parts) == 1:
+        song = title
+    elif len(parts) == 2:
+        if _edit_signature(parts[0]):
+            song, original = parts
+        else:
+            original, song = parts
+    else:
+        return None
+    core = _unbracketed_title(song)
+    core, *feature = re.split(r"\s+(?:feat|ft)\.?\s+", core, maxsplit=1, flags=re.I)
+    return _norm(core), _norm(original), _norm(feature[0]) if feature else ""
+
+
+def _same_editor_song(clean, candidate, uploader):
+    signature = _edit_signature(clean)
+    if len(signature) != 1 or signature != _edit_signature(candidate):
+        return False
+    if _norm(uploader) not in signature[0][0]:
+        return False
+    a, b = _editor_song(clean), _editor_song(candidate)
+    if not a or not b or len(a[0]) < 4 or a[0] != b[0]:
+        return False
+    if any(x and y and x != y for x, y in zip(a[1:], b[1:])):
+        return False
+    # An exact editor and title do not make a VIP, live recording or mashup
+    # interchangeable with a regular upload.
+    versions = r"\b(?:vip|live|mashup|instrumental|extended|radio)\b"
+    return re.findall(versions, clean.casefold()) == re.findall(versions, candidate.casefold())
+
+
+def _implicit_edit(clean, artist, candidate, uploader):
+    """A plain local title may store the editor only in the artist field."""
+    if not _plain_song(artist, clean, clean):
+        return False
+    song = _norm(_core_title(candidate))
+    if len(song) < 4 or song != _norm(_core_title(clean)):
+        return False
+    # A missing original artist on either side is fine. Do not discard two
+    # different originals or a local parenthetical identifying another version.
+    local = _norm(clean)
+    remote = _norm(_unbracketed_title(candidate))
+    if local != _norm(_unbracketed_title(clean)) or (song not in (local, remote) and local != remote):
+        return False
+    signature = _edit_signature(candidate)
+    if len(signature) != 1 or len(signature[0][0]) != 1 or re.search(r"\bvip\b", candidate, re.I):
+        return False
+    # Stylized artist names can differ from their spelling inside the credit.
+    editor = signature[0][0][0].replace("ø", "o")
+    return len(editor) >= 3 and editor == _norm(artist).replace("ø", "o") == _norm(uploader).replace("ø", "o")
+
+
+def _bare_title_match(clean, artist, candidate):
+    return bool(_norm(clean) == _norm(candidate) and _plain_song(artist, clean, clean)
+                and _norm(clean) == _norm(_core_title(clean)))
+
+
+def _review_score(clean: str, core: str, artist: str, entry: dict, *, whole_artist=True) -> tuple[float, str]:
     """Broader visible possibilities require a publisher/credit anchor and song evidence.
 
     These never enter unattended fetching. Explicit different version credits
@@ -299,8 +425,16 @@ def _review_score(clean: str, core: str, artist: str, entry: dict) -> tuple[floa
     if score >= MIN_CONFIDENCE:
         return score, ""
     ours, theirs = _edit_signature(clean), _edit_signature(_clean_search_title(title))
+    if whole_artist and theirs and not ours and _implicit_edit(clean, artist, _clean_search_title(title), uploader):
+        return .75, "Possible match • uploader and edit credit match the local artist"
     if (theirs and ours != theirs or
             bool(re.search(r"\bvip\b", clean, re.I)) != bool(re.search(r"\bvip\b", title, re.I))):
+        return 0.0, ""
+    if ours and _same_editor_song(clean, _clean_search_title(title), uploader):
+        return .77, "Possible match • same song and editor with different credit placement"
+    if _bare_title_match(clean, artist, _clean_search_title(title)):
+        if _norm(artist) in _tagged_names(uploader):
+            return .72, "Possible match • artist name with an account tag"
         return 0.0, ""
     anchors = _version_artists(clean) if ours else list(dict.fromkeys([artist, *_split_artists(artist)]))
     if not any(_artist_hint(name, uploader) for name in anchors):
@@ -322,6 +456,8 @@ def _search_queries(artist: str, title: str) -> tuple[str, str, list[str]]:
         query = f"{name} {core}".strip()
         if query and all(_norm(query) != _norm(q) for q in queries):
             queries.append(query)
+    if "ø" in artist.casefold():
+        queries.append(f"{artist.casefold().replace('ø', 'o')} {core}".strip())
     # Colloquial two-word titles often interchange Wind/Grind and Windin/Grindin.
     # Expand only that shape, and only issue the extra query if earlier results
     # do not already contain a strong artist-owned match.
@@ -338,6 +474,218 @@ def _search_queries(artist: str, title: str) -> tuple[str, str, list[str]]:
         if all(_norm(query) != _norm(q) for q in queries):
             queries.append(query)
     return clean, core, queries[:4]
+
+
+_VOLUME = re.compile(r"\bvol(?:ume)?[.:\s#-]*(\d+|[ivx]+)\b", re.I)
+_EVENT = re.compile(r"\b(?:set|live|festival|mix|radio)\b", re.I)
+_YEAR = re.compile(r"\b(?:19|20)\d\d\b")
+_SPECIAL = re.compile(
+    r"\b(?:vip|edit|bootleg|mix|remix|teaser|snippet|clip|preview|flip|live|set|cover|"
+    r"version|mashup|extended|instrumental|radio|19\d\d|20\d\d)\b", re.I)
+_PROMOTION = re.compile(
+    r"\s*[\[(]\s*(?:premiere|direct download|[0-9.,]+k? followers free download)\s*[\])]\s*$", re.I)
+
+
+def _volume(text):
+    match = _VOLUME.search(text)
+    if not match:
+        return None
+    number = match[1].upper()
+    if number.isdecimal():
+        return number.lstrip('0') or '0'
+    values = [{'I': 1, 'V': 5, 'X': 10}[digit] for digit in number]
+    return str(sum(-a if a < b else a for a, b in zip(values, values[1:] + [0])))
+
+
+def _different_recording(title, candidate):
+    if _VOLUME.search(title) and _VOLUME.search(candidate) and _volume(title) != _volume(candidate):
+        return True
+    if _EVENT.search(title) or _EVENT.search(candidate):
+        years = set(_YEAR.findall(title))
+        other = set(_YEAR.findall(candidate))
+        return bool(years and other and years.isdisjoint(other))
+    return False
+
+
+def _identity(text):
+    return _norm(text.replace("™", "")).replace("ø", "o")
+
+
+def _names(text):
+    return frozenset(_identity(part) for part in _split_artists(text) if len(_identity(part)) >= 2)
+
+
+@lru_cache(maxsize=16384)
+def _qualifiers(raw):
+    # Read these before query cleanup discards tags like Extended Mix.
+    text = re.sub(r"\b(?:[0-9.]+k special|special [0-9.]+k)\b", "", raw.casefold())
+    tags = set(re.findall(
+        r"\b(?:instrumental|acapella|a cappella|extended|radio edit|sped up|slowed|"
+        r"nightcore|karaoke|demo|rework|mashup|remake|vip|spesh|special)\b", text))
+    if re.search(r"[(\[]\s*live(?:\s+(?:mix|version|recording))?\s*[)\]]", text):
+        tags.add("live")
+    by = re.findall(r"\b(?:reimagined|edited|reworked|remixed|flipped|bootlegged) by\s+([^)\]]+)", text)
+    core = _unbracketed_title(_clean_search_title(text))
+    without_volume = _VOLUME.sub("", core)
+    part = re.search(r"(?:^|\s)(?:part|pt\.?)?\s*(ii|iii|iv|vi|vii|viii|ix|\d{1,2})\s*$", without_volume, re.I)
+    return frozenset(tags), tuple(map(_identity, by)), _volume(core), part[1].casefold() if part else ""
+
+
+@lru_cache(maxsize=16384)
+def _song_details(raw):
+    text = _clean_search_title(raw)
+    text = re.sub(r"(?i)\s+(?:\d+/\d+/\d+\s+freebie\s+)?(?:ig|instagram|ig/twitter)\s*:\s*@\S+$", "", text)
+    text = re.sub(r"(?i)\bvol(?:ume)?[. ]+(\d+)", r"vol \1", text)
+    parts = re.split(r"\s+[-–—]\s*|(?<=\w)-\s+", text, maxsplit=1)
+    owner, song = "", text
+    if len(parts) == 2:
+        owner, song = reversed(parts) if _edit_signature(parts[0]) else parts
+    features = frozenset(name for value in re.findall(r"(?i)\b(?:feat|ft)\.?\s+([^()\[\]]+)", text)
+                         for name in _names(value))
+    core = re.split(r"(?i)\b(?:feat|ft)\.?\s+", _unbracketed_title(song))[0]
+    core = re.sub(r"(?i)\bu\b", "you", core)
+    core = re.sub(r"(?i)\bn\b", "and", core)
+    core = re.sub(r"(?i)\b(\w{3,})ing\b", r"\1in", core)
+    versions = tuple(sorted(re.findall(
+        r"\b(?:vip|live|radio|extended|mashup|instrumental|demo|flip|remix|edit|bootleg|"
+        r"reboot|cover|rework|special|spesh|dubplate|set)\b", text.casefold())))
+    return _identity(core), _names(owner), features, versions
+
+
+def _special_credit(title, entry):
+    from urllib.parse import unquote, urlsplit
+    credit = re.search(r"(?i)[(\[]([^()\[\]]+?)\s+(?:spesh|special)[)\]]", title)
+    if not credit:
+        return False
+    name = _identity(credit[1])
+    up = _identity(entry.get("uploader") or "")
+    if len(name) < 4 or up not in {name, name+"collective", name+"official", name+"music"}:
+        return False
+    try:
+        slug = unquote(urlsplit(entry.get("webpage_url") or entry.get("url") or "").path).rstrip("/").split("/")[-1]
+    except ValueError:
+        return False
+    bare = title.replace(credit[0], "").strip()
+    other = entry.get("title") or ""
+    return (any(name + tag in _identity(slug) for tag in ("spesh", "special"))
+            and _qualifiers(bare) == _qualifiers(other)
+            and _song_details(bare)[0] == _song_details(other)[0])
+
+
+def _recording_conflict(artist, title, entry, *, review=False):
+    other = entry.get("title") or ""
+    if _different_recording(title, other):
+        return True
+
+    def details(text):
+        prefix = re.split(r"\s+[-–—]\s+", text, maxsplit=1)
+        return _qualifiers(prefix[1] if len(prefix) == 2 and _identity(prefix[0]) == _identity(artist) else text)
+
+    local, remote = details(title), details(other)
+    if local != remote:
+        mashup = (remote[0] == local[0] | {"mashup"} and local[1:] == remote[1:]
+                  and title.lower().count(" x ") >= 2 and _norm(title) == _norm(_unbracketed_title(other)))
+        if not mashup and not (review and _special_credit(title, entry)):
+            return True
+    uploader = entry.get("uploader") or ""
+    up = _identity(uploader)
+    names = _names(artist) | {_identity(artist)}
+    verified = up in names or bool(names.intersection(_tagged_names(uploader)))
+    edit = r"\b(?:flip|remix|bootleg|edit)\b"
+    if re.search(edit, other, re.I) and not re.search(edit, title, re.I):
+        editors = [{_identity(n) for n in ns} for ns, _ in _edit_signature(other)]
+        if not any(up in group and group <= names for group in editors):
+            return True
+    if not verified and not _edit_signature(title):
+        if _norm(title) == _norm(other):
+            if (_YEAR.search(title) and _EVENT.search(title) and uploader
+                    and not any(_identity(n) in names for n in entry.get("artists") or ())):
+                return True
+            if any(uploader.casefold().startswith(n.casefold()+" ") for n in (artist, *_split_artists(artist))):
+                return True
+        song = _norm(_core_title_for_artist(_clean_search_title(title), artist))
+        if len(song) <= 5 and (len(song) < 4 or song != _norm(_core_title(_clean_search_title(other)))):
+            return True
+    return False
+
+
+def _liked_evidence(artist, title, entry):
+    """Secondary review evidence only. A similar song never authorizes a write."""
+    other = entry["title"]
+    song, original, features, versions = _song_details(title)
+    match, owner, guests, tags = _song_details(other)
+    if len(song) < 4 or not match or re.findall(r"\d+", song) != re.findall(r"\d+", match):
+        return ""
+    credits = _names(artist)
+    up = _identity(entry["uploader"])
+    ours, theirs = _edit_signature(title), _edit_signature(other)
+    editors = {_identity(n) for ns, kind in ours for n in ns}
+    if original and owner and original.isdisjoint(owner):
+        return ""
+    if features and guests and features.isdisjoint(guests) and credits | features != owner | guests:
+        return ""
+    if versions != tags or ours != theirs:
+        if song == match and _special_credit(title, entry):
+            return "Special credited by uploader and track link"
+        family = {"flip", "remix", "edit", "bootleg", "version"}
+        if (song == match and not versions and not ours and len(theirs) == 1
+                and theirs[0][1] in family and {_identity(n) for n in theirs[0][0]} == credits
+                and up in credits and len(up) >= 3):
+            # Some exports put only the editor names in the final brackets.
+            labels = re.findall(r"[(\[]([^()\[\]]+)[)\]]", _clean_search_title(title))
+            if (not labels or (len(labels) == 1 and _names(labels[0]) == credits)
+                    or _identity(title) == _identity(_clean_search_title(other))):
+                return "Uploader and edit credits match the local artists"
+        # Do not infer two changes at once (new features or reversed credits
+        # alongside different edit wording).
+        if features != guests or (owner and _edit_signature(re.split(r"\s+[-–—]\s+", other)[0])):
+            return ""
+        if (song != match or len(up) < 3 or _identity(artist) != up or len(theirs) != 1
+                or tuple(map(_identity, theirs[0][0])) != (up,) or theirs[0][1] not in family):
+            return ""
+        if len(ours) == 1 and tuple(map(_identity, ours[0][0])) == (up,) and ours[0][1] in family:
+            return "Same song and editor with different edit wording"
+        if not ours and re.search(r"(?i)[(\[]\s*" + theirs[0][1] + r"\s*[)\]]", title):
+            return "Uploader matches the named editor"
+        return ""
+    if song == match:
+        if up in credits | editors:
+            return "Same song and credited uploader"
+        if ours and up in original and editors & credits:
+            return "Original artist posted the named edit"
+        if features and credits | features == owner | guests and up in owner:
+            return "Lead and featured credits reordered"
+        if up in features and credits and credits <= guests:
+            return "Featured artist posted the track"
+        if owner == credits and credits and len(song) >= 7 and not ours and not re.search(r"(?i)\bby\s+", other):
+            return "Complete artist prefix on label upload"
+    elif up in (editors or credits) and min(len(song), len(match)) >= 7 and _ratio(song, match) >= .91:
+        return "Near title, same uploader and version"
+    return ""
+
+
+def _credit_key(artist):
+    return tuple(sorted(_norm(name) for name in _split_artists(artist)))
+
+
+@lru_cache(maxsize=8192)
+def _credited_song(title):
+    """Only a full artist prefix and a plain song title can rescue a weak Like."""
+    if _SPECIAL.search(title):
+        return None
+    clean = _clean_search_title(_PROMOTION.sub('', title))
+    pair = re.split(r"\s+-\s*|(?<=\w)-\s+", clean, maxsplit=1)
+    if len(pair) != 2 or _edit_signature(clean):
+        return None
+    return _credit_key(pair[0]), _norm(pair[1])
+
+
+def _plain_song(artist, title, clean):
+    core = _norm(clean)
+    if len(core) < 4 or _SPECIAL.search(title) or _edit_signature(clean):
+        return None
+    credits = _credit_key(artist)
+    return (credits, core) if credits else None
 
 
 def _match_score(clean: str, core: str, artist: str, cand_title: str, uploader: str,
@@ -386,6 +734,10 @@ def _match_score(clean: str, core: str, artist: str, cand_title: str, uploader: 
             return 0.0
     if u >= _UPLOADER_SAME and len(nc) >= 3 and nc == _norm(other_core):
         return max(t, 0.9)
+    # A perfect title ratio alone must not turn a partial uploader name
+    # into a perfect recording match. Stronger credits were checked above.
+    if _bare_title_match(clean, artist, cand):
+        return 0.0
     na = _norm(artist)
     accountable = u >= 0.6 or (len(na) >= 3 and na in _norm(cand_title))
     return t if accountable else 0.0
@@ -493,6 +845,8 @@ def fetch_by_search(artist: str, title: str, min_conf: float = MIN_CONFIDENCE,
     na = _norm(artist)
     q1 = clean if (na and na in _norm(clean)) else " ".join(x for x in (artist, clean) if x)
     queries = [q1.strip()]
+    if "ø" in artist.casefold():
+        queries.append(f"{artist.casefold().replace('ø', 'o')} {core}".strip())
     q2 = " ".join(x for x in (artist, core) if x).strip()
     if q2 and _norm(q2) != _norm(q1):
         queries.append(q2)
@@ -502,7 +856,7 @@ def fetch_by_search(artist: str, title: str, min_conf: float = MIN_CONFIDENCE,
         if not q:
             continue
         for e in _flat_search(q, 8):
-            if _excluded(e):
+            if _excluded(e) or _recording_conflict(match_artist, title, e):
                 continue
             key = e.get("url") or e.get("webpage_url") or e.get("title")
             if key and key not in seen:
@@ -549,14 +903,23 @@ def fetch_artist_avatar(artist: str, min_conf: float = _UPLOADER_MATCH) -> ArtRe
             continue
         up = e.get("uploader") or ""
         uurl = e.get("uploader_url")
-        if not uurl or _ratio(a, up) < min_conf:
+        if not uurl:
+            continue
+        confidence = _ratio(a, up)
+        # A decorated display name alone cannot qualify a new profile.
+        # Require the exact undecorated artist as the actual account handle.
+        key = _norm(a)
+        if (len(key) >= 4 and key == _norm(account_name(uurl))
+                and key in _tagged_names(up)):
+            confidence = max(confidence, _UPLOADER_SAME)
+        if confidence < min_conf:
             continue
         img = _page_og_image(uurl)
         if not img or "avatar" not in img:  # a track's og:image is cover art, skip
             continue
         got = _download(img)
         if got:
-            return ArtResult(data=got[0], mime=got[1], confidence=_ratio(a, up),
+            return ArtResult(data=got[0], mime=got[1], confidence=confidence,
                              source_url=uurl, matched_title=f"{up} (avatar)")
     return None
 
@@ -565,7 +928,7 @@ def fetch_artist_avatar(artist: str, min_conf: float = _UPLOADER_MATCH) -> ArtRe
 def fetch_profile_art(artist: str) -> ArtResult | None:
     """Strict artist-profile fallback for excluded sources, never another track."""
     from soundbox.metadata import UNKNOWN_ARTIST
-    if _norm(artist) == _norm(UNKNOWN_ARTIST):
+    if not _norm(artist) or _norm(artist) == _norm(UNKNOWN_ARTIST):
         return None
     for name in dict.fromkeys([artist, *_split_artists(artist)]):
         result = fetch_artist_avatar(name, min_conf=_UPLOADER_SAME)
@@ -576,7 +939,7 @@ def fetch_profile_art(artist: str) -> ArtResult | None:
 
 @bounded_operation
 def fetch_best(artist: str, title: str) -> ArtResult | None:
-    """Best available art, accuracy-first:
+    """Prefer a unique artist or fully credited Like, then check SoundCloud:
       1. confident track cover for the artist,
       2. for a collab, a confident cover under EACH individual artist (one of them
          posted it — the combined 'A x B' string often matches nothing),
@@ -588,7 +951,7 @@ def fetch_best(artist: str, title: str) -> ArtResult | None:
     # select unrelated same-title uploads and even random "Unknown Artist"
     # profile avatars.  The manual picker/file/URL paths remain available.
     from soundbox.metadata import UNKNOWN_ARTIST
-    if _norm(artist) == _norm(UNKNOWN_ARTIST):
+    if not _norm(artist) or _norm(artist) == _norm(UNKNOWN_ARTIST):
         return None
     liked = _liked_candidates(artist, title)
     clear_liked = bool(liked and liked[0]["score"] >= MIN_CONFIDENCE and
@@ -596,19 +959,29 @@ def fetch_best(artist: str, title: str) -> ArtResult | None:
          liked[0].get("publisher_rank", int(bool(liked[0].get("artist_upload")))) >
          liked[1].get("publisher_rank", int(bool(liked[1].get("artist_upload")))) or
          liked[0]["score"] - liked[1]["score"] >= .04))
-    if clear_liked and liked[0].get("artist_upload"):
+    # A title copied by a repost account is weaker than the artist's own upload.
+    # For credited edits, look for the actual editor before using another account.
+    def liked_cover() -> ArtResult | None:
         best = liked[0]
         result = fetch_thumb(best["thumb"], best["url"], best["title"])
         if result:
             result.confidence = round(best["score"], 2)
+        return result
+
+    prefer_liked = clear_liked and (liked[0].get("artist_upload") or
+                                     liked[0].get("full_credit") and not _edit_signature(title))
+    if prefer_liked:
+        result = liked_cover()
+        if result:
             return result
+
     def search(name: str) -> ArtResult | None:
         try:
             if name == artist:
                 return fetch_by_search(name, title)
             return fetch_by_search(name, title, identity_artist=artist)
         except Exception:
-            if clear_liked:
+            if clear_liked and not prefer_liked:
                 return None  # cached accountable likes survive online-search failure
             raise
 
@@ -621,11 +994,9 @@ def fetch_best(artist: str, title: str) -> ArtResult | None:
             r = search(p)
             if r:
                 return r
-    if clear_liked:
-        best = liked[0]
-        result = fetch_thumb(best["thumb"], best["url"], best["title"])
+    if clear_liked and not prefer_liked:
+        result = liked_cover()
         if result:
-            result.confidence = round(best["score"], 2)
             return result
     r = fetch_artist_avatar(artist)
     if r:
@@ -644,13 +1015,30 @@ def search_candidates(artist: str, title: str, n: int = 12) -> list[dict]:
     confidence gate (the auto-matcher's floor is exactly what makes vague-title
     exclusives unhittable; here the user clicks the right one). Best-guess first.
     Each: {title, uploader, thumb (t500), url, score}."""
-    liked = [candidate for candidate in _liked_candidates(artist, title, allow_excerpt=True)
-             if candidate["score"] >= MIN_CONFIDENCE or candidate.get("possible")]
+    lookup = prepare_liked_review(lambda: False)
+    liked = lookup(artist, title) if lookup else []
+    return _search_with_likes(artist, title, n, liked)
+
+
+@bounded_operation
+def picker_candidates(artist, title, show_batch, cancelled):
+    lookup = prepare_liked_review(cancelled)
+    liked = lookup(artist, title) if lookup else []
+    if liked:
+        show_batch(liked)
+    if not cancelled():
+        _search_with_likes(artist, title, 12, liked, show_batch, cancelled)
+
+
+def _search_with_likes(artist, title, n, liked, show_batch=None, cancelled=lambda: False) -> list[dict]:
     clean, core, queries = _search_queries(artist, title)
 
     seen = {candidate["url"] for candidate in liked}
     out = list(liked)
     for q in queries:
+        if cancelled():
+            break
+        start = len(out)
         if not q:
             continue
         try:
@@ -660,7 +1048,7 @@ def search_candidates(artist: str, title: str, n: int = 12) -> list[dict]:
                 break  # cached liked candidates remain useful when online search fails
             raise
         for e in candidates:
-            if _excluded(e):
+            if _excluded(e) or _recording_conflict(artist, title, e, review=True):
                 continue
             key = e.get("url") or e.get("webpage_url") or e.get("title")
             if not key or key in seen:
@@ -672,37 +1060,141 @@ def search_candidates(artist: str, title: str, n: int = 12) -> list[dict]:
             score, reason = _review_score(clean, core, artist, e)
             if score == 0:
                 continue
+            rank = _review_publisher_rank(artist, clean, e, score)
             out.append({
                 "title": e.get("title") or "",
                 "uploader": e.get("uploader") or "",
                 "thumb": thumb,
                 "url": e.get("webpage_url") or e.get("url") or "",
                 "score": score,
+                "full_credit": bool(_credit_key(artist) and set(_credit_key(artist)) <=
+                                    {_norm(p) for name in e.get("artists") or () for p in _split_artists(name)}),
                 "possible": bool(reason),
                 "reason": reason,
-                "artist_upload": _artist_upload(artist, e.get("uploader") or "", score, clean),
-                "version_upload": _publisher_rank(artist, clean, e.get("uploader") or "", score) == 2,
-                "publisher_rank": _publisher_rank(artist, clean, e.get("uploader") or "", score),
+                "artist_upload": rank > 0, "version_upload": rank == 2, "publisher_rank": rank,
                 "excerpt": bool(re.search(r"\b(?:clip|snippet|preview|teaser)\b", e.get("title") or "", re.I)),
             })
+        if show_batch and len(out) > start:
+            show_batch(sorted(out[start:], key=lambda c: (c["publisher_rank"], c["score"]), reverse=True))
         if any(c.get("publisher_rank", 0) > 0 and c["score"] >= .9 for c in out):
             break
     out.sort(key=lambda c: (c.get("publisher_rank", 0), bool(c.get("liked")), c["score"]), reverse=True)
     return out[:n]
 
 
-def _liked_candidates(artist: str, title: str, *, allow_excerpt: bool = False) -> list[dict]:
+def review_alternative(artist, title, current_url, candidate):
+    """Compare two sources for this recording without changing uploader eligibility."""
+    if _recording_conflict(artist, title, candidate, review=True):
+        return False
+    from .connection import liked_source, liked_upload
+    if not candidate.get("liked") and liked_source(current_url):
+        return False
+    if candidate.get("liked") and (signature := _edit_signature(title)):
+        current = liked_upload(current_url)
+        if not current and _song_details(title)[1]:
+            # A liked label upload can be worth comparing with a public
+            # source when it explicitly names the original and the editor.
+            remote = _clean_search_title(candidate.get("title", ""))
+            if (_edit_signature(remote) == signature and _identity(remote) == _identity(_clean_search_title(title))
+                    and _identity(artist) in {_identity(n) for n in _version_artists(title)}):
+                return True
+        if current and _edit_signature(current["title"]) == signature:
+            participants = _names(artist) | _song_details(title)[1] | _names(" & ".join(_version_artists(title)))
+            if (_identity(current["uploader"]) in participants
+                    and _identity(candidate.get("uploader") or "") not in participants
+                    and participants.isdisjoint(_tagged_names(candidate.get("uploader") or ""))):
+                return False
+    # Old saved searches can carry perfect title scores for unrelated uploaders.
+    credits = {_norm(name) for name in (*_split_artists(artist), *_version_artists(title))}
+    credits.discard("")
+    if (not candidate.get("artist_upload") and not candidate.get("full_credit")
+            and credits.isdisjoint(_tagged_names(candidate.get("uploader") or ""))
+            and _bare_title_match(_clean_search_title(title), artist,
+                                  _clean_search_title(candidate.get("title", "")))):
+        return False
+    if profile_source(current_url):
+        return True  # A release can improve on a fallback artist picture.
+    if not _credit_handle(current_url, credits):
+        return True
+    return bool(candidate.get("artist_upload") or candidate.get("version_upload")
+                or _credit_handle(candidate.get("url", ""), credits)
+                or not credits.isdisjoint(_tagged_names(candidate.get("uploader") or ""))
+                or (candidate.get("liked") and candidate.get("full_credit")))
+
+
+def prepare_liked_review(cancelled):
+    """Index one connected Likes snapshot for a fast pass over existing covers."""
+    from collections import defaultdict
+    from .connection import liked_entries
+    entries = liked_entries()
+    if not entries:
+        return None
+    songs = defaultdict(list)
+    titles = defaultdict(list)
+    publishers = defaultdict(list)
+    for entry in entries:
+        if cancelled():
+            return None
+        raw = entry['title']
+        titles[_song_details(raw)[0]].append(entry)
+        publishers[_identity(entry["uploader"])].append(entry)
+        clean = _clean_search_title(raw)
+        keys = {_norm(clean), _norm(_core_title(clean))}
+        if edit := _editor_song(clean):
+            keys.add(edit[0])
+        if credited := _credited_song(raw):
+            keys.add(credited[1])
+        for key in keys:
+            if key:
+                songs[key].append(entry)
+
+    def find(artist, title):
+        from soundbox.metadata import UNKNOWN_ARTIST
+        if not _norm(artist) or _norm(artist) == _norm(UNKNOWN_ARTIST):
+            return []
+        clean = _clean_search_title(title)
+        keys = dict.fromkeys((_norm(clean), _norm(_core_title_for_artist(clean, artist))))
+        if edit := _editor_song(clean):
+            keys[edit[0]] = None
+        pool = {entry['webpage_url']: entry for key in keys for entry in songs.get(key, ())}
+        results = [row for row in _liked_candidates(artist, title, allow_excerpt=True, entries=pool.values())
+                   if row['score'] >= MIN_CONFIDENCE or row['possible']]
+        if results or cancelled():
+            return results[:12]
+        song = _song_details(title)[0]
+        if len(song) < 4:
+            return []
+        options = {e["webpage_url"]: e for e in titles.get(song, ())}
+        for name in sorted(_names(artist) | {_identity(n) for n in _version_artists(title)}):
+            options.update((e["webpage_url"], e) for e in publishers.get(name, ()))
+        return _liked_candidates(artist, title, allow_excerpt=True, entries=options.values(),
+                                 secondary=True)[:12]
+
+    return find
+
+
+def _liked_candidates(artist: str, title: str, *, allow_excerpt: bool = False, entries=None, secondary=False) -> list[dict]:
     from .connection import liked_entries
     clean = _clean_search_title(title)
     artists = list(dict.fromkeys([artist, *_split_artists(artist)]))
     cores = [(name, _core_title_for_artist(clean, name)) for name in artists]
     out = []
-    for entry in liked_entries():
-        if _excluded(entry):
+    plain = _plain_song(artist, title, clean)
+    rescues = []
+    if entries is None:
+        entries = liked_entries()
+    for entry in entries:
+        if _excluded(entry) or _different_recording(title, entry["title"]):
             continue
         reason = ""
-        if allow_excerpt:
-            score, reason = max((_review_score(clean, core, name, entry) for name, core in cores),
+        if secondary:
+            reason = _liked_evidence(artist, title, entry)
+            if not reason:
+                continue
+            score = .76 if _song_details(title)[0] == _song_details(entry["title"])[0] else .70
+        elif allow_excerpt:
+            score, reason = max((_review_score(clean, core, name, entry, whole_artist=name == artist)
+                                 for name, core in cores),
                                 default=(0.0, ""), key=lambda row: row[0])
         else:
             # A like is useful evidence, but cannot remove requested
@@ -711,15 +1203,42 @@ def _liked_candidates(artist: str, title: str, *, allow_excerpt: bool = False) -
                                       entry.get("uploader") or "", entry.get("artists"))
                          for _name, core in cores), default=0.0)
         thumb = _best_thumb(entry)
-        if score >= 0.60 and thumb:
-            out.append({"title": entry["title"], "uploader": entry["uploader"],
-                        "thumb": thumb, "url": entry["webpage_url"], "score": score,
-                        "liked": True,
-                        "possible": bool(reason), "reason": reason,
-                        "excerpt": bool(re.search(r"\b(?:clip|snippet|preview|teaser)\b", entry["title"], re.I)),
-                        "artist_upload": _artist_upload(artist, entry["uploader"], score, clean),
-                        "version_upload": _publisher_rank(artist, clean, entry["uploader"], score) == 2,
-                        "publisher_rank": _publisher_rank(artist, clean, entry["uploader"], score)})
+        if not thumb:
+            continue
+        fallback = not secondary and score < MIN_CONFIDENCE and plain is not None and _credited_song(entry["title"]) == plain
+        if score < .60 and not fallback:
+            continue
+        if _recording_conflict(artist, title, entry, review=allow_excerpt):
+            continue
+        credits = {_norm(part) for name in entry.get("artists") or () for part in _split_artists(name)}
+        rank = (_review_publisher_rank(artist, clean, entry, score) if allow_excerpt else
+                _publisher_rank(artist, clean, entry["uploader"], score))
+        if (allow_excerpt and rank == 0 and _edit_signature(title)
+                and _edit_signature(title) == _edit_signature(entry["title"])
+                and _identity(entry["uploader"]) in _song_details(title)[1]):
+            rank = 1
+        if secondary and _identity(entry["uploader"]) == _identity(artist):
+            rank = 2 if _edit_signature(entry["title"]) else 1
+        candidate = {
+            "title": entry["title"], "uploader": entry["uploader"],
+            "thumb": thumb, "url": entry["webpage_url"], "score": score, "liked": True,
+            "full_credit": bool(credits and set(_credit_key(artist)) == credits),
+            "possible": bool(reason), "reason": reason,
+            "excerpt": bool(re.search(r"\b(?:clip|snippet|preview|teaser)\b", entry["title"], re.I)),
+            "artist_upload": rank > 0, "version_upload": rank == 2, "publisher_rank": rank,
+        }
+        if fallback:
+            rescues.append(candidate)
+        if score >= .60:
+            out.append(candidate)
+    if len(rescues) == 1 and not any(c["score"] >= MIN_CONFIDENCE for c in out):
+        exact = rescues[0]
+        if exact["score"] < .60:
+            out.append(exact)
+        rank = _publisher_rank(artist, clean, exact["uploader"], .95)
+        exact.update(score=.95, full_credit=True, possible=False, publisher_rank=rank,
+                     artist_upload=rank > 0, version_upload=rank == 2,
+                     reason="Matching title and complete artist credits")
     out.sort(key=lambda c: (c["publisher_rank"], c["score"]), reverse=True)
     return out
 

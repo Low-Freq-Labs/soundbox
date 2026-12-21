@@ -149,6 +149,16 @@ strings remain distinct through reader IPC, cache and canonical requests.
 - Receipt compaction requires a fresh exact canonical retirement proof. Failed
   local acknowledgement replays receipts rather than repeating native SQL.
 
+Frozen title/artist cleanup can share a bounded transaction on the original
+metadata authority. The complete ordered requests must match canonical queue
+entries and frozen targets. A fresh baseline yields the initial snapshots,
+ordered transitions and final snapshots. The batch journal binds all three
+to the source, profile, schema, XML and encrypted baseline. Recovery derives
+the proof again on a private copy and accepts only the complete original or
+complete committed group. Missing individual receipts can be completed after
+an interrupted commit. A conflicting receipt or unexpected state retains the
+journal. A fresh library readback remains mandatory before canonical ACK.
+
 Clean/Keep, artist aliases, manual origins and local organization are curation.
 Freeze their intended values before native refresh/write. Preserve unresolved
 identities and exact export/adoption bindings; names alone never justify adoption.

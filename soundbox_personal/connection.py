@@ -20,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from soundbox.art_sources import art_source_key
 from soundbox.providers import ConnectionFailure
 from .operations import ProviderCancelled, operation_scope, read_response
 
@@ -238,7 +239,7 @@ class SoundCloudConnection:
         self.root = root
         self.store = store if store is not None else Keychain(hashlib.sha256(str(root.resolve()).encode()).hexdigest())
         self._state = _read(root / "connection.json")
-        self._entries = _cached_entries(root, self._state) or ()
+        self._set_entries(_cached_entries(root, self._state) or ())
         self._lock = threading.RLock()
         self._operations = threading.Lock()
         self._initial_refresh_attempted = False
@@ -246,6 +247,20 @@ class SoundCloudConnection:
     def status(self) -> dict:
         with self._lock:
             return dict(self._state)
+
+    def _set_entries(self, entries: tuple[dict, ...]) -> None:
+        # Published under the same lock as the snapshot, including disconnect.
+        self._liked_sources = {art_source_key(e["webpage_url"]): e for e in entries}
+        self._entries = entries
+
+    def liked_upload(self, url: str) -> dict | None:
+        with self._lock:
+            entry = self._liked_sources.get(art_source_key(url))
+            return dict(entry) if entry else None
+
+    def liked_source(self, url: str) -> bool:
+        with self._lock:
+            return bool(url and art_source_key(url) in self._liked_sources)
 
     def entries(self) -> tuple[dict, ...]:
         with self._lock:
@@ -275,7 +290,7 @@ class SoundCloudConnection:
             if (old.get("mode") != "public" or old.get("client_id") != client_id
                     or old.get("client_secret") != client_secret or old.get("public_profile") != profile):
                 with self._lock:
-                    self._entries = ()
+                    self._set_entries(())
                 (self.root / "likes.json").unlink(missing_ok=True)
                 self._set_state(configured=True, connected=False, mode="public")
             progress("Reading public SoundCloud likes…")
@@ -323,7 +338,7 @@ class SoundCloudConnection:
             self.store.write(saved)
             self._set_state(configured=True, connected=False)
             with self._lock:
-                self._entries = ()
+                self._set_entries(())
             (self.root / "likes.json").unlink(missing_ok=True)
             progress("Saved. Finish signing in with SoundCloud in your browser…")
             verifier = secrets.token_urlsafe(48)
@@ -417,7 +432,7 @@ class SoundCloudConnection:
         with self._lock:
             cached = _cached_entries(self.root, self._state)
             if cached is not None:
-                self._entries = cached
+                self._set_entries(cached)
         saved = self.store.read()
         saved = self._ready_tokens(saved, stop)
         _check(stop)
@@ -442,7 +457,7 @@ class SoundCloudConnection:
         # Never carry likes across account changes, even if the new scan fails.
         if self.status().get("user_id") != user_id:
             with self._lock:
-                self._entries = ()
+                self._set_entries(())
             (self.root / "likes.json").unlink(missing_ok=True)
         facts = {"mode": "public", "public_profile": profile} if public else {}
         self._set_state(configured=True, connected=True, user_id=user_id, **facts,
@@ -474,7 +489,7 @@ class SoundCloudConnection:
         snapshot = {"schema": 1, "user_id": user_id, "entries": list(entries.values())}
         _publish(self.root / "likes.json", snapshot)
         with self._lock:
-            self._entries = tuple(entries.values())
+            self._set_entries(tuple(entries.values()))
         self._set_state(configured=True, connected=True, user_id=user_id, **facts,
                         username=str(user.get("username") or "SoundCloud"),
                         count=len(entries), updated=time.time())
@@ -493,7 +508,7 @@ class SoundCloudConnection:
             self.store.delete()
             self._set_state(configured=False, connected=False)
             with self._lock:
-                self._entries = ()
+                self._set_entries(())
             (self.root / "likes.json").unlink(missing_ok=True)
 
 
@@ -549,7 +564,21 @@ def create(root: Path) -> SoundCloudConnection:
         return _service
 
 
-def liked_entries() -> tuple[dict, ...]:
+def _active_service() -> SoundCloudConnection | None:
     with _service_lock:
-        service = create(_configured_root) if _configured_root is not None else _service
+        return create(_configured_root) if _configured_root is not None else _service
+
+
+def liked_upload(url: str) -> dict | None:
+    service = _active_service()
+    return service.liked_upload(url) if service and url else None
+
+
+def liked_source(url: str) -> bool:
+    service = _active_service()
+    return service is not None and service.liked_source(url)
+
+
+def liked_entries() -> tuple[dict, ...]:
+    service = _active_service()
     return service.entries() if service is not None else ()

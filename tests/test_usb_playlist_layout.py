@@ -64,6 +64,37 @@ class UsbPlaylistLayout(unittest.TestCase):
 
     def item(self,identity):return self.pages._playlist_items[identity]
 
+    def test_device_song_and_expanded_playlist_rows_end_above_controls(self):
+        from desktop.theme_controller import install
+        install(self.app)
+        music = self.stock.music_model
+        music.beginResetModel()
+        music.tracks = tuple(DeviceSongRow(f'Song {i}', 'Artist', 'WAV', 1234, 60000,
+                                           2, 0, f'/generated/{i}.wav', i, 'iTunes') for i in range(100))
+        music.endResetModel()
+        for pages, page, view in ((self.pages, 1, self.pages.playlist_tree),
+                                  (self.stock, 2, self.stock.playlist_tree),
+                                  (self.stock, 1, self.stock.music_table)):
+            pages.set_page(page)
+            pages.show()
+            if view is pages.playlist_tree:
+                folder = QTreeWidgetItem(view, ['Expanded'])
+                for i in range(100):
+                    child = QTreeWidgetItem(folder, [f'Song {i}'])
+                folder.setExpanded(True)
+                last = view.indexFromItem(child)
+            else:
+                last = music.index(99, 0)
+            for height in (419, 477, 427):
+                pages.resize(1050, height)
+                self.app.processEvents()
+                view.verticalScrollBar().setValue(view.verticalScrollBar().maximum())
+                self.app.processEvents()
+                rect = view.visualRect(last)
+                self.assertEqual(rect.height(), 24)
+                self.assertEqual(rect.bottom(), view.viewport().rect().bottom())
+                self.assertEqual(view.viewport().height(), (view.height() - 26) // 24 * 24)
+
     def test_shared_headers_widths_frame_and_actions_match_stock(self):
         from desktop.theme_controller import install
         install(self.app)

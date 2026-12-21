@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QThread, Signal
 
-from soundbox import engine, rekordbox_db
+from soundbox import engine, metadata, rekordbox_db
 from soundbox.library import Playlist
 from soundbox.export_snapshot import ExportSnapshot, capture_export
 from soundbox.providers import ArtworkProvider, provider_operation
@@ -872,6 +872,8 @@ class ArtFillWorker(QThread):
                 if tid not in excluded_ids and entry.get("fallback") != "excluded-source":
                     continue
                 title,artist=engine.effective_pair(track,self.artist_overrides,self.title_overrides,library=self.lib)
+                if not artist or artist == metadata.UNKNOWN_ARTIST:
+                    continue
                 if entry.get("fallback") == "excluded-source" and entry.get("fallback_artist") == artist:
                     continue
                 snapshot = self.cache.cover_snapshot(tid)
@@ -913,6 +915,8 @@ class ArtFillWorker(QThread):
             if self._stop:
                 break
             title,artist=engine.effective_pair(t,self.artist_overrides,self.title_overrides,library=self.lib)
+            if not artist or artist == metadata.UNKNOWN_ARTIST:
+                continue
             try:
                 with provider_operation(self.provider,lambda:self._stop):
                     res = self.provider.fetch_best(artist, title)

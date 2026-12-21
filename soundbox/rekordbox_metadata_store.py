@@ -25,6 +25,7 @@ from .rekordbox_write import (ConflictError,RecoveryRequired,WriteProofError,_ce
 from .state_io import atomic_bytes,copy_state,sync_dir
 
 FORMAT='soundbox-native-metadata-v1'
+BATCH_FORMAT='soundbox-native-metadata-batch-v1'
 ACK_FORMAT='soundbox-native-metadata-ack-v1'
 AUTHORITY_FORMAT='soundbox-native-metadata-authority-v1'
 PROFILE=planner.LOCAL_PROFILE
@@ -501,7 +502,12 @@ class SourceMetadataStore:
 
     def _record(self):
         try:
-            record=_read_json(self.journal);self._scope(record['request'])
+            record=_read_json(self.journal)
+            if record.get('format')==BATCH_FORMAT:
+                from . import metadata_transaction
+                metadata_transaction.verify(self,record)
+                return record
+            self._scope(record['request'])
             if (record['format']!=self._format or record['source']!=str(self.database)
                     or record['library_id']!=self.authority.library_id or record['profile']!=self.authority.profile
                     or record['schema_sha256']!=self.authority.schema_sha256
@@ -579,7 +585,11 @@ class SourceMetadataStore:
 
     def _recover(self,conn):
         if not self.journal.exists():return None
-        record=self._record();conn.execute('BEGIN IMMEDIATE')
+        record=self._record()
+        if record['format']==BATCH_FORMAT:
+            from . import metadata_transaction
+            return metadata_transaction.recover(self,conn,record)
+        conn.execute('BEGIN IMMEDIATE')
         try:
             self.lease._guard();current=self._snapshot_for(conn,record['request'])
             if self._xml_sha()!=record['xml_sha256']:raise RecoveryRequired('Metadata XML changed during recovery')
@@ -611,35 +621,38 @@ class SourceMetadataStore:
             conn=self.lease._connect()
             try:
                 self._recover(conn);conn.execute('BEGIN')
-                request=request_for(self.authority.library_id,track_id,track_uuid,path,field,value,expected or '',
-                                    operation_id=operation_id)
-                observed=self._snapshot_for(conn,request)
-                if observed['target'] is None:raise ConflictError('The native metadata track is missing')
-                if expected is None:request['expected']=self._value_for(observed,field)
-                if (self.authority.profile==ALBUM_PROFILE and field=='artist' and value!=request['expected']
-                        and observed['target'].get('AlbumID')):
-                    album=_one(conn,'djmdAlbum',observed['target']['AlbumID'])
-                    if album is None:raise ConflictError('The native metadata album is unavailable')
-                    request['album_context']=dict(ID=album['ID'],UUID=album['UUID'],timestamp=_stamp())
-                    request['timestamp']=_stamp();observed=self._snapshot_for(conn,request)
-                if field=='artist':request['artist_pins']={row['ID']:row['UUID'] for row in observed['artists']}
-                if field=='artist' and value and not any(row['Name']==value and
-                        (self.authority.profile!=ALBUM_PROFILE or row['rb_local_deleted']==0) for row in observed['artists']):
-                    seed=new_artist_seed();request['artist_pins'][seed['ID']]=seed['UUID']
-                    context=deepcopy(request.get('album_context'))
-                    if context:context['timestamp']=_stamp()
-                    request=request_for(self.authority.library_id,track_id,track_uuid,path,field,value,request['expected'],
-                        artist_seed=seed,operation_id=request['operation_id'],artist_pins=request['artist_pins'],album_context=context)
-                    observed=self._snapshot_for(conn,request)
-                if self.authority.profile in (RETIREMENT_PROFILE,ALBUM_PROFILE) and field=='artist' and value!=request['expected']:
-                    prior=next((row for row in observed['artists'] if row['ID']==observed['target']['ArtistID']),None)
-                    if prior and prior.get('rb_local_synced')==1 and observed['references'].get(prior['ID'])==1:
-                        request=request_for(self.authority.library_id,track_id,track_uuid,path,field,value,request['expected'],
-                            artist_seed=request['artist_seed'],operation_id=request['operation_id'],artist_pins=request['artist_pins'],
-                            retirement_clock=_stamp(),album_context=request.get('album_context'))
-                self._scope(request);self._plan_for(observed,request,profile=self.authority.profile);self.lease._guard()
-                return request
+                return self._capture_on(conn,track_id,track_uuid,path,field,value,expected,operation_id)
             finally:conn.close()
+
+    def _capture_on(self,conn,track_id,track_uuid,path,field,value,expected,operation_id):
+        request=request_for(self.authority.library_id,track_id,track_uuid,path,field,value,expected or '',
+                            operation_id=operation_id)
+        observed=self._snapshot_for(conn,request)
+        if observed['target'] is None:raise ConflictError('The native metadata track is missing')
+        if expected is None:request['expected']=self._value_for(observed,field)
+        if (self.authority.profile==ALBUM_PROFILE and field=='artist' and value!=request['expected']
+                and observed['target'].get('AlbumID')):
+            album=_one(conn,'djmdAlbum',observed['target']['AlbumID'])
+            if album is None:raise ConflictError('The native metadata album is unavailable')
+            request['album_context']=dict(ID=album['ID'],UUID=album['UUID'],timestamp=_stamp())
+            request['timestamp']=_stamp();observed=self._snapshot_for(conn,request)
+        if field=='artist':request['artist_pins']={row['ID']:row['UUID'] for row in observed['artists']}
+        if field=='artist' and value and not any(row['Name']==value and
+                (self.authority.profile!=ALBUM_PROFILE or row['rb_local_deleted']==0) for row in observed['artists']):
+            seed=new_artist_seed();request['artist_pins'][seed['ID']]=seed['UUID']
+            context=deepcopy(request.get('album_context'))
+            if context:context['timestamp']=_stamp()
+            request=request_for(self.authority.library_id,track_id,track_uuid,path,field,value,request['expected'],
+                artist_seed=seed,operation_id=request['operation_id'],artist_pins=request['artist_pins'],album_context=context)
+            observed=self._snapshot_for(conn,request)
+        if self.authority.profile in (RETIREMENT_PROFILE,ALBUM_PROFILE) and field=='artist' and value!=request['expected']:
+            prior=next((row for row in observed['artists'] if row['ID']==observed['target']['ArtistID']),None)
+            if prior and prior.get('rb_local_synced')==1 and observed['references'].get(prior['ID'])==1:
+                request=request_for(self.authority.library_id,track_id,track_uuid,path,field,value,request['expected'],
+                    artist_seed=request['artist_seed'],operation_id=request['operation_id'],artist_pins=request['artist_pins'],
+                    retirement_clock=_stamp(),album_context=request.get('album_context'))
+        self._scope(request);self._plan_for(observed,request,profile=self.authority.profile);self.lease._guard()
+        return request
 
     def retry_request(self,request):
         """Reconcile before refreshing an uncommitted explicit intent's CAS."""

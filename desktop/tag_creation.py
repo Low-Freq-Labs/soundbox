@@ -280,6 +280,12 @@ class NewSmartPlaylistDialog(QDialog):
 
 class TagCreationMixin:
     def _publish_metadata_library(self,library,changed_ids,*,projected_bindings_owner=None,projected_scope=None):
+        if len(changed_ids) > 1:
+            # Share the existing short burst owner. It restores on idle or
+            # shutdown and leaves externally configured collectors alone.
+            lane = getattr(getattr(self, 'prep_controller', None), 'state_lane', None)
+            if lane is not None:
+                lane.grid_collections.activity()
         self._publish_created_library(library,changed_ids=changed_ids,
             projected_bindings_owner=projected_bindings_owner,projected_scope=projected_scope)
 

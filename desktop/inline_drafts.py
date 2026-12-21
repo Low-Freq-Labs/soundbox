@@ -68,14 +68,18 @@ def _seat(window, view):
     selection = view.selectionModel()
     ordinals = {}
     if view is window.table:
+        from .model import selected_track_rows
+        indexes = (window.model.index(row, 0) for row in selected_track_rows(selection))
         counts = {}
         for at, row in enumerate(window.model._rows):
             identity = row.get('id')
             ordinals[at] = counts.get(identity, 0)
             counts[identity] = ordinals[at] + 1
+    else:
+        indexes = selection.selectedRows()
     return (target_for(window, view, view.currentIndex()),
             frozenset(target_for(window, view, index, ordinal=ordinals.get(index.row()))
-                      for index in selection.selectedRows()))
+                      for index in indexes))
 
 
 def _editor_value(editor):

@@ -117,7 +117,13 @@ class TagDefinitionController(QObject):
             return 'Saved tag changes need attention; intentions are preserved'
         return ''
 
-    def reason(self):
+    def _prepared_display(self, for_display, domain, profile):
+        # A supported domain gives the same enabled presentation whether or
+        # not a legacy grant exists. Missing support still needs that lookup.
+        return (for_display and self._production_permission_admission
+                and not self.tags.native_permission_reason(domain, profile))
+
+    def reason(self, *, for_display=False):
         w = self.window
         attention = attention_reason(w, self._permission_attention)
         if attention:
@@ -135,9 +141,11 @@ class TagDefinitionController(QObject):
         if (not lib or lib.source_kind != 'rekordbox-db' or not self.tags.verified
                 or not lib.source_library_id or not lib.source_tag_categories):
             return 'Refresh the rekordbox library before creating tags'
-        if not self.factory and definitions.load_authority(
-                self.tags.data_root / 'rekordbox-tag-definition-authority.json',
-                Path(lib.source), lib.source_library_id) is None:
+        if (not self.factory
+                and not self._prepared_display(for_display, 'tag-create', definitions.NATIVE_CREATE_PROFILE.profile)
+                and definitions.load_authority(
+                    self.tags.data_root / 'rekordbox-tag-definition-authority.json',
+                    Path(lib.source), lib.source_library_id) is None):
             if self._production_permission_admission:
                 return self.tags.native_permission_reason('tag-create', definitions.NATIVE_CREATE_PROFILE.profile)
             return 'Creating tags is not enabled for this library yet'
@@ -358,7 +366,7 @@ class TagDefinitionController(QObject):
         return bool(legacy and source and (str(source.source),source.source_library_id)==scope
             and legacy.tag_id==tag_id and (tag_uuid is None or legacy.tag_uuid==tag_uuid))
 
-    def rename_reason(self,tag_id=None,tag_uuid=None):
+    def rename_reason(self,tag_id=None,tag_uuid=None,*,for_display=False):
         w=self.window;lib=w.lib
         attention = attention_reason(w, self._permission_attention)
         if attention:
@@ -375,8 +383,10 @@ class TagDefinitionController(QObject):
                 or not lib.source_library_id or not lib.source_tags):return 'Refresh the native library before renaming tags'
         if self._assignments_pending(tag_id,tag_uuid):
             return 'Finish or discard this tag’s pending assignments before renaming it'
-        if not self.rename_factory and tag_rename.load_authority(
-                self.tags.data_root/tag_rename.AUTHORITY_FILE,Path(lib.source),lib.source_library_id) is None:
+        if (not self.rename_factory
+                and not self._prepared_display(for_display, 'tag-rename', tag_rename.NATIVE_RENAME_PROFILE.profile)
+                and tag_rename.load_authority(
+                    self.tags.data_root/tag_rename.AUTHORITY_FILE,Path(lib.source),lib.source_library_id) is None):
             if self._production_permission_admission:
                 return self.tags.native_permission_reason('tag-rename', tag_rename.NATIVE_RENAME_PROFILE.profile)
             return 'Native tag renaming awaits separate acceptance for this library'
@@ -393,7 +403,7 @@ class TagDefinitionController(QObject):
                 definitions.validate_deletion_request(request) if cls._deleting(request)
                 else definitions.validate_request(request))
 
-    def order_reason(self,*,pending=True):
+    def order_reason(self,*,pending=True,for_display=False):
         w=self.window;lib=w.lib
         attention = attention_reason(w, self._permission_attention)
         if attention:
@@ -418,8 +428,10 @@ class TagDefinitionController(QObject):
                 return 'Switch to the original library to finish its tag changes'
         if pending and not self._project_order(lib.source_tags)[1]:
             return 'The source tag identities or order changed; refresh before dragging again'
-        if not self.order_factory and tag_order.load_authority(
-                self.tags.data_root/'rekordbox-tag-order-authority.json',Path(lib.source),lib.source_library_id) is None:
+        if (not self.order_factory
+                and not self._prepared_display(for_display, 'tag-order', tag_order.NATIVE_ORDER_PROFILE.profile)
+                and tag_order.load_authority(
+                    self.tags.data_root/'rekordbox-tag-order-authority.json',Path(lib.source),lib.source_library_id) is None):
             if self._production_permission_admission:
                 return self.tags.native_permission_reason('tag-order', tag_order.NATIVE_ORDER_PROFILE.profile)
             return 'Native tag reordering awaits separate acceptance for this library'
@@ -491,7 +503,7 @@ class TagDefinitionController(QObject):
             result=[by_id[next(iterator)] if tag.category_id==request['category_id'] else tag for tag in result]
         return result,True
 
-    def deletion_reason(self):
+    def deletion_reason(self, *, for_display=False):
         w = self.window
         attention = attention_reason(w, self._permission_attention)
         if attention:
@@ -508,9 +520,11 @@ class TagDefinitionController(QObject):
         if (not lib or lib.source_kind != 'rekordbox-db' or not self.tags.verified
                 or not lib.source_library_id):
             return 'Refresh the rekordbox library before deleting tags'
-        if not self.deletion_factory and definitions.load_deletion_authority(
-                self.tags.data_root / 'rekordbox-tag-definition-delete-authority.json',
-                Path(lib.source), lib.source_library_id) is None:
+        if (not self.deletion_factory
+                and not self._prepared_display(for_display, 'tag-delete', definitions.NATIVE_HISTORY_DELETE_PROFILE.profile)
+                and definitions.load_deletion_authority(
+                    self.tags.data_root / 'rekordbox-tag-definition-delete-authority.json',
+                    Path(lib.source), lib.source_library_id) is None):
             reason = (self.tags.native_permission_reason('tag-delete', definitions.NATIVE_HISTORY_DELETE_PROFILE.profile)
                       if self._production_permission_admission else 'Deleting tags is not enabled for this library yet')
             if reason:

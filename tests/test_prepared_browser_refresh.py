@@ -303,6 +303,17 @@ class PreparedBrowserRefresh(unittest.TestCase):
                 projected_bindings_owner=owner,projected_scope=(str(fresh.source),fresh.source_library_id)))
         self.assertEqual(w.lib.tracks_by_id['2'].source_cue_revision,'fresh')
 
+    def test_projection_without_registered_imports_is_valid_only_while_absent(self):
+        w = self.window
+        w.settings.pop(shared_imports.BINDINGS, None)
+        fresh = replace(w.lib)
+        proof = dict(projected_bindings_owner=shared_imports.NO_BINDINGS,
+                     projected_scope=(str(fresh.source), fresh.source_library_id))
+        with mock.patch('desktop.app.shared_imports.project', side_effect=AssertionError('GUI reprojection')):
+            self.assertTrue(w._on_refresh_done(fresh, prepared_native_ids=('2',), **proof))
+            w.settings[shared_imports.BINDINGS] = []
+            self.assertFalse(w._on_refresh_done(replace(fresh), prepared_native_ids=('2',), **proof))
+
     def test_absent_worker_projection_proof_uses_normal_projection(self):
         w=self.window
         owner=[];w.settings[shared_imports.BINDINGS]=owner
@@ -397,6 +408,16 @@ class PreparedRegistryInputs(unittest.TestCase):
         expected=prepared_browser.registry_inputs(self.library,self.origins,self.overrides)
         self.assertEqual(actual[:2],expected[:2])
         self.previous=actual[2]
+
+    def test_first_origin_seed_retains_equal_rows_and_refreshes_changed_song(self):
+        previous=prepared_browser.registry_inputs(self.library,{},self.overrides)[2]
+        self.library.tracks_by_id['2'].name='New title'
+        result=prepared_browser.registry_inputs(self.library,self.origins,self.overrides,previous)
+        fresh=prepared_browser.registry_inputs(self.library,self.origins,self.overrides)
+        self.assertEqual(result[2]['changed_ids'],frozenset({'2'}))
+        self.assertEqual(result[2]['rows'],fresh[2]['rows'])
+        self.assertEqual(result[:2],fresh[:2])
+        self.assertIsNot(result[2]['rows']['1'][1],self.origins['1'])
 
     def test_unchanged_library_owner_replacement_avoids_repeated_derivation(self):
         self.library=replace(self.library,tracks_by_id=dict(self.library.tracks_by_id))

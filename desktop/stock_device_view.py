@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 from soundbox.manifest import composite_library_counts
 
 from .devices import human
+from .browser_scrollbar import BrowserRows
 from .device_playlists import create_playlist_page, duration_column_width
 from .trees import BrowserDetailTree, TrackBrowserTree, _start_chip_drag
 from . import theme
@@ -541,8 +542,10 @@ class StockIpodPages(QWidget):
         self.music_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.music_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.music_table.verticalHeader().setVisible(False)
-        self.music_table.verticalHeader().setDefaultSectionSize(24)
+        self.music_table.setShowGrid(False)
+        BrowserRows(self.music_table)
         music_header = self.music_table.horizontalHeader()
+        music_header.setFixedHeight(26)
         music_header.setDefaultAlignment(Qt.AlignCenter)
         music_header.setStretchLastSection(False)
         music_header.setSectionResizeMode(QHeaderView.Interactive)
@@ -620,7 +623,7 @@ class StockIpodPages(QWidget):
         tree.setObjectName("StockDeviceDetails")
         tree.setHeaderLabels([title, "Details"])
         tree.setAlternatingRowColors(True)
-        tree.setUniformRowHeights(True)
+        BrowserRows(tree)
         tree.setSelectionMode(QAbstractItemView.NoSelection)
         tree.header().setDefaultAlignment(Qt.AlignCenter)
         tree.header().setFixedHeight(26)

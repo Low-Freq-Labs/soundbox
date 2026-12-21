@@ -128,7 +128,7 @@ def _owned_inactive_journal(database: Path, recovery_root: Path, library_id: str
                                        'soundbox-native-registration-v1','soundbox-native-removal-v1',
                                        'soundbox-native-media-locator-v1', 'soundbox-native-tag-definitions-v1',
                                        'soundbox-native-tag-definition-delete-v1', 'soundbox-native-tag-repair-v1',
-                                       'soundbox-native-metadata-v1', 'soundbox-native-album-pilot-v1',
+                                       'soundbox-native-metadata-v1', 'soundbox-native-metadata-batch-v1', 'soundbox-native-album-pilot-v1',
                                        'soundbox-native-genre-pilot-v1', 'soundbox-native-label-pilot-v1',
                                        'soundbox-native-scalar-pilot-v1',
                                        'soundbox-native-metadata-field-v1',
@@ -194,13 +194,20 @@ def _connect(path: Path, *, create: bool = False, readonly: bool = False):
         raise
 
 
+def _check_private_backup(conn) -> None:
+    # Full index validation revisits encrypted pages repeatedly. Allow up to
+    # 64 MiB of page cache on this short-lived private connection only.
+    conn.execute("PRAGMA main.cache_size = -65536")
+    _integrity(conn)
+
+
 def _backup(source: Path, destination: Path) -> None:
     src = _connect(source, readonly=True)
     try:
         dst = _connect(destination, create=True)
         try:
             src.backup(dst)
-            _integrity(dst)
+            _check_private_backup(dst)
         finally:
             dst.close()
     finally:
@@ -262,7 +269,7 @@ def _standalone_capture(captured: Path, baseline: Path, standalone_digest: list[
     try:
         if conn.execute('PRAGMA journal_mode').fetchone() not in (('delete',), ('wal',)):
             return False
-        _integrity(conn)
+        _check_private_backup(conn)
         _identity(conn)
     finally:
         conn.close()

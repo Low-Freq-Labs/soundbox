@@ -70,6 +70,58 @@ class BrowserColumnLayouts(unittest.TestCase):
         QTest.mouseMove(header.viewport(),end,10)
         QTest.mouseRelease(header.viewport(),Qt.LeftButton,Qt.NoModifier,end);self.settle()
 
+    def test_browser_shows_only_whole_rows_through_resize_and_scroll(self):
+        from desktop.theme_controller import install
+        install(self.app)
+        w = self.window
+        tracks = {str(i): Track(str(i), f'Song {i}', f'Artist {i}', f'file:///fixture/{i}.wav')
+                  for i in range(100)}
+        w.lib = replace(w.lib, tracks_by_id=tracks)
+        w._apply_loaded_library()
+        w._show_collection()
+        for view in (w.table, w.artists_view):
+            if view is w.artists_view:
+                w._show_artists()
+            for height in (890, 851, 917):
+                w.resize(1295, height)
+                self.settle()
+                for surface in (view, w.tree, w.device_tree):
+                    viewport = surface.viewport()
+                    available = surface.contentsRect().bottom() + 1 - viewport.y()
+                    self.assertEqual(viewport.height(), available // 24 * 24)
+                bar = view.verticalScrollBar()
+                self.assertGreater(bar.maximum(), 1)
+                for offset in (0, 1, bar.maximum()):
+                    bar.setValue(offset)
+                    self.settle()
+                    rect = view.viewport().rect()
+                    last = view.indexAt(QPoint(32, rect.bottom()))
+                    self.assertTrue(last.isValid())
+                    self.assertEqual(view.visualRect(last).height(), 24)
+                    self.assertEqual(view.visualRect(last).bottom(), rect.bottom())
+                self.assertEqual(last.row(), view.model().rowCount() - 1)
+
+    def test_device_files_resize_around_horizontal_scrollbar(self):
+        from desktop.theme_controller import install
+        install(self.app)
+        w = self.window
+        view = w.fs_view
+        w.stack.setCurrentIndex(1)
+        w.device_content_stack.setCurrentWidget(view)
+        self.settle()
+        self.assertTrue(view.isVisible())
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        self.settle()
+        self.assertTrue(view.horizontalScrollBar().isVisible())
+        for extra in range(24):
+            w.resize(1300, 857 + extra)
+            self.settle()
+            height = view.height() - 26 - view.horizontalScrollBar().height()
+            self.assertEqual(view.viewport().height(), height // 24 * 24)
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.settle()
+        self.assertEqual(view.viewport().height(), (view.height() - 26) // 24 * 24)
+
     def test_real_table_header_drag_preserves_rows_selection_and_independent_device_columns(self):
         w=self.window;w.table.selectRow(1);selected=w._selected_ids();rows=w.model._all_rows
         from desktop.theme_controller import install

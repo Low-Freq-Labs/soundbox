@@ -627,7 +627,7 @@ class TagEditController(TagAssignmentIntents, QObject):
             if authority is None:
                 raise RuntimeError('Tag order recovery needs its separately accepted library authority; evidence preserved')
             TagOrderStore(authority, root).recover()
-        elif record.get('format') == 'soundbox-native-metadata-v1':
+        elif record.get('format') in ('soundbox-native-metadata-v1', 'soundbox-native-metadata-batch-v1'):
             from soundbox.rekordbox_metadata_store import SourceMetadataStore, load_authority as metadata_authority
             authority = metadata_authority(self.data_root / 'rekordbox-metadata-authority.json',
                                            Path(lib.source), lib.source_library_id)

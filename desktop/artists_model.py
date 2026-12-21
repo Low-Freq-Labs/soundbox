@@ -23,6 +23,8 @@ _ROLES = (_DISPLAY, _EDIT, _ALIGNMENT, ARTIST_ROLE, ARTIST_IDS_ROLE, ARTIST_TRAC
 _CENTER = int(Qt.AlignHCenter | Qt.AlignVCenter)
 _RIGHT = int(Qt.AlignRight | Qt.AlignVCenter)
 _DISPLAY_ROLES = (_DISPLAY, _EDIT)
+_GROUP_FLAGS = Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled
+_TRACK_FLAGS = _GROUP_FLAGS | Qt.ItemIsEditable
 
 
 class ArtistItem:
@@ -287,8 +289,7 @@ class ArtistsModel(QAbstractItemModel):
     def flags(self, index):
         if not index.isValid():
             return Qt.NoItemFlags
-        flags = Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled
-        return flags | Qt.ItemIsEditable if index.internalId() else flags
+        return _TRACK_FLAGS if index.internalId() else _GROUP_FLAGS
 
     def setData(self, index, value, role=Qt.EditRole):
         if role != Qt.EditRole or not index.isValid():

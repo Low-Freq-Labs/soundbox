@@ -5,6 +5,47 @@ The supported application family is strictly parsed rekordbox 6.x. Unknown
 versions, mixed majors, 7.x, unsupported schemas and unsupported row states remain
 guarded. A version-family match does not replace source or protocol validation.
 
+## Browser rows
+
+Collection, Artists, the sidebar and device lists scroll in 24-point rows.
+Resizing leaves any unused space below the last complete row. The header,
+footer and device actions stay in place.
+
+## Artist profile artwork
+
+**Set cover art to artist profile** uses the picture shown in **Artist pictures**
+for the same displayed artist. If no saved profile picture is available, SoundBox
+tries the online profile lookup. Only the selected track receives the manual cover.
+
+## Missing recordings
+
+An orange ! before a title in Collection, playlists or Artists opens **Relocate
+Missing File**. You can also right-click the missing track. In Collection and
+playlists, **Relocate Missing File** appears directly below **Analyze Track**.
+The marker is a decoration. It never enters the title, editor,
+search index or export. Background file checks do not open audio for playback.
+
+**Find Automatically** searches nearby folders and Spotlight. A single native
+candidate with matching title, duration and sample rate reconnects without
+another prompt. Tag edits that change file size alone do not prevent a match.
+For multiple candidates or an uncertain match, review the file name, folder
+and modification date. **Choose File** opens the macOS picker for a renamed
+recording. Select **Relocate** to use the reviewed file.
+
+The header shows the missing song’s saved artwork. One player previews the
+selected file. Switching rows during playback starts the new preview. Switching
+while paused stays silent. **Show location** starts collapsed and stays open
+across row changes until hidden or the dialog closes. Space for the path is
+reserved so the window and buttons stay put. Long paths end in an ellipsis on
+the second line. Hover to see the full path. The track ID, cues and
+playlists stay attached. The audio files stay in place.
+
+Native repair needs the selected library’s locator permission and a closed
+rekordbox. It rechecks the missing path, selected recording, format, duration,
+known sample rate and row ownership through the locator journal and readback.
+Shared import bindings and redirected native paths require repair in rekordbox.
+Unregistered local imports retain their saved audio digest and local save checks.
+
 ## Everyday metadata
 
 The editable everyday fields are Title, Artist, Album, Genre, Year, Comments,

@@ -9,6 +9,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
+import threading
+import time
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, Sequence
@@ -68,6 +70,18 @@ def capture(library,*,titles,artists,aliases,settings):
     return raw
 
 
+def planning_tracks(tracks):
+    """Give UI callbacks a chance to run during CPU-heavy worker passes."""
+    if threading.current_thread() is threading.main_thread():
+        yield from tracks
+        return
+    for index,track in enumerate(tracks):
+        if index and index % 16 == 0:
+            # A zero sleep can immediately reclaim the interpreter on macOS.
+            time.sleep(0.0001)
+        yield track
+
+
 def build(raw,*,migration_id=None,include_equal=False):
     """Compute both intended fields once. Unknown identities never become new songs."""
     if type(raw) is not bytes or len(raw)>_MAX_BYTES:raise ValueError('Invalid frozen metadata payload')
@@ -83,10 +97,11 @@ def build(raw,*,migration_id=None,include_equal=False):
             raise ValueError('Invalid frozen source curation')
     derivation=data.get('derivation',{})
     def inputs(track):
+        if derivation=={}:return track
         return derivation.get(_sha([data['scope'],track['local_id'],track['native_id'],track['uuid'],track['path']]),track)
     bases=[(artists[t['local_id']].strip() if artists.get(t['local_id'],'').strip() else
             metadata.derive_artist(inputs(t)['name'],inputs(t)['artist'])[0]
-            if cleanup_mode=='clean' else inputs(t)['artist']) for t in tracks]
+            if cleanup_mode=='clean' else inputs(t)['artist']) for t in planning_tracks(tracks)]
     trusted=[inputs(t)['artist'] for t in tracks if inputs(t)['artist']]+[value for value in artists.values() if value.strip()]
     registry=metadata.build_registry(bases,trusted,aliases,cleanup_enabled=cleanup_mode=='clean')
     junk=metadata.junk_patterns(data['rules_off'],data['words'])
@@ -97,7 +112,7 @@ def build(raw,*,migration_id=None,include_equal=False):
         raise ValueError('Invalid source-truth migration identity')
     targets={};order=[];unresolved=[];counts:Counter[str]=Counter()
     local_ids=set()
-    for track in tracks:
+    for track in planning_tracks(tracks):
         local=track['local_id']
         derived=inputs(track)
         pair=metadata.cleanup_credit_pair(derived['name'],derived['artist'],registry=registry) if cleanup_mode=='clean' else None

@@ -24,9 +24,10 @@ class _Scrubber(QSlider):
 class ReviewPlayer(QWidget):
     stopped = Signal()
 
-    def __init__(self, parent=None, *, player=None, start=None):
+    def __init__(self, parent=None, *, player=None, start=None, scrubber=None, owns_source=None):
         super().__init__(parent)
         self.player, self.start = player, start
+        self.owns_source = owns_source
         self._track = None
         self._owned = False
         self._closed = False
@@ -39,7 +40,7 @@ class ReviewPlayer(QWidget):
         self.play.setAccessibleName("Play or pause review track")
         self.play.clicked.connect(self._toggle)
         layout.addWidget(self.play)
-        self.scrub = _Scrubber(Qt.Horizontal)
+        self.scrub = scrubber if scrubber is not None else _Scrubber(Qt.Horizontal)
         self.scrub.setRange(0, 0)
         self.scrub.setMinimumWidth(70)
         self.scrub.setAccessibleName("Review track position")
@@ -58,23 +59,30 @@ class ReviewPlayer(QWidget):
             player.playback_error.connect(self._failed)
         self._sync()
 
-    def set_track(self, tid):
+    def set_track(self, tid, *, follow_playback=False):
         if tid != self._track:
+            resume = follow_playback and self._state().get('requested')
             self._stop()
             self._track = tid
             self._error = ""
+            if resume and tid is not None:
+                self._toggle()
+                return
         self._sync()
 
     def _stop(self):
         if self._owned:
             self._owned = False
-            self.player.pause()
+            if self.owns_source is None or self.owns_source():
+                self.player.pause()
             self.stopped.emit()
 
     def _toggle(self):
         if self._closed or self._track is None or self.player is None:
             return
         self._error = ""
+        if self._owned and self.owns_source is not None and not self.owns_source():
+            self._stop()
         if not self._owned:
             self._owned = True
             try:
@@ -95,7 +103,7 @@ class ReviewPlayer(QWidget):
 
     def _state(self):
         state = self.player.review_transport_state() if self.player is not None else {}
-        if not self._owned:
+        if not self._owned or (self.owns_source is not None and not self.owns_source()):
             return {}
         if state.get("track_id") != self._track:
             return dict(state, requested=True, loading=True, position=0, duration=0)

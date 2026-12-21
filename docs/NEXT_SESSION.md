@@ -1,8 +1,8 @@
 # Current scope
 
-The [installed baseline](HANDOFF.md) is ready for Sonny to test. It records
-the verified app, release checks and known limits. There is no pending
-release work. Resume from Sonny's feedback or explicit requests.
+Sonny is testing [installed build 247](HANDOFF.md). Keep it installed until
+he requests another build. No release work is pending. Resume from his
+feedback or explicit requests.
 
 Preserve partial-cancel journals and any unretired rollback payloads.
 Their original disposal evidence was never persisted. Never reconstruct disposal

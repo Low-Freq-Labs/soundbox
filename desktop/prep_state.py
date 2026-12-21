@@ -60,7 +60,7 @@ def _binding(window, tid):
 
 
 class _GridCollections:
-    """Space full-heap scans during bursts of short-lived beat rows.
+    """Space full-heap scans during bulk grid edits and metadata publication.
 
     The collector is interpreter-wide. Only borrow the pinned interpreter's
     default thresholds. Never disable collection or change its younger cycles.
@@ -75,12 +75,12 @@ class _GridCollections:
         self.timer.timeout.connect(self.restore)
         parent.destroyed.connect(self.restore)
 
-    def activity(self):
+    def activity(self, *, quiet_ms=1000):
         if not self._owned and gc.isenabled() and gc.get_threshold() == self._normal:
             gc.set_threshold(*self._burst)
             self._owned = True
         if self._owned:
-            self.timer.start(1000)
+            self.timer.start(max(quiet_ms, self.timer.remainingTime()))
 
     def restore(self):
         if self._owned and gc.get_threshold() == self._burst:

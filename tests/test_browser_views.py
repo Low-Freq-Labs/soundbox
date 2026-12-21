@@ -39,6 +39,43 @@ class PreparedViews(unittest.TestCase):
             capture_signature=True, retained_views=retained,
             retained_signature=retained.signature if retained is not None else None)
 
+    def test_synchronous_refresh_retains_exact_occurrences_and_invalidates_old_queries(self):
+        first = self.prepare()
+        original = first.native['p']
+        original.filtered['old'] = [original.rows[0]]
+        self.rows['1']['title'] = 'Revised'
+        def refresh(previous):
+            return BrowserViews(self.library, 2, self.rows, ['1', '2'], {},
+                sort_keys={}, previous=previous, updates={'1': self.rows['1']})
+        second = refresh(first)
+        self.assertIs(second.native['p'], original)
+        self.assertEqual(original.filtered, {})
+        self.assertEqual([row['title'] for row in original.rows], ['Revised','Alpha','Revised'])
+        self.assertEqual(second.collection.order_ids, ('1','2'))
+        self.library.source_playlist_catalog['members'][2]['UUID'] = 'replacement'
+        third = refresh(second)
+        self.assertIsNot(third.native['p'], original)
+        self.assertIs(third.native['p'].rows[0], original.rows[0])
+        self.assertEqual(third.native['p'].rows[2]['_native_membership']['UUID'], 'replacement')
+        self.assertEqual(original.rows[2]['_native_membership']['UUID'], 'u2')
+
+    def test_unchanged_results_keep_query_and_only_affected_playlists_refresh(self):
+        def build(previous=None):
+            return BrowserViews(self.library,1,self.rows,['2','1'],{'Only':['1']},
+                sort_keys={},previous=previous,updates={'2': self.rows['2']})
+        first=build()
+        first.native['p'].filtered['alpha']=[first.native['p'].rows[1]]
+        first.custom['Only'].filtered['zed']=[first.custom['Only'].rows[0]]
+        same=build(first)
+        self.assertEqual(same.collection.revision,0)
+        self.assertIn('alpha',same.native['p'].filtered)
+        self.rows['2']['title']='Renamed'
+        updated=build(same)
+        self.assertEqual(updated.collection.revision,1)
+        self.assertEqual(updated.native['p'].filtered,{})
+        self.assertIn('zed',updated.custom['Only'].filtered)
+        self.assertEqual(updated.custom['Only'].revision,0)
+
     def test_native_duplicates_keep_distinct_pins_and_share_only_display_cells(self):
         before = deepcopy(self.library.source_playlist_catalog)
         views = self.prepare()
@@ -77,6 +114,14 @@ class PreparedViews(unittest.TestCase):
                 self.assertTrue(all('_native_membership' not in row for row in projection.rows))
                 self.assertTrue(all(not isinstance(row, OccurrenceRow) for row in projection.rows))
                 self.assertEqual(self.library.source_playlist_catalog, before)
+
+    def test_repeated_slots_follow_track_number_and_stop_when_members_run_out(self):
+        members = self.library.source_playlist_catalog['members']
+        members.insert(0, dict(members[-1], ID='m3', UUID='u3', TrackNo=4))
+        self.library.playlists[0].keys.extend(['1', '1', '2'])
+        rows = self.prepare().native['p'].rows
+        self.assertEqual([row.get('_native_membership', {}).get('ID') for row in rows],
+                         ['m0', 'm1', 'm2', 'm3', None, None])
 
     def test_partial_native_facts_never_invent_or_shift_duplicate_occurrence_pins(self):
         self.library.source_playlist_catalog['members'][0].pop('UUID')

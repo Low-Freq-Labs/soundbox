@@ -13,15 +13,19 @@ def same_art_source(first: str, second: str) -> bool:
     Other providers retain their exact query/path semantics. This only suppresses
     redundant review suggestions; it never establishes publisher trust.
     """
-    def key(url):
-        try:
-            parsed = urlsplit(url)
-            if parsed.hostname in ("soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"):
-                return ("soundcloud", unquote(parsed.path).strip("/").casefold())
-        except ValueError:
-            pass
-        return url.rstrip("/")
-    return bool(first and second and key(first) == key(second))
+    return bool(first and second and art_source_key(first) == art_source_key(second))
+
+
+def art_source_key(url: str):
+    """Canonical upload identity for source comparison and Likes membership."""
+    try:
+        parsed = urlsplit(url)
+        if parsed.hostname in ("soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"):
+            return ("soundcloud", unquote(parsed.path).strip("/").casefold())
+    except ValueError:
+        pass
+    return url.rstrip("/")
+
 
 
 def account_name(url: str) -> str:
@@ -55,9 +59,10 @@ def parse_exclusions(raw: object) -> tuple[str, ...]:
     return tuple(raw["accounts"])
 
 
-_PRODUCT = r"(?:dubplates?|plates?|dubs?|dubz)"
-_ROLE = r"(?:resellers?|dealers?|sellers?|selling|resales?|shops?|stores?|market(?:place)?s?|traders?|trading|sales)"
+_PRODUCT = r"(?:(?:dub)?pl(?:[a4]t[e3]|8)[sz]?|dub[sz]?)"
+_ROLE = r"(?:(?:re)?s[e3]ll(?:[e3]r[sz]?|ing|[sz])|dealers?|resales?|shops?|stores?|market(?:place)?s?|traders?|trading|sales)"
 _SELLER = re.compile(_PRODUCT + _ROLE + "|" + _ROLE + _PRODUCT)
+_SELLER_WORD = re.compile(r"(?:^|[\W_])(?:re)?s[e3]ll[e3]r[sz]?(?:$|[\W_])", re.I)
 
 
 def excluded_source(uploader: str = "", url: str = "", *,
@@ -70,4 +75,5 @@ def excluded_source(uploader: str = "", url: str = "", *,
     handles = {account_name(url), account_name(uploader_url)} - {""}
     excluded = {name.casefold() for name in excluded_accounts}
     return bool(handles & excluded or any(
-        _SELLER.search(_compact(name)) for name in (uploader, *handles) if name))
+        _SELLER.search(_compact(name)) or _SELLER_WORD.search(name)
+        for name in (uploader, *handles) if name))

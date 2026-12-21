@@ -103,6 +103,27 @@ class TagWindowPreferences(unittest.TestCase):
                                 for tag in self.w.lib.source_tags]
         self.w._sync_tags()
 
+    def test_tag_display_uses_supported_domains_but_actions_still_read_grants(self):
+        self.native_categories()
+        controller = self.w.tag_definition_controller
+        with mock.patch.object(self.w.tag_controller, 'native_permission_reason', return_value='') as reason:
+            for method, loader in (
+                    (controller.reason, 'definitions.load_authority'),
+                    (controller.rename_reason, 'tag_rename.load_authority'),
+                    (controller.order_reason, 'tag_order.load_authority'),
+                    (controller.deletion_reason, 'definitions.load_deletion_authority')):
+                with self.subTest(loader=loader), mock.patch(
+                        'desktop.tag_creation_controller.' + loader, return_value=None) as load:
+                    reason.return_value = ''
+                    self.assertEqual(method(for_display=True), '')
+                    load.assert_not_called()
+                    self.assertEqual(method(), '')
+                    load.assert_called_once()
+                    reason.return_value = 'checking'
+                    load.reset_mock()
+                    self.assertEqual(method(for_display=True), 'checking')
+                    load.assert_called_once()
+
     def test_native_order_ignores_view_preferences_and_requires_separate_acceptance(self):
         self.native_categories();w=self.w
         context=(str(w.lib.source),w.lib.source_kind,w.lib.source_library_id)

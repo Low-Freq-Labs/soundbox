@@ -30,9 +30,25 @@ The default is **Keep my titles and artists as they are**. Cleanup is an explici
 choice with examples derived from that library. Keep original still allows manual
 metadata edits and artist aliases.
 
-Supported cleanup writes persist to the shared rekordbox DB through the same
-intent, writer, readback and ACK path as other metadata edits. A local overlay is
-not completion. Cleanup does not rewrite source audio tags or audio bytes.
+Saving the setup choice alone does not enqueue a library-wide rewrite. When a
+bulk cleanup is started, the state worker saves its plan, targets and artist
+origins together before the writer can start. A failed publication retains the
+captured inputs for retry. Recording unchanged artist origins preserves prepared
+browser rows. Each refresh can reuse its validated receipt list for display
+while the writer and recovery paths check their own inputs independently.
+The full SQLite integrity check on each private recovery copy uses a temporary
+64 MiB page cache target. It closes with the verification connection and leaves
+the source database settings unchanged.
+
+For a fresh, uninterrupted cleanup, SoundBox groups up to 64 title and artist
+fields, keeping each song together. It rehearses the edits on a private copy
+and saves the exact requests before changing rekordbox. Each group shares one
+recovery backup, one SQLite commit and one full library readback. SoundBox
+checks each edit in queue order, stages acknowledgements in a loop and saves
+them together. Retiring the callback releases the group readback without
+waiting for a full garbage collection.
+Manual edits, retries and interrupted queues retain individual receipt handling.
+Cleanup leaves source audio tags and audio bytes untouched.
 
 Featured credits belong in Title with the primary artist in Artist; direct
 collaborations remain in Artist. Planning retains the original pair before

@@ -13,6 +13,7 @@ ArtCache.store_ok, which normalizes everything to Rockbox-safe baseline JPEG).
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from PySide6.QtCore import QSize, Qt, QThread, Signal
 from PySide6.QtGui import QIcon, QPixmap
@@ -21,11 +22,20 @@ from PySide6.QtWidgets import (
     QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget,
 )
 
+from soundbox.art_sources import art_source_key
 from soundbox.providers import ArtworkProvider, provider_operation
 from .task_owner import TaskOwner
 
 _COLS = 4
 _THUMB = 150  # grid icon size; we download the light t200 variant for the grid
+
+
+class _CoverScroll(QScrollArea):
+    resized = Signal(int)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.resized.emit(self.viewport().width())
 
 
 class _CandidateSearch(QThread):
@@ -47,9 +57,58 @@ class _CandidateSearch(QThread):
     def stop(self):
         self._stop = True
 
+    def _preview(self, candidate):
+        if self._stop:
+            return None
+        try:
+            with provider_operation(self.provider, lambda: self._stop, timeout=10):
+                return self.provider.preview_image(candidate)
+        except Exception:
+            return None
+
+    def _picker(self):
+        sources, thumbnails = set(), set()
+        count = 0
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="cover-preview") as pool:
+            def show_batch(candidates):
+                nonlocal count
+                jobs = {}
+                for candidate in candidates:
+                    if self._stop or count + len(jobs) >= 12:
+                        break
+                    source = art_source_key(candidate.get("url") or "")
+                    thumb = candidate.get("thumb")
+                    if source in sources or thumb in thumbnails:
+                        continue
+                    if source:
+                        sources.add(source)
+                    if thumb:
+                        thumbnails.add(thumb)
+                    jobs[pool.submit(self._preview, candidate)] = candidate
+                for job in as_completed(jobs):
+                    if self._stop:
+                        return
+                    if image := job.result():
+                        self.found.emit(jobs[job], bytes(image))
+                        count += 1
+
+            try:
+                with provider_operation(self.provider, lambda: self._stop, timeout=25):
+                    stream = getattr(self.provider, "picker_candidates", None)
+                    if callable(stream):
+                        stream(self.artist, self.title, show_batch, lambda: self._stop or count >= 12)
+                    else:
+                        show_batch(self.provider.search_candidates(self.artist, self.title))
+            except Exception:
+                pass  # Preserve earlier batches and the local file/URL choices.
+        if not self._stop:
+            self.done.emit(count)
+
     def run(self):
         if self._stop:
             return
+        if self.accept_preview is None and self.limit is None:
+            return self._picker()
         try:
             with provider_operation(self.provider,lambda:self._stop):
                 cands = self.provider.search_candidates(self.artist, self.title)
@@ -84,7 +143,9 @@ class ArtPickerDialog(QDialog):
                  provider: ArtworkProvider | None = None):
         super().__init__(parent)
         self.setWindowTitle("Choose cover art")
-        self.resize(740, 560)
+        self.resize(810, 620)
+        self._columns = _COLS
+        self._buttons = []
         self.provider = provider
         self.choice: dict | None = None
         self._count = 0
@@ -100,9 +161,12 @@ class ArtPickerDialog(QDialog):
 
         grid_host = QWidget()
         self.grid = QGridLayout(grid_host)
+        self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setSpacing(8)
         self.grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        scroll = QScrollArea()
+        scroll = _CoverScroll()
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.resized.connect(self._reflow)
         scroll.setWidgetResizable(True)
         scroll.setWidget(grid_host)
         v.addWidget(scroll, 1)
@@ -154,6 +218,15 @@ class ArtPickerDialog(QDialog):
         self._tasks.stop()
         super().closeEvent(ev)
 
+    def _reflow(self, width):
+        gap = self.grid.spacing()
+        columns = max(1, min(_COLS, (width + gap) // (_THUMB + 20 + gap)))
+        if columns == self._columns:
+            return
+        self._columns = columns
+        for index, button in enumerate(self._buttons):
+            self.grid.addWidget(button, *divmod(index, columns))
+
     def _add_candidate(self, cand: dict, img: bytes):
         if self._tasks.stopping:
             return
@@ -166,18 +239,19 @@ class ArtPickerDialog(QDialog):
         btn.setIconSize(QSize(_THUMB, _THUMB))
         btn.setFixedSize(_THUMB + 20, _THUMB + 52)
         t, u = cand["title"], cand["uploader"]
-        btn.setText(f"{t[:22]}…" if len(t) > 23 else t)
+        btn.setText(btn.fontMetrics().elidedText(t, Qt.ElideRight, _THUMB).replace("&", "&&"))
         liked = "Liked on SoundCloud\n" if cand.get("liked") else ""
         btn.setToolTip(f"{liked}{t}\nby {u}\n{cand['url']}")
         btn.clicked.connect(lambda _=False, c=cand: self._use_thumb(c))
-        self.grid.addWidget(btn, self._count // _COLS, self._count % _COLS)
+        self._buttons.append(btn)
+        self.grid.addWidget(btn, *divmod(self._count, self._columns))
         self._count += 1
         self.status.setText(f"{self._count} result(s) — click one, or use a URL/file below")
 
     def _search_done(self, n: int):
         if self._tasks.stopping:
             return
-        if n == 0:
+        if not self._count:
             self.status.setText("No SoundCloud results — paste a track URL or choose a file.")
 
     def _use_thumb(self, cand: dict):

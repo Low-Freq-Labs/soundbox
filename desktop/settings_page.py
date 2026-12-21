@@ -448,9 +448,9 @@ class SettingsPageMixin:
         review.clicked.connect(self._open_art_review)
         gl.addWidget(self._settings_row(
             "Review existing cover artwork", review,
-            "Suggested highlights flagged sources and different matches. All "
-            "lets you browse every cover. Approve changes one track at a time, "
-            "with recoverable originals; existing artwork stays protected."))
+            "Compare covers with your synced Likes and saved results. "
+            "Use More for online searches. Each replacement needs your approval "
+            "and keeps the original available for undo."))
         cat = QPushButton("Open catalog…"); cat.setCursor(Qt.PointingHandCursor)
         cat.clicked.connect(self._open_artist_catalog)
         gl.addWidget(self._settings_row(

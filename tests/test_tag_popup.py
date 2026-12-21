@@ -229,10 +229,14 @@ class TagPopupBrowsing(unittest.TestCase):
         controller = SimpleNamespace(lib=win.lib, verified=True, reason=mock.Mock(return_value=''),
             selected_tags=mock.Mock(return_value=[set()]), request=mock.Mock(return_value=True),
             probe=mock.Mock(), footer_status_text='', status_text='')
-        definitions = SimpleNamespace(reason=lambda:'', deletion_reason=lambda:'', rename_reason=lambda:'',
+        def available(*, for_display):
+            self.assertTrue(for_display)
+            return ''
+
+        definitions = SimpleNamespace(reason=available, deletion_reason=available, rename_reason=available,
             assignment_reason=lambda *_args:'',
             native_order=lambda tags:list(tags),
-            order_reason=lambda:'Native order is not admitted by this assignment fixture')
+            order_reason=lambda *, for_display: 'Native order is not admitted by this assignment fixture')
         dev = '/generated/no-device-io'
         command = SimpleNamespace(target=SimpleNamespace(path=dev))
         owner = SimpleNamespace(active=SimpleNamespace(command=command))

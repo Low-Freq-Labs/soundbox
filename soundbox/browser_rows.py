@@ -158,6 +158,19 @@ class RowStore(Mapping):
     def __len__(self):
         return len(self._handles)
 
+    def patch_changed(self, updates):
+        """Retain search text and row ownership for identical displayed cells."""
+        prepared = {}
+        for identity, cells in updates.items():
+            fresh = _cells(identity, cells)
+            old = self._box.data[identity]
+            if len(fresh) != len(old) - ('_hay' in old) or any(
+                    key not in old or type(old[key]) is not type(value) or old[key] != value
+                    for key,value in fresh.items()):
+                prepared[identity] = fresh
+        self._box.data.update(prepared)
+        return prepared.keys()
+
     def patch(self, updates):
         if not isinstance(updates, Mapping):
             raise ValueError('Browser row updates require an identity mapping')

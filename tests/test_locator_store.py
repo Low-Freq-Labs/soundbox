@@ -35,6 +35,81 @@ class LocatorWrites(unittest.TestCase):
         self.tracks=[dict(id='1',uuid='uuid-one',before_path='/never/open.wav',target=str(self.target),original=str(self.original),
             before_sha256=locator._sha(self.original),after_sha256=locator._sha(self.target))]
 
+    def missing_recording(self):
+        from soundbox.native_media import capture_media
+        old = self.root / 'old name.wav'
+        db = _connect(self.source / 'master.db')
+        try:
+            db.execute("UPDATE djmdContent SET FileType=11, Length=1, FolderPath=? WHERE ID='1'", (str(old),))
+        finally:
+            db.close()
+        return old, capture_media(self.target, self.root)
+
+    def test_reconnect_renamed_recording_preserves_native_row_and_recovers_commit(self):
+        old, media = self.missing_recording()
+        before = self.snapshot()
+        def fail(phase):
+            if phase == 'committed':
+                raise RuntimeError('interrupted')
+        with mock.patch.object(locator, '_fault', fail), self.assertRaisesRegex(RuntimeError, 'interrupted'):
+            self.writer.reconnect('1', 'uuid-one', str(old), media)
+        self.assertEqual(locator.LocatorStore(self.authority, self.root/'data').recover(), 'committed')
+        db = _connect(self.source/'master.db', readonly=True)
+        try:
+            row = locator.encoded_row(db, 'djmdContent', '1')
+            self.assertEqual((row['FolderPath'], row['FileNameL'], row['UUID'], row['FileType']),
+                             (str(self.target), self.target.name, 'uuid-one', 11))
+        finally:
+            db.close()
+        after = self.snapshot()
+        for table, value in before['tables'].items():
+            if table not in ('agentRegistry', 'djmdContent'):
+                self.assertEqual(after['tables'][table], value)
+        self.assertFalse(old.exists())
+
+    def test_returned_original_and_replaced_candidate_block_reconnect(self):
+        old, media = self.missing_recording()
+        before = self.snapshot()
+        wave(old)
+        with self.assertRaises(ConflictError):
+            self.writer.reconnect('1', 'uuid-one', str(old), media)
+        old.unlink()
+        wave(self.target, seconds=4)
+        with self.assertRaises(ConflictError):
+            self.writer.reconnect('1', 'uuid-one', str(old), media)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_reconnect_rejects_sample_rate_drift_and_wrong_duration_before_sql(self):
+        from soundbox.native_media import capture_media
+        old, media = self.missing_recording()
+        db = _connect(self.source/'master.db')
+        try:
+            db.execute("UPDATE djmdContent SET SampleRate=44100 WHERE ID='1'")
+        finally:
+            db.close()
+        before = self.snapshot()
+        for facts in (dict(rate=48000), dict(seconds=2)):
+            wave(self.target, **facts)
+            media = capture_media(self.target, self.root)
+            with self.assertRaisesRegex(ConflictError, 'sample rate'):
+                self.writer.reconnect('1', 'uuid-one', str(old), media)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_original_returns_during_reconnect_and_rollback_can_retire(self):
+        old, media = self.missing_recording()
+        before = self.snapshot()
+        def returned(phase):
+            if phase == 'sql':
+                wave(old)
+        with mock.patch.object(locator, '_fault', returned), self.assertRaises(ConflictError):
+            self.writer.reconnect('1', 'uuid-one', str(old), media)
+        self.assertTrue(self.writer.journal.exists())
+        self.assertEqual(locator.LocatorStore(self.authority, self.root/'data').recover(), 'rolled-back')
+        self.assertFalse(self.writer.journal.exists())
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue(old.is_file())
+        media.revalidate()
+
     def snapshot(self):
         conn=_connect(self.source/'master.db',readonly=True)
         try:return _state(conn)
