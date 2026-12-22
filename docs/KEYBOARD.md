@@ -50,8 +50,10 @@ is `desktop/keyboard.py`; an action must have a real dispatcher.
 
 Cue commands follow the active page. A captured hold remembers its original page
 and slot until release, even after page/modifier changes. Repeated key events do
-not retrigger. Multiple physical bindings keep a shared control held until its
-last release. Focus loss, shutdown and successful remapping release held controls.
+not retrigger. A pointer and multiple bindings on the same cue share one audition until
+the last release, including a mouse release outside the button. Remapping
+releases keyboard holds while an independent pointer hold can continue.
+Application deactivation retires both.
 
 An empty cue capture does not start preview, including when its save finishes
 before release. Populated cues recall exact native positions. Quantize snaps only

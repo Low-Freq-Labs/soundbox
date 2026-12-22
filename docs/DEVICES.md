@@ -95,6 +95,9 @@ objects or preserves ambiguity; it cannot roll back over a later coherent native
 export. Unknown journals and changed baselines stop writes.
 
 USB tabs expose Overview, Playlists, Category, Sort, Column, Color and My Settings.
+Opening the USB browser starts preparing My Settings in short GUI turns.
+An immediate tab switch finishes the form before revealing it. Tab and current
+song changes retain checked and expanded playlists without scanning song rows.
 Overview readback reuses fields while the attachment, available controls and
 offered choices match. Refreshing values preserves drafts without activating
 controls. Remounts, changed choices and explicit resets rebuild the fields.

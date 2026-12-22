@@ -24,6 +24,65 @@ def _fmt(ms: int) -> str:
     return f"{s // 60}:{s % 60:02d}"
 
 
+class HoldButton(QPushButton):
+    """Pair each control hold with one release, including outside mouse-up."""
+
+    hold_started = Signal()
+    hold_ended = Signal()
+
+    def __init__(self, text=''):
+        super().__init__(text)
+        self._pointer = False
+        self._keyboard = False
+        self.pressed.connect(self._pointer_pressed)
+        self.released.connect(self._pointer_released)
+
+    def _pointer_pressed(self):
+        if self._pointer:
+            return
+        self._pointer = True
+        if not self._keyboard:
+            self.hold_started.emit()
+
+    def _pointer_released(self):
+        if not self._pointer:
+            return
+        self._pointer = False
+        if self._keyboard:
+            self.setDown(True)
+        else:
+            self.hold_ended.emit()
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        # Qt can omit released when the pointer jumps outside without a move.
+        if event.button() == Qt.LeftButton:
+            self._pointer_released()
+
+    def keyboard_press(self):
+        if self._keyboard:
+            return
+        self._keyboard = True
+        if not self._pointer:
+            # Keyboard routing retains the player's existing source and cue guards.
+            if self.isEnabled():
+                self.setDown(True)
+            self.hold_started.emit()
+
+    def keyboard_release(self):
+        if not self._keyboard:
+            return
+        self._keyboard = False
+        if not self._pointer:
+            self.setDown(False)
+            self.hold_ended.emit()
+
+    def clear_holds(self):
+        self._keyboard = False
+        self._pointer = False
+        self.setDown(False)
+
+
 class CuePanel(QWidget):
     """Two compact 2×4 pages; empty-slot editing is explicitly admitted."""
 
@@ -69,7 +128,7 @@ class CuePanel(QWidget):
         layout.addLayout(tabs)
         self._refresh()
 
-    def _page(self, kind: str) -> list[QPushButton]:
+    def _page(self, kind: str) -> list[HoldButton]:
         page = QWidget()
         page.setObjectName('CuePage')
         grid = QGridLayout(page)
@@ -78,15 +137,15 @@ class CuePanel(QWidget):
         grid.setVerticalSpacing(3)
         slots = []
         for slot in range(8):
-            button = QPushButton()
+            button = HoldButton()
             button.setObjectName("CueSlot")
             button.setFocusPolicy(Qt.NoFocus)
             button.setCursor(Qt.PointingHandCursor)
             button.setMinimumHeight(20)
             button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            button.pressed.connect(
+            button.hold_started.connect(
                 lambda k=kind, s=slot: self._press(k, s))
-            button.released.connect(
+            button.hold_ended.connect(
                 lambda k=kind, s=slot: self._release(k, s))
             grid.addWidget(button, slot // 2, slot % 2)
             slots.append(button)

@@ -390,10 +390,13 @@ fragment float4 wave_surface_fragment(
             // Visible color comes from the pointwise interval intersection.
             // Preserve the joint integral and conditional color, including the
             // shared faint-only visibility shoulder at every zoom.
-            // Blend display colors once, then decode for the sRGB attachment.
+            // Private RGB alpha marks fully covered pixels for the colour filter.
+            // BLUE writes directly to the opaque drawable.
+            const float alpha = surface_waveform_mode(u) == 2 && interval.coverage < 1.0
+                ? 0.0 : 1.0;
             return float4(display_srgb_to_linear(
                 encodedBackground * (1.0 - interval.coverage)
-                    + interval.premultipliedColor), 1.0);
+                    + interval.premultipliedColor), alpha);
         }
         const float coverage = positioned_profile_coverage(
             heights, profilePositions, profileCount,
@@ -469,39 +472,46 @@ fragment float4 wave_surface_fragment(
         saturate(coverage)), 1.0);
 }
 
-// Resolve one frame in display codes. The signed profile and its coverage
-// are already integrated, so dark gaps participate alongside bright lines.
+// Smooth colour only where the whole kernel fits inside the waveform.
+// Preserve the shared BLUE/RGB pixel integral at peaks and across gaps.
 fragment float4 rgb_resolve_fragment(
         Out in [[stage_in]], texture2d<float, access::read> surface [[texture(0)]],
         constant Uniforms &u [[buffer(1)]]) {
     const uint2 p = uint2(in.position.xy);
-    const float4 center = surface.read(p);
+    const float4 pixel = surface.read(p);
+    const float4 center = float4(pixel.rgb, 1.0);
+    if (pixel.a == 0.0) return center;
     const float scale = max(1.0, u.drawableScale);
     if (in.position.y < 49.0 * scale) return center;
     if (u.frameTraceMarkerActive != 0u
         && wave_trace_row(in.position.y, scale, u.heightPoints)) return center;
     const uint left = max(1u, p.x) - 1u;
     const uint right = min(p.x + 1u, surface.get_width() - 1u);
-    const float3 a = surface.read(uint2(left, p.y)).rgb;
-    const float3 b = surface.read(uint2(right, p.y)).rgb;
+    const float4 a = surface.read(uint2(left, p.y));
+    const float4 b = surface.read(uint2(right, p.y));
+    if (a.a == 0.0 || b.a == 0.0) return center;
     // Wider horizontal filters reduce shimmer in alternating lines.
     // At 92 the binomial result also supplies the red protection below.
     const bool wide = u.pixelsPerSecond == 92.0 || u.pixelsPerSecond >= 864.0;
     if (wide || u.pixelsPerSecond == 128.0 || u.pixelsPerSecond == 576.0) {
         const uint last = surface.get_width() - 1u;
         const float3 middle = linear_to_display_srgb(center.rgb);
-        const float3 nearPair = linear_to_display_srgb(a) + linear_to_display_srgb(b);
-        const float3 nextPair =
-            linear_to_display_srgb(surface.read(uint2(max(2u, p.x) - 2u, p.y)).rgb)
-            + linear_to_display_srgb(surface.read(uint2(min(p.x + 2u, last), p.y)).rgb);
+        const float3 nearPair = linear_to_display_srgb(a.rgb) + linear_to_display_srgb(b.rgb);
+        const float4 nextLeft = surface.read(uint2(max(2u, p.x) - 2u, p.y));
+        const float4 nextRight = surface.read(uint2(min(p.x + 2u, last), p.y));
+        if (nextLeft.a == 0.0 || nextRight.a == 0.0) return center;
+        const float3 nextPair = linear_to_display_srgb(nextLeft.rgb)
+            + linear_to_display_srgb(nextRight.rgb);
         if (u.pixelsPerSecond == 576.0) {
             // Five taps keep the fine peaks sharper than the wider 128 filter.
             const float3 filtered = (nextPair + 4.0 * nearPair + 6.0 * middle) / 16.0;
             return float4(display_srgb_to_linear(filtered), 1.0);
         }
-        const float3 endpoints =
-            linear_to_display_srgb(surface.read(uint2(max(3u, p.x) - 3u, p.y)).rgb)
-            + linear_to_display_srgb(surface.read(uint2(min(p.x + 3u, last), p.y)).rgb);
+        const float4 farLeft = surface.read(uint2(max(3u, p.x) - 3u, p.y));
+        const float4 farRight = surface.read(uint2(min(p.x + 3u, last), p.y));
+        if (farLeft.a == 0.0 || farRight.a == 0.0) return center;
+        const float3 endpoints = linear_to_display_srgb(farLeft.rgb)
+            + linear_to_display_srgb(farRight.rgb);
         // At 128 average six pixels with half weight at the two endpoints.
         const float3 filtered = wide
             ? (endpoints + 6.0 * nextPair + 15.0 * nearPair + 20.0 * middle) / 64.0
@@ -515,10 +525,10 @@ fragment float4 rgb_resolve_fragment(
         }
         return float4(display_srgb_to_linear(filtered), 1.0);
     }
-    if (all(a == center.rgb) && all(b == center.rgb)) return center;
-    const float3 encoded = (linear_to_display_srgb(a)
+    if (all(a.rgb == center.rgb) && all(b.rgb == center.rgb)) return center;
+    const float3 encoded = (linear_to_display_srgb(a.rgb)
         + 2.0 * linear_to_display_srgb(center.rgb)
-        + linear_to_display_srgb(b)) * 0.25;
+        + linear_to_display_srgb(b.rgb)) * 0.25;
     return float4(display_srgb_to_linear(encoded), 1.0);
 }
 )METAL"

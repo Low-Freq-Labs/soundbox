@@ -226,6 +226,22 @@ def _freeze(value,memo):
         for key,child in dict.items(value):dict.__setitem__(result,key,_freeze(child,memo))
     elif type(value) in (list, ObservedList) and (cells := numeric_triple(value)) is not None:
         list.extend(result, cells)
+    elif type(value) in (list, ObservedList) and len(value) >= 2048:
+        # Long beat grids contain thousands of uncached numeric leaves.
+        # Keep one alias memo for the entire graph. Cached rows still take
+        # the regular revision-checked path, as do nonnumeric descendants.
+        for child in list.__iter__(value):
+            if ((type(child) is list or type(child) is ObservedList and not hasattr(child, '_frozen_cache'))
+                    and (cells := numeric_triple(child)) is not None):
+                identity = id(child)
+                frozen = memo.get(identity)
+                if frozen is None:
+                    frozen = list.__new__(FrozenList)
+                    list.extend(frozen, cells)
+                    memo[identity] = frozen
+            else:
+                frozen = _freeze(child, memo)
+            list.append(result, frozen)
     else:
         for child in list.__iter__(value):list.append(result,_freeze(child,memo))
     return result
@@ -245,6 +261,9 @@ def _validate_private_json(value, active, visited):
         raise ValueError('Cyclic private JSON is not supported')
     if identity in visited:
         return False
+    if type(value) is list and numeric_triple(value) is not None:
+        visited.add(identity)
+        return True
     alias_free = True
     active.add(identity)
     try:
@@ -254,7 +273,7 @@ def _validate_private_json(value, active, visited):
                     raise ValueError('Private JSON dictionary keys must be text')
                 if not _validate_private_json(child, active, visited):
                     alias_free = False
-        elif numeric_triple(value) is None:
+        else:
             for child in list.__iter__(value):
                 if not _validate_private_json(child, active, visited):
                     alias_free = False

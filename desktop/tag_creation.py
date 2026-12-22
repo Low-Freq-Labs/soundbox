@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from time import monotonic
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -280,11 +281,14 @@ class NewSmartPlaylistDialog(QDialog):
 
 class TagCreationMixin:
     def _publish_metadata_library(self,library,changed_ids,*,projected_bindings_owner=None,projected_scope=None):
-        if len(changed_ids) > 1:
-            # Share the existing short burst owner. It restores on idle or
-            # shutdown and leaves externally configured collectors alone.
-            lane = getattr(getattr(self, 'prep_controller', None), 'state_lane', None)
-            if lane is not None:
+        lane = getattr(getattr(self, 'prep_controller', None), 'state_lane', None)
+        if lane is not None and changed_ids:
+            # A sequence of single-song saves churns the same library-sized
+            # snapshots as a batch. Leave an isolated save on the normal policy.
+            now = monotonic()
+            previous = getattr(self, '_last_metadata_publication', None)
+            self._last_metadata_publication = now
+            if len(changed_ids) > 1 or (previous is not None and now - previous < 1.0):
                 lane.grid_collections.activity()
         self._publish_created_library(library,changed_ids=changed_ids,
             projected_bindings_owner=projected_bindings_owner,projected_scope=projected_scope)

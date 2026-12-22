@@ -147,7 +147,10 @@ loaded rows; native persistence still requires exact source metadata, bounds and
 full byte-preserving transforms. Prepared grid commands share the ordered
 cue/grid admission lane, including mixed nudges, first beat, tempo changes and
 track revisits; a gesture does not synchronously drain an earlier save. Native
-commands are recomputed and verified on their worker. Local grid/cue drafts and
+commands are recomputed and verified on their worker. For long grids the
+preview worker freezes the edited rows and builds beat positions, jump times
+and native upload buffers in one pass. Rapid edits still wait for earlier
+intentions to save in order. Local grid/cue drafts and
 their queue publish atomically through the same canonical worker.
 
 A nudge moves existing beats by the requested amount. On a regular

@@ -20,17 +20,30 @@ projections containing changed display cells lose their cached searches. An
 unchanged active projection can keep its current table, selection and scroll.
 Native metadata readback prepares the logical track IDs on its worker even
 before the first import. Adding a binding invalidates that unbound result.
+Artist registry rebuilds count identical raw credits before splitting
+collaborations. A repeated name within one credit gets one vote per track.
+For Artists readback, each snapshot indexes My Tags by catalogue position.
+Each track looks up only its assigned IDs. Labels retain catalogue order and
+duplicate catalogue entries, even when track assignments repeat or arrive out of order.
 My Tags uses prepared support for enabled controls during selection changes.
 Uncertain cases still check legacy grants. Edits keep their own permission checks.
 
 Multi-song publication and grid edits space full-heap scans for one second.
-Navigation during active cleanup extends that interval to 2.5 seconds after
+Single-song saves share that policy starting with the second metadata
+publication less than a second after the previous one. Empty readbacks do
+not extend the interval. Navigation during active cleanup extends that interval to 2.5 seconds after
 input. Shorter bursts cannot cut it short. Full scans remain enabled, younger
 collections run normally and custom collector settings remain untouched.
 Artists uses a model with lightweight group/track handles allocated on access.
+When a title changes the sort order, unchanged songs retain prepared search
+text by track ID after comparison with their previous detached model rows.
 The empty tree receives its accent before the first library is attached. Group
 and track flags are constant. Restoring an offset flushes pending layout work
 without requesting a second full layout.
+
+Shift selection checks the exact shortcut and its navigation aliases in one
+pass over current bindings. Bare modifiers skip lookup. Physical key releases
+still reach their original hold owner before shortcut resolution.
 
 Header sorting and occurrence reordering notify Qt of a vertical permutation.
 Persistent indexes follow each occurrence. Track drags and inline draft capture

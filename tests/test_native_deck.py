@@ -1369,19 +1369,29 @@ class NativeDeckContract(unittest.TestCase):
             self.assertEqual(
                 self.deck.diagnostic_analysis_shape(), (4, 150.0))
 
-    def test_player_pause_resume_during_zoom_never_rewinds_a_presented_frame(self):
+    def _pause_player(self):
         from desktop.player import PlayerBar
 
         pb = PlayerBar(waveform_mode='RGB', waveform_zoom=1500)
+        self.addCleanup(pb.close)
+        self.addCleanup(pb.shutdown)
         pb._deck_volume = 0
         pb.audio.setVolume(0.0)
         pb.resize(980, 260)
+        pb.move(80, 80)
         pb.show()
+        pb.raise_()
+        pb.activateWindow()
+        self._wait_until(pb.isActiveWindow)
+        with mock.patch.object(pb, '_start_waveform', side_effect=lambda *_: self._prepared_surface(pb)):
+            pb.play_track('pause-hold', self.audio, autoplay=False)
+            self._wait_until(lambda: pb._waveform_ready and pb._dur > 0 and not pb._pending_autoplay)
+        return pb
+
+    def test_player_pause_resume_during_zoom_never_rewinds_a_presented_frame(self):
+        pb = self._pause_player()
         deck = pb.player
         try:
-            with mock.patch.object(pb, '_start_waveform', side_effect=lambda *_: self._prepared_surface(pb)):
-                pb.play_track('zoom-hold', self.audio, autoplay=False)
-                self._wait_until(lambda: pb._waveform_ready and pb._dur > 0 and not pb._pending_autoplay)
             deck.diagnostic_begin_frame_trace(300, 64)
             stops = []
             for start, end in ((1500, 864), (576, 128), (92, 1152), (864, 1500)):
@@ -1414,8 +1424,20 @@ class NativeDeckContract(unittest.TestCase):
             self.assertEqual(deck.diagnostic_underruns(), 0)
         finally:
             deck.diagnostic_cancel_frame_trace()
-            pb.shutdown()
-            pb.close()
+
+    def test_immediate_hold_after_seek_cannot_reuse_a_previous_playhead(self):
+        self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
+        self._wait_until(lambda: self.deck.duration() >= 1900)
+        for old, target in ((1400, 300), (300, 1500), (1500, 0)):
+            with self.subTest(old=old, target=target):
+                self.deck.setPosition(old)
+                self.deck.request_display()
+                self._wait_until(lambda: self.deck.diagnostic_presented_frame() == round(old * 44.1))
+                self.deck.setPosition(target)
+                held = self.deck.begin_visual_hold()
+                self.deck.set_visual_position(held, False)
+                self.assertAlmostEqual(held, target, delta=1 / 44.1)
+                self.assertEqual(self.deck.position(), target)
 
     def test_mouse_hold_atomically_captures_the_continuous_visual_clock(self):
         self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
@@ -2955,6 +2977,65 @@ class NativeDeckContract(unittest.TestCase):
             'range_max_mips': [np.rint((centers+.12)*32767).astype('<i2').tobytes()],
             'encoding': 'song-anchored-extrema-i16le-v1'}))
         self.deck.set_waveform_mode('RGB')
+
+    def test_pause_retains_the_last_moving_pixels_until_a_new_seek(self):
+        import numpy as np
+
+        pb = self._pause_player()
+        deck = pb.player
+        for mode in ('RGB', 'BLUE'):
+            pb.set_waveform_mode(mode)
+            for zoom in (92, 184, 576, 1152):
+                with self.subTest(mode=mode, zoom=zoom):
+                    pb.set_waveform_zoom(zoom)
+                    pb.seek_ms(311)
+                    pb.toggle()
+                    self._wait_until(pb.is_playing)
+                    QTest.qWait(90)
+                    deck.diagnostic_begin_frame_trace(64, 512)
+                    try:
+                        self._wait_until(lambda: deck.diagnostic_frame_trace_status()[
+                            'presentation_completed_frames'] >= 5)
+                        with mock.patch.object(deck, 'setPosition', wraps=deck.setPosition) as seek:
+                            pb.toggle()
+                            self._wait_until(lambda: not pb.is_playing() and not pb._pause_pending)
+                            seek.assert_called_once()
+                        held = seek.call_args.args[0]
+                        QTest.qWait(120)
+                        folder = Path(self.temp.name) / f'hold-{mode}-{zoom}'
+                        deck.diagnostic_finish_frame_trace(folder)
+                    finally:
+                        deck.diagnostic_cancel_frame_trace()
+                    with (folder / 'frames.csv').open() as stream:
+                        rows = list(csv.DictReader(stream))
+                    matches = [i for i, row in enumerate(rows)
+                               if int(row['source_frame']) == round(held * 44.1)]
+                    self.assertGreaterEqual(len(matches), 2)
+                    self.assertEqual(matches[-1], len(rows) - 1)
+                    visible = [i for i in matches if float(rows[i]['actual_presented_time']) > 0]
+                    self.assertTrue(visible)
+                    self.assertGreater(visible[-1], matches[0])
+                    first, last = matches[0], visible[-1]
+                    # Attribute offsets are cache-relative and can rebase
+                    # across the hold. Compare the actual drawable instead.
+                    self.assertLess(int(rows[first - 1]['source_frame']), round(held * 44.1))
+                    pixels = np.fromfile(folder / 'frames.bgra', dtype='u1').reshape(len(rows), -1, 512, 4)
+                    # The trace deliberately changes the codes along both margins.
+                    self.assertGreater(pixels[first, 20:-20, :, :3].max(), 100)
+                    np.testing.assert_array_equal(pixels[first, 20:-20], pixels[last, 20:-20])
+                    pb.seek_ms(1300)
+                    self._wait_until(lambda: deck.diagnostic_presented_frame() == round(1300 * 44.1))
+
+    def test_source_reload_discards_the_previous_visual_hold_origin(self):
+        url = QUrl.fromLocalFile(str(self.audio))
+        self.deck.setSource(url)
+        self._wait_until(lambda: self.deck.duration() >= 1900)
+        self.deck.setPosition(1400)
+        self._wait_until(lambda: self.deck.diagnostic_presented_frame() == 61740)
+        self.deck.setSource(url)
+        held = self.deck.begin_visual_hold()
+        self.deck.set_visual_position(held, False)
+        self.assertEqual(held, 0)
 
     def test_populated_rgb_playback_cadence_at_every_zoom(self):
         # Measure actual presentation during hands-off playback. Recording

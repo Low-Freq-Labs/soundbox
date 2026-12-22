@@ -10,6 +10,7 @@ struct WaveformFrame {
     double exactFrame = 0.0;
     uint64_t submittedFrame = 0;
     uint64_t submittedGeneration = 0;
+    uint64_t submittedSeek = 0;
     double rate = 1.0;
     float drawableScale = 1.0f;
     WaveformPresentationPose presentation{};

@@ -2,7 +2,7 @@
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -49,6 +49,18 @@ class BeatJumpHold(unittest.TestCase):
         position=self.pb._pos;count=len(self.moves);QTest.qWait(220)
         self.assertEqual(self.moves[:3],[52000,44000,36000])
         self.assertEqual(self.pb._pos,position);self.assertEqual(len(self.moves),count)
+
+    def test_release_outside_without_intervening_move_cancels_both_jump_timers(self):
+        for button, step in ((self.pb.beat_back_btn, -8000), (self.pb.beat_forward_btn, 8000)):
+            with self.subTest(direction=step):
+                start = self.pb._pos
+                self.moves.clear()
+                QTest.mousePress(button, Qt.LeftButton)
+                QTest.mouseRelease(button, Qt.LeftButton, pos=QPoint(-4, -4))
+                QTest.qWait(420)
+                self.assertEqual(self.moves, [start + step])
+                self.assertFalse(self.pb._jump_holds)
+                self.assertFalse(button.isDown())
 
     def test_shortcut_hold_stops_on_release_track_change_and_focus_loss(self):
         release=self.pb.begin_beat_jump(1);self.wait_steps(2);release()

@@ -68,11 +68,22 @@ def artist_tag_inputs(library, tracks=None):
     """Detach the ordered labels used by complete rendered MyTags cells."""
     if library is None:
         return {}
+    # Index once per snapshot. A native catalogue can repeat an ID, while
+    # repeated assignments on a track must not duplicate its rendered labels.
     labels = tuple((tag.tag_id, tag.name) for tag in library.source_tags)
+    positions = {}
+    for index, (tag_id, _) in enumerate(labels):
+        positions.setdefault(tag_id, []).append(index)
     tracks = library.tracks_by_id.values() if tracks is None else tracks
-    return {track.track_id: (bool(track.source_tag_ids), tuple(
-                label for label in labels if label[0] in (track.source_tag_ids or ())))
-            for track in tracks}
+    result = {}
+    for track in tracks:
+        if not track.source_tag_ids:
+            result[track.track_id] = (False, ())
+            continue
+        matches = sorted(index for tag_id in set(track.source_tag_ids)
+                         for index in positions.get(tag_id, ()))
+        result[track.track_id] = (True, tuple(map(labels.__getitem__, matches)))
+    return result
 
 
 def clean_row(row):

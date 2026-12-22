@@ -12,6 +12,8 @@ bool SBDeck::beginTrack(uint64_t generation) {
         presentedFrames_->latestFrame = 0;
         presentedFrames_->scheduledTarget = 0.0;
         presentedFrames_->scheduledFrame = 0;
+        scheduledPose_ = {};
+        heldPose_ = {};
     }
     std::lock_guard<std::mutex> lock(renderMutex_);
     waveBuffer_ = nil;

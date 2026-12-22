@@ -10,12 +10,17 @@ bool SBDeck::load(const char *path, uint64_t leadFrames,
     {
         std::lock_guard<std::mutex> lock(commandMutex_);
         playback_.command(SBPlaybackState::Flags);
+        std::lock_guard<std::mutex> presentationLock(presentedFrames_->mutex);
+        previewActive_.store(false, std::memory_order_release);
+        heldPose_ = {};
+        scheduledPose_ = {};
         requestedSeek_.store(0, std::memory_order_release);
         positionFrames_.store(0, std::memory_order_release);
         durationFrames_.store(0, std::memory_order_release);
         loaded_.store(false, std::memory_order_release);
         const uint64_t generation =
             generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        seekSerial_.fetch_add(1, std::memory_order_acq_rel);
         pendingPath_ = path;
         pendingLeadFrames_ = leadFrames;
         pendingExpectedFrames_ = expectedFrames;
@@ -77,7 +82,15 @@ void SBDeck::seekLocked(uint64_t frame) {
     requestedSeek_.store(frame, std::memory_order_release);
     positionFrames_.store(frame, std::memory_order_release);
     visualStartFrame_.store(frame, std::memory_order_release);
-    seekSerial_.fetch_add(1, std::memory_order_acq_rel);
+    std::lock_guard<std::mutex> lock(presentedFrames_->mutex);
+    const uint64_t previous = seekSerial_.fetch_add(1, std::memory_order_acq_rel);
+    // Only a seek committing this exact hold inherits its display pose.
+    if (previewActive_.load(std::memory_order_acquire)
+            && heldPose_.seek == previous && heldPose_.frame == frame) {
+        heldPose_.seek = previous + 1;
+    } else {
+        heldPose_ = {};
+    }
 }
 
 void SBDeck::startPlaybackIfReadyLocked() {
@@ -107,8 +120,12 @@ uint64_t SBDeck::rampGain(float gain, double durationMs) {
 
 void SBDeck::setPreview(uint64_t frame, bool active) {
     if (active) {
-        previewFrame_.store(frame, std::memory_order_release);
-        previewActive_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(presentedFrames_->mutex);
+            heldPose_ = {};
+            previewFrame_.store(frame, std::memory_order_release);
+            previewActive_.store(true, std::memory_order_release);
+        }
         requestDisplay();
         return;
     }
@@ -133,23 +150,34 @@ uint64_t SBDeck::beginPreviewHold() {
     constexpr CFTimeInterval kFreshPresentationWindow = 1.0 / 15.0;
     {
         std::lock_guard<std::mutex> lock(presentedFrames_->mutex);
-        if (presentedFrames_->latestTime > 0.0
+        // A recent drawable can still belong to the position before a seek.
+        // Keep its timing evidence, but never use it as the next drag origin.
+        const uint64_t seek = seekSerial_.load(std::memory_order_acquire);
+        if (presentedFrames_->latestSeek == seek
+                && presentedFrames_->latestTime > 0.0
                 && presentedFrames_->latestTime <= now
                 && now - presentedFrames_->latestTime
                     <= kFreshPresentationWindow) {
             frame = presentedFrames_->latestFrame;
         }
-        if (presentedFrames_->scheduledTarget > 0.0
+        if (presentedFrames_->scheduledSeek == seek
+                && presentedFrames_->scheduledTarget > 0.0
                 && presentedFrames_->scheduledTarget
                     <= now + kFreshPresentationWindow
                 && now - presentedFrames_->scheduledTarget
                     <= kFreshPresentationWindow) {
             if (presentedFrames_->scheduledFrame >= frame) {
                 frame = presentedFrames_->scheduledFrame;
+                if (scheduledPose_.mode && scheduledPose_.seek == seek) {
+                    heldPose_ = scheduledPose_;
+                }
             }
         }
         if (frame == 0) {
             frame = visualFrameNow();
+        }
+        if (heldPose_.seek != seek || heldPose_.frame != frame) {
+            heldPose_ = {};
         }
         // Publish the hold before a later moving pose can be scheduled.
         previewFrame_.store(frame, std::memory_order_release);

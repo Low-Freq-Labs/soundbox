@@ -272,6 +272,33 @@ class MutationDomains(unittest.TestCase):
 
 
 class DescendantFrozenSnapshots(unittest.TestCase):
+    def test_long_numeric_rows_preserve_outer_aliases_mixed_values_and_cached_children(self):
+        shared = [1, 39, -0.0]
+        cached = [2, 508, 128]
+        rows = [shared, cached, *[[3, 977, 128.0] for _ in range(2048)],
+                {'alias': shared}, [True, 2, 3], [None, 'nested', shared], shared]
+        for outer_first in (False, True):
+            raw = {'alias': shared, 'rows': rows} if outer_first else {'rows': rows, 'alias': shared}
+            observed = domain.observe(raw)
+            prior = observed['rows'][1].frozen_snapshot()
+            snapshot = observed.frozen_snapshot()
+            self.assertIs(snapshot['rows'][1], prior)
+            private, unique = domain.freeze_private_json_with_alias_check(raw)
+            self.assertFalse(unique)
+            for result in (snapshot, private):
+                self.assertEqual(json.dumps(result), json.dumps(raw))
+                self.assertIsNot(result['rows'][2], result['rows'][3])
+                self.assertIs(result['rows'][0], result['alias'])
+                self.assertIs(result['rows'][-1], result['alias'])
+                self.assertIs(result['rows'][-4]['alias'], result['alias'])
+                self.assertIs(result['rows'][-2][-1], result['alias'])
+            observed['alias'][1] = 31
+            self.assertEqual(snapshot['rows'][0][1], 39)
+            self.assertEqual(observed.frozen_snapshot()['rows'][-1][1], 31)
+        for invalid in ([1, 2, float('inf')], [1, 2, object()]):
+            with self.assertRaises(ValueError):
+                domain.freeze_private_json_with_alias_check([*rows, invalid])
+
     def test_cached_tree_reuses_exact_child_without_installing_row_caches(self):
         child = domain.observe({'grid': [[1, 39, 128.0], [2, 508, 128.0]]})
         row_attributes = [set(vars(row)) for row in child['grid']]

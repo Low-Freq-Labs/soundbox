@@ -116,7 +116,8 @@ refill/seek PAUSED snapshot does not cancel ordinary requested playback.
   intention. Grid-aware jumps retain the within-beat offset and variable-tempo
   intervals, clamp only at available audio boundaries, and never alter saved rows.
 - Jump sizes are 4/8/16 beats and 4/8/16/32 bars. Held controls repeat with their captured
-  direction until release, focus loss or track change.
+  direction until release, focus loss or track change. Releasing outside the
+  button stops repeats even if Qt never delivered an intervening mouse move.
 - Autoplay up/down retains its supplying playlist snapshot. Shuffle uses a bag
   without an immediate cycle-boundary repeat. Browsing elsewhere does not retarget
   it; a deliberate load from another supplying view does.
@@ -298,19 +299,24 @@ pose, colour reconstruction and the limits of motion diagnostics.
   1500 points/second. The native applied scale is authoritative for paint and seek.
 - Moving BLUE/RGB share one whole-backing-pixel pose at every zoom. The waveform,
   cues, beat guides and ruler use that same pose; the audio clock, seeks and cached
-  song lattice remain exact. Paused/preview and 3BAND retain their existing phase.
+  song lattice remain exact. A pause keeps that moving pose at the held sample
+  while mode, zoom and display scale match. Manual previews, ordinary paused
+  seeks and 3BAND retain their existing phase.
   `waveformPresentationPose` chooses the displayed frame and attribute coordinate
   together, avoiding independent half-pixel rounding decisions.
 - Play, resume and playing seeks wait for the first audio timestamp belonging
   to the current playback command before submitting moving frames. Audio
   starts immediately. A pause captures the last scheduled pose under the same
-  lock that admits moving frames. Manual preview retains its own clock.
+  lock that admits moving frames. A hold after a seek ignores both scheduled
+  and presented frames from earlier seeks or source loads, including a retry
+  of the same track. Manual preview retains its own clock.
 - Below 128 points/second, red-dominant RGB foreground uses the occupied
   area at 128 points/second as a reference for the same source interval.
   Linear RGB scaling preserves hue. Mixed reds receive a smaller correction.
   At 128 points/second and above the correction is off. BLUE and 3BAND
   bypass it at every zoom.
-- The RGB main lane filters horizontal edges before drawing overlays. At
+- The RGB main lane smooths colour only where every pixel in the horizontal
+  filter is fully covered. Peaks and gaps retain BLUE’s edge sharpness. At
   92 and 128 points/second, the filter blends from three to seven pixels
   as red becomes more dominant in the surrounding pixels. It uses five pixels
   at 576, seven at 864, 1152 and 1500, and three elsewhere. Play and pause
@@ -340,7 +346,7 @@ pose, colour reconstruction and the limits of motion diagnostics.
   interior knots determine exact signed extrema. The nested window changes
   continuously with zoom. Finest knot timestamps and original palette fields
   remain fixed. The [RGB horizontal filter](waveform-rendering.md#geometry-colour-and-output)
-  runs separately after this geometry step.
+  runs inside fully covered regions after this geometry step.
 - Their vertical padding is always two points, so zoom changes time/detail rather
   than vertical gain. Quiet and one-sided intervals keep their signed geometry;
   genuine close carrier gaps remain visible. 3BAND and overview retain their own

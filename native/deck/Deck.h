@@ -10,6 +10,7 @@
 #include "AudioRing.h"
 #include "FrameTrace.h"
 #include "WaveformTypes.h"
+#include "WaveformPresentation.h"
 
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -416,6 +417,18 @@ private:
     // state valid if an in-flight presentation finishes during deck teardown.
     std::shared_ptr<PresentedFrameState> presentedFrames_ =
         std::make_shared<PresentedFrameState>();
+    // Guarded by presentedFrames_->mutex. A pause can pin the last moving
+    // pose without rounding the decoder position to a display pixel.
+    struct MovingPose {
+        WaveformPresentationPose position{};
+        uint64_t frame = 0;
+        uint64_t seek = 0;
+        uint32_t mode = 0;
+        float zoom = 0;
+        float scale = 0;
+    };
+    MovingPose scheduledPose_{};
+    MovingPose heldPose_{};
     // Developer-only, explicitly bounded drawable capture. The shared state
     // is retained by in-flight Metal callbacks; no file I/O or image encoding
     // occurs on the display-link path.

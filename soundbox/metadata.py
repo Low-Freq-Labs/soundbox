@@ -286,13 +286,15 @@ def build_registry(base_artists, trusted_names=(), aliases=None, *, cleanup_enab
     component_groups: dict[str, Counter] = {}
     independent = set()
     trusted_folds = set()
-    base_artists = list(base_artists)
-    trusted_names = list(trusted_names)
+    # Group only identical credits. Preserve the number of tracks behind
+    # each spelling and the original first-seen order of distinct credits.
+    votes = Counter(iter(base_artists))
+    trusted_names = dict.fromkeys(trusted_names)
     for a in trusted_names:
         ca = clean_artist(a)
         if ca and ca != UNKNOWN_ARTIST:
             trusted_folds.add(_fold(ca))
-    for a in base_artists:
+    for a, count in votes.items():
         ca = clean_artist(a)
         # A name with no letters ("2021", "3", "140") is title junk that leaked
         # through derivation, never an artist — keeping it would poison both
@@ -300,7 +302,7 @@ def build_registry(base_artists, trusted_names=(), aliases=None, *, cleanup_enab
         # the artist "2021").
         if not ca or ca == UNKNOWN_ARTIST or not re.search(r"[^\W\d_]", ca):
             continue
-        groups.setdefault(_fold(ca), Counter())[ca] += 1
+        groups.setdefault(_fold(ca), Counter())[ca] += count
         parts = _credit_parts(ca)
         seen = set()
         for component in parts[::2]:
@@ -309,7 +311,7 @@ def build_registry(base_artists, trusted_names=(), aliases=None, *, cleanup_enab
             if (not component or fold in seen or not re.search(r"[^\W\d_]", component)):
                 continue
             seen.add(fold)
-            component_groups.setdefault(fold, Counter())[component] += 1
+            component_groups.setdefault(fold, Counter())[component] += count
             if not _ambiguous_group(parts):
                 independent.add(fold)
     for a in trusted_names:

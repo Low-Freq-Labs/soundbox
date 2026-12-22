@@ -45,6 +45,51 @@ class UsbPreferenceDemand(unittest.TestCase):
     def publish(self,snapshot):
         self.pages.set_snapshot(snapshot,name='Generated',profile=self.device,free=400,drift=None)
 
+    def test_revealed_usb_prepares_hidden_form_and_cancels_superseded_work(self):
+        self.publish(self.snapshot)
+        self.app.processEvents()
+        self.assertNotIn('_preparing_my_settings', vars(self.pages))
+        self.pages.show()
+        self.pages.prepare_preferences(lambda: False)
+        self.app.processEvents()
+        self.assertNotIn('_preparing_my_settings', vars(self.pages))
+        self.pages.hide()
+        self.pages.show()
+        self.assertNotIn('_preparing_my_settings', vars(self.pages))
+        for _ in range(100):
+            self.app.processEvents()
+            editor = vars(self.pages).get('_preparing_my_settings')
+            if editor is not None and editor.prepared:
+                break
+        self.assertIsNotNone(editor)
+        self.assertTrue(editor.prepared)
+        self.assertEqual(self.pages.stack.currentIndex(), 0)
+        self.assertFalse(editor.isVisible())
+        self.assertEqual(len(editor.controls), 44)
+        self.assertEqual(editor.current(), self.profile)
+        self.pages.set_page(6)
+        self.assertTrue(editor.isVisible())
+
+    def test_navigation_keeps_checked_and_expanded_rows_without_visiting_songs(self):
+        from soundbox.cdj_usb import CdjPlaylist
+        entries = tuple(('Song', '/repeated.wav') for _ in range(256))
+        playlist = CdjPlaylist('1', '', 'Music', False, entries)
+        self.publish(replace(self.snapshot, native=replace(self.native, playlists=(playlist,))))
+        self.pages.set_page(1)
+        tree = self.pages.playlist_tree
+        item = tree.topLevelItem(0)
+        item.setExpanded(True)
+        item.setCheckState(0, Qt.Checked)
+        with mock.patch('desktop.usb_device_view.QTreeWidgetItemIterator',
+                        side_effect=AssertionError('Navigation walked the expanded songs')):
+            tree.setCurrentItem(item.child(254))
+            self.pages.set_page(6)
+        state = self.pages._states['generated']
+        self.assertEqual(state['selected'], 'song:playlist:1:254:/repeated.wav')
+        self.assertEqual(state['page'], 6)
+        self.assertEqual(state['checked'], ['playlist:1'])
+        self.assertEqual(state['expanded'], ['playlist:1'])
+
     def test_each_preference_tab_is_complete_before_its_first_visible_frame(self):
         self.publish(self.snapshot)
         ready=[]

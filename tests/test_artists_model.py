@@ -108,6 +108,25 @@ class ArtistsModel(unittest.TestCase):
         self.assertIsNone(item.parent())
         self.assertTrue(item.isHidden())
 
+    def test_title_reorder_reuses_only_unchanged_search_text_by_song(self):
+        from unittest.mock import patch
+        from soundbox.browser_values import _haystack
+
+        self.browser.replace(self.rows())
+        one, two, three = self.rows()
+        one.update(title='Updated title', _hay='alpha')
+        with patch('desktop.artists_browser._haystack', wraps=_haystack) as prepare:
+            self.browser.replace([two, one, three])
+            self.assertEqual([call.args[0]['id'] for call in prepare.call_args_list], ['one'])
+        self.browser.filter(['updated'])
+        self.assertFalse(self.browser._tracks['one'].isHidden())
+        self.assertTrue(self.browser._tracks['two'].isHidden())
+        self.browser.filter(['beta'])
+        self.assertTrue(self.browser._tracks['one'].isHidden())
+        self.assertFalse(self.browser._tracks['two'].isHidden())
+        self.browser.filter(['alpha'])
+        self.assertEqual(self.view.model().rowCount(), 0)
+
     def test_filter_retains_complete_data_and_does_not_materialize_track_handles(self):
         self.browser.replace(self.rows())
         self.browser.filter(['beta'])

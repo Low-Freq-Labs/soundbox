@@ -7,6 +7,7 @@
 bool SBDeck::captureWaveformFrame(
         CAMetalDisplayLinkUpdate *update, CGSize size,
         bool previewActive, bool moving, WaveformFrame &frame) {
+    frame.submittedSeek = seekSerial_.load(std::memory_order_acquire);
     frame.exactFrame = previewActive
         ? static_cast<double>(
             previewFrame_.load(std::memory_order_acquire))
@@ -19,6 +20,11 @@ bool SBDeck::captureWaveformFrame(
     frame.drawableScale = static_cast<float>(
         update.drawable.texture.width / std::max(1.0, size.width));
     Uniforms &uniforms = frame.uniforms;
+    MovingPose held;
+    if (!moving) {
+        std::lock_guard<std::mutex> lock(presentedFrames_->mutex);
+        held = heldPose_;
+    }
     frame.presentation = {frame.exactFrame, 0.0};
     uniforms.pixelsPerSecond =
         zoomPixelsPerSecond_.load(std::memory_order_acquire);
@@ -99,9 +105,15 @@ bool SBDeck::captureWaveformFrame(
         uniforms.threeBandActive = threeBandActive_ ? 1u : 0u;
         uniforms.waveformMode =
             displayWaveformActive_ ? waveformMode_ : 0u;
-        frame.presentation = waveformPresentationPose(uniforms.waveformMode, moving,
-            uniforms.pixelsPerSecond, frame.drawableScale, frame.exactFrame, frame.rate,
-            kWaveAttributeSmoothSamplesPerPixel);
+        if (held.mode && held.mode == uniforms.waveformMode
+                && held.seek == frame.submittedSeek && held.frame == frame.submittedFrame
+                && held.zoom == uniforms.pixelsPerSecond && held.scale == frame.drawableScale) {
+            frame.presentation = held.position;
+        } else {
+            frame.presentation = waveformPresentationPose(uniforms.waveformMode, moving,
+                uniforms.pixelsPerSecond, frame.drawableScale, frame.exactFrame, frame.rate,
+                kWaveAttributeSmoothSamplesPerPixel);
+        }
         frame.waveBuffer = waveBuffer_;
         if (displayWaveformActive_) {
             frame.geometryWaveform = displayWaveforms_[1];
@@ -379,7 +391,7 @@ void SBDeck::encodeWaveformFrame(
     // These are the exact sRGB decodes of display codes (13, 14, 18), so
     // untouched pixels retain the established #0d0e12 appearance.
     pass.colorAttachments[0].clearColor = MTLClearColorMake(
-        0.004024717, 0.004391442, 0.006048833, 1.0);
+        0.004024717, 0.004391442, 0.006048833, frame.rgbSurface ? 0.0 : 1.0);
     id<MTLRenderCommandEncoder> encoder =
         [commands renderCommandEncoderWithDescriptor:pass];
     [encoder setFragmentBytes:&uniforms

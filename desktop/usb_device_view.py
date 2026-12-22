@@ -318,6 +318,7 @@ class UsbDevicePages(QWidget):
         self.global_profile = {}
         self._preferences = {}
         self._my_settings_profile = {}
+        self._preparation_owner = None
         # Keep tab indices stable without constructing hidden editors on the
         # device click. Each demanded tab is hydrated before it can be shown.
         for _ in USB_TABS[2:]:
@@ -326,10 +327,10 @@ class UsbDevicePages(QWidget):
         self.playlist_tree.itemExpanded.connect(self._expand_playlist)
         self.playlist_tree.itemExpanded.connect(self._remember_view)
         self.playlist_tree.itemCollapsed.connect(self._remember_view)
-        self.playlist_tree.currentItemChanged.connect(self._remember_view)
+        self.playlist_tree.currentItemChanged.connect(self._remember_navigation)
         self.playlist_tree.verticalScrollBar().valueChanged.connect(self._remember_scroll)
         self.overview_scroll.verticalScrollBar().valueChanged.connect(self._remember_scroll)
-        self.stack.currentChanged.connect(self._remember_view)
+        self.stack.currentChanged.connect(self._remember_navigation)
         for control in (self.playlist_tree, self.playlist_tree.viewport(),
                         self.playlist_tree.verticalScrollBar(), self.overview_scroll,
                         self.overview_scroll.viewport(), self.overview_scroll.verticalScrollBar()):
@@ -409,6 +410,28 @@ class UsbDevicePages(QWidget):
             self._preparing_my_settings = page
             self._install_preference_page(6, page)
         return page
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._view_key and self._preparation_owner is None:
+            self.prepare_preferences(self.isVisible)
+
+    def prepare_preferences(self, current):
+        """Prepare a directly revealed USB page or follow the explicit open owner."""
+        if getattr(vars(self).get('_preparing_my_settings'), 'prepared', False):
+            return
+        owner = object()
+        self._preparation_owner = owner
+
+        def step():
+            if self._preparation_owner is not owner:
+                return
+            if not current() or self.prepare_preferences_step():
+                self._preparation_owner = None
+                return
+            QTimer.singleShot(0, self, step)
+
+        QTimer.singleShot(0, self, step)
 
     def prepare_preferences_step(self, budget_ms=6):
         """Called in owned GUI turns after device open, never at startup."""
@@ -793,6 +816,24 @@ class UsbDevicePages(QWidget):
             overview_scroll=self.overview_scroll.verticalScrollBar().value())
         self.view_changed.emit()
 
+    def _remember_navigation(self, *_):
+        """Changing the tab or current song leaves expansion and checks intact."""
+        if self._restoring or not self._view_key:
+            return
+        state = self._states.get(self._view_key)
+        if (not isinstance(state, dict) or not {'expanded', 'checked', 'selected'} <= state.keys()
+                or getattr(self._snapshot, 'notice', '')):
+            self._remember_view()
+            return
+        self._view_gesture_generation += 1
+        self._view_save_timer.stop()
+        self._states[self._view_key] = dict(state,
+            page=self.stack.currentIndex(),
+            selected=self._token(self.playlist_tree.currentItem()),
+            scroll=self.playlist_tree.verticalScrollBar().value(),
+            overview_scroll=self.overview_scroll.verticalScrollBar().value())
+        self.view_changed.emit()
+
     def _remember_scroll(self, *_):
         """Capture positions cheaply; coalesce persistence across wheel ticks."""
         if self._restoring or not self._view_key:
@@ -801,8 +842,7 @@ class UsbDevicePages(QWidget):
         if not isinstance(state, dict) or not {'page','expanded','selected'} <= state.keys():
             self._remember_view()
             return
-        # Scrolling changes neither expansion nor selection. Full captures on
-        # those signals, snapshot switches and shutdown retain their old path.
+        # Scrolling changes neither expansion nor selection.
         state['scroll'] = self.playlist_tree.verticalScrollBar().value()
         state['overview_scroll'] = self.overview_scroll.verticalScrollBar().value()
         self._view_save_timer.start()

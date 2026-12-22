@@ -231,10 +231,19 @@ void SBDeck::draw(CAMetalDisplayLinkUpdate *update) {
     {
         std::lock_guard<std::mutex> lock(presentedFrames_->mutex);
         if (presentedFrames_->generation == frame.submittedGeneration
+                && frame.submittedSeek == seekSerial_.load(std::memory_order_acquire)
                 && previewActive_.load(std::memory_order_acquire) == previewActive
                 && (previewActive || playback_.snapshot() == playback)) {
             presentedFrames_->scheduledTarget = update.targetPresentationTimestamp;
             presentedFrames_->scheduledFrame = frame.submittedFrame;
+            presentedFrames_->scheduledSeek = frame.submittedSeek;
+            const Uniforms &u = frame.uniforms;
+            if (moving && (u.waveformMode == 1u || u.waveformMode == 2u)) {
+                scheduledPose_ = {frame.presentation, frame.submittedFrame, frame.submittedSeek,
+                                  u.waveformMode, u.pixelsPerSecond, frame.drawableScale};
+            } else {
+                scheduledPose_ = {};
+            }
             scheduled = true;
         }
     }
@@ -474,6 +483,7 @@ void SBDeck::submitWaveformFrame(
         const std::shared_ptr<RGBRedOverviewFrame> &redOverview) {
     const uint64_t submittedGeneration = frame.submittedGeneration;
     const uint64_t submittedFrame = frame.submittedFrame;
+    const uint64_t submittedSeek = frame.submittedSeek;
     const auto frameTrace = submission.state;
     const auto frameTraceIndex = submission.index;
     // CAMetalDisplayLink already owns the presentation schedule for this
@@ -512,7 +522,7 @@ void SBDeck::submitWaveformFrame(
         // presentations are rejected by the shared accumulator. Admission,
         // latest-frame evidence and every diagnostic counter publish together.
         presented->recordPresentation(submittedGeneration, submittedFrame,
-                                       actualTime, submittedTarget);
+                                       actualTime, submittedTarget, submittedSeek);
     }];
     [commands presentDrawable:update.drawable];
     if (submission.valid() && !frameTrace->pixels) {

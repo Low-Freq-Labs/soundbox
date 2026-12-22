@@ -31,11 +31,13 @@ struct SBPresentedFrameState {
     uint64_t generation = 0;
     double latestTime = 0.0;
     uint64_t latestFrame = 0;
+    uint64_t latestSeek = 0;
     double scheduledTarget = 0.0;
     uint64_t scheduledFrame = 0;
+    uint64_t scheduledSeek = 0;
 
     void recordPresentation(uint64_t submittedGeneration, uint64_t submittedFrame,
-                            double actualTime, double submittedTarget) {
+                            double actualTime, double submittedTarget, uint64_t submittedSeek = 0) {
         if (!std::isfinite(actualTime) || actualTime <= 0.0) {
             return;
         }
@@ -45,6 +47,7 @@ struct SBPresentedFrameState {
         }
         latestTime = actualTime;
         latestFrame = submittedFrame;
+        latestSeek = submittedSeek;
         // An already presented drawable can deliver its handler after reset.
         // It remains valid transport evidence, but is outside the new window.
         if (actualTime <= statisticsNotBefore_) {

@@ -11,7 +11,7 @@ from soundbox import analysis, local_grid, local_cues, prep_edits as edits
 from soundbox import prep_grid_admission as grid_admission
 from soundbox.state_io import StateChangedError
 from soundbox.mutation_domain import FrozenDict, FrozenList, freeze_private_json
-from soundbox.grid_presentation import prepare_grid_geometry
+from soundbox.grid_presentation import prepare_edited_grid
 from .task_owner import TaskOwner
 
 _BULK_GRID_ROWS = 2048
@@ -461,13 +461,11 @@ class PrepStateLane(QObject):
                         and row.get('manual_bpm_reason')):
                     raise ValueError(row['manual_bpm_reason'])
                 after['operations'][-1]['id'] = gesture.operation_id
-                if gesture.kind == 'cue':
-                    frozen = dict.__new__(FrozenDict)
-                    dict.update(frozen, freeze_private_json({key: value for key, value in after.items()
-                        if key != 'grid'}))
-                    dict.__setitem__(frozen, 'grid', job['grid'])
-                else:
-                    frozen = freeze_private_json(after)
+                frozen = dict.__new__(FrozenDict)
+                dict.update(frozen, freeze_private_json({key: value for key, value in after.items()
+                    if key != 'grid'}))
+                grid = prepare_edited_grid(after['grid']) if gesture.kind == 'grid' else job['grid']
+                dict.__setitem__(frozen, 'grid', grid)
                 selection = issued_selection
                 if not bootstrap:
                     if selection is None:
@@ -490,8 +488,6 @@ class PrepStateLane(QObject):
                     request = grid_admission.CueRequest(selection, gesture.operation_id,
                         gesture.page, gesture.slot, gesture.operation, gesture.position,
                         selection.predecessor_ids, selection.frozen_job['cues'], frozen['cues'])
-                if gesture.kind == 'grid':
-                    prepare_grid_geometry(frozen['grid'])
                 if capture is not None and not grid_admission.capture_current(capture):
                     raise StateChangedError('Long-grid queue changed during preparation')
                 return job, frozen, request

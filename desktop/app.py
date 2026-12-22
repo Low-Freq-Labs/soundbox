@@ -248,7 +248,7 @@ from .tag_creation_controller import TagDefinitionController
 from .prep_grid import BpmValue, grid_edit_buttons, quantize_button
 from .grid_controller import GridEditController
 from .wordmark import Wordmark
-from .keyboard import KeyboardRouter, Keymap, NAVIGATION, event_binding
+from .keyboard import KeyboardRouter, Keymap, NAVIGATION
 from .inline_drafts import add_recovery_actions, observe_inline_commit, preserve_inline_drafts
 from .usb_device_view import UsbDevicePages
 from .model import (
@@ -958,10 +958,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return (getattr(self,'_device_preparation_owner',None) is owner and not self._shutting_down
                     and not self._state_maintenance and self._device_coordinator.mounts.get(dev)==mount
                     and self._current_device_path==dev and getattr(self,'_current_device_role','')==role)
-        def step():
-            if not current():return
-            prepare=getattr(pages,'prepare_preferences_step',None)
-            if prepare is not None and not prepare(6):QTimer.singleShot(0,self,step)
+        if isinstance(pages,UsbDevicePages):
+            pages.prepare_preferences(current)
+
         def begin():
             if not current():return
             if not getattr(pages,'_playlist_polished',False):
@@ -977,7 +976,6 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     pages._playlist_polished=True
                 finally:
                     tree.blockSignals(blocked);bar.blockSignals(scroll_blocked)
-            QTimer.singleShot(0,self,step)
         QTimer.singleShot(0,self,begin)
 
     def _replace_device_page(self, index, page):
@@ -1953,8 +1951,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             if event_type==QEvent.KeyPress:grave.selectAll()
             ev.accept();return True
         browsing = self._space_should_play(focus)
-        action = self._keyboard_router.keymap.action(event_binding(ev)) or ''
-        navigation = self._keyboard_router.keymap.navigation_action(ev)
+        action, navigation = self._keyboard_router.keymap.event_actions(ev)
         player_action = action.startswith(('transport.', 'cues.', 'grid.', 'wave.', 'autoplay.'))
         if self.body_stack.currentIndex() == 1:
             browsing = browsing and (player_action or action == 'app.settings')
@@ -1978,7 +1975,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 self._navigate_browser_selection(navigation, ev.modifiers() & Qt.ShiftModifier)
             ev.accept()
             return True
-        if self._keyboard_router.handle(ev, browsing):
+        if action and self._keyboard_router.handle(ev, browsing):
             return True
         if (browsing and self.body_stack.currentIndex() == 0
                 and ev.key() in (Qt.Key_Up,Qt.Key_Down)
@@ -2048,11 +2045,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if action == "transport.cue":
             self._cue_key_down = True
             generation = pb._analysis_generation
-            pb._cue_press()
+            pb.cue_btn.keyboard_press()
             def release():
                 self._cue_key_down = False
                 if pb._analysis_generation == generation:
-                    pb._cue_release()
+                    pb.cue_btn.keyboard_release()
             return release
         if action.startswith("cues.slot."):
             panel = pb.cue_panel
@@ -2064,13 +2061,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     if getattr(held_release, "cue_control", None) == (generation, kind, slot):
                         return held_release
                 button = (panel.hot_slots if kind == "hot" else panel.memory_slots)[slot]
-                button.setDown(True)
-                panel._press(kind, slot)
+                button.keyboard_press()
                 def release_marker():
                     if pb._analysis_generation != generation:
                         return
-                    button.setDown(False)
-                    panel._release(kind, slot)
+                    button.keyboard_release()
                 release_marker.cue_control = (generation, kind, slot)
                 return release_marker
             if panel._loaded and self._edit_cue(kind, slot, 'add'):

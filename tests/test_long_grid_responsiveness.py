@@ -14,7 +14,7 @@ from desktop.player import PlayerBar
 from desktop.state_commit import load_owned_prep_state
 from desktop.waveform_preparation import WaveformWorker
 from desktop.waveform_view import WaveformBar
-from soundbox.grid_presentation import native_grid_buffers, prepare_grid_geometry
+from soundbox.grid_presentation import native_grid_buffers, prepare_edited_grid, prepare_grid_geometry
 from soundbox.mutation_domain import FrozenList, observe
 from soundbox import analysis, prep_edits, prep_grid_admission as grid_admission
 from soundbox.state_repository import read_state
@@ -46,6 +46,32 @@ class LongGridPresentation(unittest.TestCase):
             second.times[0] = 999
         with self.assertRaises(TypeError):
             second.positions.clear()
+
+    def test_edited_grid_detaches_exact_cells_and_prepares_player_without_rescanning(self):
+        rows = [[3, 0, 120], [4, 500, 120.0], [1, 1000, 120.25], [2, 1500, 120.25]]
+        expected = prepare_grid_geometry(rows)
+        buffers = native_grid_buffers(rows)
+        frozen = prepare_edited_grid(rows)
+        self.assertEqual(frozen, rows)
+        self.assertIs(type(frozen[0][2]), int)
+        self.assertIs(type(frozen[1][2]), float)
+        rows[0][1] = 50
+        self.assertEqual(frozen[0][1], 0)
+        with self.assertRaises(TypeError):
+            frozen[0][1] = 100
+        with mock.patch.object(FrozenList, '__iter__', side_effect=AssertionError('GUI rescan')):
+            geometry = prepare_grid_geometry(frozen)
+            self.assertEqual(native_grid_buffers(frozen), buffers)
+        self.assertEqual(geometry.positions, expected.positions)
+        self.assertEqual(geometry.paint_positions, expected.paint_positions)
+        self.assertEqual(geometry.times, expected.times)
+        self.assertEqual(geometry.paint_times, expected.paint_times)
+
+    def test_edited_grid_refuses_non_scalar_or_disordered_private_rows(self):
+        for invalid in ([1, 2, []], [1, 2, float('nan')], [1, True, 120.0],
+                        [5, 2, 120.0], [2, 0, 120.0], (2, 4, 120.0)):
+            with self.subTest(row=invalid), self.assertRaises(ValueError):
+                prepare_edited_grid([[1, 0, 120.0], invalid])
 
     def test_mutable_grid_and_untrusted_subclass_cannot_reuse_stale_geometry(self):
         class UntrustedFrozen(FrozenList):
@@ -265,6 +291,55 @@ class LongGridGestures(unittest.TestCase):
                      if job['track_id'] == '8')
         self.assertEqual(other['grid'], prep_edits.grid_edit(self.case.jobs[1]['grid'], 'shift', 3, 31, native=True))
 
+    def test_mixed_assigned_keys_and_buttons_publish_each_complete_grid_in_order(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        window = self.window
+        player = window.player_bar
+        window.show()
+        window.table.setFocus()
+        window._sync_grid()
+        self.app.processEvents()
+        keymap = window._keyboard_router.keymap
+        for action, binding in (('downbeat', 'A'), ('left', 'Shift+J'), ('right', 'K'),
+                                ('double', 'D'), ('halve', 'H')):
+            keymap.assign('grid.' + action, binding, move=True)
+        lane = window.prep_controller.state_lane
+        previews = []
+        lane.gesture_prepared.connect(lambda identity, job: previews.append(
+            (identity, player.wave._beats, player._beat_grid, job['grid'])))
+        player.wave.set_zoom(128, emit=False)
+        player.wave._position_ms = 1416
+        QTest.mouseClick(window.grid_edit_buttons[0], Qt.LeftButton)
+        QTest.keyClick(window.table, Qt.Key_J, Qt.ShiftModifier)
+        QTest.mouseClick(window.grid_edit_buttons[2], Qt.LeftButton)
+        QTest.keyClick(window.table, Qt.Key_H)
+        QTest.mouseClick(window.grid_edit_buttons[3], Qt.LeftButton)
+        player.wave.set_zoom(1500, emit=False)
+        player.wave._position_ms = 1479
+        QTest.keyClick(window.table, Qt.Key_A)
+        QTest.mouseClick(window.grid_edit_buttons[1], Qt.LeftButton, Qt.ShiftModifier)
+        QTest.keyClick(window.table, Qt.Key_K)
+        QTest.mouseClick(window.grid_edit_buttons[4], Qt.LeftButton)
+        QTest.keyClick(window.table, Qt.Key_D)
+        self.settle()
+
+        gestures = [('downbeat', 1416), ('shift', -30), ('shift', 10), ('halve', 0),
+                    ('double', 0), ('downbeat', 1479), ('shift', -3), ('shift', 1),
+                    ('halve', 0), ('double', 0)]
+        self.assertEqual(len(previews), len(gestures))
+        expected = self.case.jobs[0]
+        for (operation, value), (_, painted, times, prepared) in zip(gestures, previews):
+            expected = prep_edits.operation(expected, 'grid', operation, value)
+            self.assertEqual(painted, expected['grid'])
+            self.assertEqual(prepared, painted)
+            self.assertEqual(times, [row[1] for row in painted])
+        queue = read_state(self.case.repository.path)['settings'][prep_edits.KEY]
+        saved = next(job for job in queue if job['track_id'] == '7')
+        self.assertEqual(saved['grid'], expected['grid'])
+        self.assertEqual([op['id'] for op in saved['operations'][1:]], [row[0] for row in previews])
+
     def test_complete_pending_preview_precedes_durability_and_no_gui_patch_encoding(self):
         window = self.window
         entered, release = threading.Event(), threading.Event()
@@ -298,6 +373,10 @@ class LongGridGestures(unittest.TestCase):
                 self.wait(entered.is_set)
                 expected = prep_edits.grid_edit(self.case.jobs[0]['grid'], 'shift', 1, 31, native=True)
                 self.assertEqual(window.player_bar.wave._beats, expected)
+                preview = window.player_bar.wave._beats
+                with mock.patch.object(FrozenList, '__iter__', side_effect=AssertionError('GUI rescan')):
+                    actual = native_grid_buffers(preview)
+                self.assertEqual(actual, native_grid_buffers(expected))
                 durable = next(job for job in read_state(repository.path)['settings'][prep_edits.KEY]
                                if job['track_id'] == '7')
                 self.assertEqual(durable['grid'], self.case.jobs[0]['grid'])

@@ -183,7 +183,7 @@ int main(int argc, const char **argv) {
                 if (mode == 1) continue;
             } else if (mode == 0 || mode == 4) continue;
             if (rgbOnly && mode != 2) continue;
-            if (redStripes && (mode != 2 || (zoom != 92 && zoom != 128))) continue;
+            if (redStripes && mode != 2) continue;
             // Test kind 4 exercises legacy transport with active band data.
             const uint32_t stream = mode == 0 ? 1 : mode == 4 ? 2 : mode-1;
             Uniforms u = shape;
@@ -258,7 +258,7 @@ int main(int argc, const char **argv) {
                 pass.colorAttachments[0].texture = texture;
                 pass.colorAttachments[0].loadAction = MTLLoadActionClear;
                 pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                pass.colorAttachments[0].clearColor = MTLClearColorMake(linear(13./255),linear(14./255),linear(18./255),1);
+                pass.colorAttachments[0].clearColor = MTLClearColorMake(linear(13./255),linear(14./255),linear(18./255),mode == 2 ? 0 : 1);
                 id<MTLRenderCommandEncoder> painter = [commands renderCommandEncoderWithDescriptor:pass];
                 const size_t specializedIndex = mode == 0 ? 0 : mode == 4 ? 1 : mode == 2 ? 3 : 2;
                 [painter setRenderPipelineState:variant ? specialized[specializedIndex] : render];
@@ -272,6 +272,21 @@ int main(int argc, const char **argv) {
                 [painter setFragmentBuffer:redOverviewGains offset:0 atIndex:9];
                 [painter drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [painter endEncoding];
+                if (redStripes) {
+                    // A solid row with narrow colour stripes distinguishes filter
+                    // widths even when the source spans many pixels per sample.
+                    std::vector<uint32_t> stripe(u.drawableWidthPixels);
+                    for (size_t x = 0; x < stripe.size(); ++x) {
+                        stripe[x] = (x / 3) % 2 ? 0xfffa1020 : 0xff1050f0;
+                    }
+                    id<MTLBuffer> row = buffer(device, stripe);
+                    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+                    [blit copyFromBuffer:row sourceOffset:0 sourceBytesPerRow:stripe.size()*4
+                        sourceBytesPerImage:stripe.size()*4 sourceSize:MTLSizeMake(stripe.size(),1,1)
+                        toTexture:texture destinationSlice:0 destinationLevel:0
+                        destinationOrigin:MTLOriginMake(0,100*scale,0)];
+                    [blit endEncoding];
+                }
                 id<MTLTexture> resolved = nil;
                 if (mode == 2 && resolve) {
                     resolved = [device newTextureWithDescriptor:textureInfo];

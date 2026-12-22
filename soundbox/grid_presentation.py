@@ -6,7 +6,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 import threading
 
-from .mutation_domain import FrozenList
+from .mutation_domain import FrozenList, numeric_triple
 
 _CACHE_LIMIT = 2
 _cache: OrderedDict[int, PreparedGridGeometry] = OrderedDict()
@@ -29,6 +29,51 @@ class PreparedGridGeometry:
     paint_times: FrozenList
     paint_positions: FrozenList
     _native: tuple[bytes, bytes] | None = field(default=None, repr=False, compare=False)
+
+
+def _remember(geometry):
+    with _cache_lock:
+        key = id(geometry.rows)
+        _cache[key] = geometry
+        _cache.move_to_end(key)
+        while len(_cache) > _CACHE_LIMIT:
+            _cache.popitem(last=False)
+
+
+def prepare_edited_grid(rows):
+    """Detach freshly transformed rows and prepare the complete player view.
+
+    A successful grid edit owns a new, ordered list of numeric triples. Build
+    immutable cells, paint geometry and native buffers together on the worker.
+    This never supplies the canonical worker's independent transform or proof.
+    """
+    if type(rows) is not list:
+        raise ValueError('Expected private edited grid rows')
+    frozen = list.__new__(FrozenList)
+    positions = list.__new__(FrozenList)
+    times = list.__new__(FrozenList)
+    seconds = array('d')
+    numbers = bytearray()
+    bar = 0
+    previous = -1
+    for row in rows:
+        cells = numeric_triple(row) if type(row) is list else None
+        if cells is None:
+            raise ValueError('Invalid edited grid cells')
+        beat, time, _ = cells
+        if not 1 <= beat <= 4 or time <= previous:
+            raise ValueError('Invalid edited grid order or beat')
+        previous = time
+        if beat == 1:
+            bar += 1
+        list.append(frozen, _frozen_list(cells))
+        list.append(times, time)
+        list.append(positions, (time, bar, beat))
+        seconds.append(time / 1000)
+        numbers.append(beat)
+    _remember(PreparedGridGeometry(frozen, times, positions, times, positions,
+                                   (seconds.tobytes(), bytes(numbers))))
+    return frozen
 
 
 def prepare_grid_geometry(rows):
@@ -60,11 +105,7 @@ def prepare_grid_geometry(rows):
     geometry = PreparedGridGeometry(rows if frozen else None, times, _frozen_list(positions),
                                     times, _frozen_list(ordered))
     if frozen:
-        with _cache_lock:
-            _cache[id(rows)] = geometry
-            _cache.move_to_end(id(rows))
-            while len(_cache) > _CACHE_LIMIT:
-                _cache.popitem(last=False)
+        _remember(geometry)
     return geometry
 
 

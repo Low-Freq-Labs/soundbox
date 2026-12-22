@@ -3,7 +3,7 @@ from copy import deepcopy
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import QEvent, QTimer, Qt
+from PySide6.QtCore import QEvent, QPoint, QTimer, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QPlainTextEdit
@@ -154,6 +154,81 @@ class KeyboardCaptureLifecycle(unittest.TestCase):
             finally:dialog.reject()
         QTimer.singleShot(0,dialog,during);dialog.exec()
         if errors:raise errors[0]
+
+    def test_pointer_and_keyboard_share_one_preview_until_the_last_release(self):
+        panel = self.pb.cue_panel
+        panel.set_cues([dict(kind='hot', slot=0, position_ms=500),
+                        dict(kind='memory', slot=0, position_ms=1000)])
+        for kind, key, button in (('session', Qt.Key_C, self.pb.cue_btn),
+                                  ('hot', Qt.Key_1, panel.hot_slots[0]),
+                                  ('memory', Qt.Key_1, panel.memory_slots[0])):
+            for first in ('mouse', 'key'):
+                for last in ('mouse', 'key'):
+                    with self.subTest(kind=kind, first=first, last=last):
+                        panel.pages.setCurrentIndex(int(kind == 'memory'))
+                        self.pb._set_session_cue(500)
+                        if first == 'key':
+                            self.key(key)
+                        else:
+                            QTest.mousePress(button, Qt.LeftButton)
+                        self.assertTrue(self.pb._cue_preview_active)
+                        seeks = list(self.deck.seeks)
+                        if first == 'key':
+                            QTest.mousePress(button, Qt.LeftButton)
+                        else:
+                            self.key(key)
+                        self.assertEqual(self.deck.seeks, seeks)
+                        panel.toggle_page()
+                        if last == 'mouse':
+                            self.key(key, QEvent.KeyRelease, modifiers=Qt.ShiftModifier)
+                        else:
+                            QTest.mouseRelease(button, Qt.LeftButton)
+                        self.assertEqual(self.deck.state, PlaybackState.PLAYING)
+                        self.assertTrue(self.pb._cue_preview_active)
+                        if last == 'mouse':
+                            QTest.mouseRelease(button, Qt.LeftButton, pos=QPoint(-3, -4))
+                        else:
+                            self.key(key, QEvent.KeyRelease)
+                        self.assertEqual(self.deck.state, PlaybackState.PAUSED)
+                        self.assertFalse(self.pb._cue_preview_active)
+                        self.assertFalse(panel._pressed_controls)
+                        self.assertFalse(button.isDown())
+
+    def test_remap_releases_keyboard_owner_without_retiring_pointer_or_play_latch(self):
+        from desktop.keyboard import Keymap
+        button = self.pb.cue_panel.hot_slots[0]
+        QTest.mousePress(button, Qt.LeftButton)
+        self.key(Qt.Key_1)
+        mapping = Keymap(self.w._keyboard_router.keymap.dump())
+        mapping.assign('cues.slot.0', 'V', replace='1')
+        self.assertTrue(self.w._save_keyboard(mapping.dump()))
+        self.assertFalse(self.w._keyboard_router.held)
+        self.assertTrue(self.pb._cue_preview_active)
+        self.key(Qt.Key_1, QEvent.KeyRelease)
+        self.key(Qt.Key_V)
+        self.key(Qt.Key_Space)
+        self.app.sendEvent(self.app, QEvent(QEvent.ApplicationDeactivate))
+        self.key(Qt.Key_V, QEvent.KeyRelease)
+        QTest.mouseRelease(button, Qt.LeftButton)
+        self.assertFalse(self.pb._cue_preview_active)
+        self.assertFalse(self.pb.cue_panel._pressed_controls)
+        self.assertEqual(self.deck.state, PlaybackState.PLAYING)
+
+    def test_overlapping_session_relocation_does_not_turn_into_audition(self):
+        self.pb._arm_session_cue_relocation()
+        self.key(Qt.Key_C)
+        target = self.pb._cue_ms
+        QTest.mousePress(self.pb.cue_btn, Qt.LeftButton)
+        self.assertEqual(self.deck.state, PlaybackState.PAUSED)
+        self.assertFalse(self.pb._cue_preview_active)
+        self.key(Qt.Key_C, QEvent.KeyRelease)
+        QTest.mouseRelease(self.pb.cue_btn, Qt.LeftButton)
+        self.assertEqual(self.pb._cue_ms, target)
+        self.assertFalse(self.pb._session_cue_held)
+        self.key(Qt.Key_C)
+        self.assertEqual(self.deck.state, PlaybackState.PLAYING)
+        self.key(Qt.Key_C, QEvent.KeyRelease)
+        self.assertEqual(self.deck.state, PlaybackState.PAUSED)
 
     def test_pointer_session_cue_retires_on_application_deactivation_and_late_release_is_inert(self):
         pb=self.pb
@@ -308,7 +383,11 @@ class KeyboardCaptureLifecycle(unittest.TestCase):
 
     def test_receiving_editor_keeps_player_keys_when_focus_owner_is_the_browser(self):
         editor=QLineEdit(self.w);self.addCleanup(editor.deleteLater)
-        editor.show();self.w.table.setFocus();self.app.processEvents()
+        editor.show()
+        self.w.activateWindow()
+        self.assertTrue(QTest.qWaitForWindowActive(self.w, 2000))
+        self.w.table.setFocus()
+        self.app.processEvents()
         self.assertIs(QApplication.focusWidget(),self.w.table)
         QTest.keyClicks(editor,'Before Eject c 1')
         self.assertEqual(editor.text(),'Before Eject c 1')

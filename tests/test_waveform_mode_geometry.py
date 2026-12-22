@@ -63,13 +63,14 @@ class WaveformModeGeometry(unittest.TestCase):
         cls.variable_cases={(row['scale'],row['zoom'],row['phase'],row['mode'],bool(row['detail'])):row for row in variable}
 
     def test_rgb_horizontal_filter_matches_display_codes_at_every_zoom(self):
+        preserved_edges = set()
         checked = set()
         distinguishes_medium = set()
         distinguishes_blend = set()
         stripes = self.directory / 'red-stripes'
         red_cases = render_mode_frames(self.directory / 'frame-runner', native_deck_source(),
                                        stripes, red_stripes=True)
-        self.assertEqual(len(red_cases), 2 * 2 * len(PHASES) * 2)
+        self.assertEqual(len(red_cases), len(ZOOMS) * 2 * len(PHASES) * 2)
         cases = [(self.frames, row) for row in self.cases.values() if row['mode'] == 2]
         cases.extend((stripes, row) for row in red_cases)
         for directory, row in cases:
@@ -81,9 +82,17 @@ class WaveformModeGeometry(unittest.TestCase):
                 raw = np.fromfile(path, dtype='u1').reshape(shape)
                 output = np.fromfile(path.with_suffix('.resolved.bgra'), dtype='u1').reshape(shape)
                 top = 49 * scale
-                np.testing.assert_array_equal(output[:top], raw[:top])
+                np.testing.assert_array_equal(output[:top, :, :3], raw[:top, :, :3])
                 self.assertTrue(np.all(output[..., 3] == 255))
                 source = raw[top:, :, :3].astype(float)
+                if directory == self.frames:
+                    # These nonblack palettes expose both partially covered
+                    # and solid pixels independently of the scratch mask.
+                    alpha = raw[top:, :, 3]
+                    contrast = np.abs(source - [18, 14, 13]).max(axis=2)
+                    self.assertTrue(np.any((alpha == 0) & (contrast > 4)))
+                    self.assertTrue(np.any(alpha == 255))
+                    self.assertTrue(np.all(alpha[contrast == 0] == 0))
                 padded = np.pad(source, ((0, 0), (3, 3), (0, 0)), mode='edge')
                 samples = np.lib.stride_tricks.sliding_window_view(padded, 7, axis=1)
                 baseline = samples @ np.array([0, 0, 1, 2, 1, 0, 0]) / 4
@@ -95,16 +104,22 @@ class WaveformModeGeometry(unittest.TestCase):
                 else:
                     expected = {128: box, 576: medium}.get(zoom, baseline)
                 actual = output[top:, :, :3].astype(float)
+                radius = 3 if zoom in (92, 128, 864, 1152, 1500) else 2 if zoom == 576 else 1
+                solid = np.pad(raw[top:, :, 3] == 255, ((0, 0), (radius, radius)), mode='edge')
+                interior = np.lib.stride_tricks.sliding_window_view(solid, 2 * radius + 1, axis=1).all(-1)
                 if zoom in (92, 128):
                     # BGRA bytes. Compute the smooth transition independently
                     # from the pre-resolve pixels in display code space.
                     red = expected[..., 2] - expected[..., :2].max(axis=2)
                     t = np.clip((red / 255 - .025) / .165, 0, 1)
                     weight = (t * t * (3 - 2 * t))[..., None]
-                    if (np.abs(actual - baseline).max() > 2
-                            and np.abs(actual - expected).max() > 2):
+                    if (np.abs(actual - baseline)[interior].max(initial=0) > 2
+                            and np.abs(actual - expected)[interior].max(initial=0) > 2):
                         distinguishes_blend.add((scale, zoom))
                     expected = baseline + weight * (expected - baseline)
+                if directory == self.frames and np.abs(expected - source)[~interior].max(initial=0) > 4:
+                    preserved_edges.add((scale, zoom))
+                expected[~interior] = source[~interior]
                 # Compare quantized BGRA8 codes. Hardware sRGB conversion
                 # may round a boundary to the adjacent code.
                 error = np.abs(actual - np.rint(expected))
@@ -113,11 +128,12 @@ class WaveformModeGeometry(unittest.TestCase):
                 # Verify that applying the 576 filter at other zooms (or
                 # keeping the default at 576) would fail the pixel check.
                 alternate = baseline if zoom == 576 else medium
-                if directory == self.frames and np.max(np.abs(actual - np.rint(alternate))) > 1:
+                if directory == stripes and np.abs(actual - np.rint(alternate))[interior].max(initial=0) > 1:
                     distinguishes_medium.add((scale, zoom))
                 if directory == self.frames and min(np.max(np.abs(baseline - wide)), np.max(np.abs(box - wide))) > 4:
                     checked.add((scale, zoom))
         self.assertEqual(checked, {(scale, zoom) for scale in (1, 2) for zoom in ZOOMS})
+        self.assertEqual(preserved_edges, checked)
         self.assertEqual(distinguishes_medium, checked)
         self.assertEqual(distinguishes_blend, {(1, 92), (2, 92), (1, 128), (2, 128)})
 
@@ -182,7 +198,10 @@ class WaveformModeGeometry(unittest.TestCase):
     def test_real_srgb_frames_are_complete_finite_and_mode_distinct(self):
         for key, case in self.cases.items():
             with self.subTest(case=key):
-                raw = (self.frames / case['pixels']).read_bytes()
+                path = self.frames / case['pixels']
+                if case['mode'] == 2:
+                    path = path.with_suffix('.resolved.bgra')
+                raw = path.read_bytes()
                 self.assertEqual(len(raw), case['width']*case['height']*4)
                 pixels = np.frombuffer(raw, dtype=np.uint8).reshape(case['height'], case['width'], 4)
                 self.assertTrue(np.all(pixels[:, :, 3] == 255))
@@ -190,7 +209,7 @@ class WaveformModeGeometry(unittest.TestCase):
                 self.assertGreater(int(np.max(lane)), 50, 'blank frames must not satisfy geometry equality')
         for mode in (1, 3):
             self.assertNotEqual((self.frames / self.cases[2, 92, 0, mode, True]['pixels']).read_bytes(),
-                                (self.frames / self.cases[2, 92, 0, 2, True]['pixels']).read_bytes())
+                                (self.frames / self.cases[2, 92, 0, 2, True]['pixels']).with_suffix('.resolved.bgra').read_bytes())
 
     def test_variable_pwv7_dominance_retains_own_independent_geometry_at_all_zooms(self):
         dominant=set()

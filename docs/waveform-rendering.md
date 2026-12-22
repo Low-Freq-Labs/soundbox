@@ -1,7 +1,7 @@
 # Scrolling waveform implementation
 
-The scrolling RGB lane filters horizontal edges before drawing cues and
-guides. [Filter weights](#geometry-colour-and-output) vary by zoom and stay
+The scrolling RGB lane smooths interior colour while preserving the same
+edge coverage as BLUE. [Filter weights](#geometry-colour-and-output) vary by zoom and stay
 the same during playback and pause. Reds can still look brighter when paused.
 A skipped refresh can make scrolling hitch even when the colors are stable.
 See [presentation cadence](player-performance.md#presentation-cadence) for
@@ -51,7 +51,11 @@ source frame. Rounding the display position does not seek or alter the clock.
 `waveformPresentationPose()` chooses the displayed frame and global attribute
 coordinate together. Playing RGB/BLUE round once to a whole backing pixel at all
 thirteen zooms. That result drives waveform translation, guide/cue uniforms and
-the ruler. Paused/preview RGB/BLUE preserve their accepted phase: physical-pixel
+the ruler. Pausing commits the exact scheduled audio sample and retains its
+displayed pose through the synchronous pause callback and seek. Reuse requires
+the same seek, frame, mode, zoom and drawable scale. A manual preview, a new
+source or a subsequent ordinary seek clears the hold. Other paused or preview
+RGB/BLUE positions use physical-pixel
 steps at 64/128/184, logical-point steps at 576/864, continuous phase at the other
 stops. 3BAND retains continuous motion. Stopping requests a complete paused frame.
 
@@ -133,12 +137,15 @@ one fixed zoom. No exposure adaptation or moving-only palette change appears in
 this path.
 
 The main fragment combines encoded background and premultiplied foreground once,
-then decodes the result for the BGRA8 sRGB-transfer attachment. Its output alpha
-is one and main-pipeline blending is disabled.
+then decodes the result for the BGRA8 sRGB-transfer attachment. Main-pipeline blending
+is disabled. The final drawable is opaque.
 
 For RGB, the deck reuses a drawable-sized private texture and fully renders it
-each frame. Before overlays, the main lane averages horizontal backing pixels
-in display codes. The same weights apply in playback and preview.
+each frame. In the main lane, its alpha channel marks fully covered pixels.
+Clear and partially covered pixels carry zero. If any pixel in the horizontal
+filter is unmarked, the centre colour passes through unchanged. This preserves
+thin peaks, antialiased edges and gaps. Fully covered neighbourhoods average
+display codes before overlays using the same weights in playback and preview.
 
 | Points/second | Weights from left to right | Divisor |
 | --- | --- | --- |
@@ -184,7 +191,9 @@ catch a stale colour field.
 
 `test_waveform_gpu_math.py` and `test_waveform_mode_geometry.py` check actual Metal
 colour/coverage against independent numerical references and preserve each mode's
-geometry. At 92 and 128, alternating red and blue stripes exercise the blend at
+geometry. Across all zooms at 1× and 2×, the RGB check distinguishes
+preserved edges from horizontally averaged edges and checks interior weights.
+At 92 and 128, alternating red and blue stripes exercise the blend at
 1× and 2×. The expected pixels distinguish the blend from either fixed filter.
 `test_waveform_overlay_upload.py` covers immutable oversized overlays
 and allocation-failure repaint debt.

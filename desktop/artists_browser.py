@@ -30,7 +30,9 @@ def _identity(item):
 
 
 def _clean(row):
-    return {key: value for key, value in row.items() if key != '_hay'}
+    values = dict(row)
+    values.pop('_hay', None)
+    return values
 
 
 class ArtistsBrowser:
@@ -83,6 +85,21 @@ class ArtistsBrowser:
             groups.setdefault(row['artist'], []).append(_clean(row))
         if list(groups) == list(self._groups) and groups == self._groups:
             return
+        # Compare the detached model rows before replace can update them in
+        # place. Match by song, since a title change can move many positions.
+        children = {name: [dict(row) for row in tracks] for name, tracks in groups.items()}
+        if len(rows) < 10_000:
+            for tracks in children.values():
+                for row in tracks:
+                    position = self._positions.get(row['id'])
+                    if position is not None:
+                        name, at = position
+                        if self._groups[name][at] == row:
+                            cached = self.children[name][at].get('_hay')
+                            if cached is not None:
+                                row['_hay'] = cached
+                                continue
+                    _haystack(row)
         view = self.view
         seat = self._seat()
         blocked = view.blockSignals(True)
@@ -93,11 +110,7 @@ class ArtistsBrowser:
             self._groups = self.model.groups
             self._headers = self.model.headers
             self._positions = self.model.positions
-            self.children = {name: [dict(row) for row in tracks] for name, tracks in self._groups.items()}
-            if len(rows) < 10_000:
-                for tracks in self.children.values():
-                    for row in tracks:
-                        _haystack(row)
+            self.children = children
             if structural:
                 self._restore(seat)
         finally:

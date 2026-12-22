@@ -103,7 +103,7 @@ class Keymap:
         return list(dict.fromkeys(key for value in raw
                                   if isinstance(value, str) and (key := normalize(value))))
 
-    def conflicts(self, binding: str, action: str = "") -> list[str]:
+    def _command_bindings(self, exclude=""):
         # One lookup sees the current map and Qt parser behavior. Share only
         # pure normalization within that call, never across mutable keymaps.
         parsed = {}
@@ -113,8 +113,14 @@ class Keymap:
             if value not in parsed:
                 parsed[value] = canonical(value)
             return parsed[value]
-        return [command.id for command in COMMANDS
-                if command.id != action and binding in self._bindings(command.id, normalize)]
+        for command in COMMANDS:
+            if command.id != exclude:
+                yield command.id, self._bindings(command.id, normalize)
+
+    def conflicts(self, binding: str, action: str = "") -> list[str]:
+        if not binding:
+            return []
+        return [name for name, keys in self._command_bindings(action) if binding in keys]
 
     def action(self, binding: str) -> str | None:
         found = self.conflicts(binding)
@@ -126,20 +132,34 @@ class Keymap:
         Cocoa marks ordinary arrows with KeypadModifier. Match that alias only
         for browser navigation, retaining existing explicit Num bindings.
         """
+        return self.event_actions(event)[1]
+
+    def event_actions(self, event) -> tuple[str, str | None]:
+        """Return the exact command and optional browser navigation alias."""
         binding = event_binding(event)
-        found = self.conflicts(binding)
-        if found:
-            return found[0] if len(found) == 1 and found[0] in NAVIGATION else None
+        if not binding:
+            return "", None
         modifiers = event.modifiers() & ~Qt.ShiftModifier
         candidates = [modifiers]
         if event.key() in (Qt.Key_Up, Qt.Key_Down):
             candidates.extend((modifiers & ~Qt.KeypadModifier, modifiers | Qt.KeypadModifier))
+        # Resolve all aliases against one current map. The exact binding
+        # takes precedence, including conflicts or non-navigation commands.
+        aliases = {binding: []}
         for candidate in dict.fromkeys(candidates):
             key = QKeySequence(QKeyCombination(candidate, Qt.Key(event.key()))).toString(QKeySequence.PortableText)
-            matches = self.conflicts(key)
+            aliases.setdefault(key, [])
+        for name, keys in self._command_bindings():
+            for key in keys:
+                if key in aliases:
+                    aliases[key].append(name)
+        exact = aliases[binding]
+        action = exact[0] if len(exact) == 1 else ""
+        for matches in aliases.values():
             if matches:
-                return matches[0] if len(matches) == 1 and matches[0] in NAVIGATION else None
-        return None
+                navigation = matches[0] if len(matches) == 1 and matches[0] in NAVIGATION else None
+                return action, navigation
+        return action, None
 
     def assign(self, action: str, binding: str, *, replace: str = "", move=False):
         if not self.editable:

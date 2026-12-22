@@ -37,7 +37,7 @@ from .native_deck import (
     UnavailableDeckBackend,
 )
 
-from .cue_panel import CuePanel, _HOT_CUE_FALLBACKS
+from .cue_panel import HoldButton, CuePanel, _HOT_CUE_FALLBACKS
 from .waveform_view import (
     WaveformBar, _PIXELS_PER_SECOND, _ZOOM_LEVELS,
     _display_waveform_height, _rasterize_rgb,
@@ -236,10 +236,10 @@ class PlayerBar(QWidget):
         self.next_btn.setIcon(_track_nav_icon(1))
         self.previous_btn.setIconSize(QSize(20, 16))
         self.next_btn.setIconSize(QSize(20, 16))
-        self.beat_back_btn = self._button("◀", "TransportBtn", "Jump backward")
-        self.beat_forward_btn = self._button("▶", "TransportBtn", "Jump forward")
+        self.beat_back_btn = self._button("◀", "TransportBtn", "Jump backward", HoldButton)
+        self.beat_forward_btn = self._button("▶", "TransportBtn", "Jump forward", HoldButton)
         self.cue_btn = self._button("Cue", "CueBtn",
-                                    "Hold to preview Cue · Space latches · C")
+                                    "Hold to preview Cue · Space latches · C", HoldButton)
         self.play_btn = self._button("▶", "DeckPlayBtn", "Play / pause")
         self.cue_btn.setProperty("active", False)
         self.play_btn.setProperty("playing", False)
@@ -254,10 +254,10 @@ class PlayerBar(QWidget):
             lambda _checked=False: self.next_requested.emit())
         self._jump_holds = {}
         for button,direction in ((self.beat_back_btn,-1),(self.beat_forward_btn,1)):
-            button.pressed.connect(lambda b=button,d=direction: self._press_jump_button(b,d))
-            button.released.connect(lambda b=button: self._release_jump_button(b))
-        self.cue_btn.pressed.connect(self._cue_press)
-        self.cue_btn.released.connect(self._cue_release)
+            button.hold_started.connect(lambda b=button,d=direction: self._press_jump_button(b,d))
+            button.hold_ended.connect(lambda b=button: self._release_jump_button(b))
+        self.cue_btn.hold_started.connect(lambda: self._cue_press())
+        self.cue_btn.hold_ended.connect(lambda: self._cue_release())
         self.play_btn.clicked.connect(self.toggle)
 
         self.beat_selector_btn = self._button(
@@ -373,8 +373,8 @@ class PlayerBar(QWidget):
 
     # ---- public API ----
     @staticmethod
-    def _button(text: str, object_name: str, tooltip: str) -> QPushButton:
-        b = QPushButton(text)
+    def _button(text: str, object_name: str, tooltip: str, button_type=QPushButton):
+        b = button_type(text)
         b.setObjectName(object_name)
         b.setToolTip(tooltip)
         b.setCursor(Qt.PointingHandCursor)
@@ -718,9 +718,7 @@ class PlayerBar(QWidget):
                 self.player.begin_track(generation)
             self._set_session_cue(None)
             self._transport_play_active = False
-            for kind, slot in self.cue_panel._pressed_controls:
-                buttons = self.cue_panel.hot_slots if kind == 'hot' else self.cue_panel.memory_slots
-                buttons[slot].setDown(False)
+            self._clear_cue_buttons()
             self.cue_panel._pressed_controls.clear()
             self._reset_cue_preview()
             self._pending_autoplay = True
@@ -948,6 +946,10 @@ class PlayerBar(QWidget):
             )
         if self._dur:
             target = min(target, self._dur)
+        if exact_hold is not None:
+            # pause() emits PAUSED synchronously. Prevent _on_state from
+            # painting an estimate and releasing the hold before its seek.
+            self._anchor_transport(target, False)
         self.player.pause()
         self.player.setPosition(target)
         self.audio.setVolume(self._deck_volume)  # silent while paused; ready for cue
@@ -1049,18 +1051,21 @@ class PlayerBar(QWidget):
         self._release_cue_preview(("session", -1))
         self._sync_deck_button_states()
 
+    def _clear_cue_buttons(self):
+        self.cue_btn.clear_holds()
+        for button in self.cue_panel.hot_slots + self.cue_panel.memory_slots:
+            button.clear_holds()
+
     def release_input_holds(self):
         """Retire pointer holds on application departure, preserving latched Play."""
         self.wave.finish_drag()
-        self.cue_btn.setDown(False)
+        self._clear_cue_buttons()
         self._cue_release()
         panel = self.cue_panel
         for kind, slot in tuple(panel._pressed_controls):
-            button = (panel.hot_slots if kind == 'hot' else panel.memory_slots)[slot]
-            button.setDown(False)
             panel._release(kind, slot)
         for button in tuple(self._jump_holds):
-            button.setDown(False)
+            button.clear_holds()
             self._release_jump_button(button)
 
     def _marker_cue_press(self, kind: str, slot: int, target: int):

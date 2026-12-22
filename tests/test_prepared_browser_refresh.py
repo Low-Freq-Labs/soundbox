@@ -28,6 +28,17 @@ class PreparedBrowserRefresh(unittest.TestCase):
     def publish(self, library, ids=('2',)):
         self.window._publish_created_library(library,changed_ids=ids)
 
+    def test_repeated_single_song_publications_share_bulk_collection_window(self):
+        w = self.window
+        policy = w.prep_controller.state_lane.grid_collections
+        with (mock.patch('desktop.tag_creation.monotonic', side_effect=[1.0, 1.6, 2.2, 3.3]),
+              mock.patch.object(policy, 'activity') as activity,
+              mock.patch.object(w, '_publish_created_library') as publish):
+            for ids, expected in [(('1',), 0), ((), 0), (('1',), 1), (('2',), 2), (('1',), 2)]:
+                w._publish_metadata_library(w.lib, ids)
+                self.assertEqual(activity.call_count, expected)
+            self.assertEqual(publish.call_count, 5)
+
     def test_same_display_ack_reuses_model_and_only_prepares_affected_rows(self):
         w=self.window
         w.titles['2']='Frozen title'
@@ -385,6 +396,28 @@ class PreparedBrowserRefresh(unittest.TestCase):
         self.assertTrue(service.available)
         fixtures.PreparedPublication.app.processEvents()
         self.assertIsNone(w._libcache_worker)
+
+
+class PreparedArtistTags(unittest.TestCase):
+    def test_sparse_catalogue_lookup_retains_order_duplicates_and_unknown_membership(self):
+        class Assignments(list):
+            def __contains__(self, item):
+                raise AssertionError('catalogue scanned against track assignments')
+
+        tags = [LibraryTag(str(i), f'Tag {i}') for i in range(100)]
+        tags.append(LibraryTag('4', 'Later'))
+        tracks = {str(i): Track(str(i), 'Song', 'Artist', '', source_tag_ids=ids)
+                  for i, ids in enumerate((Assignments(['90', '4', '4', 'missing']),
+                                           ['missing'], [], None))}
+        library = Library(tracks, [], '/synthetic/master.db', source_tags=tags)
+        baseline = prepared_browser.artist_tag_inputs(library)
+        self.assertEqual(baseline, {
+            '0': (True, (('4', 'Tag 4'), ('90', 'Tag 90'), ('4', 'Later'))),
+            '1': (True, ()), '2': (False, ()), '3': (False, ())})
+        tracks['0'].source_tag_ids.clear()
+        self.assertEqual(prepared_browser.artist_tag_inputs(library, [tracks['0']]),
+                         {'0': (False, ())})
+        self.assertTrue(baseline['0'][0])
 
 
 class PreparedRegistryInputs(unittest.TestCase):

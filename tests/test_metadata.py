@@ -198,6 +198,18 @@ class TestArtistRegistry(unittest.TestCase):
             ["UNOWN", "UNOWN", "ohra", "DENNETT", "dennett", "Dennett_",
              "DENNETT x MACKAI"])
 
+    def test_repeated_credits_keep_one_vote_per_constituent_per_track(self):
+        credits = (['Alpha x Beta'] * 7 + ['ALPHA x ALPHA'] * 4 + ['BETA'] * 5
+                   + ['Group & Duo'] * 6 + ['GROUP & DUO'] * 2)
+        trusted = ['ALPHA', 'BETA', 'Solo'] * 30
+        for rows in (iter(credits), reversed(credits)):
+            registry = build_registry(rows, iter(trusted))
+            self.assertEqual(registry.canonical('ALPHA'), 'Alpha')
+            self.assertEqual(registry.canonical('BETA'), 'Beta')
+            self.assertEqual(registry.canonical('GROUP & DUO'), 'Group & Duo')
+            self.assertTrue(registry.is_trusted('solo'))
+            self.assertEqual(registry.canonical('solo'), 'Solo')
+
     def test_clean_artist_trims_edge_junk(self):
         self.assertEqual(clean_artist("Dennett_"), "Dennett")
         self.assertEqual(clean_artist("  - Dennett ~ "), "Dennett")
