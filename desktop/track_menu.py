@@ -50,8 +50,12 @@ def _playlist_scope(window, name):
     state = controller.state() if controller is not None else None
     unified = bool(state and state['customs_done'])
     node = state.get('nodes', {}).get('custom:'+name, {}) if unified else {}
+    # Reuse the Finder destination token. A rename can give a different
+    # playlist the exact same name and track sequence while a menu is open.
+    capture = getattr(window, '_local_import_capture', None)
+    destination = capture(name) if not unified and capture is not None else None
     return (tuple(window.custom[name]) if name in window.custom else None,
-            unified, node.get('id'), node.get('uuid'))
+            unified, node.get('id'), node.get('uuid'), destination)
 
 
 def _view_scope(window):

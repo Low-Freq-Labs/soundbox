@@ -81,7 +81,7 @@ void SBDeck::seekLocked(uint64_t frame) {
 }
 
 void SBDeck::startPlaybackIfReadyLocked() {
-    if (loaded_.load(std::memory_order_acquire)
+    if (outputReady_ && loaded_.load(std::memory_order_acquire)
             && decodedGeneration_.load(std::memory_order_acquire)
                 == generation_.load(std::memory_order_acquire)
             && decodedSeekSerial_.load(std::memory_order_acquire)

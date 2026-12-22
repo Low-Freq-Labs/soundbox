@@ -155,6 +155,21 @@ class StockProgressUI(unittest.TestCase):
         self.assertEqual(worker.ipod_export_progress.name,'')
         release.set();self.until(lambda:self.host._dual_commit_worker is None)
 
+    def test_footer_reserves_changing_file_widths_before_another_event(self):
+        host = self.host
+        footer = self.real_footer()
+        label = host.status_label
+        panel = label.parentWidget()
+        host.cancel_btn.show()
+        for name in ('Song.wav', 'Long name ' * 100 + '.wav', 'Next.wav'):
+            host._set_status_text(name)
+            self.assertTrue(panel.rect().contains(label.geometry()))
+            self.assertGreater(label.width(), 0)
+            self.assertLess(host.cancel_btn.geometry().right(), label.x())
+            if name == 'Next.wav':
+                self.assertGreaterEqual(label.width(), label.fontMetrics().horizontalAdvance(name))
+        footer.hide()
+
     def test_export_footer_is_inline_count_original_filename_without_pulse_or_file_byte_counter(self):
         host=self.host;footer=self.real_footer()
         next_bytes=threading.Event();next_phase=threading.Event()
@@ -171,8 +186,10 @@ class StockProgressUI(unittest.TestCase):
             if not release.wait(3):raise RuntimeError('Footer test was not released')
         _worker,release=self.start(work)
         self.until(lambda:str(128*1024*1024) in host.status_label.toolTip())
-        # Status reservation posts a layout request; inspect the geometry after
-        # the real layout applies it, as it does before the next rendered frame.
+        # Even before another event, the label must fit alongside Cancel.
+        panel = host.status_label.parentWidget()
+        self.assertTrue(panel.rect().contains(host.status_label.geometry()))
+        self.assertGreater(host.status_label.width(), 0)
         footer.layout().activate()
         self.assertEqual(host.status_label.text(),'1/2 '+name)
         self.assertFalse(host._pulse_timer.isActive())

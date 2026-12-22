@@ -176,6 +176,16 @@ be abandoned; durable intentions and recovery remain for normal restart.
 Deferred full checkpoints during prep Quit preserve the canonical prep leaf or
 absence under the checkpoint's original revision, while saving unrelated curation.
 
+Window close and Command-Q can leave validated idle analysis, conversion, import,
+playlist, tag definition, metadata and USB settings queues for restart. A prepared
+grid may reserve the source writer indefinitely. Quit verifies the complete ordered
+queues against the current repository on a worker and rechecks source ownership,
+runtime values and active writers before closing. Unregistered metadata also
+requires a matching import and unchanged track and binding evidence. Verification
+grants no native acknowledgement or permission to retry. An active backup or
+restore finishes and publishes its result before the pending close is reconsidered.
+Unsaved admissions and unverifiable state still require attention.
+
 - Cue and Grid writers require their own permissions. DB-only cues do not acquire
   grid/analysis authority and need no unrelated ANLZ rewrite.
 - Grid edits preserve exact native row arithmetic, endpoint/rounding and Analysis
@@ -214,9 +224,9 @@ absence under the checkpoint's original revision, while saving unrelated curatio
 
 ## Worker and presentation lifecycle
 
-Startup returns to the GUI timer dispatcher between library-window construction
-and complete Settings preparation, retaining the splash and owned helpers. It
-reveals the desktop only after both stages and browser presentation are ready.
+Startup returns to the GUI timer dispatcher between window construction,
+library restoration and Settings preparation, retaining the splash and owned
+helpers. It reveals the desktop only when all stages and the browser are ready.
 Direct MainWindow construction retains synchronous, fully prepared controls.
 
 Adopt a worker before start. `TaskOwner` retains it through queued `finished`

@@ -734,6 +734,30 @@ class NativeTargetIntegration(unittest.TestCase):
         self.assertFalse(w.settings.get(PENDING))
         self.assertFalse(self.messages)
 
+    def test_remount_after_stock_copy_retires_only_disconnected_owner(self):
+        from soundbox.operation_control import OperationCancelled
+        case = self._shared_generated_native_source()
+        entered, releases = self._held_actual_native_copies()
+        for path in self.paths:
+            self.window._begin_stock_ipod_sync(path, [case.playlist])
+        self.until(lambda: all(event.is_set() for event in entered.values()))
+        path, sibling = self.paths
+        original = self.manager.get(path)
+        self.window._disconnect_attachment(path)
+        self.window._device_coordinator.observe(DeviceSessionIdentity(path, Path(path).stat().st_dev))
+        self.manager.kick()
+        self.assertTrue(self.manager.owned(path))
+        releases[path].set()
+        self.until(lambda: not original.busy)
+        self.assertFalse(self.window._device_operation_owned(path, domain='ipod'))
+        self.assertIsInstance(original.result, OperationCancelled)
+        self.assertTrue(self.manager.needs_sync(path))
+        self.assertTrue(self.manager.owned(sibling))
+        releases[sibling].set()
+        self.until(lambda: not self.manager.owned(sibling))
+        self.assertEqual(self.manager.get(sibling).result.copied_tracks, 1)
+        self.assertFalse(self.manager.needs_sync(sibling))
+
     def test_two_native_copy_streams_and_separate_usb_copy_run_concurrently(self):
         from soundbox.cdj_usb import read_library
         from soundbox.device_operations import Phase

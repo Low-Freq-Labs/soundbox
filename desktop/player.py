@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from enum import Enum
-from math import floor, isfinite
+from math import floor, inf, isfinite, nextafter
 from time import perf_counter
 
 from PySide6.QtCore import (
@@ -61,6 +61,18 @@ _JUMP_MODES = {
     "16 BARS": 64,
     "32 BARS": 128,
 }
+
+
+def _cue_end_ms(bar):
+    """Deck time rounds to nearest ms. A saved cue must still fit the audio."""
+    duration = getattr(bar.player, 'prep_duration_seconds', None)
+    if callable(duration):
+        seconds = duration()
+        if type(seconds) in (int, float) and 0 < seconds and isfinite(seconds):
+            ms = seconds * 1000
+            if round(ms) == bar._dur:
+                return floor(nextafter(ms, inf))
+    return bar._dur
 
 
 def _track_nav_icon(direction: int) -> QIcon:
@@ -434,15 +446,19 @@ class PlayerBar(QWidget):
                 or self._pending_autoplay or self._native_error):
             return None
         position = self.player.position()
-        return position if type(position) is int and 0 <= position <= self._dur else None
+        if type(position) is not int or not 0 <= position <= self._dur:
+            return None
+        return min(position, _cue_end_ms(self))
 
     def quantize_cue_position(self, position_ms):
         """Nearest current grid row, with earlier-beat ties and no extrapolation."""
+        end = _cue_end_ms(self)
+        position_ms = min(position_ms, end)
         if not self.quantize_enabled or not self._beat_grid:
             return position_ms
         index = bisect_right(self._beat_grid, position_ms)
         nearby = self._beat_grid[max(0, index - 1):index + 1]
-        valid = [beat for beat in nearby if 0 <= beat <= self._dur]
+        valid = [beat for beat in nearby if 0 <= beat <= end]
         return min(valid, key=lambda beat: (abs(beat - position_ms), beat)) if valid else position_ms
 
     def capture_grid_position(self) -> int | None:
@@ -653,6 +669,11 @@ class PlayerBar(QWidget):
         if changed:
             self._ordinary_playback_requested = False
         if changed and (self.is_playing() or self._pause_pending):
+            # A held cue belongs to the outgoing song. Its release during
+            # this fade must not cancel the accepted replacement load.
+            if self._cue_preview_active or self._cue_preview_latched:
+                self._reset_cue_preview()
+                self._sync_deck_button_states()
             # Preserve the newest replacement intent across repeated browser
             # loads while the old source is still fading out.
             self._transport_play_active = autoplay
@@ -697,8 +718,11 @@ class PlayerBar(QWidget):
                 self.player.begin_track(generation)
             self._set_session_cue(None)
             self._transport_play_active = False
-            self._reset_cue_preview()
+            for kind, slot in self.cue_panel._pressed_controls:
+                buttons = self.cue_panel.hot_slots if kind == 'hot' else self.cue_panel.memory_slots
+                buttons[slot].setDown(False)
             self.cue_panel._pressed_controls.clear()
+            self._reset_cue_preview()
             self._pending_autoplay = True
             self._pending_should_play = autoplay
             self._pending_start_ms = None
@@ -1221,11 +1245,13 @@ class PlayerBar(QWidget):
     def begin_beat_jump(self,direction):
         """Immediate step, then repeat until release, focus loss or track change."""
         timer=QTimer(self);timer.setSingleShot(True)
+        load_request = self._load_request_token
         identity=(self._src_path,self.current_track(),self._analysis_generation)
         def release():
             timer.stop();timer.deleteLater()
         def repeat():
-            if ((self._src_path,self.current_track(),self._analysis_generation)!=identity
+            if (self._load_request_token is not load_request
+                    or (self._src_path,self.current_track(),self._analysis_generation)!=identity
                     or not self.window().isActiveWindow()
                     or QApplication.activeModalWidget() is not None
                     or QApplication.activePopupWidget() is not None
@@ -1292,12 +1318,23 @@ class PlayerBar(QWidget):
         self.player.setPosition(target)
         self._on_pos(target)
 
+    def _take_move_intent(self):
+        """A seek supersedes an audition, preserving only ordinary playback."""
+        audition = self._cue_preview_active and not self._cue_preview_latched
+        resume = self._wants_ordinary_playback() or (
+            not audition and self.is_playing() and not self._pause_pending)
+        self._begin_transport_intent()
+        if self._cue_preview_active or self._cue_preview_latched:
+            self._reset_cue_preview()
+            self._sync_deck_button_states()
+        # An audition may have requested Play but still be awaiting refill.
+        # Its pending decoder start needs an explicit pause before moving.
+        return resume, audition or self.is_playing() or self._pause_pending
+
     def _move_clean(self, target: int | float):
         """Move once at silence, resuming only if the deck was playing."""
-        resume = (self._wants_ordinary_playback()
-                  or (self.is_playing() and not self._pause_pending))
-        self._begin_transport_intent()
-        if self.is_playing() or self._pause_pending:
+        resume, needs_pause = self._take_move_intent()
+        if needs_pause:
             def finish():
                 self._set_position(target)
                 if resume:
@@ -1318,11 +1355,9 @@ class PlayerBar(QWidget):
     def _on_wave_drag_started(self):
         if self._deck_drag_active:
             return
-        self._begin_transport_intent()
+        self._deck_drag_resume, needs_pause = self._take_move_intent()
         self._deck_drag_active = True
         self._deck_drag_target = None
-        self._deck_drag_resume = (self._wants_ordinary_playback()
-                                 or (self.is_playing() and not self._pause_pending))
         # Freeze Metal under the hand at its own continuous render clock, then
         # make that exact frame the waveform's relative-drag origin. The older
         # Python poll can lag between frames and caused a small click-side jerk.
@@ -1332,7 +1367,7 @@ class PlayerBar(QWidget):
             self.wave.reanchor_drag(self._pos)
         elif hasattr(self.player, "set_visual_position"):
             self.player.set_visual_position(self._pos, True)
-        if self.is_playing() or self._pause_pending:
+        if needs_pause:
             # A hand taking the moving waveform owns transport immediately.
             # The ordinary pause envelope intentionally advances to its fade
             # endpoint; using it here lets audio keep travelling after Metal

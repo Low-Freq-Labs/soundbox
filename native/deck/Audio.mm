@@ -249,17 +249,35 @@ void SBDeck::removeDeviceListener() {
 }
 
 void SBDeck::restartAudioUnitForDefaultDevice() {
+    uint64_t generation;
     {
         std::lock_guard<std::mutex> lock(commandMutex_);
+        generation = generation_.load();
         playback_.command(SBPlaybackState::Playing);
+        // The GUI can issue Play while CoreAudio is rebuilding the unit.
+        // Withhold readiness until the new output can consume samples.
+        outputReady_ = false;
     }
     stopAudioUnit();
-    startAudioUnit(sampleRate_.load(std::memory_order_acquire));
+    const bool ready = startAudioUnit(sampleRate_.load(std::memory_order_acquire));
     std::lock_guard<std::mutex> lock(commandMutex_);
+    outputReady_ = ready;
+    if (generation != generation_.load() || pathPending_) return;
+    if (!ready) {
+        outputFailedLocked();
+        return;
+    }
     startPlaybackIfReadyLocked();
 }
 
-void SBDeck::startAudioUnit(double sampleRate) {
+void SBDeck::outputFailedLocked() {
+    outputReady_ = false;
+    playback_.command(SBPlaybackState::Flags);
+    loaded_.store(false, std::memory_order_release);
+    setError(-25, "Audio output unavailable. Check the output device and press Play to retry.");
+}
+
+bool SBDeck::startAudioUnit(double sampleRate) {
     AudioComponentDescription description{};
     description.componentType = kAudioUnitType_Output;
     description.componentSubType = kAudioUnitSubType_DefaultOutput;
@@ -267,16 +285,26 @@ void SBDeck::startAudioUnit(double sampleRate) {
     AudioComponent component = AudioComponentFindNext(nullptr, &description);
     if (!component
             || AudioComponentInstanceNew(component, &audioUnit_) != noErr) {
-        setError(-10, "Unable to create default output Audio Unit");
-        return;
+        audioUnit_ = nullptr;
+        return false;
     }
     AURenderCallbackStruct callback{renderCallback, this};
-    AudioUnitSetProperty(audioUnit_, kAudioUnitProperty_SetRenderCallback,
-                         kAudioUnitScope_Input, 0,
-                         &callback, sizeof(callback));
-    configureAudioUnit(sampleRate);
-    AudioUnitInitialize(audioUnit_);
-    AudioOutputUnitStart(audioUnit_);
+    if (AudioUnitSetProperty(audioUnit_, kAudioUnitProperty_SetRenderCallback,
+                             kAudioUnitScope_Input, 0, &callback, sizeof(callback)) != noErr) {
+        stopAudioUnit();
+        return false;
+    }
+    return activateAudioUnit(sampleRate);
+}
+
+bool SBDeck::activateAudioUnit(double sampleRate) {
+    if (!configureAudioUnit(sampleRate)
+            || AudioUnitInitialize(audioUnit_) != noErr
+            || AudioOutputUnitStart(audioUnit_) != noErr) {
+        stopAudioUnit();
+        return false;
+    }
+    return true;
 }
 
 bool SBDeck::configureAudioUnit(double sampleRate) {
@@ -298,7 +326,6 @@ bool SBDeck::configureAudioUnit(double sampleRate) {
         audioUnit_, kAudioUnitProperty_StreamFormat,
         kAudioUnitScope_Input, 0, &format, sizeof(format));
     if (status != noErr) {
-        setError(status, "Unable to configure output sample format");
         return false;
     }
     sampleRate_.store(sampleRate, std::memory_order_release);

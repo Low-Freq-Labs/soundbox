@@ -18,6 +18,7 @@ struct FrameTraceRecord {
     uint64_t drawableID = 0;
     uint64_t sourceFrame = 0;
     double callbackTime = 0.0;
+    double commitTime = 0.0;
     double targetTimestamp = 0.0;
     double targetPresentationTimestamp = 0.0;
     double presentedCallbackTime = 0.0;

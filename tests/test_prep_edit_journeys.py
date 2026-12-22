@@ -176,9 +176,62 @@ class NativePrepJourneys(unittest.TestCase):
             conn.close()
         self.assertEqual(hashlib.sha256(self.audio.read_bytes()).hexdigest(),self.audio_hash)
         self.assertEqual(self.extra_path.read_bytes(),b'Unrelated native companion')
-        for kind in (b'PCOB',b'PWV3'):
-            self.assertEqual(grid.AnalysisImage.parse(self.ext_path.read_bytes()).section(kind).raw,
-                             grid.AnalysisImage.parse(self.ext_before).section(kind).raw)
+        # Native EXT can contain separate hot and memory cue sections with
+        # the same type. Check every occurrence, in order, including waveforms.
+        before = grid.AnalysisImage.parse(self.ext_before).sections
+        after = grid.AnalysisImage.parse(self.ext_path.read_bytes()).sections
+        self.assertTrue({b'PCOB', b'PWV3'} <= {section.kind for section in before})
+        self.assertEqual([section.raw for section in after if section.kind != b'PQT2'],
+                         [section.raw for section in before if section.kind != b'PQT2'])
+
+    def test_restored_tempo_error_then_hot_cue_keyboard_nudge_and_bar_start(self):
+        # Simulate an older build stopping after it persisted the exact
+        # Double request. No native write has happened at this point.
+        from dataclasses import asdict
+        import json
+        self.close_window()
+        data = read_state(self.repository.path)
+        record = next(iter(data['settings']['analysis_results'].values()))
+        snapshot = grid_store.PilotGridStore(self.grid_authority, self.root/'readback').snapshot()
+        base = dict(version=2, id='11111111-2222-4333-8444-555555555555',
+                    track_id='logical-2', native_id='2', source_uuid=self.uid,
+                    path=str(self.audio), native_path=str(self.audio), source=str(self.source),
+                    library_id='synthetic-library', native_ready=True, duration=31,
+                    epoch=record['epoch'], sha256=record['sha256'], grid=self.initial_rows,
+                    cues=[], operations=[], prepared=None, error='')
+        job = prep_edits.operation(base, 'grid', 'double')
+        request = grid.GridEdit('2', self.uid, snapshot.revision, 'double', 0)
+        job['prepared'] = dict(operation_id=job['operations'][0]['id'], kind='grid',
+                               request=json.loads(json.dumps(asdict(request))))
+        job['error'] = 'Unverified grid/audio end bounds'
+        data['settings'][prep_edits.KEY] = [job]
+        self.repository.save(data)
+        self.open_window()
+        w = self.window
+        if w.player_bar.quantize_enabled:
+            QTest.mouseClick(w.quantize_btn, Qt.LeftButton)
+        slot = w.player_bar.cue_panel.hot_slots[0]
+        self.assertTrue(slot.isEnabled(), w.player_bar.cue_panel._edit_reason)
+        QTest.mouseClick(slot, Qt.LeftButton)
+        release = w._dispatch_keyboard_action('grid.left')
+        release()
+        w.player_bar.wave._position_ms = 0
+        QTest.mouseClick(w.grid_edit_buttons[0], Qt.LeftButton)
+        self.wait(lambda: not w.prep_controller.admission_pending)
+        pending, = read_state(self.repository.path)['settings'][prep_edits.KEY]
+        self.assertEqual(pending['prepared'], job['prepared'])
+        self.assertEqual([op['operation'] for op in pending['operations']], ['double','add','shift','downbeat'])
+        self.assertFalse(pending['error'])
+        self.settle()
+        self.assert_unrelated_preserved({'djmdContent','agentRegistry','contentFile','contentCue','djmdCue'})
+        self.close_window()
+        self.repository = StateRepository(self.root/'app/library.json')
+        self.open_window()
+        native = grid.read_grid(self.dat_path.read_bytes())
+        self.assertEqual(native[0], grid.Beat(1, 18000, 0))
+        self.assertEqual([[b.number,b.time_ms,b.tempo/100] for b in native], pending['grid'])
+        self.assertEqual(self.window.player_bar.wave._beat_times, [b.time_ms for b in native])
+        self.assertEqual(self.window.player_bar.cue_panel._cues['hot'][0]['position_ms'], 0)
 
     def test_nudge_buttons_restore_pickup_after_reopen_without_touching_cues(self):
         # The fixture starts on 4 at 600 ms. Move right past one beat at
@@ -280,6 +333,32 @@ class NativePrepJourneys(unittest.TestCase):
         self.open_window()
         self.assertEqual(self.window.bpm_value.text(),'120.00')
         self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY],[])
+
+    def test_fractional_halves_reopen_and_inverse_doubles_keep_native_grid_and_cues(self):
+        tid = 'logical-2'
+        original = self.window.prep_controller.cue_rows(tid)
+        self.assertTrue(self.window._edit_grid('bpm', 14397, track_id=tid))
+        for action in ('halve', 'shift', 'halve', 'halve'):
+            self.assertTrue(self.window._edit_grid(action, 1 if action == 'shift' else 0, track_id=tid))
+        self.settle()
+        saved = grid.read_grid(self.dat_path.read_bytes())
+        self.assertEqual({b.tempo for b in saved}, {1799})
+        self.close_window()
+        self.repository = StateRepository(self.root/'app/library.json')
+        self.open_window()
+        self.assertTrue(self.window._edit_grid('shift', -1, track_id=tid))
+        for tempo in (3599, 7198, 14397):
+            QTest.mouseClick(self.window.grid_edit_buttons[3], Qt.LeftButton)
+            rows, bpm = self.window.prep_controller.grid_view(tid)
+            self.assertEqual(bpm, tempo / 100)
+            self.assertEqual({row[2] for row in rows}, {tempo / 100})
+        self.settle()
+        final = grid.read_grid(self.dat_path.read_bytes())
+        self.assertTrue({b.time_ms - 1 for b in saved}.issubset({b.time_ms for b in final}))
+        self.assertEqual({b.tempo for b in final}, {14397})
+        snapshot = cue_store.PilotCueStore(self.cue_authority, self.root/'readback').snapshot()
+        self.assertEqual(snapshot.track['BPM'], 14397)
+        self.assertEqual(self.window.prep_controller.cue_rows(tid), original)
 
     def test_grid_buttons_manual_bpm_real_native_ack_and_reopened_window_agree(self):
         window=self.window

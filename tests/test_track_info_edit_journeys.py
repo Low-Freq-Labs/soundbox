@@ -58,6 +58,9 @@ with mock.patch.object(cues,'_closed'),mock.patch.object(cues,'_installed_versio
         window.metadata_controller=controller
         window._apply_loaded_library()
         window.tag_controller.lib=window.lib;window.tag_controller.verified=True
+        overlapping=mode in ('playlist-first','metadata-first')
+        if overlapping:
+            window.custom={'Rotation':['1','2'],'Other':['2']}
         assert window._save_state()
         window.show();app.processEvents()
         dialog=window._make_track_info_dialog(window.lib.tracks_by_id['1'])
@@ -80,7 +83,54 @@ with mock.patch.object(cues,'_closed'),mock.patch.object(cues,'_installed_versio
             window.lib=original
             dialog.close()
         else:
-            QTest.mouseClick(save,Qt.LeftButton);app.processEvents()
+            # Force the second playlist gesture through recovery while native
+            # metadata has its own three field writes and acknowledgements.
+            def move_to_end():
+                window._remove_from_custom('Rotation',['1'])
+                window._on_tracks_dropped('Rotation',['1'])
+                assert window._state_committer.local.projected_playlist('Rotation')==('2','1')
+            if overlapping:
+                commit=window._state_repository.commit_patch
+                attempts=[]
+                def fail_append(patch,**kwargs):
+                    value=patch.edits()[0].get(('custom','Rotation'))
+                    if value is not None:
+                        attempts.append(value)
+                        if len(attempts)==2:
+                            raise OSError('Generated append failure')
+                    return commit(patch,**kwargs)
+                with mock.patch.object(window._state_repository,'commit_patch',side_effect=fail_append):
+                    if mode=='playlist-first':move_to_end()
+                    QTest.mouseClick(save,Qt.LeftButton)
+                    if mode=='metadata-first':move_to_end()
+                    window._show_artists()
+                    window._show_collection()
+                    window._view_key='sb:Rotation'
+                    window._show_custom('Rotation')
+                    local=window._state_committer.local
+                    deadline=time.monotonic()+20
+                    while local.error is None and time.monotonic()<deadline:
+                        QTest.qWait(5)
+                    assert attempts==[['2'],['2','1']],attempts
+                    assert 'Generated append failure' in str(local.error),local.error
+                    assert read_state(window._data_file)['custom']=={'Rotation':['2'],'Other':['2']}
+                    assert local.projected_playlist('Rotation')==('2','1')
+                    assert local.retry()
+                    # Save-first can leave the native source owner in capture
+                    # and SQL while the retry waits for the canonical lane.
+                    # Bound that wait separately from the local commit itself.
+                    handoff=time.monotonic()+40
+                    while (local.pending and not local.active and local.error is None
+                            and window.tag_controller.owned):
+                        assert time.monotonic()<handoff,('Source never yielded to playlist retry',attempts)
+                        QTest.qWait(5)
+                    deadline=time.monotonic()+20
+                    while local.pending and local.error is None and time.monotonic()<deadline:
+                        QTest.qWait(5)
+                    assert not local.pending,('Playlist retry stalled',local.error,local.active,attempts)
+            else:
+                QTest.mouseClick(save,Qt.LeftButton)
+            app.processEvents()
             assert not dialog.isVisible(),'Accepted native save left editor open'
             def idle():
                 return (not controller.admission_pending and not controller.pending
@@ -108,6 +158,11 @@ with mock.patch.object(cues,'_closed'),mock.patch.object(cues,'_installed_versio
                 row=connection.execute("SELECT Title,Lyricist,Commnt FROM djmdContent WHERE ID='1'").fetchone()
             assert row==('Journey title','Journey lyricist','Journey note'),row
             state=read_state(window._data_file)
+            if overlapping:
+                assert attempts==[['2'],['2','1'],['2','1']],attempts
+                assert state['custom']=={'Rotation':['2','1'],'Other':['2']}
+                assert window._view_key=='sb:Rotation'
+                assert [r['id'] for r in window.model._rows]==['2','1']
             assert not state['settings'].get(KEY) and not state['settings'].get(ACKS)
             old_repository=window._state_repository
             old_library=window.lib
@@ -125,6 +180,12 @@ with mock.patch.object(cues,'_closed'),mock.patch.object(cues,'_installed_versio
             cold._apply_loaded_library()
             cold.tag_controller.lib=cold.lib;cold.tag_controller.verified=True
             cold.show();app.processEvents()
+            if overlapping:
+                cold._show_custom('Rotation')
+                app.processEvents()
+                assert cold.custom==state['custom']
+                assert [r['id'] for r in cold.model._rows]==['2','1']
+                assert cold.model._rows[1]['title']=='Journey title'
             reopened=cold._make_track_info_dialog(cold.lib.tracks_by_id['1'])
             assert reopened is not None
             reopened.prepare_artwork();reopened.show();app.processEvents()
@@ -158,3 +219,9 @@ class TrackInfoEditJourneys(unittest.TestCase):
 
     def test_changed_source_refuses_stale_editor_save_and_preserves_typed_draft(self):
         self.journey('source-change')
+
+    def test_move_then_save_recovers_failed_append_and_preserves_navigation(self):
+        self.journey('playlist-first')
+
+    def test_save_then_move_recovers_failed_append_and_preserves_navigation(self):
+        self.journey('metadata-first')

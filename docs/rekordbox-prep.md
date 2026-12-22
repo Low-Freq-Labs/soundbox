@@ -153,8 +153,16 @@ their queue publish atomically through the same canonical worker.
 A nudge moves existing beats by the requested amount. On a regular
 constant-tempo grid, it also restores any earlier beats that fit between
 0:00 and the first surviving beat. The count can begin on 2, 3 or 4.
+An exact whole-millisecond opening interval takes precedence over later
+drift. Without saved clipping history, inferred beats depend on the surviving
+timestamps. Saved clipped beats retain their own timestamps and tempos.
 Set bar start changes the numbering separately. Variable-tempo grids do
 not gain extra rows. Opening a track leaves its saved grid alone.
+
+When the last timestamp repeats, playback and edits use its first beat if
+the extra rows continue the bar count at the same tempo and an earlier
+anchor exists. Only a grid edit that changes the rows writes the compacted
+grid. Conflicting repeats or duplicate times inside the grid block edits.
 
 When a prepared nudge still targets the original revision, the worker
 checks both the starting rows and the proposed result against the saved
@@ -165,17 +173,95 @@ has its own exact native form; other EXT/2EX/XML/audio stay intact. Nudges/downb
 do not rewrite DB musical fields. BPM and manual BPM have separate bookkeeping;
 manual saves also bind the primary contentFile hash/size/revision.
 
-A Double gesture with a constant grid's first timestamp beyond the qualified
-short-lead transform becomes a real manual-BPM operation at twice its tempo.
-The original first timestamp/bar phase remains exact; the manual capability and
-bookkeeping apply. The low-level native Double guard is unchanged. Deferred
+An MP3 whose constant grid runs at half the library BPM requires a separate
+check. The primary file must match its catalog identity, hash and size.
+The secondary grid must agree on the count and both anchors. After verification
+the deck displays the grid tempo. Use Double or type the exact library BPM
+to align the grid. Phase edits wait for this choice because they would clear
+the secondary evidence. Opening the song leaves both sources unchanged.
+Other metadata conflicts still block tempo writes.
+
+PQTZ and SQL store integer hundredths of a BPM. Half retains the native
+floor and original odd-beat timestamps. SoundBox saves each discarded bit
+starting at the first odd hundredth. A matching Double takes one bit back,
+so 143.97 → 71.98 → 35.99 reverses to 71.98 → 143.97. Ordinary Double
+keeps its native midpoint and pickup rules.
+
+For a constant grid with verified intervals, each Half also saves its parent
+phase, tempo, timestamps and clipped opening beats. Up to 15 levels fit the
+native tempo range. Each level uses a checksummed, fixed-width encoding of at
+most 400,000 timestamps. The projected job, local draft and precision receipt
+carry this history. A matching Double recovers the original integer times
+and terminal count, including after cues and whole-grid nudges. A nudge and
+its reverse can still expose a legitimate earlier pickup. Set bar start or
+manual entry discards earlier subdivisions.
+
+Preview, source planning and cold recovery check the saved intervals, tempo,
+phase and translation. Halving the saved parent and applying the translation
+must reproduce the entire current grid. A prepared inverse carries its own
+evidence in the journal and fails closed on disagreement. The expected output
+digest, write permissions, SQL bookkeeping and independent readback still
+apply. Without matching history the normal tempo rules apply.
+
+If repeated halving leaves a single short-lead anchor, Double requires the
+separately authorized manual BPM path. Without an exact parent, subsequent
+restorations rebuild from the anchor until the remainder is exhausted, keeping
+the slowest rounded period from propagating across the track.
+
+Left nudges retain clipped timestamps and each beat’s tempo in the projected
+job or local draft. A matching right nudge restores only the rows crossing
+zero, including across tempo transitions. Saved native shifts use the same
+identity-bound receipt as tempo remainders. Reshaping or re-anchoring the grid
+clears this prefix. Variable grids still do not extrapolate missing beats.
+
+The pending job owns the projected remainder through shifts, bar changes
+and cues. Changing BPM by hand resets it. After native grid readback and
+before retiring the final grid operation, SoundBox atomically saves a local
+precision receipt in `grid-tempo/`. Reopening requires the same database,
+library, track ID, UUID, audio path and grid digest. Missing history never
+licenses guessing an earlier tempo. The receipt grants no write permission.
+The journaled Double value is zero for ordinary doubling or exactly twice
+the current hundredths plus one for a restored odd hundredth.
+
+A Double gesture with a multi-row constant grid's first timestamp beyond the qualified
+short-lead transform uses manual BPM at the resolved target tempo.
+A verified inverse can restore a previously removed leading beat. An explicit
+late manual anchor keeps its timestamp and bar phase. The manual capability and
+bookkeeping apply. The native Double lead-in guard is unchanged. Deferred
 large-grid gestures resolve on the worker's actual preceding queue state, before
 persisting the resolved operation. A captured UI eligibility reason grants no
 source authority and never replaces the writer's fresh checks.
 
-An uncertain end boundary can use a bounded integral-millisecond PCM header proof
-on the source worker. It does not decode payloads or weaken unknown endpoint,
-redirect, source-change or unsupported-codec refusal.
+When an older version saved a prepared Double or manual BPM request with
+`Unverified grid/audio end bounds`, reopening preserves it. The next accepted
+grid or cue gesture can resume that exact request before the new operation.
+Setting the existing downbeat retries just that track. Current worker errors,
+changed identities and Analysis Lock still block admission. The source writer
+checks the prepared revision and intended rows before publication.
+
+Double and manual BPM use the loaded frame duration for previews. Before a
+queued tempo write, the worker compares the planned rows with the saved
+intention. For disputed endpoints it reads bounded PCM WAVE headers and
+checks the frame count against native waveform bounds. A native folder alias
+must still name the selected canonical recording. Publication and recovery
+recheck that identity and the header evidence.
+At an exact whole-millisecond 150 Hz boundary, a verified WAVE file can
+include one final sample frame starting on that boundary. A rounded-up
+boundary or a larger discrepancy does not qualify.
+
+Double adds a trailing half-beat only before the audio ends. Manual BPM can
+include an exact end timestamp. After shifts across the end, tempo changes
+use the audible part of a regular grid. Double retains a shifted terminal
+anchor when the inserted midpoint still fits. After repeated halves, the
+last interval can be shorter than the nominal period. Double uses the two
+recorded timestamps when only the last beat crosses the end and the new
+midpoint is inside the audio. For MP3 and AIFF, a shifted
+tail beyond the waveform can be resolved if the audible input is unchanged
+throughout the end interval and both extremes give identical output. WAVE
+retains its PCM check for those tails. A nudge alone keeps all
+nonnegative rows. Two known EXT layouts without a secondary grid keep
+their bytes unchanged. Unknown layouts, redirects and unresolved endpoints
+still block the write.
 
 ## Imports, analysis and media
 
@@ -210,8 +296,8 @@ A source commit with failed ACK retains its receipt for exact replay.
 
 Verification loss transiently retries or stops in RAM attention. It must not save
 an old queue/error over another canonical writer's newer intention. Quit closes
-admission and drains accepted source/ACK owners; verified durable idle failures
-remain visible for restart. RAM admission failures retain their exact plan for
+admission and drains accepted source/ACK owners. Verified idle work, including
+titles waiting behind a prepared grid, remains queued for restart. RAM admission failures retain their exact plan for
 Retry; departure, Restore and Quit account for these pending gestures. Permission
 revocation refuses while RAM metadata admission remains unfinished. No automatic
 whole-library rollback is permitted.

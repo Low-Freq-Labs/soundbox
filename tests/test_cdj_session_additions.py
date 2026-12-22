@@ -234,6 +234,109 @@ class ExpandableCdjController(unittest.TestCase):
         self.assertEqual({song.source_id for song in native.songs},{'17','18','19'})
         self.assertEqual(len(next(row for row in native.playlists if row.title=='Overlap').entries),4)
 
+    def test_cancel_rejects_immediate_resubmission_until_worker_joins(self):
+        self.hold_base_commit()
+        path = str(self.case.target)
+        self.host._flash_status = mock.Mock()
+        self.assertTrue(self.controller.enqueue(path, [self.case.playlist]))
+        self.until(self.entered.is_set)
+        lane = self.controller.lanes[self.key]
+        self.controller.cancel_target(self.key)
+        for playlist in (self.case.playlist, self.collection):
+            self.assertFalse(self.controller.enqueue(path, [playlist]))
+        self.assertIn('retry', self.host._flash_status.call_args.args[0].lower())
+        self.release.set()
+        self.until(lambda: lane.request is None and not self.controller.tasks.pending)
+        self.assertTrue(self.controller.enqueue(path, [self.collection]))
+        self.until(lambda: lane.request is None)
+        self.assertNotIsInstance(lane.result, Exception)
+        native = read_library(path, self.case.token, check_pair=True)
+        self.assertEqual([row.title for row in native.playlists], ['Collection'])
+
+    def test_failed_addition_can_be_reselected_alongside_new_playlist_during_copy(self):
+        self.hold_base_commit()
+        path = str(self.case.target)
+        self.assertTrue(self.controller.enqueue(path, [self.case.playlist]))
+        self.until(self.entered.is_set)
+        lane = self.controller.lanes[self.key]
+        with mock.patch.object(cdj_export, 'extend_export', side_effect=ValueError('Temporary error')):
+            self.assertTrue(self.controller.enqueue(path, [self.collection]))
+            self.until(lambda: bool(lane.session.snapshot().errors))
+        self.assertTrue(self.controller.enqueue(path, [self.collection, self.overlap]))
+        self.release.set()
+        self.until(lambda: lane.request is None and not self.controller.tasks.pending)
+        self.assertNotIsInstance(lane.result, Exception)
+        native = read_library(path, self.case.token, check_pair=True)
+        self.assertCountEqual([row.title for row in native.playlists if not row.folder],
+                              [self.case.playlist.name, self.collection.name, self.overlap.name])
+        self.assertEqual(len(native.songs), 3)
+
+    def test_reselect_after_capture_failure_replaces_only_failed_capture(self):
+        self.hold_base_commit()
+        path = str(self.case.target)
+        self.assertTrue(self.controller.enqueue(path, [self.case.playlist]))
+        self.until(self.entered.is_set)
+        lane = self.controller.lanes[self.key]
+        base = lane.request.capture
+        with mock.patch('desktop.cdj_exports.capture_export', side_effect=OSError('Read interrupted')):
+            self.assertTrue(self.controller.enqueue(path, [self.collection]))
+            self.until(lambda: bool(lane.session.snapshot().errors))
+        self.assertTrue(self.controller.enqueue(path, [self.collection]))
+        self.assertIs(lane.request.capture, base)
+        self.release.set()
+        self.until(lambda: lane.request is None and not self.controller.tasks.pending)
+        self.assertNotIsInstance(lane.result, Exception)
+        native = read_library(path, self.case.token, check_pair=True)
+        self.assertIn(self.collection.name, [row.title for row in native.playlists])
+
+    def test_overwrite_answer_cannot_finish_a_disconnected_request_twice(self):
+        from soundbox.operation_control import OperationCancelled
+        import sys
+        path = str(self.case.target)
+        self.assertTrue(self.controller.enqueue(path, [self.collection]))
+        lane = self.controller.lanes[self.key]
+        self.until(lambda: lane.request is None)
+        before = read_library(path, self.case.token, check_pair=True)
+        def detach(*_):
+            self.host._device_coordinator.disconnect(path)
+            self.controller.kick()
+            return QMessageBox.Yes
+        with mock.patch.object(QMessageBox, 'question', side_effect=detach) as question, \
+                mock.patch.object(sys, 'excepthook') as uncaught:
+            self.assertTrue(self.controller.enqueue(path, [self.collection]))
+            self.until(lambda: lane.request is None and not self.controller.tasks.pending)
+            question.assert_called_once()
+            uncaught.assert_not_called()
+        self.assertIsInstance(lane.result, OperationCancelled)
+        self.assertFalse(self.controller.owned(path))
+        self.assertEqual(read_library(path, self.case.token, check_pair=True).files, before.files)
+
+    def test_addition_after_unchanged_repeat_uses_the_actual_published_manifest(self):
+        path = str(self.case.target)
+        self.assertTrue(self.controller.enqueue(path, [self.case.playlist]))
+        lane = self.controller.lanes[self.key]
+        self.until(lambda: lane.request is None)
+        original = cdj_export.plan_export
+        def hold(*args, **kwargs):
+            plan = original(*args, **kwargs)
+            self.entered.set()
+            if not self.release.wait(10):
+                raise AssertionError('Unchanged plan was not released')
+            return plan
+        with mock.patch.object(cdj_export, 'plan_export', side_effect=hold), \
+                mock.patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes), \
+                mock.patch.object(tx, 'commit', wraps=tx.commit) as commits:
+            self.assertTrue(self.controller.enqueue(path, [self.case.playlist]))
+            self.until(self.entered.is_set)
+            self.assertTrue(self.controller.enqueue(path, [self.overlap]))
+            self.release.set()
+            self.until(lambda: lane.request is None and not self.controller.tasks.pending)
+            self.assertNotIsInstance(lane.result, Exception)
+            commits.assert_called_once()
+        native = read_library(path, self.case.token, check_pair=True)
+        self.assertEqual(len(next(row for row in native.playlists if row.title == 'Overlap').entries), 4)
+        self.assertEqual({row.source_id for row in native.songs}, {'17', '18', '19'})
+
     def test_failed_addition_reports_attention_after_base_success_without_stopping_copy(self):
         self.hold_base_commit()
         self.assertTrue(self.controller.enqueue(str(self.case.target),[self.case.playlist]))

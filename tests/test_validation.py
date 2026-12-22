@@ -16,6 +16,23 @@ from scripts.validation_sensitivity import FAULTS, check_detection, mutated_sour
 
 
 class ActualExecutionEvidence(unittest.TestCase):
+    def test_worker_identifies_failed_subtest_before_suite_finishes(self):
+        import io
+        from scripts import check_tests
+        stream = io.StringIO()
+        class Probe(unittest.TestCase):
+            def runTest(self):
+                with self.subTest(gesture='left'):
+                    self.fail('wrong grid')
+        case = Probe()
+        result = unittest.TextTestRunner(stream=stream, resultclass=check_tests.TimedResult)._makeResult()
+        with mock.patch.dict(check_tests._ERROR_STATE):
+            case.run(result)
+        self.assertFalse(result.wasSuccessful())
+        self.assertIn(case.id(), stream.getvalue())
+        self.assertIn("gesture='left'", stream.getvalue())
+        self.assertIn('wrong grid', stream.getvalue())
+
     def report(self):
         ids = ['test_example.Case.test_one', 'test_example.Case.test_two']
         return dict(scope='full', phase='offscreen', platform='offscreen', run_id='current',

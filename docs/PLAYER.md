@@ -106,7 +106,10 @@ refill/seek PAUSED snapshot does not cancel ordinary requested playback.
   without auditioning. Following presses gate preview until another relocation.
   Memory recall moves that anchor; Hot Cue recall leaves it unchanged.
 - The session state machine distinguishes unset, set, relocation-pending,
-  previewing and latched playback. An old release cannot undo a newer command.
+  previewing and latched playback. A seek, beat jump or waveform drag ends an
+  unlatched audition at the new paused position. Ordinary or latched playback
+  resumes there. Releasing an outgoing cue during a track-change fade cannot
+  cancel the new load.
 - Held cue state lights the CUE ring; ordinary playback lights PLAY. Unlatched
   audition does not masquerade as ordinary transport playback.
 - Previous/next follows the supplying view's order and preserves paused/playing
@@ -130,7 +133,11 @@ no transport or persistence semantics.
 
 `desktop.keyboard` is the shared action catalog for the router and Settings.
 Bindings may have multiple combinations, and held actions retain press-time
-ownership independently of later modifier/page changes.
+ownership independently of later modifier/page changes. A source change
+retires the previous track’s jump and grid repeats and cue releases.
+New raw and quantized cues stop at the last whole millisecond of decoded audio.
+Existing native cues and loop ends may already use the rounded display duration
+and survive unrelated edits.
 
 - Defaults include Space for Play/Pause, C for Session CUE, 1–8 for active-page
   slots, Command-1–8 for deletion, 9/0 for Hot/Memory pages and `=`/`-` for zoom.
@@ -220,7 +227,8 @@ letter. Memory ordering and equal-time identity/color information stay exact.
   reports attention and retains the exact intention for retry; its preview is
   never a durable or native acknowledgement.
 - Native grid terminal rows may extend beyond audio after a nudge. Preserve the
-  writer's exact arithmetic; cue capture itself remains within actual audio.
+  writer's exact arithmetic. [Tempo edits](rekordbox-prep.md#beatgrid-and-manual-bpm)
+  use frame duration before display rounding. Cue capture stays within actual audio.
 - Analysis Lock, native UUID/path, supported grid shape and endpoint/rounding
   guards remain independent of a visible grid or an enabled-looking button.
 
@@ -357,9 +365,16 @@ pose, colour reconstruction and the limits of motion diagnostics.
   into an immutable Metal buffer for each frame. The command buffer retains
   this geometry through GPU completion. Allocation precedes frame-trace
   reservation and encoding; failure leaves the complete frame owed without
-  presenting a partial scene. These packets exceed Metal's 4 KB inline limit.
+  presenting a partial scene. Waveform attribute preparation also precedes
+  publishing the scheduled position and reserving a trace slot. A superseded
+  frame discards its unsubmitted attribute cache writes. These packets exceed Metal's 4 KB inline limit.
 
 ## Native audio boundary
+
+Playback requires a working output unit. A failed callback installation,
+initialization or start releases the unit and reports an output error.
+Pressing Play retries even when the source rate stays the same. During a
+default-device change the deck withholds playback until output is ready.
 
 AVAudioFile decodes on a background thread into a lock-free stereo-float ring.
 The Audio Unit render callback owns sample time and gain-envelope progress.

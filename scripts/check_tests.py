@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import faulthandler
 import json
 import os
 from pathlib import Path
@@ -111,10 +112,17 @@ class TimedResult(unittest.TextTestResult):
     def startTest(self,test):
         _ERROR_STATE['context'] = test.id()
         self.executed.append(test.id())
+        self._previous_outcomes = len(self.failures), len(self.errors)
         super().startTest(test)
 
     def stopTest(self,test):
         super().stopTest(test)
+        # The standard runner defers tracebacks until the entire worker
+        # exits. Preserve the failing case even if a later case hangs.
+        failures, errors = self._previous_outcomes
+        for case, detail in self.failures[failures:] + self.errors[errors:]:
+            self.stream.writeln(f'\n{case.id()} — {detail.rstrip().splitlines()[-1][:300]}')
+            self.stream.flush()
         # Test cleanups have stopped their workers and queued widget deletion.
         # Dispatch that deletion while the case still retains its Python model
         # and window wrappers, before TestSuite releases the completed case.
@@ -125,6 +133,24 @@ class TimedResult(unittest.TextTestResult):
     def addDuration(self,test,elapsed):
         super().addDuration(test,elapsed)
         self.case_timings.append(dict(id=test.id(),seconds=elapsed))
+
+
+class NativeTimedResult(TimedResult):
+    """A blocked Cocoa dispatcher cannot service a Qt timeout."""
+
+    def startTestRun(self):
+        super().startTestRun()
+        faulthandler.dump_traceback_later(300, file=sys.__stderr__, exit=True)
+
+    def startTest(self, test):
+        self.stream.writeln(f'\nNative case: {test.id()}')
+        self.stream.flush()
+        faulthandler.dump_traceback_later(300, file=sys.__stderr__, exit=True)
+        super().startTest(test)
+
+    def stopTestRun(self):
+        faulthandler.cancel_dump_traceback_later()
+        super().stopTestRun()
 
 
 def flatten(suite):
@@ -359,7 +385,8 @@ def main():
     # IDs above own the report inventory. TestSuite must be the only owner of
     # case objects so its ordinary per-case release can retire Qt resources.
     del cases, selected
-    result = unittest.TextTestRunner(verbosity=1, buffer=True, durations=15,resultclass=TimedResult).run(suite)
+    result_class = NativeTimedResult if args.phase == 'native' else TimedResult
+    result = unittest.TextTestRunner(verbosity=1, buffer=True, durations=15,resultclass=result_class).run(suite)
     _summarize_unhandled(_UNHANDLED_ERRORS)
     elapsed=time.monotonic()-started
     ok = (result.wasSuccessful() and not result.skipped and not result.expectedFailures and not _UNHANDLED_ERRORS

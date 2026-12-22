@@ -84,11 +84,11 @@ def validate_result(record):
     for row in beats:
         if (not isinstance(row, list) or len(row) != 3 or type(row[0]) is not int or row[0] not in (1,2,3,4)
                 or type(row[1]) is not int or not previous < row[1] <= duration * 1000
-                or type(row[2]) not in (int,float) or not math.isfinite(row[2]) or not 1 <= row[2] <= 655.35):
+                or type(row[2]) not in (int,float) or not math.isfinite(row[2]) or not 0.01 <= row[2] <= 655.35):
             raise ValueError('Invalid detected beat row')
         previous = row[1]
     bpm = record.get('bpm')
-    if bpm is not None and (type(bpm) not in (int,float) or not math.isfinite(bpm) or not 1 <= bpm <= 655.35):
+    if bpm is not None and (type(bpm) not in (int,float) or not math.isfinite(bpm) or not 0.01 <= bpm <= 655.35):
         raise ValueError('Invalid detected BPM')
     key = record.get('key')
     if key is not None and key not in {str(i)+letter for i in range(1,13) for letter in ('A','B')}:

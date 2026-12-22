@@ -1,7 +1,7 @@
 """Bounded read-only PCM WAVE endpoint evidence for ambiguous source-grid EOF.
 
 Never reads audio payloads, decodes, changes source files, or grants write authority.
-Only exact integral-millisecond endpoints are accepted by this native-tested path.
+The default integral-ms profile stays strict. Grid planners can request frame evidence.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ def _epoch(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def capture_pcm_endpoint(source: str) -> dict:
+def capture_pcm_endpoint(source: str, *, allow_frames: bool = False) -> dict:
     path = Path(source)
     if not path.is_absolute() or path != path.resolve():
         raise WriteProofError('Exact grid endpoint requires an unchanged canonical audio path')
@@ -78,12 +78,14 @@ def capture_pcm_endpoint(source: str) -> dict:
                 or not payload[1] or payload[1] % align):
             raise WriteProofError('Inconsistent PCM endpoint metadata')
         frames = payload[1] // align
-        if frames * 1000 % rate:
+        fractional = frames * 1000 % rate != 0
+        if fractional and not allow_frames:
             raise WriteProofError('Disputed grid endpoint lacks an exact native-tested millisecond boundary')
         after = os.fstat(fd)
         if _epoch(before) != _epoch(after) or _epoch(path.stat()) != _epoch(after):
             raise ConflictError('Audio changed during endpoint capture')
-        return {'format': 'pcm-wave-integral-ms-v1', 'path': str(path), 'epoch': _epoch(after),
+        profile = 'pcm-wave-frames-v1' if fractional else 'pcm-wave-integral-ms-v1'
+        return {'format': profile, 'path': str(path), 'epoch': _epoch(after),
                 'header_sha256': digest.hexdigest(), 'frames': frames, 'sample_rate': rate,
                 'end_ms': frames * 1000 // rate}
     finally:

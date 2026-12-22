@@ -85,7 +85,14 @@ BLUE/RGB share the finest signed min/max curve. Each attribute queries the
 physical pixel's source footprint using interpolated endpoints, interior knots
 and the upload-owned range index. Authored colour comes from the resident mode
 packets; BLUE maps the common colour field through its independent native palette.
+Linear interval edges that stay entirely outside a pixel contribute nothing.
+For a fully covered RGB segment the exact colour integral uses the mean of
+its two endpoint colours. Partial coverage and BLUE radial colour still use
+the piecewise integrator.
 3BAND keeps separate PWV7 contours and bypasses the RGB audio geometry.
+Each pairwise crossing splits the pixel into spans with a fixed layer order.
+Within a span the centered contours are nested, so each intersection uses
+the smallest participating area. Only then are the spans combined.
 
 The BLUE overview uses the native PWV4 palette when available. SoundBox's
 analyzer writes zeros in bytes two and three of every six-byte PWV4 column.

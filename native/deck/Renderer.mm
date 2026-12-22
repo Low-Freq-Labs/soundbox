@@ -220,6 +220,11 @@ void SBDeck::draw(CAMetalDisplayLinkUpdate *update) {
         postponePausedDisplay(pausedDecision.ticket, displayCallbackTime);
         return;
     }
+    // A failed preparation cannot own the next hold position or a trace slot.
+    if (!prepareWaveformAttributes(commands, update.drawable.texture.width, frame)) {
+        postponePausedDisplay(pausedDecision.ticket, displayCallbackTime);
+        return;
+    }
     // Pair with beginPreviewHold. If the hand took ownership during
     // capture, the old moving frame must never follow the frozen pose.
     bool scheduled = false;
@@ -234,19 +239,13 @@ void SBDeck::draw(CAMetalDisplayLinkUpdate *update) {
         }
     }
     if (!scheduled) {
+        // Discarding commands also discards any attribute writes they encoded.
+        waveAttributeRevision_ = 0;
         postponePausedDisplay(pausedDecision.ticket, displayCallbackTime);
         return;
     }
     FrameTraceSubmission trace;
     reserveFrameTrace(update, displayCallbackTime, frame, trace);
-    if (!prepareWaveformAttributes(commands, update.drawable.texture.width, frame)) {
-        return;
-    }
-    if (trace.valid()) {
-        std::lock_guard<std::mutex> lock(trace.state->mutex);
-        trace.state->records[trace.index].attributeOffset =
-            frame.uniforms.waveAttributeCurrentOffset;
-    }
     encodeWaveformFrame(commands, update.drawable, frame,
         overlayBuffer, overlayVertexCount, redOverview);
     encodeFrameTrace(commands, update.drawable, trace);
@@ -516,6 +515,10 @@ void SBDeck::submitWaveformFrame(
                                        actualTime, submittedTarget);
     }];
     [commands presentDrawable:update.drawable];
+    if (submission.valid() && !frameTrace->pixels) {
+        std::lock_guard<std::mutex> lock(frameTrace->mutex);
+        frameTrace->records[frameTraceIndex].commitTime = CACurrentMediaTime();
+    }
     [commands commit];
     if (redOverview && !redOverview->committed) {
         redOverview->committed = true;

@@ -199,3 +199,45 @@ class SearchClearPosition(unittest.TestCase):
         self.settle()
         self.assert_retained(identity, y)
         self.assertEqual(self.window.table.currentIndex().row(), 90)
+
+    def test_async_hidden_native_occurrence_returns_only_if_still_present(self):
+        w = self.window
+        self.rows[90] = {**self.rows[70], '_native_occurrence': ('fixture-entry', 90)}
+        self.rows[70] = {**self.rows[70], '_native_occurrence': ('fixture-entry', 70)}
+        w.table.selectionModel().currentChanged.connect(
+            lambda index, previous: MainWindow._remember_current(w, index, previous))
+        self.asynchronous()
+        w.table.setCurrentIndex(w.model.index(90, 1))
+        w._on_search('ordinary')
+        self.settle()
+        self.assertFalse(w.table.currentIndex().isValid())
+        w._on_search('')
+        self.settle()
+        self.assertEqual(w.table.currentIndex(), w.model.index(90, 1))
+        w._on_search('ordinary')
+        self.settle()
+        self.rows[90]['_native_occurrence'] = ('replacement', 90)
+        self.asynchronous_replacement = ViewProjection(self.rows)
+        w._browser_views.collection = self.asynchronous_replacement
+        w.model.set_projection(self.asynchronous_replacement)
+        w._browser_queries.configure(w._browser_views)
+        self.settle()
+        w._on_search('')
+        self.settle()
+        self.assertFalse(w.table.currentIndex().isValid())
+
+    def test_xml_duplicate_rows_share_cells_without_sharing_focus(self):
+        w = self.window
+        w.lib.source_kind = 'rekordbox-xml'
+        w._view_key = 'rb:List'
+        self.rows[90] = self.rows[70]
+        w.model.set_rows(self.rows)
+        w.table.selectionModel().currentChanged.connect(
+            lambda index, previous: MainWindow._remember_current(w, index, previous))
+        w.table.setCurrentIndex(w.model.index(70, 1))
+        w._on_search('needle')
+        self.assertEqual(w.table.currentIndex(), w.model.index(1, 1))
+        w.table.setCurrentIndex(w.model.index(2, 1))
+        w._on_search('ordinary')
+        w._on_search('')
+        self.assertEqual(w.table.currentIndex(), w.model.index(90, 1))

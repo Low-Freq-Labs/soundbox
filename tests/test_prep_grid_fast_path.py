@@ -55,7 +55,7 @@ class GeneratedGridSource:
     def cue_snapshot(self):
         return deepcopy(self.cues)
 
-    def apply(self, request):
+    def apply(self, request, *, expected_after=None):
         case = self.case
         jobs = read_state(case.repository.path)['settings'][prep_edits.KEY]
         job = next(row for row in jobs if row['track_id'] == '7')
@@ -66,6 +66,9 @@ class GeneratedGridSource:
         case.assertNotIn(operation_id, self.applied)
         delta = rekordbox_grid.plan_grid_edit(self.snapshot(), self.counter, request,
                                                timestamp=cue_fixture.STAMP)
+        if expected_after is not None:
+            rows = [[b.number, b.time_ms, b.tempo / 100] for b in rekordbox_grid.read_grid(delta.dat)]
+            case.assertEqual(prep_edits.digest(rows), expected_after)
         self.dat, self.ext = delta.dat, delta.ext
         if delta.changes:
             self.cues = replace(self.cues, track=delta.changes[0].after)
@@ -278,6 +281,68 @@ class PrepGridFastPath(unittest.TestCase):
         self.enterContext(mock.patch.object(self.repository, 'commit_prep_record_update', side_effect=commit))
         self.addCleanup(release.set)
         return entered, release
+
+    def restore_endpoint_failure(self):
+        self.close_window()
+        base = dict(self.jobs[0], operations=[], grid=self.rows)
+        job = prep_edits.operation(base, 'grid', 'double')
+        request = rekordbox_grid.GridEdit('7', job['source_uuid'], self.native.snapshot().revision, 'double', 0)
+        job['prepared'] = dict(operation_id=job['operations'][0]['id'], kind='grid',
+                               request=json.loads(json.dumps(asdict(request))))
+        job['error'] = 'Unverified grid/audio end bounds'
+        self.jobs[0] = job
+        self.initial['settings'][prep_edits.KEY] = deepcopy(self.jobs)
+        self.repository.save(self.initial)
+        self.make_window()
+        return job
+
+    def test_first_set_after_restart_recovers_prepared_double_and_survives_another_restart(self):
+        original = self.restore_endpoint_failure()
+        self.ready_selection()
+        w = self.window
+        w.player_bar.wave._position_ms = 0
+        self.assertFalse(self.native.attempted)
+        self.assertTrue(w._edit_grid('downbeat'))
+        self.wait(lambda: not w.prep_controller.admission_pending)
+        saved, sibling = read_state(self.repository.path)['settings'][prep_edits.KEY]
+        self.assertEqual(sibling, self.jobs[1])
+        self.assertEqual(saved['prepared'], original['prepared'])
+        self.assertEqual(saved['operations'][0], original['operations'][0])
+        self.assertEqual([op['operation'] for op in saved['operations']], ['double', 'downbeat'])
+        self.assertFalse(saved['error'])
+        self.assertEqual(saved['grid'][0][:2], [1, 0])
+        self.close_window()
+        self.make_window()
+        self.ready_selection()
+        self.finish_selected()
+        self.assertEqual(self.native.applied, [op['id'] for op in saved['operations']])
+        self.assertEqual(self.window.settings[prep_edits.KEY], [sibling])
+        actual = [[b.number, b.time_ms, b.tempo / 100] for b in rekordbox_grid.read_grid(self.native.dat)]
+        self.assertEqual(actual, saved['grid'])
+
+    def test_set_on_existing_downbeat_retries_only_its_prepared_head(self):
+        original = self.restore_endpoint_failure()
+        self.ready_selection()
+        w = self.window
+        w.player_bar.wave._position_ms = next(row[1] for row in original['grid'] if row[0] == 1)
+        self.assertTrue(w._edit_grid('downbeat'))
+        self.finish_selected()
+        self.assertEqual(self.native.applied, [original['operations'][0]['id']])
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [self.jobs[1]])
+
+    def test_endpoint_recovery_preserves_live_errors_and_analysis_lock(self):
+        self.restore_endpoint_failure()
+        self.ready_selection()
+        w = self.window
+        controller = w.prep_controller
+        controller.errors['7'] = 'Unverified grid/audio end bounds'
+        self.assertFalse(w._edit_grid('downbeat'))
+        controller.errors.clear()
+        track = w.lib.tracks_by_id['7']
+        w.lib.tracks_by_id['7'] = replace(track, info={**track.info, 'nativeAnalysisFlags': 0x80})
+        self.assertFalse(w._edit_grid('downbeat'))
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], self.jobs)
+        self.assertFalse(self.native.attempted)
 
     def test_actual_load_producer_shift_prepared_and_completed_ack_use_same_owned_path(self):
         selected = self.ready_selection()

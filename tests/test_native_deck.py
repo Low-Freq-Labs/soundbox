@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import ctypes
 import csv
@@ -339,6 +340,21 @@ class TerminalSnapshotOrdering(unittest.TestCase):
                         self.assertFalse(backend._source_failed)
                         self.assertEqual((backend._duration_ms, backend._position_ms), (0, 0))
                         self.assertEqual(backend._state, PlaybackState.STOPPED)
+
+    def test_output_start_failure_reopens_decoder_on_explicit_play_only(self):
+        backend = self.backend(error=-25)
+        backend._snapshot.playback_state = 0
+        backend._snapshot.duration_frames = 0
+        backend._snapshot.position_frames = 0
+        backend._snapshot.error_message = b'Audio output unavailable'
+        NativeDeckBackend._poll(backend)
+        NativeDeckBackend._poll(backend)
+        backend.errorOccurred.emit.assert_called_once_with(None, 'Audio output unavailable')
+        backend._lib.sb_deck_load.assert_not_called()
+        self.assertTrue(backend.source_retry_needed)
+        backend.play()
+        backend._lib.sb_deck_load.assert_called_once_with(1, b'/synthetic/A.wav')
+        backend._lib.sb_deck_play.assert_called_once_with(1)
 
     def test_unchanged_current_source_error_is_delivered_once(self):
         backend = self.backend()
@@ -2433,6 +2449,56 @@ class NativeDeckContract(unittest.TestCase):
         self.assertGreater(
             self.deck.diagnostic_audio_detail_buffer_bytes(), 0)
 
+    @contextmanager
+    def _trace_cadence(self):
+        # Include the warmup for already queued drawables, but retain exactly
+        # the original reset/read window and assertions for the pass decision.
+        self.deck.diagnostic_begin_timing_trace()
+        try:
+            yield
+        except AssertionError as failure:
+            try:
+                with tempfile.TemporaryDirectory() as folder:
+                    self.deck.diagnostic_finish_frame_trace(Path(folder))
+                    with (Path(folder) / "frames.csv").open() as stream:
+                        rows = list(csv.DictReader(stream))
+                failure.add_note(self._timing_evidence(rows))
+            except Exception as exc:
+                failure.add_note(f"Frame timing unavailable ({exc})")
+            raise
+        finally:
+            self.deck.diagnostic_cancel_frame_trace()
+
+    def _timing_evidence(self, rows):
+        # macOS monotonic and Core Animation both use mach_absolute_time.
+        start, end = self._cadence_window
+        frames = [r for r in rows if start <= float(r['target_presentation_timestamp']) <= end]
+        def largest_step(key):
+            times = [float(r[key]) for r in frames]
+            return max((b-a for a, b in zip(times, times[1:])), default=0) * 1000
+        dropped = sum(r['presentation_completed'] == '1' and not float(r['actual_presented_time'])
+                      for r in frames)
+        pending = sum(r['presentation_completed'] != '1' for r in frames)
+        late = sum(float(r['gpu_end_time']) > float(r['target_timestamp']) for r in frames)
+        return (f"{len(frames)} submitted targets over {(end-start)*1000:.2f} ms, "
+                f"{dropped} dropped, {pending} pending, {late} GPU finishes after targetTimestamp, "
+                f"max spacing (ms) callback {largest_step('callback_time'):.2f}, "
+                f"commit {largest_step('commit_time'):.2f}, "
+                f"presentation target {largest_step('target_presentation_timestamp'):.2f}")
+
+    def _measure_cadence(self, wait, milliseconds):
+        start = time.monotonic()
+        self.deck.diagnostic_reset_display_stats()
+        wait(milliseconds)
+        stats = self.deck.diagnostic_display_stats()
+        self._cadence_window = start, time.monotonic()
+        return stats
+
+    def _presentation_timing(self, count, fps, gap):
+        return (f"{count} frames at {fps:.3f} fps, longest gap {gap:.3f} ms, "
+                f"target error (mean, stddev, worst) {self.deck.diagnostic_presentation_error()} ms, "
+                f"{self.deck.diagnostic_underruns()} audio underruns")
+
     def test_populated_audio_detail_holds_cadence_at_both_zoom_extremes(self):
         # Exercise a full-width deck, not only the compact integration host.
         # The direct final-pixel shader must remain inside the display budget
@@ -2460,15 +2526,13 @@ class NativeDeckContract(unittest.TestCase):
         expected = min(120.0, max(60.0, screen_rate))
         for zoom in (24.0, 1536.0):
             self.deck.set_zoom(zoom)
-            QTest.qWait(150)
-            self.deck.diagnostic_reset_display_stats()
-            QTest.qWait(700)
-            presentations, fps, max_gap_ms = (
-                self.deck.diagnostic_display_stats())
-            self.assertGreaterEqual(
-                presentations, round(expected * 0.7 * 0.85))
-            self.assertGreaterEqual(fps, expected * 0.9)
-            self.assertLessEqual(max_gap_ms, 2.2 * 1000 / expected)
+            with self._trace_cadence():
+                QTest.qWait(150)
+                presentations, fps, max_gap_ms = self._measure_cadence(QTest.qWait, 700)
+                timing = self._presentation_timing(presentations, fps, max_gap_ms)
+                self.assertGreaterEqual(presentations, round(expected * 0.7 * 0.85), timing)
+                self.assertGreaterEqual(fps, expected * 0.9, timing)
+                self.assertLessEqual(max_gap_ms, 2.2 * 1000 / expected, timing)
 
     def test_blue_spectral_palette_keeps_the_full_width_retina_display_budget(self):
         self._assert_spectral_palette_display_budget("BLUE")
@@ -2513,13 +2577,13 @@ class NativeDeckContract(unittest.TestCase):
         for zoom in (24, 92, 1500):
             with self.subTest(mode=mode, zoom=zoom):
                 self.deck.set_zoom(zoom)
-                QTest.qWait(150)
-                self.deck.diagnostic_reset_display_stats()
-                QTest.qWait(700)
-                presentations, fps, gap = self.deck.diagnostic_display_stats()
-                self.assertGreaterEqual(presentations, round(expected*.7*.85))
-                self.assertGreaterEqual(fps, expected*.9)
-                self.assertLessEqual(gap, 2.2*1000/expected)
+                with self._trace_cadence():
+                    QTest.qWait(150)
+                    presentations, fps, gap = self._measure_cadence(QTest.qWait, 700)
+                    timing = self._presentation_timing(presentations, fps, gap)
+                    self.assertGreaterEqual(presentations, round(expected*.7*.85), timing)
+                    self.assertGreaterEqual(fps, expected*.9, timing)
+                    self.assertLessEqual(gap, 2.2*1000/expected, timing)
 
     def test_hidden_audition_plays_with_native_waveform_and_no_canonical_record(self):
         from desktop.player import PlayerBar
@@ -2733,17 +2797,40 @@ class NativeDeckContract(unittest.TestCase):
         self.deck.play()
         self._wait_until(
             lambda: self.deck.playbackState() == PlaybackState.PLAYING)
-        QTest.qWait(250)
-        self.deck.diagnostic_reset_display_stats()
-        QTest.qWait(1000)
-        presentations, fps, max_gap_ms = (
-            self.deck.diagnostic_display_stats())
-        screen_rate = float(self.host.screen().refreshRate() or 60.0)
-        expected = min(120.0, max(60.0, screen_rate))
-        self.assertGreaterEqual(presentations, round(expected * 0.9))
-        self.assertGreaterEqual(fps, expected * 0.95)
-        self.assertLessEqual(max_gap_ms, 2.1 * 1000 / expected)
+        with self._trace_cadence():
+            QTest.qWait(250)
+            presentations, fps, max_gap_ms = self._measure_cadence(QTest.qWait, 1000)
+            screen_rate = float(self.host.screen().refreshRate() or 60.0)
+            expected = min(120.0, max(60.0, screen_rate))
+            timing = self._presentation_timing(presentations, fps, max_gap_ms)
+            self.assertGreaterEqual(presentations, round(expected * 0.9), timing)
+            self.assertGreaterEqual(fps, expected * 0.95, timing)
+            self.assertLessEqual(max_gap_ms, 2.1 * 1000 / expected, timing)
         self.deck.pause()
+
+    def test_timing_only_trace_reports_drops_separately_and_leaves_playback_running(self):
+        self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
+        self.deck.play()
+        self._wait_until(lambda: self.deck.playbackState() == PlaybackState.PLAYING)
+        self.deck.diagnostic_begin_timing_trace(8)
+        self._wait_until(lambda: self.deck.diagnostic_frame_trace_status()["submitted_frames"] == 8)
+        self.assertEqual(self.deck.diagnostic_frame_trace_status()["capture_bytes"], 0)
+        with tempfile.TemporaryDirectory() as folder:
+            self.deck.diagnostic_finish_frame_trace(Path(folder))
+            self.assertEqual(os.listdir(folder), ["frames.csv"])
+            with (Path(folder) / "frames.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(self.deck.playbackState(), PlaybackState.PLAYING)
+        for row in rows:
+            self.assertGreaterEqual(float(row['commit_time']), float(row['callback_time']))
+            self.assertGreater(float(row['target_timestamp']), 0)
+            self.assertGreaterEqual(float(row['gpu_end_time']), float(row['gpu_start_time']))
+        # A withheld callback and a completed zero-time drawable mean different things.
+        self._cadence_window = 0, time.monotonic()+1
+        cases = [dict(rows[0], actual_presented_time='0', presentation_completed=value)
+                 for value in ('0','1')]
+        self.assertIn("1 dropped, 1 pending", self._timing_evidence(cases))
 
     def test_bounded_frame_trace_exports_exact_pixels_and_timing_rows(self):
         self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
@@ -2893,17 +2980,17 @@ class NativeDeckContract(unittest.TestCase):
         for zoom in (24, 32, 48, 64, 92, 128, 184, 256, 384, 576, 864, 1152, 1500):
             with self.subTest(zoom=zoom):
                 self.assertEqual(self.deck.set_zoom(zoom), zoom)
-                run_display(150)
-                start = self.deck.diagnostic_presented_frame()
-                self.deck.diagnostic_reset_display_stats()
-                run_display(1000)
-                count, fps, longest_ms = self.deck.diagnostic_display_stats()
-                end = self.deck.diagnostic_presented_frame()
-                self.assertGreater(end - start, 44100 * .9)
-                self.assertGreaterEqual(count, round(expected * .9))
-                self.assertGreaterEqual(fps, expected * .95)
-                self.assertLessEqual(longest_ms, 2.1 * 1000 / expected)
-                self.assertEqual(self.deck.diagnostic_underruns(), 0)
+                with self._trace_cadence():
+                    run_display(150)
+                    start = self.deck.diagnostic_presented_frame()
+                    count, fps, longest_ms = self._measure_cadence(run_display, 1000)
+                    end = self.deck.diagnostic_presented_frame()
+                    self.assertGreater(end - start, 44100 * .9)
+                    timing = self._presentation_timing(count, fps, longest_ms)
+                    self.assertGreaterEqual(count, round(expected * .9), timing)
+                    self.assertGreaterEqual(fps, expected * .95, timing)
+                    self.assertLessEqual(longest_ms, 2.1 * 1000 / expected, timing)
+                    self.assertEqual(self.deck.diagnostic_underruns(), 0)
         self.deck.pause()
 
     def test_rgb_scroll_matches_fresh_signed_detail_through_incoming_edge(self):

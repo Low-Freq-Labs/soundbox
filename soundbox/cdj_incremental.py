@@ -732,7 +732,12 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
             noop=CdjPlan(session.target,session.mount_identity,session.volume_uuid,root/'candidate',noop_manifest,(),
                 old_manifest,False,len(view['track_rows']),len(catalog['selection']),workspace,recovery_root,
                 session.target_role,session.ipod_control_identity,overwritten_playlists)
-            if noop.requires_commit:noop.manifest=dict(noop_manifest,generation=uuid.uuid4().hex)
+            if noop.requires_commit:
+                noop.manifest = dict(noop_manifest, generation=uuid.uuid4().hex)
+            elif old_manifest is not None:
+                # An extension must compare against the published predecessor.
+                # The normalized model can include optional fields absent on disk.
+                noop.manifest = json.loads(old_manifest)
             from .cdj_export import remember_capture
             if extension is not None:noop.captured_bindings=dict(extension['bindings'])
             remember_capture(noop,captured,tracks,

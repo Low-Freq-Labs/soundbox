@@ -268,6 +268,38 @@ class ImportMetadataCancellation(unittest.TestCase):
         self.assertTrue(w.shared_import_controller.pending[0]['error'])
         self.assertEqual(w.settings[KEY],metadata_before)
 
+    def test_quit_parks_queued_registration_with_exact_dependent_title(self):
+        w = self.w
+        self.assertIsNone(w.metadata_controller.import_failure_retention_capture())
+        self.assertFalse(w.shared_import_controller.pending[0]['error'])
+        with mock.patch.object(w, 'close', return_value=True) as close, \
+                mock.patch.object(w.tag_controller, 'run_registration_job') as registration:
+            self.assertTrue(w._defer_quit_for_saves(auto_close=True))
+            self.wait_for(lambda: close.called)
+            close.assert_called_once()
+            registration.assert_not_called()
+        self.assertTrue({KEY, shared_imports.KEY} <= set(w._quit_saves.retained()))
+        self.assertEqual(StateRepository(w._data_file).load(), self.before)
+        w.imported[self.track.track_id]['path'] += '.changed'
+        self.assertFalse(w._quit_saves.retained())
+
+    def test_explicit_quit_proves_import_dependencies_alongside_a_native_title(self):
+        w = self.w
+        self.fail_registration()
+        native = Track('other', 'Other song', 'Artist', (self.root/'other.wav').as_uri(),
+                       source_native_id='42', source_uuid=str(uuid4()))
+        w.lib.tracks_by_id[native.track_id] = native
+        self.assertTrue(self.enqueue_durable(native.track_id, dict(title='Another title')))
+        before = StateRepository(w._data_file).load()
+        self.assertIsNone(w.metadata_controller.import_failure_retention_capture())
+        with mock.patch.object(w, 'close', return_value=True) as close:
+            self.assertTrue(w._defer_quit_for_saves(auto_close=True))
+            self.wait_for(lambda: close.called)
+        self.assertTrue({KEY, shared_imports.KEY} <= set(w._quit_saves.retained()))
+        self.assertEqual(StateRepository(w._data_file).load(), before)
+        w.lib.source_binding_issues[self.track.track_id] = 'Changed binding'
+        self.assertFalse(w._quit_saves.retained())
+
     def test_failed_registration_retains_unchanged_dependent_metadata_for_verified_normal_quit(self):
         from PySide6.QtTest import QTest
         self.fail_registration();w=self.w;saved=StateRepository(w._data_file).load()

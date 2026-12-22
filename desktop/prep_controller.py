@@ -12,12 +12,13 @@ from uuid import uuid4
 from PySide6.QtCore import QObject, QTimer
 
 from soundbox import analysis, local_grid, local_cues, prep_edits as edits, rekordbox_db, track_analysis
+from soundbox.grid_tempo_intents import confirm_tempo, resume_tempo
 from soundbox.native_paths import validate_track_path
 from soundbox.rekordbox_cues import CueEdit
 from soundbox.rekordbox_cue_store import load_cue_authority
-from soundbox.rekordbox_grid import GridEdit, read_grid
+from soundbox.rekordbox_grid import GridEdit, InverseHalf, PickupShift, decode_grid_edit, read_grid
 from soundbox.rekordbox_write import WriteProofError, assert_rekordbox_closed, _regular, _digest
-from .prep_state import PrepStateLane
+from .prep_state import PrepStateLane, prep_duration
 from .native_timing import phase
 from .task_owner import TaskOwner
 from soundbox import prep_grid_admission as grid_admission
@@ -298,8 +299,11 @@ class PrepEditController(QObject):
         track=self.window.lib.tracks_by_id.get(tid) if self.window.lib else None
         if job and not self._job_matches(job,self.window.lib,track):
             return 'Prep edits belong to a different source; intentions preserved'
-        error=self.errors.get(tid) or (job or {}).get('error')
+        error = self.errors.get(tid)
         if error:return error
+        resume_grid = edits.retryable_grid_endpoint(job)
+        if job and job['error'] and not resume_grid:
+            return job['error']
         issue=getattr(self.window.lib,'source_binding_issues',{}).get(tid) if self.window.lib else None
         if issue:return str(issue)
         if track and self.window.lib.source_kind=='rekordbox-db' and not track.imported:
@@ -309,7 +313,7 @@ class PrepEditController(QObject):
                 return 'Native cue/grid saving for this file type is not supported yet'
             if not track.source_uuid or not track.source_cue_revision or track.source_cues is None:
                 return 'Refresh native cue identities before editing this track'
-            if grid:
+            if grid or resume_grid:
                 flags=track.info.get('nativeAnalysisFlags')
                 if 'nativeAnalysisFlags' in track.info and (type(flags) is not int or flags < 0):
                     return 'Refresh native analysis metadata before editing its grid'
@@ -319,7 +323,7 @@ class PrepEditController(QObject):
                     reason = self.tags.native_permission_reason('grid')
                     if reason:
                         return reason
-            else:
+            if not grid:
                 authority_reason = getattr(self.tags, 'cue_authority_reason', None)
                 if callable(authority_reason):
                     reason = authority_reason()
@@ -406,7 +410,7 @@ class PrepEditController(QObject):
         view=None if kind=='cue' else self.grid_view(track.track_id)
         job=dict(version=2 if ready else 1,id=str(uuid4()),track_id=track.track_id,path=str(track.path),epoch=epoch,
             native_ready=ready,
-            sha256=record['sha256'] if record else '',duration=record['duration'] if record else pb._dur/1000,
+            sha256=record['sha256'] if record else '',duration=record['duration'] if record else prep_duration(pb),
             source=str(w.lib.source) if w.lib.source_kind=='rekordbox-db' else '',
             library_id=w.lib.source_library_id if w.lib.source_kind=='rekordbox-db' else '',
             grid=deepcopy(view[0]) if view else [],cues=edits.cues(track.source_cues),operations=[],prepared=None,error='')
@@ -428,6 +432,7 @@ class PrepEditController(QObject):
             result['grid_draft']=dict(origin='manual',base_sha256=record['sha256'],
                 revision=prior.get('revision',0)+(1 if increment or not prior else 0),
                 beats=deepcopy(job['grid']),bpm=job['grid'][0][2])
+            edits.update_history(result['grid_draft'], job)
             result['prep_grid_ids']=ids
         if any(op['kind']=='cue' for op in job['operations']):
             prior=result.get('cue_draft') or {}
@@ -478,16 +483,30 @@ class PrepEditController(QObject):
             if old and not self._job_matches(old,w.lib,track):
                 raise ValueError('Prep edits belong to a different source; intentions preserved')
             job=old or self._new(track,kind=kind)
-            if kind=='grid' and job['native_ready'] and not job['grid']:
+            if kind=='grid' and not job['grid']:
                 view=self.grid_view(tid)
                 if not view:raise ValueError('Load a track with a beat grid before editing it')
                 job={**job,'grid':deepcopy(view[0])}
+            if kind == 'grid':
+                if not job['native_ready'] and not any(op['kind']=='grid' for op in job['operations']):
+                    draft = (w._analysis_result(track) or {}).get('grid_draft')
+                    if draft and draft['beats'] == job['grid'] and draft['base_sha256'] == job['sha256']:
+                        job = dict(job)
+                        edits.update_history(job, draft)
+                job = resume_tempo(getattr(self.tags, 'data_root', None), job)
+                if operation == 'double' and job.get('rebuild_tempo'):
+                    reason = w.grid_controller.manual_bpm_capability_reason(tid)
+                    if reason:
+                        raise ValueError(reason)
             # Cue intentions never copy/validate the unchanged grid component.
             # The native planner still verifies that component before writes.
             after=edits.operation({**job,'grid':[]} if kind=='cue' else job,
                                   kind,operation,value,**cue)
             if kind=='cue':after['grid']=job['grid']
-            if after==job:return True
+            if after == job:
+                if kind == 'grid' and edits.retryable_grid_endpoint(job) and not self.admission_pending:
+                    return self._retry_targets({tid})
+                return True
             if lane and lane.enabled:
                 return lane.admit(track,old,after,cue_only=kind=='cue')
             record=w._analysis_result(track); updated=self._record(record,after)
@@ -515,13 +534,13 @@ class PrepEditController(QObject):
         if operation == 'double' and not self.defers_grid_preparation(tid):
             from soundbox.grid_tempo_intents import resolve_grid_gesture
             view = self.grid_view(tid)
-            resolved, resolved_value = resolve_grid_gesture(view[0] if view else (), operation, value)
+            resolved, _ = resolve_grid_gesture(view[0] if view else (), operation, value)
             if resolved == 'bpm':
                 reason = self.window.grid_controller.bpm_reason(tid)
                 if reason:
                     self.window._flash_status(reason, 10)
                     return False
-            operation, value = resolved, resolved_value
+
         accepted = self._request(tid,'grid',operation,value)
         if accepted:
             epochs = getattr(self, '_analysis_grid_epochs', {})
@@ -875,7 +894,7 @@ class PrepEditController(QObject):
             if job['version']==1 and (before is None or op['kind']=='grid'):
                 committed=False
                 if before is not None and g.revision!=before['request']['revision']:
-                    request=GridEdit(**{**before['request'],'nudges':tuple(before['request']['nudges'])})
+                    request=decode_grid_edit(before['request'])
                     self._verify_receipt(lib,track,request,'grid',g);committed=True
                 migration=dict(rows=result['beats'],cue_rows=result['cue_fields']['source_cues'],committed=committed)
                 edits.upgrade_native(job,**migration)
@@ -884,8 +903,17 @@ class PrepEditController(QObject):
                 values=result['beats'] if op['kind']=='grid' else edits.cues(result['cue_fields']['source_cues'])
                 if edits.digest(values)!=op['before']:raise WriteProofError('Saved prep component changed; intentions preserved')
                 if op['kind']=='grid':
-                    desired=edits.grid_edit(values,op['operation'],op['value'],job['duration'],native=job['version']==2)
-                    request=GridEdit(track.native_id,track.source_uuid,g.revision,op['operation'],op['value'])
+                    pickups = tuple(map(tuple, op.get('pickups', ())))
+                    inverse = op.get('inverse')
+                    desired = edits.grid_edit(values, op['operation'], op['value'], job['duration'],
+                                              native=job['version']==2, pickups=pickups, inverse=inverse)
+                    args = (track.native_id, track.source_uuid, g.revision, op['operation'], op['value'])
+                    if inverse:
+                        request = InverseHalf(*args, inverse=tuple(inverse))
+                    elif pickups:
+                        request = PickupShift(*args, pickups=pickups)
+                    else:
+                        request = GridEdit(*args)
                 else:
                     desired=edits.cue_edit(values,op['page'],op['slot'],op['operation'],op['position'])
                     ref=next((r for r in result['cue_fields']['source_cue_refs'] if (r['kind'],r['slot'])==(op['page'],op['slot'])),None)
@@ -895,8 +923,8 @@ class PrepEditController(QObject):
                 return dict(prepared=dict(operation_id=op['id'],kind=op['kind'],request=json.loads(json.dumps(asdict(request)))))
             if before['operation_id']!=op['id'] or before['kind']!=op['kind']:raise WriteProofError('Prepared prep identity changed')
             snapshot=g if op['kind']=='grid' else c
-            request=(GridEdit if op['kind']=='grid' else CueEdit)(**before['request'])
-            if op['kind']=='grid':request=replace(request,nudges=tuple(request.nudges))
+            request = (decode_grid_edit(before['request']) if op['kind']=='grid'
+                       else CueEdit(**before['request']))
             if (request.track_id,request.track_uuid)!=(track.native_id,track.source_uuid):
                 raise WriteProofError('Prepared prep target changed; intentions preserved')
             if snapshot.revision==request.revision:
@@ -904,14 +932,20 @@ class PrepEditController(QObject):
                     # A prepared nudge from an earlier build may have omitted
                     # opening rows. Never apply a different grid on retry.
                     rows = result['beats']
-                    desired = edits.grid_edit(rows, 'shift', request.value, job['duration'], native=True)
+                    desired = edits.grid_edit(rows, 'shift', request.value, job['duration'],
+                                              native=True, pickups=op.get('pickups', ()))
                     if edits.digest(rows) != op['before'] or edits.digest(desired) != op['after']:
                         raise WriteProofError('Prepared nudge differs from the saved grid intention')
                 with phase('prep_grid_apply' if op['kind']=='grid' else 'prep_cue_apply'):
                     if job.get('analysis_audio'):
                         from soundbox.reanalysis import check_audio_epoch
                         check_audio_epoch(track.path, {'sha256': job['sha256'], 'epoch': list(job['epoch'])})
-                    (grid if op['kind']=='grid' else cue_store).apply(request)
+                    if op['kind'] == 'grid' and request.operation in ('double', 'bpm'):
+                        grid.apply(request, expected_after=op['after'])
+                    elif op['kind'] == 'grid':
+                        grid.apply(request)
+                    else:
+                        cue_store.apply(request)
                     if job.get('analysis_audio'):
                         check_audio_epoch(track.path, {'sha256': job['sha256'], 'epoch': list(job['epoch'])})
             else:
@@ -926,6 +960,7 @@ class PrepEditController(QObject):
                 _g,_c,result=self._read(post_grid,cue_store,track)
             values=result['beats'] if op['kind']=='grid' else edits.cues(result['cue_fields']['source_cues'])
             if edits.digest(values)!=op['after']:raise WriteProofError('Saved prep readback differs from the intended component')
+            confirm_tempo(getattr(self.tags, 'data_root', None), job, op)
             if result.get('beats') and (op['kind']=='grid' or track_analysis.grid_needs_sync(w._track_analysis_dir,tid,track.path,result['beats'])):
                 w._prepare_grid_cache(tid)
                 track_analysis.update_grid_source(w._track_analysis_dir,tid,track.path,result['beats'])
@@ -1073,6 +1108,11 @@ class PrepEditController(QObject):
                 return False
         else:
             targets = {job['track_id'] for job in self.pending} | set(self.errors)
+        return self._retry_targets(targets, obsolete_version_only=obsolete_version_only)
+
+    def _retry_targets(self, targets, *, obsolete_version_only=False):
+        if self.busy or self.admission_pending and not self.state_lane.blocked_on_failed_capture:
+            return False
         if any(self._job_needs_source_attention(job) for job in self.pending):
             if not obsolete_version_only:
                 self.window._flash_status('Original prep result needs canonical reconciliation before retry', 15)

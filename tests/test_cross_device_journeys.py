@@ -100,6 +100,20 @@ class CrossDeviceJourneys(unittest.TestCase):
             self.assertTrue(self.window._begin_cdj_export(path, [self.playlist], target_role='generic_usb'))
         self.host.until(self.entered[path].is_set)
 
+    def test_cancel_both_reconnect_and_retry_in_reverse_order(self):
+        from soundbox.device_operations import DeviceSessionIdentity
+
+        self.exercise(('export', 'delete'), ('delete', 'export'), ('export', 'delete'))
+        w = self.window
+        for path in self.paths.values():
+            w._device_coordinator.disconnect(path)
+            w._device_coordinator.observe(DeviceSessionIdentity(path, Path(path).stat().st_dev))
+            self.entered[path].clear()
+            self.release[path].clear()
+        self.confirm.reset_mock()
+        self.exercise(('delete', 'export'), (), ('delete', 'export'))
+        self.assertFalse(self.host.errors)
+
     def exercise(self, start, cancel, finish):
         for action in start:
             self.start(action)
@@ -134,7 +148,8 @@ class CrossDeviceJourneys(unittest.TestCase):
         self.assertEqual(list(actual.playlists), [p for p in original.playlists
                                                   if p.title != 'Other' or 'delete' in cancel])
         self.assertEqual(actual.songs, original.songs)
-        lane = next(lane for lane in self.window._cdj_exports.lanes.values() if lane.path == self.export)
+        identity = self.window._device_coordinator.mounts[self.export]
+        lane = self.window._cdj_exports.lanes[self.export, 'generic_usb', identity.mount_epoch]
         native = read_library(self.export, Path(self.export).stat().st_dev, check_pair=True)
         if 'export' in cancel:
             self.assertIsInstance(lane.result, OperationCancelled)

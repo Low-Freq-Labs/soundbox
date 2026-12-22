@@ -806,6 +806,16 @@ class WaveformGPUMath(unittest.TestCase):
             for offset in (8,15,22):row[offset:offset+count]=randomizer.uniform(0,.9,count)
             row[50:53]=np.array([13,14,18])/255
             rows.append(row)
+        # Three distinct crossings in a single span. Taking the minimum
+        # after integrating the whole pixel would give the wrong overlap.
+        for direction in (1, -1):
+            row=np.zeros(64,dtype=np.float32)
+            row[:5]=[11,2,40,100,.5]
+            row[29:31]=[0,1]
+            for offset,ends in zip((8,15,22),((.1,.8),(.35,.5),(.85,.05)),strict=True):
+                row[offset:offset+2]=ends[::direction]
+            row[50:53]=np.array([13,14,18])/255
+            rows.append(row)
         expected=np.array([three_band_joint_oracle(row) for row in rows])
         actual=self.execute(rows)
         np.testing.assert_allclose(actual[:,3],expected[:,0],atol=3e-5,rtol=0)

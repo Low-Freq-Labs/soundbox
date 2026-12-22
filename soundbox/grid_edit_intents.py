@@ -24,7 +24,8 @@ _OWNER_VALUES = ('repository_generation', 'area_generation', 'source', 'source_k
 _JOB_KEYS = frozenset(('version', 'id', 'track_id', 'source', 'library_id', 'path',
                        'sha256', 'epoch', 'duration', 'native_ready', 'grid', 'cues',
                        'operations', 'prepared', 'error', 'native_id', 'source_uuid',
-                       'native_path', 'identity_pending', 'analysis_audio'))
+                       'native_path', 'identity_pending', 'analysis_audio', 'tempo_bits', 'pickups',
+                       'rebuild_tempo', 'halves', 'manual_phase'))
 
 
 def _text(value, *, empty=False):

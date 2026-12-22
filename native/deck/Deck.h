@@ -184,6 +184,7 @@ public:
     double presentationErrorStdDevMs() const;
     double presentationErrorMaxMs() const;
     void resetDisplayStats();
+    bool beginTimingTrace(uint32_t maxFrames);
     bool beginFrameTrace(uint32_t maxFrames, uint32_t cropWidthPixels,
         bool includeOverview = false);
     bool frameTraceStatus(SBDeckFrameTraceStatus *out);
@@ -219,7 +220,9 @@ private:
     void installDeviceListener();
     void removeDeviceListener();
     void restartAudioUnitForDefaultDevice();
-    void startAudioUnit(double sampleRate = 44100.0);
+    bool startAudioUnit(double sampleRate = 44100.0);
+    bool activateAudioUnit(double sampleRate);
+    void outputFailedLocked();
     bool configureAudioUnit(double sampleRate);
     void stopAudioUnit();
 
@@ -416,6 +419,7 @@ private:
     // Developer-only, explicitly bounded drawable capture. The shared state
     // is retained by in-flight Metal callbacks; no file I/O or image encoding
     // occurs on the display-link path.
+    bool armTrace(std::shared_ptr<FrameTraceState> trace, uint32_t maxFrames);
     std::mutex frameTraceMutex_;
     std::shared_ptr<FrameTraceState> frameTrace_;
     std::atomic<bool> frameTraceArmed_{false};
@@ -423,6 +427,7 @@ private:
 
     // Audio/decode lifetime. The callback never takes commandMutex_.
     AudioUnit audioUnit_ = nullptr;
+    bool outputReady_ = true;  // commandMutex_, before threads start or after successful activation
     AudioRing ring_;
     std::thread decodeThread_;
     std::atomic<bool> stopRequested_{false};

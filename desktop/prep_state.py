@@ -39,6 +39,15 @@ class NativePrepSeed:
     cues: FrozenList
 
 
+def prep_duration(bar):
+    capture = getattr(getattr(bar, 'player', None), 'prep_duration_seconds', None)
+    if callable(capture):
+        seconds = capture()
+        if type(seconds) in (int, float) and seconds > 0 and round(seconds * 1000) == bar._dur:
+            return seconds
+    return bar._dur / 1000
+
+
 def _native_seed_job(seed, kind):
     owner = seed.owner
     epoch = analysis.identity(Path(owner.path).stat())
@@ -311,7 +320,7 @@ class PrepStateLane(QObject):
             seed = self._native_seeds.get(track.track_id)
             if seed is None:
                 seed = NativePrepSeed(job['id'] if job else str(uuid4()), owner, parts['_prep_audio_epoch'],
-                    self.window.player_bar._dur / 1000, parts['beats'],
+                    prep_duration(self.window.player_bar), parts['beats'],
                     freeze_private_json(edits.cues(track.source_cues)))
                 self._native_seeds[track.track_id] = seed
             elif (not self.controller._source_job_current(seed.owner)
@@ -404,6 +413,8 @@ class PrepStateLane(QObject):
                      or not grid_admission.selection_owners_current(issued_selection, row['owner']))):
                 issued_selection = None
 
+            tempo_root = getattr(self.controller.tags, 'data_root', None)
+
             def prepare():
                 if capture is not None and not grid_admission.capture_current(capture):
                     raise StateChangedError('Long-grid queue changed before preparation')
@@ -430,17 +441,15 @@ class PrepStateLane(QObject):
                                                 if key != 'grid'})
                 copied['grid'] = job['grid'] if gesture.kind == 'grid' else []
                 operation, value = gesture.operation, gesture.value
-                if gesture.kind == 'grid' and operation == 'double':
-                    from soundbox.grid_tempo_intents import resolve_grid_gesture
-                    operation, value = resolve_grid_gesture(copied['grid'], operation, value)
-                    if operation == 'bpm' and row.get('manual_bpm_reason'):
-                        raise ValueError(row['manual_bpm_reason'])
+                if gesture.kind == 'grid':
+                    from soundbox.grid_tempo_intents import resume_tempo
+                    copied = resume_tempo(tempo_root, copied)
                 after = edits.operation(copied, gesture.kind,
                     operation, value, page=gesture.page,
                     slot=gesture.slot, position=gesture.position)
                 if gesture.kind == 'cue':
                     after['grid'] = job['grid']
-                if after == job:
+                if after == job or gesture.kind == 'grid' and after == copied:
                     # No commit follows, so this is the only queue-wide proof.
                     base_queue = (capture.owned.queue.frozen_snapshot() if capture is not None
                                   else freeze_private_json([]))
@@ -448,6 +457,9 @@ class PrepStateLane(QObject):
                     repository.verify_selected_values({path: base_queue} if row['queue_present'] else {},
                         missing=() if row['queue_present'] else (path,))
                     return job, None, None
+                if (operation == 'double' and after['operations'][-1]['operation'] == 'bpm'
+                        and row.get('manual_bpm_reason')):
+                    raise ValueError(row['manual_bpm_reason'])
                 after['operations'][-1]['id'] = gesture.operation_id
                 if gesture.kind == 'cue':
                     frozen = dict.__new__(FrozenDict)
@@ -465,6 +477,13 @@ class PrepStateLane(QObject):
                 if bootstrap:
                     request = None
                 elif gesture.kind == 'grid':
+                    # A resolved BPM fallback consumes the last remainder just
+                    # like direct entry. With earlier bits still pending, keep
+                    # Double so canonical composition can pop only one level.
+                    resolved = after['operations'][-1]
+                    if (resolved['operation'] == 'bpm' and not after.get('tempo_bits')
+                            and not resolved.get('inverse')):
+                        operation, value = 'bpm', resolved['value']
                     request = grid_admission.GridRequest(selection, gesture.operation_id,
                         value, selection.predecessor_ids, operation=operation)
                 else:
@@ -621,8 +640,20 @@ class PrepStateLane(QObject):
         base = self._selection_base(selection, lineage)
         view = self.grid(tid)
         before = view[0] if view is not None else base['grid']
-        after = edits.grid_edit(before, operation, value, selection.frozen_job['duration'], native=True)
+        prior = next((row['grid_history'] for row in reversed(self.queue)
+                      if row['tid'] == tid and 'grid_history' in row), base)
+        action, target, pickups, history, inverse = edits.plan_grid_step(before, operation, value, prior)
+        if action == 'bpm' and operation == 'double':
+            reason = self.window.grid_controller.manual_bpm_capability_reason(tid)
+            if reason:
+                raise ValueError(reason)
+        after = edits.grid_edit(before, action, target, selection.frozen_job['duration'],
+                                native=True, pickups=pickups, inverse=inverse)
         if after == before:
+            # An explicit Set on the existing downbeat retries only this
+            # prepared head, without adding a duplicate operation.
+            if not self.pending and edits.retryable_grid_endpoint(base):
+                return self.controller._retry_targets({tid})
             return True
         prefix = self.logical_prefix(selection)
         if len(prefix) >= 2048:
@@ -637,6 +668,7 @@ class PrepStateLane(QObject):
                 lineage=lineage, operation=operation)
         row = self._fast_row(request)
         row['grid_values'] = after
+        row['grid_history'] = history
         self.queue.append(row)
         self.controller.refresh(tid)
         self.schedule()
@@ -659,7 +691,7 @@ class PrepStateLane(QObject):
             after = edits.cue_edit(before, page, slot, operation, position)
             if after == before:
                 return True
-            if operation == 'add' and (position is None or position > selection.frozen_job['duration'] * 1000):
+            if operation == 'add' and (position is None or position > edits.cue_end_ms(selection.frozen_job['duration'])):
                 raise ValueError('Cue is outside the loaded audio')
             request = grid_admission.CueRequest(selection, operation_id, page, slot, operation, position,
                 self.logical_prefix(selection), grid_admission._frozen(before), grid_admission._frozen(after),
@@ -878,6 +910,9 @@ class PrepStateLane(QObject):
         merged={**after,'operations':[*((current or {}).get('operations',())),*added],
                 'prepared':current['prepared'] if current else None,
                 'error':current['error'] if current else after['error']}
+        if (edits.retryable_grid_endpoint(current)
+                and current['prepared'] == after['prepared'] and not after['error']):
+            merged['error'] = ''
         if current:
             # A detector/identity proof may bind this same job while a newer
             # gesture waits for admission. That proof owns the audio metadata;
@@ -996,6 +1031,7 @@ class PrepStateLane(QObject):
                         draft=dict(origin='manual',base_sha256=record['sha256'],
                             revision=prior.get('revision',0)+steps,beats=selected['grid'],
                             bpm=selected['grid'][0][2])
+                        edits.update_history(draft, selected)
                         local_grid.validate_draft({**record,'grid_draft':draft})
                         replacements[(*path,'grid_draft')]=draft
                         replacements[(*path,'prep_grid_ids')]=grid_ids

@@ -70,10 +70,12 @@ class DurablePrep(unittest.TestCase):
             def snapshot(self):return self.delegate.snapshot()
             def cue_snapshot(self):return self.delegate.cue_snapshot()
             def grid_snapshot(self):return self.delegate.grid_snapshot()
-            def apply(self,request):
+            def apply(self,request, *, expected_after=None):
                 # No source mutation starts before the exact request is durable.
                 durable=json.loads((root/'state.json').read_bytes())
                 assert durable[prep_edits.KEY][0]['prepared']['request']==json.loads(json.dumps(asdict(request)))
+                if expected_after is not None:
+                    outer.assertEqual(expected_after, durable[prep_edits.KEY][0]['operations'][0]['after'])
                 outer.writes.append((self.kind,request))
                 if outer.gate:outer.gate.wait(5)
                 self.delegate.apply(request)

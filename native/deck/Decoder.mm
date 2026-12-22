@@ -106,16 +106,20 @@ void SBDeck::decodeLoop() {
                 silenceRemaining = leadFrames;
                 sourceLeadFrames_.store(leadFrames, std::memory_order_release);
                 waveformRevision_.fetch_add(1, std::memory_order_acq_rel);
-                if (std::abs(
-                        rate - sampleRate_.load(std::memory_order_acquire))
-                        > 0.5) {
+                // Failed devices are disposed. A source retry must reopen
+                // even when the sample rate happens to match the last file.
+                if (!audioUnit_) {
+                    startAudioUnit(rate);
+                } else if (std::abs(rate - sampleRate_.load(std::memory_order_acquire)) > 0.5) {
                     AudioOutputUnitStop(audioUnit_);
                     AudioUnitUninitialize(audioUnit_);
-                    if (!configureAudioUnit(rate)) {
-                        continue;
-                    }
-                    AudioUnitInitialize(audioUnit_);
-                    AudioOutputUnitStart(audioUnit_);
+                    activateAudioUnit(rate);
+                }
+                if (!audioUnit_) {
+                    std::lock_guard<std::mutex> lock(commandMutex_);
+                    if (generation == generation_.load()) outputFailedLocked();
+                    file = nil;
+                    continue;
                 }
                 if (generation
                         != generation_.load(std::memory_order_acquire)) {
@@ -133,6 +137,7 @@ void SBDeck::decodeLoop() {
                     positionFrames_.store(target, std::memory_order_release);
                     activeGeneration = generation;
                     seekNeeded = true;
+                    outputReady_ = true;
                     loaded_.store(true, std::memory_order_release);
                 }
                 // A paused load may have painted cues before its timeline

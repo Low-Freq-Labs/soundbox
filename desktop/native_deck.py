@@ -458,6 +458,9 @@ def _bind(path: Path):
     lib.sb_deck_presentation_error_max_ms.argtypes = [handle]
     lib.sb_deck_presentation_error_max_ms.restype = ctypes.c_double
     lib.sb_deck_reset_display_stats.argtypes = [handle]
+    if hasattr(lib, "sb_deck_begin_timing_trace"):
+        lib.sb_deck_begin_timing_trace.argtypes = [handle, ctypes.c_uint32]
+        lib.sb_deck_begin_timing_trace.restype = ctypes.c_int
     lib.sb_deck_begin_frame_trace.argtypes = [
         handle, ctypes.c_uint32, ctypes.c_uint32,
     ]
@@ -786,6 +789,10 @@ class NativeDeckBackend(QObject):
     def duration(self) -> int:
         return self._duration_ms
 
+    def prep_duration_seconds(self) -> float:
+        """Keep fractional milliseconds for grid previews without changing the display."""
+        return self._snapshot.duration_frames / self._sample_rate
+
     def playbackRate(self) -> float:
         return 1.0
 
@@ -894,6 +901,16 @@ class NativeDeckBackend(QObject):
         self.synchronize()
         return int(self._snapshot.underruns)
 
+    def diagnostic_begin_timing_trace(self, max_frames=240):
+        """Capture only the display-link, GPU and presentation timestamps."""
+        if not 1 <= max_frames <= 600:
+            raise ValueError("invalid timing trace bound")
+        begin = getattr(self._lib, "sb_deck_begin_timing_trace", None)
+        if begin is None:
+            raise RuntimeError("Rebuild the native deck to enable timing traces")
+        if not begin(self._handle, max_frames):
+            raise RuntimeError("Cannot start timing trace")
+
     def diagnostic_begin_frame_trace(
             self, max_frames: int, crop_width_pixels: int = 768, *,
             include_overview: bool = False):
@@ -929,7 +946,7 @@ class NativeDeckBackend(QObject):
         }
 
     def diagnostic_finish_frame_trace(self, output_directory: Path):
-        """Write a stopped trace's raw pixels and per-drawable timing ledger."""
+        """Write the timing CSV. Pixel captures also require stopped playback."""
         output = Path(output_directory).expanduser().resolve()
         output.mkdir(parents=True, exist_ok=True)
         if not self._lib.sb_deck_finish_frame_trace(
@@ -1485,7 +1502,7 @@ class NativeDeckBackend(QObject):
         error_key = (int(snap.generation), int(snap.error_code))
         if snap.error_code and error_key != self._last_error:
             self._loading = False
-            self._source_failed = int(snap.error_code) in {-20, -21, -22, -23, -24}
+            self._source_failed = int(snap.error_code) in {-20, -21, -22, -23, -24, -25}
             self._ramp_token = 0
             self._ramp_completion = None
             self._last_error = error_key

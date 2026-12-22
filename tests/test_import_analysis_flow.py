@@ -1401,6 +1401,42 @@ class ImportAnalysisFlow(unittest.TestCase):
         self.assertEqual(len(w.imported),2)
         self.assertEqual(StateRepository(w._data_file).load()['imported'],w.imported)
 
+    def test_finder_duplicate_modal_cannot_overwrite_queued_membership(self):
+        existing, _later, fresh = self._duplicate_finder_fixture()
+        w = self.win
+        before = deepcopy(w.imported)
+        def remove():
+            w._remove_from_custom('Set', [existing.track_id])
+            self.assertEqual(w._state_committer.local.projected_playlist('Set'), ())
+        with mock.patch.object(w, '_probe_import_metadata') as probe, mock.patch.object(w, '_resume_analysis_jobs'):
+            self._finder_drop_during_duplicate([existing.path, fresh], remove)
+        self.assertEqual(w.imported, before)
+        probe.assert_not_called()
+        local = w._state_committer.local
+        self.wait(lambda: not local.pending or local.error is not None)
+        self.assertIsNone(local.error)
+        state = StateRepository(w._data_file).load()
+        self.assertEqual(state['custom'], {'Set': []})
+        self.assertEqual(state['imported'], before)
+
+    def test_finder_cannot_bypass_pending_add_then_remove_with_same_final_membership(self):
+        existing, later, fresh = self._duplicate_finder_fixture()
+        w = self.win
+        w._prep_source_occurrence()
+        before = deepcopy(w.imported)
+        def during_prompt():
+            w._on_tracks_dropped('Set', [later.track_id])
+            w._remove_from_custom('Set', [later.track_id])
+            self.assertEqual(w._state_committer.local.projected_playlist('Set'), (existing.track_id,))
+        with mock.patch.object(w, '_probe_import_metadata') as probe, mock.patch.object(w, '_resume_analysis_jobs'):
+            self._finder_drop_during_duplicate([existing.path, fresh], during_prompt)
+        self.assertEqual(w.imported, before)
+        probe.assert_not_called()
+        self.assertTrue(w._state_committer.local.flush())
+        state = StateRepository(w._data_file).load()
+        self.assertEqual(state['custom'], {'Set': [existing.track_id]})
+        self.assertEqual(state['imported'], before)
+
     def test_finder_duplicate_modal_preserves_later_durable_membership(self):
         existing,later,fresh=self._duplicate_finder_fixture();w=self.win
         before=deepcopy(w.imported);root=w.custom;bag=root['Set'];expected=[]

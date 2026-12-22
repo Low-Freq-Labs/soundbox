@@ -18,8 +18,11 @@ import sqlite3
 from uuid import UUID, uuid4
 
 from .rekordbox_cue_store import CueWriteAuthority, PilotCueStore, _encode_row
-from .rekordbox_grid import AmbiguousGridEnd, GridEdit, GridSnapshot, plan_grid_edit
+from .rekordbox_grid import (
+    AmbiguousGridEnd, GridEdit, GridSnapshot, decode_grid_edit, mp3_grid_target, plan_grid_edit, read_grid,
+)
 from .pcm_endpoint import capture_pcm_endpoint
+from .native_paths import AliasProof
 from .rekordbox_write import (
     ConflictError, RecoveryRequired, WriteProofError, _directory,
     _inactive_journal_proof, _json, _quote, _regular,
@@ -30,6 +33,24 @@ from . import rekordbox_prep_read as prep_read
 _FORMAT = 'soundbox-native-grid-v1'
 _PAYLOADS = frozenset(('operation.json', 'before.DAT', 'before.EXT', 'after.DAT',
                        'after.EXT', 'publish.DAT', 'publish.EXT'))
+
+
+def _grid_endpoint(track, audio_path):
+    raw = track['FolderPath']
+    path = Path(raw) if audio_path is None else audio_path
+    alias = None
+    if str(path) != raw:
+        # A library's raw alias must still identify the selected canonical
+        # file before and after header capture, including on cold recovery.
+        from .native_media import epoch
+        alias = AliasProof(track['ID'], track['UUID'], raw, str(path), epoch(path.stat()))
+        alias.revalidate()
+    proof = capture_pcm_endpoint(str(path), allow_frames=True)
+    if alias is not None:
+        alias.revalidate()
+        if tuple(proof['epoch']) != alias.epoch:
+            raise ConflictError('Grid audio changed during alias verification')
+    return proof
 
 
 def _sha(raw):
@@ -131,7 +152,8 @@ class _GridLease(PilotCueStore):
 
 
 class PilotGridStore:
-    def __init__(self, authority: GridWriteAuthority, recovery_root: Path):
+    def __init__(self, authority: GridWriteAuthority, recovery_root: Path, *, audio_path: Path | None = None):
+        self.audio_path = audio_path
         self.authority = authority
         self.root = Path(recovery_root).absolute()
         self.payloads = self.root / 'grid-transaction'
@@ -279,7 +301,7 @@ class PilotGridStore:
         if self._file(target) != raw:
             raise RecoveryRequired('Grid publication read-back failed')
 
-    def apply(self, edit: GridEdit) -> bool:
+    def apply(self, edit: GridEdit, *, expected_after: str | None = None) -> bool:
         if edit.operation == 'bpm' and not self.authority.manual_bpm_accepted:
             raise WriteProofError('Manual BPM writing requires separate native acceptance')
         if edit.track_id != self.authority.pilot_track_id or edit.track_uuid != self.authority.track_uuid:
@@ -299,12 +321,22 @@ class PilotGridStore:
                 except AmbiguousGridEnd:
                     # Only the disputed terminal row needs a stronger, read-only
                     # source proof. Ordinary probes/saves never open audio.
-                    endpoint = capture_pcm_endpoint(before.track['FolderPath'])
+                    endpoint = _grid_endpoint(before.track, self.audio_path)
                     candidate = plan_grid_edit(before, counter, edit, timestamp=now,
-                                               exact_end_ms=endpoint['end_ms'])
+                                               pcm_frames=(endpoint['frames'], endpoint['sample_rate']))
+                if expected_after is not None:
+                    rows = [[b.number, b.time_ms, b.tempo / 100] for b in read_grid(candidate.dat)]
+                    if _sha(_json(rows)) != expected_after:
+                        raise ConflictError('Native tempo result differs from the pending grid intention')
                 if (candidate.dat, candidate.ext) == (before.dat, before.ext):
                     conn.rollback()
                     return False
+                if edit.operation in ('shift', 'downbeat'):
+                    # A phase edit clears the independent secondary-grid witness.
+                    # Keep old journals replayable by checking only new admissions.
+                    target = mp3_grid_target(before)
+                    if target is not None:
+                        raise WriteProofError(f'Set {target / 100:.2f} BPM or double the grid before moving it')
                 self.lease._backup(counter['int_1'])
                 if self.payloads.exists() or self.payloads.is_symlink():
                     raise RecoveryRequired('Previous grid preparation is preserved')
@@ -373,12 +405,13 @@ class PilotGridStore:
         if 'exact_pcm_end' not in record:
             return None
         try:
-            proof = capture_pcm_endpoint(_decode_row(record['track_before'])['FolderPath'])
-        except (OSError, WriteProofError) as exc:
+            expected = record['exact_pcm_end']
+            proof = _grid_endpoint(_decode_row(record['track_before']), Path(expected['path']))
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
             raise RecoveryRequired('Audio endpoint cannot be reverified; grid evidence preserved') from exc
         if proof != record['exact_pcm_end']:
             raise RecoveryRequired('Audio endpoint identity changed; grid evidence preserved')
-        return proof['end_ms']
+        return proof['frames'], proof['sample_rate']
 
     def _record(self):
         try:
@@ -426,8 +459,8 @@ class PilotGridStore:
                                      _decode_row(record['content_file_before'])
                                      if 'content_file_before' in record else None)
                 candidate = plan_grid_edit(snap, _decode_row(record['counter_before']),
-                                           GridEdit(**record['request']), timestamp=record['timestamp'],
-                                           exact_end_ms=exact_end)
+                                           decode_grid_edit(record['request']), timestamp=record['timestamp'],
+                                           pcm_frames=exact_end)
                 after_track = candidate.changes[0].after if candidate.changes else track
                 after_counter = (candidate.changes[1].after if candidate.changes
                                  else _decode_row(record['counter_before']))

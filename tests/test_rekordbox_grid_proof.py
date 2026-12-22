@@ -18,6 +18,17 @@ from tests.test_rekordbox_grid import container, primary, section
 from tests.test_rekordbox_write import _fixture
 
 
+def half_time_mp3_grid():
+    """Synthetic 75 BPM primary and independent secondary anchors."""
+    rows = tuple(Beat(i % 4 + 1, 7500, 76 + 800 * i) for i in range(287))
+    anchors = struct.pack('>HHIHHII', 1, 7500, 76, 3, 7500, 228876, len(rows))
+    ext = container(section(b'PQT2', bytes.fromhex('000000000100000200000000')
+                            + anchors + bytes(12 + 2 * len(rows)), 56),
+                    section(b'PCO2', b'keep cues'),
+                    section(b'PWV3', struct.pack('>III', 1, 34337, 0x960000) + bytes(34337), 24))
+    return primary(rows), ext
+
+
 def fixture(path):
     conn = _fixture(path)
     for name, kind in (('BPM', 'INTEGER'), ('Analysed', 'INTEGER'), ('FileType', 'INTEGER'),
@@ -30,6 +41,38 @@ def fixture(path):
 
 
 class OfflineGridProofTests(unittest.TestCase):
+    def test_exact_half_time_alignment_requires_both_native_files_and_catalog_evidence(self):
+        from soundbox.rekordbox_grid import GridEdit, GridSnapshot, plan_grid_edit
+        from tests.test_rekordbox_grid import content_file
+        dat, ext = half_time_mp3_grid()
+        track = dict(ID='2', UUID='synthetic', FileType=1, BPM=15000, Analysed=105,
+                     TrackInfoUpdated='4', AnalysisUpdated='2',
+                     AnalysisDataPath='/PIONEER/USBANLZ/synthetic/ANLZ0000.DAT')
+        file = content_file(track, dat)
+        base = GridSnapshot(track, dat, ext, file)
+        def apply(snapshot, op='double', value=0):
+            return plan_grid_edit(snapshot, dict(registry_id='localUpdateCount', int_1=41),
+                                  GridEdit('2', 'synthetic', snapshot.revision, op, value),
+                                  timestamp='2026-11-18 08:51:00.637 +00:00')
+        for op, value in (('double', 0), ('bpm', 15000)):
+            candidate = apply(base, op, value)
+            self.assertEqual({b.tempo for b in read_grid(candidate.dat)}, {15000})
+            self.assertEqual(candidate.changes[0].after['BPM'], track['BPM'])
+            for field, bad in (('FileType', 11), ('BPM', 14999), ('Analysed', 233)):
+                with self.subTest(operation=op, field=field), self.assertRaises(offline.WriteProofError):
+                    apply(replace(base, track={**track, field: bad}), op, value)
+            for field, bad in (('Hash', '0'*32), ('Size', len(dat)+1), ('ContentID', '3'),
+                               ('rb_file_hash_dirty', 1), ('rb_local_deleted', 1)):
+                with self.subTest(operation=op, field=field), self.assertRaises(offline.WriteProofError):
+                    apply(replace(base, content_file={**file, field: bad}), op, value)
+            for offset in (26, 31, 34, 39):
+                altered = bytearray(ext)
+                altered[16 + offset] ^= 1
+                with self.subTest(operation=op, offset=offset), self.assertRaises(offline.WriteProofError):
+                    apply(replace(base, ext=bytes(altered)), op, value)
+            with self.assertRaises(offline.WriteProofError):
+                apply(replace(base, content_file=None), op, value)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

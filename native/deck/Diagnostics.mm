@@ -226,12 +226,23 @@ bool SBDeck::beginFrameTrace(uint32_t maxFrames, uint32_t cropWidthPixels,
         return false;
     }
     auto trace = std::make_shared<FrameTraceState>();
-    trace->maxFrames = maxFrames;
     trace->cropWidth = cropWidth;
     trace->cropHeight = cropHeight;
     trace->bytesPerRow = bytesPerRow;
     trace->frameStride = frameStride;
     trace->pixels = pixels;
+    return armTrace(trace, maxFrames);
+}
+
+bool SBDeck::beginTimingTrace(uint32_t maxFrames) {
+    if (!metalLayer_ || !maxFrames || maxFrames > kMaxFrameTraceFrames) {
+        return false;
+    }
+    return armTrace(std::make_shared<FrameTraceState>(), maxFrames);
+}
+
+bool SBDeck::armTrace(std::shared_ptr<FrameTraceState> trace, uint32_t maxFrames) {
+    trace->maxFrames = maxFrames;
     trace->records.resize(maxFrames);
     {
         std::lock_guard<std::mutex> lock(frameTraceMutex_);
@@ -277,16 +288,17 @@ bool SBDeck::finishFrameTrace(const char *outputDirectory) {
     if (!outputDirectory || !*outputDirectory) {
         return false;
     }
-    if (playback_.requested()
-            || playback_.playing()) {
-        return false;
-    }
     std::shared_ptr<FrameTraceState> trace;
     {
         std::lock_guard<std::mutex> lock(frameTraceMutex_);
         trace = frameTrace_;
     }
     if (!trace) {
+        return false;
+    }
+
+    const bool capturePixels = trace->pixels != nil;
+    if (capturePixels && (playback_.requested() || playback_.playing())) {
         return false;
     }
 
@@ -333,19 +345,20 @@ bool SBDeck::finishFrameTrace(const char *outputDirectory) {
         return false;
     }
 
-    std::ofstream raw(rawPath, std::ios::binary | std::ios::out);
-    if (!raw) {
-        return false;
+    if (capturePixels) {
+        std::ofstream raw(rawPath, std::ios::binary | std::ios::out);
+        if (!raw) {
+            return false;
+        }
+        const uint64_t rawBytes = trace->frameStride * submitted;
+        raw.write(
+            static_cast<const char *>(trace->pixels.contents),
+            static_cast<std::streamsize>(rawBytes));
+        raw.close();
+        if (!raw) {
+            return false;
+        }
     }
-    const uint64_t rawBytes = trace->frameStride * submitted;
-    raw.write(
-        static_cast<const char *>(trace->pixels.contents),
-        static_cast<std::streamsize>(rawBytes));
-    raw.close();
-    if (!raw) {
-        return false;
-    }
-
     std::ofstream csv(csvPath, std::ios::out);
     if (!csv) {
         return false;
@@ -356,7 +369,9 @@ bool SBDeck::finishFrameTrace(const char *outputDirectory) {
            "gpu_start_time,gpu_end_time,pixels_per_second,"
            "drawable_scale,attribute_offset,waveform_mode,"
            "texture_width,texture_height,crop_origin_x,crop_origin_y,"
-           "gpu_completed,presentation_completed\n";
+           "gpu_completed,presentation_completed";
+    if (!capturePixels) csv << ",commit_time";
+    csv << '\n';
     csv << std::setprecision(17);
     for (const FrameTraceRecord &record : records) {
         csv << record.sequence << ','
@@ -379,42 +394,44 @@ bool SBDeck::finishFrameTrace(const char *outputDirectory) {
             << record.cropOriginX << ','
             << record.cropOriginY << ','
             << (record.gpuCompleted ? 1 : 0) << ','
-            << (record.presentationCompleted ? 1 : 0)
-            << '\n';
+            << (record.presentationCompleted ? 1 : 0);
+        if (!capturePixels) csv << ',' << record.commitTime;
+        csv << '\n';
     }
     csv.close();
     if (!csv) {
         return false;
     }
 
-    std::ofstream manifest(manifestPath, std::ios::out);
-    if (!manifest) {
-        return false;
+    if (capturePixels) {
+        std::ofstream manifest(manifestPath, std::ios::out);
+        if (!manifest) {
+            return false;
+        }
+        manifest
+            << "{\n"
+            << "  \"format\": \"soundbox-metal-frame-trace-v1\",\n"
+            << "  \"pixel_format\": \"bgra8unorm_srgb\",\n"
+            << "  \"frame_order\": \"display_link_submission\",\n"
+            << "  \"camera_sync_marker\": "
+               "\"dual-edge-gray10-plus-parity-v1\",\n"
+            << "  \"submitted_frames\": " << submitted << ",\n"
+            << "  \"gpu_completed_frames\": "
+            << gpuCompleted << ",\n"
+            << "  \"presentation_completed_frames\": "
+            << presentationCompleted << ",\n"
+            << "  \"crop_width_pixels\": " << trace->cropWidth << ",\n"
+            << "  \"crop_height_pixels\": " << trace->cropHeight << ",\n"
+            << "  \"bytes_per_row\": " << trace->bytesPerRow << ",\n"
+            << "  \"frame_stride_bytes\": " << trace->frameStride << ",\n"
+            << "  \"raw_file\": \"frames.bgra\",\n"
+            << "  \"metadata_file\": \"frames.csv\"\n"
+            << "}\n";
+        manifest.close();
+        if (!manifest) {
+            return false;
+        }
     }
-    manifest
-        << "{\n"
-        << "  \"format\": \"soundbox-metal-frame-trace-v1\",\n"
-        << "  \"pixel_format\": \"bgra8unorm_srgb\",\n"
-        << "  \"frame_order\": \"display_link_submission\",\n"
-        << "  \"camera_sync_marker\": "
-           "\"dual-edge-gray10-plus-parity-v1\",\n"
-        << "  \"submitted_frames\": " << submitted << ",\n"
-        << "  \"gpu_completed_frames\": "
-        << gpuCompleted << ",\n"
-        << "  \"presentation_completed_frames\": "
-        << presentationCompleted << ",\n"
-        << "  \"crop_width_pixels\": " << trace->cropWidth << ",\n"
-        << "  \"crop_height_pixels\": " << trace->cropHeight << ",\n"
-        << "  \"bytes_per_row\": " << trace->bytesPerRow << ",\n"
-        << "  \"frame_stride_bytes\": " << trace->frameStride << ",\n"
-        << "  \"raw_file\": \"frames.bgra\",\n"
-        << "  \"metadata_file\": \"frames.csv\"\n"
-        << "}\n";
-    manifest.close();
-    if (!manifest) {
-        return false;
-    }
-
     {
         std::lock_guard<std::mutex> lock(frameTraceMutex_);
         if (frameTrace_ == trace) {
@@ -467,6 +484,7 @@ void SBDeck::reserveFrameTrace(
                 record.generation = frame.submittedGeneration;
                 record.drawableID = update.drawable.drawableID;
                 record.sourceFrame = frame.submittedFrame;
+                record.attributeOffset = uniforms.waveAttributeCurrentOffset;
                 record.callbackTime = displayCallbackTime;
                 record.targetTimestamp = update.targetTimestamp;
                 record.targetPresentationTimestamp =
@@ -480,8 +498,10 @@ void SBDeck::reserveFrameTrace(
                     (textureWidth - frameTrace->cropWidth) / 2;
                 record.cropOriginY =
                     textureHeight - frameTrace->cropHeight;
-                uniforms.frameTraceMarkerActive = 1;
-                uniforms.frameTraceSequence = frameTraceIndex;
+                if (frameTrace->pixels) {
+                    uniforms.frameTraceMarkerActive = 1;
+                    uniforms.frameTraceSequence = frameTraceIndex;
+                }
                 if (frameTrace->submittedFrames
                         >= frameTrace->maxFrames) {
                     frameTrace->active = false;
@@ -502,28 +522,30 @@ void SBDeck::encodeFrameTrace(
     const auto frameTrace = submission.state;
     const auto frameTraceIndex = submission.index;
     if (frameTraceIndex != std::numeric_limits<uint32_t>::max()) {
-        FrameTraceRecord record;
-        {
-            std::lock_guard<std::mutex> lock(frameTrace->mutex);
-            record = frameTrace->records[frameTraceIndex];
+        if (frameTrace->pixels) {
+            FrameTraceRecord record;
+            {
+                std::lock_guard<std::mutex> lock(frameTrace->mutex);
+                record = frameTrace->records[frameTraceIndex];
+            }
+            id<MTLBlitCommandEncoder> blit =
+                [commands blitCommandEncoder];
+            [blit copyFromTexture:drawable.texture
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(
+                         record.cropOriginX, record.cropOriginY, 0)
+                       sourceSize:MTLSizeMake(
+                           frameTrace->cropWidth,
+                           frameTrace->cropHeight,
+                           1)
+                         toBuffer:frameTrace->pixels
+                destinationOffset:
+                    frameTrace->frameStride * frameTraceIndex
+           destinationBytesPerRow:frameTrace->bytesPerRow
+         destinationBytesPerImage:frameTrace->frameStride];
+            [blit endEncoding];
         }
-        id<MTLBlitCommandEncoder> blit =
-            [commands blitCommandEncoder];
-        [blit copyFromTexture:drawable.texture
-                  sourceSlice:0
-                  sourceLevel:0
-                 sourceOrigin:MTLOriginMake(
-                     record.cropOriginX, record.cropOriginY, 0)
-                   sourceSize:MTLSizeMake(
-                       frameTrace->cropWidth,
-                       frameTrace->cropHeight,
-                       1)
-                     toBuffer:frameTrace->pixels
-            destinationOffset:
-                frameTrace->frameStride * frameTraceIndex
-       destinationBytesPerRow:frameTrace->bytesPerRow
-     destinationBytesPerImage:frameTrace->frameStride];
-        [blit endEncoding];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
             std::lock_guard<std::mutex> lock(frameTrace->mutex);
             FrameTraceRecord &completed =

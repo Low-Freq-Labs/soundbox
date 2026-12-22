@@ -40,13 +40,13 @@ def departure_reason(window):
     return ''
 
 
-def retained_intentions(window):
-    """Only valid complete queues with no runnable selected-library work."""
+def retained_intentions(window, *, parking=False):
+    """Only explicit Quit can park runnable jobs. Active owners still drain."""
     if scope(getattr(window,'lib',None)) is None:return {}
     try:queues=validated(window.settings)
     except (ValueError,WriteProofError,KeyError,TypeError,AttributeError):return {}
     return {key:queue for key,queue in queues.items() if queue
-            and not any(not row['error'] for row in selected(queue,window.lib))}
+            and (parking or not any(not row['error'] for row in selected(queue,window.lib)))}
 
 
 def conversion_paths(path):

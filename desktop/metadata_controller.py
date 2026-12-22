@@ -1427,11 +1427,16 @@ class MetadataController(QObject):
     def import_failure_retention_capture(self):
         return self._import_failure_retention_capture()
 
-    def _import_failure_retention_capture(self,checkpoint_token=None):
-        """Keep idle uncaptured dependencies behind a wholly failed import FIFO.
+    def quit_import_retention_capture(self):
+        """Park a queued registration and its exact dependent edits together."""
+        return self._import_failure_retention_capture(parking=True)
 
-        This is a canonical-retention proof, never a source acknowledgement.
-        Migrations, readback groups and unrelated runnable work keep draining.
+    def _import_failure_retention_capture(self,checkpoint_token=None,*,parking=False):
+        """Pin uncaptured import dependencies to their exact registration FIFO.
+
+        Normal failure retention requires a wholly failed producer. Explicit
+        Quit can also verify queued registrations and independent native rows
+        together. Neither path acknowledges a source transaction.
         """
         w=self.window;lib=w.lib;imports=getattr(w,'shared_import_controller',None)
         if (self.closing or w._shutting_down or w._state_maintenance or getattr(w,'_state_publication',False)
@@ -1440,7 +1445,8 @@ class MetadataController(QObject):
                 or self._state_commit_pending or self._state_commit_error or self.tasks.pending
                 or self.planning_pending or self._readback_group is not None
                 or self._retirement_ack is not None or self._retirement_group_ack is not None
-                or w.settings.get(ACKS) or w.settings.get(source_truth.MIGRATION) is not None
+                or w.settings.get(ACKS)
+                or (w.settings.get(source_truth.MIGRATION) is not None and (not parking or self.migration_pending))
                 or w.settings.get(alias_intents.NEXT) is not None
                 or w._refresh_worker is not None or getattr(w,'_analysis_worker',None) is not None
                 or getattr(getattr(w,'_import_tasks',None),'pending',0)
@@ -1450,36 +1456,73 @@ class MetadataController(QObject):
                 or (self.tags.owned and not self.tags.state_commit_only(checkpoint_token))
                 or imports is None or self.queue_error()):return None
         try:
-            producers=imports.failed_dependency_queue()
+            if parking:
+                if imports.closing or imports.cancelling or imports.conversion_tracks or imports.queue_error():
+                    return None
+                producers = imports.pending
+            else:
+                producers=imports.failed_dependency_queue()
             if producers is None:return None
             queue=self.pending;_validate_queue(queue)
             if not queue:return None
-            failed={self._import_key(row,track) for row in producers for track in row['tracks']}
+            producer_keys={self._import_key(row,track) for row in producers for track in row['tracks']}
             registered=self._registered_import_keys()
             bindings=w.settings.get(shared_imports.BINDINGS,[])
             pins=[]
             for job in queue:
+                if parking and job['native_id']:
+                    # Independently restartable rows stay in the whole-queue
+                    # checkpoint. They cannot satisfy another row's binding.
+                    continue
                 key=(job['source'],job['library_id'],job['local_id'],job['path'])
                 track=lib.tracks_by_id.get(job['local_id'])
                 if (job['error'] or job['request'] is not None or job['native_id'] or job['track_uuid']
                         or 'companion_conflict' in job
                         or (job['source'],job['library_id'])!=(str(lib.source),lib.source_library_id)
-                        or key not in failed or key in registered or job['local_id'] in lib.source_binding_issues
+                        or key not in producer_keys or key in registered or job['local_id'] in lib.source_binding_issues
                         or track is None or not track.imported or track.source_uuid or track.source_native_id
                         or str(track.path)!=job['path'] or w.imported.get(job['local_id'],{}).get('path')!=job['path']
                         or any((row['source'],row['library_id'],row['local_id'])==key[:3] for row in bindings)):
                     return None
                 pins.append((job['local_id'],str(track.path),track.imported,track.source_uuid,
                              track.source_native_id,track.source_native_path))
-            return dict(library=lib,imports=imports,epoch=self._truth_epoch(),scope=self._truth_source_context(),pins=tuple(pins),
+            if not pins:return None
+            return dict(library=lib,imports=imports,parking=parking,epoch=self._truth_epoch(),scope=self._truth_source_context(),pins=tuple(pins),
                         values=deepcopy({shared_imports.KEY:producers,KEY:queue}))
         except (ValueError,KeyError,TypeError,AttributeError,WriteProofError):return None
 
     def import_failure_retention_current(self,captured,*,checkpoint_token=None):
-        current=self._import_failure_retention_capture(checkpoint_token)
+        current=self._import_failure_retention_capture(checkpoint_token, parking=captured.get("parking", False))
         return bool(current is not None and current['library'] is captured['library']
                     and current['imports'] is captured['imports']
                     and all(current[key]==captured[key] for key in ('epoch','scope','pins','values')))
+
+    def can_defer_planning(self):
+        """Dirty IDs are read-only refresh hints, never a captured edit."""
+        return bool(self._derived_dirty and self._derived_context is not None
+                    and not self.tasks.pending and not self._state_commit_pending
+                    and not self.admission_pending and not self.admission_error
+                    and not self.queue_error())
+
+    def quit_retained_intentions(self):
+        """Only propose restartable metadata. Quit separately proves it on disk."""
+        w = self.window
+        if (self.closing or self.admission_pending or self.admission_error
+                or self._state_commit_pending or self.tasks.pending or self.queue_error()):
+            return {}
+        # An unbound import needs the producer and binding proof, not just
+        # equality of the two queues. Leave that to import_failure_retention_capture.
+        if any(not job['native_id'] for job in self.pending):
+            return {}
+        values = {}
+        for key in (KEY, ACKS):
+            if w.settings.get(key):
+                values[key] = w.settings[key]
+        if self.migration_pending:
+            for key in (source_truth.MIGRATION, source_truth.TARGETS, alias_intents.NEXT, alias_intents.TARGETS):
+                if key in w.settings:
+                    values[key] = w.settings[key]
+        return values
 
     def can_quit_with_unadmitted_metadata(self):
         """Preserve disabled intentions on disk without claiming publication.

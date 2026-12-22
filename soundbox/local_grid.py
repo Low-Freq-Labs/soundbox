@@ -9,7 +9,8 @@ from __future__ import annotations
 from copy import deepcopy
 import math
 
-from .rekordbox_grid import Beat, transform_beats
+from .grid_tempo_intents import plan_grid_step, update_history, valid_bits, valid_halves
+from .rekordbox_grid import Beat, inverse_half, shift_grid, transform_beats, valid_pickups
 
 
 def validate_draft(record):
@@ -18,6 +19,10 @@ def validate_draft(record):
         return
     if (not isinstance(draft, dict) or type(draft.get('revision')) is not int
             or not 1 <= draft['revision'] <= 2**63 - 1
+            or not valid_pickups(draft.get('pickups', ()))
+            or not valid_halves(draft)
+            or 'rebuild_tempo' in draft and (draft['rebuild_tempo'] is not True or not draft.get('tempo_bits'))
+            or not valid_bits(draft.get('tempo_bits', ''))
             or draft.get('base_sha256') != record['sha256']
             or draft.get('origin') != 'manual' or not draft.get('beats')):
         raise ValueError('Invalid manual grid draft')
@@ -63,7 +68,14 @@ def edit(record, operation, value=0):
     # than changing arbitrary supplied floating-point rows without a contract.
     beats = tuple(Beat(row[0], round(row[2] * 100), row[1]) for row in rows)
     end = math.floor(record['duration'] * 1000)
-    changed = transform_beats(beats, operation, value, end_bounds_ms=(end, end))
+    prior = record.get('grid_draft') or {}
+    operation, value, pickups, history, inverse = plan_grid_step(rows, operation, value, prior)
+    if inverse:
+        changed = inverse_half(beats, operation, value, inverse)
+    elif pickups:
+        changed = shift_grid(beats, value, pickups=pickups)
+    else:
+        changed = transform_beats(beats, operation, value, end_bounds_ms=(end, end))
     # A detected row can sit exactly at EOF. Translating it past the captured
     # end discards that trailing row, just as negative shifts discard rows
     # before zero; it must not prevent an otherwise ordinary nudge/downbeat.
@@ -77,5 +89,6 @@ def edit(record, operation, value=0):
         revision=(record.get('grid_draft') or {}).get('revision', 0) + 1,
         beats=[[b.number, b.time_ms, b.tempo / 100] for b in changed],
         bpm=changed[0].tempo / 100 if operation in ('bpm', 'double', 'halve') else current['bpm'])
+    update_history(result['grid_draft'], history)
     validate_result(result)
     return result

@@ -293,9 +293,13 @@ bool SBDeck::prepareWaveformAttributes(
             setError(-43, "Metal waveform clock allocation failed");
             return false;
         }
-        waveAttributeCenter_ = nextAttributeCenter;
         id<MTLComputeCommandEncoder> compute =
             [commands computeCommandEncoder];
+        if (!compute) {
+            setError(-43, "Metal waveform compute encoder unavailable");
+            return false;
+        }
+        waveAttributeCenter_ = nextAttributeCenter;
         [compute setComputePipelineState:attributePipeline_];
         [compute setBuffer:frame.waveBuffer offset:0 atIndex:0];
         [compute setBytes:&attributeUniforms
@@ -332,7 +336,7 @@ bool SBDeck::prepareWaveformAttributes(
                 waveAttributeCount_, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         [compute endEncoding];
-        if (compute && rgbRedMainHeightRequired(uniforms)) {
+        if (rgbRedMainHeightRequired(uniforms)) {
             waveAttributeRedHeight_ = uniforms.heightPoints;
         }
         waveAttributeRevision_ = frame.waveformRevision;

@@ -1,4 +1,4 @@
-"""Normal Quit retains exactly verified failed intentions and waits for saves."""
+"""Normal Quit verifies restartable intentions and waits for active saves."""
 from collections.abc import Callable, Collection
 from copy import deepcopy
 from typing import Protocol
@@ -34,6 +34,38 @@ def failed_intentions(settings):
     return deepcopy(values)
 
 
+def _idle_intentions(window):
+    """Get complete restart queues for explicit Quit, never for source changes.
+
+    A prepared grid can reserve the writer until restart. Waiting for a title,
+    import or playlist behind it to publish would deadlock Quit. The checkpoint
+    must still prove each complete queue and the host must recheck all workers.
+    """
+    if getattr(window, '_state_repository', None) is None:
+        return {}
+    settings = window.settings
+    values = {}
+    for name, key in (('playlist_controller', 'rekordbox_playlist_edits'),
+                      ('tag_definition_controller', 'pending_tag_definitions'),
+                      ('shared_import_controller', 'shared_import_jobs'),
+                      ('usb_settings_controller', 'usb_settings_edits')):
+        if not settings.get(key):
+            continue
+        controller = vars(window).get(name)
+        if key == 'usb_settings_edits' and getattr(controller, '_completed', None) is not None:
+            # The worker has joined but its readback still needs an ACK.
+            # A failed ACK is handled separately by retention_capture().
+            continue
+        check = getattr(controller, 'queue_error', None)
+        if callable(check) and not check():
+            values[key] = settings[key]
+    metadata = getattr(window, 'metadata_controller', None)
+    capture = getattr(metadata, 'quit_retained_intentions', None)
+    if callable(capture):
+        values.update(capture())
+    return values
+
+
 class QuitSaves(QObject):
     def __init__(self, window, *, pending_save_reason: PendingSaveReason,
                  defer_quit_for_saves: Callable[[], bool]):
@@ -42,6 +74,7 @@ class QuitSaves(QObject):
         self._pending_save_reason = pending_save_reason
         self._defer_quit_for_saves = defer_quit_for_saves
         self.requested = False
+        self.wait_reason = ''
         self.checkpoint = None
         self.verified = None
         self._metadata_retention = None
@@ -79,16 +112,21 @@ class QuitSaves(QObject):
             tags = getattr(w, 'tag_controller', None)
             retain_tags = getattr(tags, 'quit_retained_intentions', lambda: {})
             values.update(deepcopy(retain_tags()))
-            if getattr(getattr(w, 'prep_controller', None), 'quit_requested', False):
+            quitting_prep = getattr(getattr(w, 'prep_controller', None), 'quit_requested', False)
+            if quitting_prep:
                 # Explicit Quit keeps the last durable prep state. An unsaved
                 # error badge must not become a required canonical checkpoint.
                 values.pop('pending_prep_edits', None)
             for key in KEYS:
                 values.pop(key,None)
-            values.update(deepcopy(retained_intentions(w)))
+            values.update(deepcopy(retained_intentions(w, parking=self.requested and quitting_prep)))
+            if self.requested:
+                values.update(deepcopy(_idle_intentions(w)))
             metadata=getattr(w,'metadata_controller',None)
             capture_dependencies=getattr(metadata,'import_failure_retention_capture',lambda:None)
             dependencies=capture_dependencies()
+            if dependencies is None and self.requested and quitting_prep:
+                dependencies = getattr(metadata, 'quit_import_retention_capture', lambda: None)()
             if dependencies is not None:values.update(deepcopy(dependencies['values']))
             acknowledgements=[]
             for name in ('playlist_controller','tag_definition_controller','usb_settings_controller','removal_controller'):
@@ -98,6 +136,7 @@ class QuitSaves(QObject):
                 if captured is not None:
                     acknowledgements.append((ack,captured));values[ack.key]=deepcopy(captured['queue'])
             remaining = self._pending_save_reason(retained=values)
+            self.wait_reason = remaining
             if values and not remaining:
                 repository = getattr(w, '_state_repository', None)
                 if repository is not None:
@@ -152,7 +191,7 @@ class QuitSaves(QObject):
                                                                          validate=validate, with_verification=True)
                 else:
                     self.requested = False  # No canonical proof can authorize this close.
-            elif 'attention' in remaining.lower():
+            elif 'attention' in remaining.lower() or 'retry or discard' in remaining.lower():
                 self.requested = False  # RAM/storage errors need explicit recovery.
         if self.requested and self.error is None:self.timer.start(50)
 

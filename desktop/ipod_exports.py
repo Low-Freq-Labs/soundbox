@@ -446,6 +446,15 @@ class IpodTarget(QWidget):
         callback = self._joined_deliveries.pop(worker, None)
         if callback is not None:
             callback()
+        # A detached worker's result callback is suppressed. Cancellation
+        # before join could not retire its request while it still owned I/O.
+        if self.request is not None and not self._shutting_down and not self.current():
+            self.result = OperationCancelled('Device changed before final readback')
+            if self._invalidated:
+                self._maybe_finish_export_target()
+            else:
+                self._invalidated = True
+                self.cancel(reason=CancellationReason.STALE)
 
     def _finish_device_result_worker(self, attr, worker, callback):
         from .app import MainWindow
@@ -1194,6 +1203,14 @@ class IpodExports(QObject):
         return self.get(path).cancel()
 
     def pending(self, path):
+        # The same volume and Apple catalog can reappear with a different
+        # firmware layout. Only its original writer may resume or supersede
+        # an intention, even if all selected playlist identities still match.
+        profile = self.host._device_profiles.get(path)
+        writer = {'stock_ipod': 'stock', 'dual_boot': 'dual', 'rockbox': 'rockbox'}.get(
+            getattr(profile, 'kind', None))
+        if writer is None:
+            return ()
         facts = device_facts(path, cached_only=True)
         cached = self.host._stock_view_cache.get(path)
         identity_key = getattr(cached[0], 'identity_key', '') if cached else ''
@@ -1206,6 +1223,7 @@ class IpodExports(QObject):
             return ()
         return tuple(row for row in rows.values() if isinstance(row, dict)
             and row.get('kind') == 'soundbox-ipod-export-intention' and row.get('version') == 1
+            and row.get('profile') == writer
             and tuple(row.get('source', ())) == source and row.get('volume_uuid') == facts.volume_uuid
             and (not row.get('signing_id') or bool(signing) and row['signing_id'] == signing)
             and (not ambiguous or bool(signing) and row.get('signing_id') == signing)

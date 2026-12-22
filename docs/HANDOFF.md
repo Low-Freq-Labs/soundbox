@@ -1,13 +1,13 @@
-# Installed SoundBox 247
+# Installed SoundBox 249
 
-Personal build 247 is installed at `/Applications/Soundbox.app`. Build 191 remains
+Personal build 249 is installed at `/Applications/Soundbox.app`. Build 191 remains
 the accepted ground-zero baseline. Guarded installation preserved canonical state,
 referenced records, preferences, permissions and the icon. Normal launch loaded
 3,284 tracks and 86 playlists. The executable and native deck mapped from
-the installed bundle. Saved titles, artists, aliases and other curation matched
-the pre-install capture, including 3,323 referenced records. Launch refreshed
-the app preferences. One previously reported imported track remains absent
-from the native Collection.
+the installed bundle. After startup, the full portable state matched
+the pre-install capture. All 3,324 referenced records were verified before launch.
+The pending grid and title edits and conversion warning remain saved.
+One previously reported imported track remains absent from the native Collection.
 The previous app, completed captures and duplicate packaging were moved to Trash.
 
 ## Fresh libraries and browsing
@@ -42,6 +42,9 @@ cover replacement or test online search accuracy.
 
 ## Playback and export
 
+- [Grid edits](rekordbox-prep.md) preserve the parent tempo and beat phase through
+  repeated Half, Double and nudge operations on supported constant grids.
+  A blocked save can stay pending across quit and reopen.
 - Regular constant-tempo grid nudges restore earlier counts across 0:00.
   The first visible beat can be 2, 3 or 4. Automatic detection is unchanged.
 - The main RGB and BLUE lanes use cached audio detail to align sharp colour
@@ -63,19 +66,24 @@ cover replacement or test online search accuracy.
 
 ## Qualification and limits
 
-Bare `./check.sh --render` passed all 8,766 tests, including 8,612 offscreen
-and 154 native Cocoa cases, rendering and nine mandatory fault checks.
-The steady playback check uses one continuous audio clock across all 13 zooms.
-Play/pause while zooming has separate coverage.
+The complete render gate passed 8,860 cases including 160 Cocoa cases.
+All 13 fault checks detected their intended failures. Separate stress checks
+passed 15,936 row comparisons across 2,656 real constant-tempo WAV grids.
+Copied-library checks verified Set, tempo changes, nudges and cold reopen.
+
+Across three copied tracks, three waveform modes and 13 zoom levels, 116 of
+117 playback windows met the 120 Hz timing criteria. One BLUE window at
+256 pt/s showed a 25 ms gap against a 17.5 ms limit. No audio underruns
+were recorded. Intermittent presentation gaps remain unresolved.
 
 Cold USB My Settings opens and very large selections can still delay a frame.
 Rapid edits on two-hour grids can queue previews for several seconds.
 
-The personal package verified 351 runtime modules, 135 notices, signing, the
-private path inventory and isolated native, process, SQL and AES checks.
-Build 247 was packaged from base revision `85ce994` with local changes. Its runtime source
-fingerprint is `b249f2b1f9af403d0fc19efa59e93b0c6ab21037ec84bd30a72e94f3877d83e7`.
-Local installation and launch receipts are in `build/source-review/perf247`.
+The personal package passed composition, signing, private path inventory
+and isolated native, process, SQL and AES checks. Build 249 was packaged
+from base revision `d6883e0` with local changes. Its runtime source fingerprint
+is `e5cd6645845ed20367fdd2fa6e685d1605210add9a341c5767478860b7d40b7c`.
+The local installation receipt is in `build/source-review/install249`.
 
 Preserve the older partial-cancel recovery evidence. A remount may change the
 filesystem device number. A matching directory number and old committed plan

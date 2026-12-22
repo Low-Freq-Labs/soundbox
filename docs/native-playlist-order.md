@@ -11,6 +11,25 @@ Collection and intelligent playlists default newest first. Header sorting change
 the view, not native membership order. Artists is a virtual SoundBox view and
 creates no native folders or per-artist playlists.
 
+In local playlists, selection follows individual copies through sorting and
+filtering. Removing displayed copies preserves other occurrences. A changed
+duplicate count invalidates ambiguous selection, and pending changes that
+displace a removal target prevent removal at the stale position.
+The table remembers the focused entry and column separately for each view.
+Clearing a search restores a hidden entry if its local or XML copy or native
+membership is still identifiable. If the filter hides the cursor but leaves other selected
+entries visible, focus moves to the first of those entries.
+
+If membership changes while a duplicate prompt is open, both Finder imports
+and internal drops preserve the newer edit and ask for a fresh drop.
+Renaming or deleting a local playlist invalidates its open track menus,
+duplicate prompts and deletion confirmations, even if another playlist
+has the same name and songs.
+While membership edits are queued, retry Finder imports, renames and deletions
+of the affected playlist after its saves finish. This also protects playlists
+inside a folder being deleted. An add followed by a removal can restore the
+original list while both saves still need the same playlist.
+
 Dragging regular-playlist tracks captures exact occurrence identities and composes
 the supported removal/append operations. Hidden members, duplicate occurrences
 and retained rows survive. This is not a separate TrackNo-only writer.

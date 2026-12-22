@@ -132,6 +132,52 @@ class GridInterface(unittest.TestCase):
         self.assertEqual(read_grid(self.dat)[0].time_ms, 40)
         self.assertEqual(self.errors, [])
 
+    def test_half_time_mp3_requires_native_evidence_before_redirecting_grid_gestures(self):
+        from types import SimpleNamespace
+        from PySide6.QtCore import QObject
+        from tests.test_rekordbox_grid_proof import half_time_mp3_grid
+        self.dat, self.ext = half_time_mp3_grid()
+        self.state.track.update(FileType=1, BPM=15000)
+        self.file = grid_fixture.content_file(self.state.track, self.dat)
+        tracks = self.shared.lib.tracks_by_id
+        tracks['7'] = replace(tracks['7'], bpm='150.00', info={'nativeFileType': 1},
+                              **rekordbox_db.cue_snapshot_fields(self.state))
+        rows = [[b.number, b.time_ms, b.tempo / 100] for b in read_grid(self.dat)]
+        parent = QObject()
+        prep = SimpleNamespace(handles=lambda _: True, reason=lambda *a, **kw: '',
+                               grid_view=mock.Mock(return_value=(rows, 150.0)),
+                               request_grid=mock.Mock(return_value=True))
+        parent.prep_controller = prep
+        self.grid.setParent(parent)
+        self.addCleanup(lambda parent=parent: self.grid.setParent(None))
+        rejected = []
+        self.grid.rejected.connect(rejected.append)
+        self.grid.configure()
+        self.probe_gate = threading.Event(), threading.Event()
+        self.assertEqual(self.grid.view('7')[1], 150)
+        self.wait_for(self.probe_gate[0].is_set)
+        self.assertFalse(self.grid.request('7', 'shift', -1))
+        self.assertIn('Checking', rejected[-1])
+        self.probe_gate[1].set()
+        self.wait_for(lambda: not self.shared.busy)
+        self.assertEqual(self.grid.view('7')[1], 75)
+        for operation, value in [('downbeat', 7510), ('shift', -1), ('halve', 0), ('bpm', 14000)]:
+            self.assertFalse(self.grid.request('7', operation, value))
+            self.assertIn('150.00', rejected[-1])
+        prep.request_grid.assert_not_called()
+        self.assertTrue(self.grid.request('7', 'bpm', 15000))
+        self.assertTrue(self.grid.request('7', 'double'))
+        doubled = read_grid(transform_grid(self.dat, self.ext, 'double')[0])
+        prep.grid_view.return_value = ([[b.number, b.time_ms, b.tempo / 100] for b in doubled], 150)
+        self.assertTrue(self.grid.request('7', 'shift', -1))
+        prep.grid_view.return_value = rows, 150.0
+        self.file['Hash'] = '0' * 32
+        self.grid.configure()
+        self.grid.view('7')
+        self.wait_for(lambda: self.grid._tempo_probe is not None)
+        self.assertEqual(self.grid.view('7')[1], 150)
+        self.assertTrue(self.grid.request('7', 'shift', 1))
+
     def test_native_presentation_reasons_match_admission_lock_error_and_bpm_gates(self):
         grid=self.grid;original=grid._snapshots['7']
         def same():

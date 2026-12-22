@@ -11,7 +11,7 @@ from PySide6.QtCore import QEventLoop, QObject, QTimer, Signal
 from soundbox import local_grid, rekordbox_db, track_analysis
 from soundbox.rekordbox_grid import (
     AmbiguousGridEnd, Beat, GridEdit, clear_secondary_grid, read_grid, replace_grid,
-    transform_beats, transform_grid,
+    mp3_grid_target, transform_beats, transform_grid,
 )
 from soundbox.rekordbox_grid_store import PilotGridStore, load_grid_authority
 from soundbox.rekordbox_write import ConflictError
@@ -53,6 +53,7 @@ class GridEditController(QObject):
         self.current = ''
         self._identity = None
         self._snapshots = {}
+        self._tempo_probe = None
         self._preview_bases = {}
         self._stores = {}
         self._errors = {}
@@ -70,6 +71,7 @@ class GridEditController(QObject):
         identity = (str(lib.source), lib.source_library_id) if lib else None
         if identity != self._identity or not self._queue:
             self._snapshots.clear()
+            self._tempo_probe = None
             self._preview_bases.clear()
             self._stores.clear()
             self._errors.clear()
@@ -86,10 +88,11 @@ class GridEditController(QObject):
         if authority is None:
             raise RuntimeError('Grid editing is not enabled for this rekordbox library')
         return PilotGridStore(authority.bind(track.native_id, track.source_uuid),
-                              self.shared._write_root(lib))
+                              self.shared._write_root(lib), audio_path=track.path)
 
     def _store_for(self, lib, track):
-        key = (str(lib.source), lib.source_library_id, track.track_id, track.native_id, track.source_uuid)
+        key = (str(lib.source), lib.source_library_id, track.track_id, track.native_id, track.source_uuid,
+               str(track.path), str(track.native_path))
         if key not in self._stores:
             self._stores[key] = self._factory(lib, track)
         while len(self._stores) > 8:
@@ -199,6 +202,8 @@ class GridEditController(QObject):
         tid = str(tid or '')
         changed = tid != self.current
         self.current = tid
+        if changed or force:
+            self._tempo_probe = None
         if (not self.is_local(tid) and not self._source_reason(tid)
                 and (changed or force or tid not in self._snapshots)):
             if not any(g.track_id == tid for g in self._queue):
@@ -232,10 +237,36 @@ class GridEditController(QObject):
             beats = transform_beats(read_grid(dat), operation, value, nudges)
             return replace_grid(dat, beats), clear_secondary_grid(ext)
 
+    def _alignment_target(self, tid, view):
+        """Use a cached ratio only to trigger a native check in the shared lane."""
+        if not view or not view[0] or tid != self.current or self._closing:
+            return None
+        rows, bpm = view
+        track = self._track(tid)
+        if (not track or track.imported or not track.source_analysis_path
+                or track.info.get('nativeFileType') != 1 or not self.shared.verified
+                or bpm != 2 * rows[0][2]
+                or self._requires_authority and not getattr(self._authority, 'manual_bpm_accepted', False)):
+            return None
+        key = (tid, track.source_uuid, track.source_cue_revision)
+        if self._tempo_probe and self._tempo_probe[0] == key:
+            _, target, native = self._tempo_probe
+            if target and target == round(bpm * 100) and rows == native:
+                return target
+            return None
+        if self._probe_wanted != tid and self._active != ('probe', tid):
+            self._probe_wanted = tid
+            QTimer.singleShot(0, self._drain)
+        return 0  # Verification pending, without claiming a conflict.
+
     def view(self, tid):
         if self.is_local(tid):
             prep=getattr(self.parent(),'prep_controller',None)
-            if prep is not None:return prep.grid_view(tid)
+            if prep is not None:
+                view = prep.grid_view(tid)
+                if self._alignment_target(tid, view):
+                    return view[0], view[0][0][2]
+                return view
             record = self._local_record(tid)
             if not record or not record.get('beats'):
                 return None
@@ -262,11 +293,24 @@ class GridEditController(QObject):
     def request(self, tid, operation, value=0, *, preview_rows=None):
         if self.reason(tid, allow_checking=True):
             return False
+        if operation != 'double':
+            prep = getattr(self.parent(), 'prep_controller', None)
+            if prep is not None and self.is_local(tid):
+                track = self._track(tid)
+                if track and track.info.get('nativeFileType') == 1:
+                    target = self._alignment_target(tid, prep.grid_view(tid))
+                    if target == 0:
+                        self.rejected.emit('Checking saved grid tempo… Try again shortly')
+                        return False
+                    if target and (operation != 'bpm' or value != target):
+                        self.rejected.emit(f'Set {target / 100:.2f} BPM or double the grid before editing it')
+                        return False
         if operation == 'double':
             prep = getattr(self.parent(), 'prep_controller', None)
             defer = getattr(prep, 'defers_grid_preparation', None)
-            deferred = callable(defer) and defer(tid)
-            if not deferred:
+            # Prep resolves the original gesture on its projected predecessor,
+            # including the remainder of any still-pending Halves.
+            if not callable(defer) or not self.is_local(tid):
                 from soundbox.grid_tempo_intents import resolve_grid_gesture
                 current_view = self.view(tid)
                 rows = current_view[0] if current_view is not None else (preview_rows or ())
@@ -278,7 +322,8 @@ class GridEditController(QObject):
                 return False
         if self.is_local(tid):
             prep=getattr(self.parent(),'prep_controller',None)
-            if prep is not None:return prep.request_grid(tid,operation,value)
+            if prep is not None:
+                return prep.request_grid(tid,operation,value)
             try:
                 record = self._local_record(tid)
                 # The durable captured result is the local edit base. A late
@@ -394,12 +439,22 @@ class GridEditController(QObject):
         if track is None:
             return
         self._active = ('probe', tid)
+        tempo_check = self.is_local(tid)
+        target = None
+        native = None
 
         def load():
+            nonlocal target, native
             self.shared._recover_pending(lib)
-            snapshot = self._store_for(lib, track).snapshot()
-            cues = self.shared._cue_store_factory(lib, track.native_id).snapshot()
+            store = self._store_for(lib, track)
+            snapshot = store.snapshot()
+            cues = (store.cue_snapshot() if tempo_check else
+                    self.shared._cue_store_factory(lib, track.native_id).snapshot())
             self._validate_snapshot(snapshot, cues, track)
+            if tempo_check:
+                target = mp3_grid_target(snapshot)
+                if target:
+                    native = [[b.number, b.time_ms, b.tempo / 100] for b in read_grid(snapshot.dat)]
             return snapshot
 
         def finished(worker):
@@ -410,7 +465,11 @@ class GridEditController(QObject):
                     or current.source_uuid != track.source_uuid
                     or str(current.path) != str(track.path)):
                 worker.error = 'Grid source changed while checking; refresh the library'
-            if identity == self._identity and current is not None:
+            if tempo_check:
+                if identity == self._identity and tid == self.current:
+                    key = (tid, track.source_uuid, track.source_cue_revision)
+                    self._tempo_probe = (key, None if worker.error else target, native)
+            elif identity == self._identity and current is not None:
                 if worker.error:
                     self._errors[tid] = worker.error
                 else:

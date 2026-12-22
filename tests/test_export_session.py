@@ -121,6 +121,21 @@ class ExpandableExportSession(unittest.TestCase):
         owner.resolve_delta(owner.take_delta(), (audio('two', 'two'),))
         self.assertEqual(owner.snapshot().total, 2)
 
+    def test_selective_retry_does_not_resubmit_unselected_failures_or_duplicates(self):
+        owner = session()
+        accept(owner, 'first', ('one',))
+        accept(owner, 'second', ('two',))
+        owner.reject_delta(owner.take_delta(), RuntimeError('Prepare failed'))
+        self.assertEqual(owner.retry_failed(('second', 'second')), ('second',))
+        retry = owner.take_delta()
+        self.assertEqual([intent.key for intent in retry.intents], ['second'])
+        owner.resolve_delta(retry, (audio('two', 'two'),))
+        self.assertEqual(owner.snapshot().errors, ('Prepare failed',))
+        self.assertFalse(owner.snapshot().planning)
+        self.assertIsNone(owner.seal())
+        owner.retry_failed()
+        self.assertEqual([intent.key for intent in owner.take_delta().intents], ['first'])
+
     def test_seal_refuses_unresolved_work_and_late_additions_keep_same_session(self):
         owner = session()
         accept(owner, 'first', ('one',))

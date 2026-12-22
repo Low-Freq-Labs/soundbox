@@ -805,11 +805,21 @@ def _compose_request(request, current_canonical_queue, *, capture, captured=None
     else:
         kind = 'grid' if type(request) in (ShiftRequest, GridRequest) else 'cue'
         before = base['grid' if kind == 'grid' else 'cues']
+        if (edits.retryable_grid_endpoint(base) and expected.get('error') == base['error']
+                and _frozen(base['prepared']) == expected['prepared']):
+            base['error'] = ''
         if kind == 'grid':
             action = request.operation if type(request) is GridRequest else 'shift'
-            after = edits.grid_edit(before, action, request.value, base['duration'], native=True)
-            operation = dict(id=request.operation_id, kind='grid', operation=action, value=request.value,
+            action, value, pickups, history, inverse = edits.plan_grid_step(before, action, request.value, base)
+            edits.update_history(base, history)
+            after = edits.grid_edit(before, action, value, base['duration'], native=True,
+                                    pickups=pickups, inverse=inverse)
+            operation = dict(id=request.operation_id, kind='grid', operation=action, value=value,
                 page='', slot=0, position=None, before=edits.digest(before), after=edits.digest(after))
+            if pickups:
+                operation['pickups'] = pickups
+            if inverse:
+                operation['inverse'] = inverse
         else:
             if _frozen(before) != request.before_cues:
                 raise StateChangedError('Cue overlap changed its captured bounded component')

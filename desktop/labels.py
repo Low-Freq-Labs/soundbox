@@ -14,8 +14,15 @@ class ElidedLabel(QLabel):
         # A pulse reserves all its dots once, so adjacent controls stay still.
         width=self.fontMetrics().horizontalAdvance(text)+8
         self.setMaximumWidth(width)
-        self.resize(width,self.height())
         self.updateGeometry()
+        # A visible footer must budget space for Cancel and progress even
+        # between worker updates, before the next queued layout request.
+        parent = self.parentWidget()
+        layout = parent.layout() if parent is not None else None
+        if self.isVisible() and layout is not None and layout.indexOf(self) >= 0:
+            layout.activate()
+        else:
+            self.resize(width,self.height())
 
     def sizeHint(self):
         return QSize(self.maximumWidth(),super().sizeHint().height())

@@ -238,8 +238,13 @@ version. With no usable requested songs, the existing catalogs and unrelated
 playlist signatures remain unchanged; retained songs outside the request do not
 count as usable new work. Unstarted requests do not erase existing playlists. Stock and dual
 results retain the full source intention, Needs Sync and a versioned recovery
-receipt across reconnect/restart; CDJ uses Export again. Source playlists remain
-complete. Incomplete files never enter a catalog. Errors, disconnect, stale source
+receipt across reconnect and restart. Only a matching stock, dual or Rockbox
+profile can resume or supersede its pending export. Changing the firmware layout
+on the same volume leaves the original request saved until that profile returns.
+If an iPod disconnects during a write, the old attachment retains ownership
+until its workers join. It then releases the request without acknowledging
+the unfinished export, so the reconnected device can retry Sync.
+CDJ uses Export again. Source playlists remain complete. Incomplete files never enter a catalog. Errors, disconnect, stale source
 or shutdown retain their own rollback/recovery behavior. Partial cancellation
 reports saved/intended songs after readback and refresh, never Export Completed.
 
@@ -270,6 +275,11 @@ addition on another drive. Once the inputs are frozen, copying proceeds
 independently. A later export picks up newer cues and beats. Cancelling an
 addition after the earlier selection committed keeps that selection on disk.
 An unadmitted addition cannot carry into a later unrelated request.
+Reselecting a failed CDJ addition during the same export retries only the
+selected failures. An unchanged repeat leaves the original USB manifest in
+place for later additions. Once cancellation starts, SoundBox asks the user
+to retry after the worker finishes. A disconnected drive's overwrite prompt
+cannot authorize another request.
 
 The footer shows the selected track count at 0% through initial confirmation.
 For CDJ, matching the selection starts progress at 1% when no confirmation

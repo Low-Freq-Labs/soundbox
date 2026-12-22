@@ -121,6 +121,28 @@ class StandaloneRockboxSessions(unittest.TestCase):
             self.assertEqual(Path(path).read_bytes(), before)
         return manifest
 
+    def test_remount_during_write_releases_old_request_and_retries_durable_selection(self):
+        from soundbox.operation_control import OperationCancelled
+        entered, release = self.hold_phase(ordinal=1)
+        self.start()
+        self.until(entered.is_set)
+        pending = self.durable_pending()
+        self.assertTrue(pending)
+        self.window._disconnect_attachment(self.path)
+        self.window._device_coordinator.observe(DeviceSessionIdentity(self.path, self.target_path.stat().st_dev))
+        self.manager.kick()
+        self.assertTrue(self.manager.owned(self.path))
+        release.set()
+        self.until(lambda: not self.target.busy)
+        self.assertFalse(self.manager.owned(self.path))
+        self.assertIsInstance(self.target.result, OperationCancelled)
+        self.assertEqual(self.durable_pending(), pending)
+        self.target = self.manager.get(self.path)
+        self.window._sync_device(self.path)
+        self.until(lambda: self.finished() and self.target.result is not None)
+        self.assert_content({self.base.pid: self.base.keys})
+        self.assertFalse(self.durable_pending())
+
     def test_overlap_and_collection_extend_one_copy_session_without_preparing_old_songs(self):
         entered, release = self.hold_phase()
         self.start()

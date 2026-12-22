@@ -161,11 +161,27 @@ class Startup(QObject):
         destroyed = getattr(self.window, 'destroyed', None)
         if destroyed is not None:
             destroyed.connect(self.stop)
-        # Keep the splash responsive between complete library preparation and
-        # Settings construction. Both finish before the first desktop frame.
+        # Building the collection and artist rows can take a full GUI turn
+        # on its own. Keep the window hidden through all three stages.
         # A zero singleShot is a queued call; an actual timer lets overdue
         # splash/heartbeat timers run before the next construction phase.
+        QTimer.singleShot(1, self, self._restore_library)
+
+    def _restore_library(self):
+        if self.stopping or self.window is None or self.window._shutting_down:
+            return
+        try:
+            self.window._restore_startup_library()
+        except Exception as error:
+            self._preparation_failed(error)
+            return
         QTimer.singleShot(1, self, self._finish_window)
+
+    def _preparation_failed(self, error):
+        sys.excepthook(type(error), error, error.__traceback__)
+        self.splash.hide()
+        QMessageBox.critical(None, 'SoundBox could not start', str(error))
+        self.application.quit()
 
     def _finish_window(self):
         if self.stopping or self.window is None:
@@ -175,10 +191,7 @@ class Startup(QObject):
         try:
             self.window._finish_window_preparation()
         except Exception as error:
-            sys.excepthook(type(error), error, error.__traceback__)
-            self.splash.hide()
-            QMessageBox.critical(None, 'SoundBox could not start', str(error))
-            self.application.quit()
+            self._preparation_failed(error)
             return
         delay = max(0, 1200 - self.splash.elapsed.elapsed())
         QTimer.singleShot(delay, self, self._reveal)

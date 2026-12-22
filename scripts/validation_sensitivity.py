@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 
+from scripts.test_suites import NATIVE_MODULES
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # These are specific fault models, not a mutation-score or a coverage percentage.
@@ -43,6 +45,19 @@ FAULTS = (
     dict(name='unrelated import invalidates an active artwork observation', path='soundbox/artwork_identity.py',
          before='self._bindings.update({tid: bindings[tid] for tid in added})', after='self._bindings = bindings',
          selector='test_artwork_observation_view.ArtworkObservationView.test_new_local_import_preserves_final_read_but_cannot_rebind_an_existing_song'),
+    dict(name='restored endpoint error blocks the first cue', path='desktop/prep_controller.py',
+         before='resume_grid = edits.retryable_grid_endpoint(job)', after='resume_grid = grid and edits.retryable_grid_endpoint(job)',
+         selector='test_prep_edit_journeys.NativePrepJourneys.test_restored_tempo_error_then_hot_cue_keyboard_nudge_and_bar_start'),
+    dict(name='cue refill outlives a newer seek', path='desktop/player.py',
+         before='return resume, audition or self.is_playing() or self._pause_pending',
+         after='return resume, self.is_playing() or self._pause_pending',
+         selector='test_player_gesture_freshness.PlayerGestureFreshness.test_seek_before_first_preview_poll_stops_refill_and_keeps_new_cue_anchor'),
+    dict(name='cancelled iPod export offered to another firmware profile', path='desktop/ipod_exports.py',
+         before="and row.get('profile') == writer", after='',
+         selector='test_ipod_session_matrix.IpodSessionMatrix.test_dual_cancel_reconnect_sync_and_compare_apple_and_rockbox_occurrences'),
+    dict(name='duplicate confirmation restores a song removed during the prompt', path='desktop/app.py',
+         before=' or committer.local.projected_playlist(name) != bag:', after=':',
+         selector='test_playlist_roundtrip_edges.LocalOccurrenceRemoval.test_duplicate_confirmation_cannot_reinstate_a_removal_awaiting_commit'),
 )
 
 
@@ -79,7 +94,7 @@ def run_faults(directory, *, root=ROOT, baseline_ids):
             raise ValueError('Missing passing fault control: ' + fault['selector'])
     with tempfile.TemporaryDirectory(prefix='soundbox-test-sensitivity-') as area:
         clone = Path(area)
-        for name in ('soundbox', 'soundbox_personal', 'desktop', 'tests', 'scripts', 'research', 'profiles'):
+        for name in ('soundbox', 'soundbox_personal', 'desktop', 'tests', 'scripts', 'research', 'profiles', 'assets'):
             shutil.copytree(root / name, clone / name,
                             ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
         for index, fault in enumerate(FAULTS):
@@ -89,12 +104,14 @@ def run_faults(directory, *, root=ROOT, baseline_ids):
             report = clone / 'fault.json'
             log = directory / f'fault-{index+1}.log'
             started = time.monotonic()
+            cocoa = fault['selector'].split('.', 1)[0] in NATIVE_MODULES
             try:
                 with log.open('w') as output:
                     completed = subprocess.run(
                         [sys.executable, str(clone / 'scripts/check_tests.py'), '--focus', fault['selector'],
+                         *(['--cocoa'] if cocoa else []),
                          '--workers', '1', '--report', str(report)], cwd=clone,
-                        env={**os.environ, 'PYTHONDONTWRITEBYTECODE':'1', 'QT_QPA_PLATFORM':'offscreen',
+                        env={**os.environ, 'PYTHONDONTWRITEBYTECODE':'1', 'QT_QPA_PLATFORM':'cocoa' if cocoa else 'offscreen',
                              'PYTHONPATH':str(clone)}, stdout=output, stderr=subprocess.STDOUT,
                         timeout=60)
                 value = json.loads(report.read_text()) if report.exists() else {}

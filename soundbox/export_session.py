@@ -295,17 +295,23 @@ class ExportSession:
             self._pending_tracks -= sum(len(intent.logical_ids) for intent in ticket.intents)
             self._events += 1
 
-    def retry_failed(self):
+    def retry_failed(self, keys=None):
+        """Requeue only the failed selections requested by this retry."""
         with self._lock:
             if self._phase not in {SessionPhase.OPEN, SessionPhase.PUBLISHING}:
                 raise RuntimeError('This export session has stopped')
-            self._planning_count += len(self._errors)
-            for key in self._errors:
+            selected = tuple(self._errors) if keys is None else tuple(
+                key for key in dict.fromkeys(keys) if key in self._errors)
+            if not selected:
+                return ()
+            self._planning_count += len(selected)
+            for key in selected:
                 self._pending_tracks += len(self._intents[key].logical_ids)
                 self._status[key] = 'pending'
                 self._pending_intents.append(key)
-            self._errors.clear()
+                del self._errors[key]
             self._events += 1
+            return selected
 
     def start_asset(self, key, filename):
         with self._lock:

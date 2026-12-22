@@ -31,7 +31,7 @@ import os
 import random
 import sys
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import cached_property, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -49,6 +49,53 @@ LOG = logging.getLogger("soundbox")
 
 _DEVICE_POLL_ACTIVE_MS = 3_000
 _DEVICE_POLL_IDLE_MS = 3_000
+
+
+@dataclass(frozen=True)
+class _BrowserFocus:
+    """A visible table occurrence retained across search and sidebar changes."""
+    view: object
+    track_id: str
+    column: int
+    occurrence: tuple
+    playlist: object = None
+
+    @staticmethod
+    def copy_scope(window, key):
+        """Local and XML playlists have ordered copies without membership IDs."""
+        if not isinstance(key, str):
+            return None
+        if key.startswith('sb:') and key[3:] in getattr(window, 'custom', {}):
+            return MainWindow._local_playlist_token(window, key[3:])
+        if key.startswith('rb:') and getattr(getattr(window, 'lib', None), 'source_kind', '') == 'rekordbox-xml':
+            return source_scope(window.lib)
+        return None
+
+    @classmethod
+    def capture(cls, window, key, index):
+        model = window.model
+        row = model._rows[index.row()]
+        tid = row.get('id')
+        if not tid:
+            return None
+        pin = MainWindow._native_row_identity(row)
+        token = cls.copy_scope(window, key)
+        if token is not None:
+            pin = MainWindow._custom_seat_positions(model, key, {tid})[index.row()]
+        return cls(key, tid, index.column(), pin, token)
+
+    def position(self, window):
+        model = window.model
+        if self.playlist is not None:
+            if self.copy_scope(window, self.view) != self.playlist:
+                return None
+            copies = MainWindow._custom_seat_positions(model, self.view, {self.track_id})
+            return next((i for i, pin in copies.items() if pin == self.occurrence), None)
+        positions = model.prepared_positions()
+        if positions is not None:
+            return positions.get(self.occurrence)
+        return next((i for i, row in enumerate(model._rows)
+                     if MainWindow._native_row_identity(row) == self.occurrence), None)
 
 
 class _DeviceRefreshCompletion:
@@ -743,7 +790,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 lambda _path: self._volume_refresh_timer.start())
             self._mount_snapshot = mounted_volume_snapshot()
             self._mount_table_timer.start()
-        self._load_state()  # restore custom playlists + last-opened XML
+        self._load_state(defer_library=defer_settings and startup is not None)
         if not defer_settings:
             self._finish_window_preparation()
         if startup is not None:
@@ -963,7 +1010,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         return StockIpodShadowStore(self._data_file.parent / "stock_ipod_state")
 
     # ---------- persistence ----------
-    def _load_state(self):
+    def _load_state(self, *, defer_library=False):
         if hasattr(self, '_initial_state'):
             data = self._initial_state
             del self._initial_state
@@ -1029,6 +1076,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._sync_settings_controls()  # reflect saved values in the Settings page
         self._restore_columns()         # saved column widths/visibility
         self._refresh_custom()
+        if not defer_library:
+            self._restore_startup_library()
+
+    def _restore_startup_library(self):
         # Instant paint: render last session's library snapshot NOW so the app
         # isn't blank while the live read runs. The refresh below replaces it
         # with current data (adds/edits/deletes apply) and re-snapshots.
@@ -1662,24 +1713,64 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.model.set_rows(rows)
         if seat is not None:self._restore_browser_seat(seat)
 
+    @staticmethod
+    def _custom_seat_positions(model, key, track_ids):
+        """Find copy ordinals in visible local and XML playlist rows."""
+        positions: dict = {}
+        for identity in track_ids:
+            offsets = model.visible_track_rows(identity)
+            if offsets is None:
+                positions = {tid: [] for tid in track_ids}
+                for i, row in enumerate(model._rows):
+                    if row.get('id') in positions:
+                        positions[row['id']].append(i)
+                break
+            positions[identity] = offsets
+        # Stable sorting keeps equal song copies in their authored order.
+        # If the copy count changes, avoid jumping to another occurrence.
+        return {i: (key, identity, ordinal, len(offsets))
+                for identity, offsets in positions.items()
+                for ordinal, i in enumerate(offsets)}
+
     def _browser_seat(self):
         rows=self.model._rows;selection=self.table.selectionModel()
         index=self.table.currentIndex();top=self.table.indexAt(QPoint(0,0))
-        identity=self._native_row_identity
-        return dict(current=identity(rows[index.row()]) if index.isValid() else None,
+        selected = selected_track_rows(selection)
+        key = getattr(self, '_view_key', None)
+        copies = None
+        # A pending sidebar switch still shows the old view. A new selection
+        # there can follow the song but its ordinal belongs to the old list.
+        scope = (_BrowserFocus.copy_scope(self, key)
+                 if self.model._pending_projection is None else None)
+        if scope is not None:
+            track_ids = {rows[i].get('id') for i in selected}
+            track_ids.update(rows[item.row()].get('id') for item in (index, top) if item.isValid())
+            copies = MainWindow._custom_seat_positions(self.model, key, track_ids)
+        def identity(i):
+            return copies.get(i) if copies is not None else self._native_row_identity(rows[i])
+        seat = dict(current=identity(index.row()) if index.isValid() else None,
                     column=index.column() if index.isValid() else 0,
                     current_row=index.row(),
                     current_y=self.table.visualRect(index).top() if index.isValid() else None,
-                    selected={identity(rows[i]) for i in selected_track_rows(selection)},
-                    top=identity(rows[top.row()]) if top.isValid() else None,
+                    selected={identity(i) for i in selected},
+                    top=identity(top.row()) if top.isValid() else None,
                     top_row=top.row(),scroll=self.table.verticalScrollBar().value(),
                     horizontal=self.table.horizontalScrollBar().value())
+        if copies is not None:
+            seat['custom_tracks'] = track_ids
+            seat['copy_scope'] = scope
+        return seat
 
     def _restore_browser_seat(self,seat):
         self._selection_revision=getattr(self,'_selection_revision',0)+1
-        by_id = self.model.prepared_positions()
-        if by_id is None:
-            by_id={self._native_row_identity(row):i for i,row in enumerate(self.model._rows)}
+        if 'custom_tracks' in seat:
+            copies = (MainWindow._custom_seat_positions(self.model, self._view_key, seat['custom_tracks'])
+                      if seat['copy_scope'] == _BrowserFocus.copy_scope(self, self._view_key) else {})
+            by_id = {identity: i for i, identity in copies.items()}
+        else:
+            by_id = self.model.prepared_positions()
+            if by_id is None:
+                by_id={self._native_row_identity(row):i for i,row in enumerate(self.model._rows)}
         selection=self.table.selectionModel();blocked=selection.blockSignals(True)
         try:
             selected=QItemSelection()
@@ -1690,6 +1781,12 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             selection.select(selected,QItemSelectionModel.ClearAndSelect)
             if seat['current'] in by_id:
                 selection.setCurrentIndex(self.model.index(by_id[seat['current']],seat['column']),QItemSelectionModel.NoUpdate)
+            elif selected and seat['current'] is not None:
+                # Keep the surviving selection when a filter hides its cursor.
+                row = min(span.top() for span in selected)
+                index = self.model.index(row, seat['column'])
+                selection.setCurrentIndex(index, QItemSelectionModel.NoUpdate)
+                MainWindow._remember_current(self, index)
             self.table.doItemsLayout()
             scroll=seat['scroll']
             if seat.get('anchor_current') and seat['current'] in by_id:
@@ -1706,6 +1803,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self.table.verticalScrollBar().setValue(scroll)
             self.table.horizontalScrollBar().setValue(seat['horizontal'])
         finally:selection.blockSignals(blocked)
+        if seat.get('anchor_current') and seat['current'] is None and not seat['selected']:
+            MainWindow._reseat_selection(self)
 
     def _render_current_view(self):
         """Re-render whatever playlist is showing so a settings change takes
@@ -1773,8 +1872,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             elif event_type == QEvent.ApplicationDeactivate:
                 tags_button.popup.close()
         if obj is QApplication.instance() and event_type == QEvent.Quit:
-            if (getattr(self,'_shutdown_waiting',False) or getattr(self,'_state_maintenance',False)
-                    or self._defer_quit_for_saves(auto_close=True)):
+            if getattr(self,'_shutdown_waiting',False) or self._defer_quit_for_saves(auto_close=True):
                 ev.ignore()
                 return True
         usb_pages = vars(self).get('usb_device_pages')
@@ -1919,12 +2017,17 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             # song at key-down: a held key must never start editing the next song.
             operation = action.split('.')[1]
             track_id = pb.current_track()
+            load_request = pb._load_request_token
+            generation = pb._analysis_generation
             timer = QTimer(self)
             timer.setSingleShot(True)
             def release_grid():
                 timer.stop()
                 timer.deleteLater()
             def repeat_grid():
+                if pb._load_request_token is not load_request or pb._analysis_generation != generation:
+                    timer.stop()
+                    return
                 focus = QApplication.focusWidget()
                 grave = getattr(self, '_grave', None)
                 permitted = self._space_should_play(focus) or (grave is not None and focus is grave)
@@ -1944,33 +2047,38 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return None
         if action == "transport.cue":
             self._cue_key_down = True
+            generation = pb._analysis_generation
             pb._cue_press()
             def release():
                 self._cue_key_down = False
-                pb._cue_release()
+                if pb._analysis_generation == generation:
+                    pb._cue_release()
             return release
         if action.startswith("cues.slot."):
             panel = pb.cue_panel
+            generation = pb._analysis_generation
             slot = int(action.rsplit(".", 1)[1])
             kind = "hot" if panel.pages.currentIndex() == 0 else "memory"
             if panel._loaded and panel._cues[kind][slot] is not None:
                 for _held_action, held_release in self._keyboard_router.held.values():
-                    if getattr(held_release, "cue_control", None) == (kind, slot):
+                    if getattr(held_release, "cue_control", None) == (generation, kind, slot):
                         return held_release
                 button = (panel.hot_slots if kind == "hot" else panel.memory_slots)[slot]
                 button.setDown(True)
                 panel._press(kind, slot)
                 def release_marker():
+                    if pb._analysis_generation != generation:
+                        return
                     button.setDown(False)
                     panel._release(kind, slot)
-                release_marker.cue_control = (kind, slot)
+                release_marker.cue_control = (generation, kind, slot)
                 return release_marker
             if panel._loaded and self._edit_cue(kind, slot, 'add'):
                 # Keep this physical press owned until release. A save that
                 # finishes while held must not turn creation into preview.
                 def release_created():
                     pass
-                release_created.cue_control = (kind, slot)
+                release_created.cue_control = (generation, kind, slot)
                 return release_created
             return None
         if action.startswith('cues.delete.'):
@@ -2125,6 +2233,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             tid = self.model._rows[idx.row()].get("id")
             if tid:
                 self._keep_tid = tid
+                key = self.model.view_key or getattr(self, '_view_key', None)
+                self._keep_focus = _BrowserFocus.capture(self, key, idx)
                 self._selection_revision=getattr(self,'_selection_revision',0)+1
                 preparation = vars(self).get('_track_info_preparation')
                 if preparation is not None:
@@ -2145,13 +2255,18 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if (current.isValid() and current.row()<len(self.model._rows)
                 and self.model._rows[current.row()].get('id')==keep):
             return
-        for r, row in enumerate(self.model._rows):
-            if row.get("id") == keep:
-                cur = self.table.currentIndex()
-                col = cur.column() if cur.isValid() else 0
-                self.table.setCurrentIndex(self.model.index(r, col))
-                self.table.scrollTo(self.model.index(r, 0))
+        focus = getattr(self, '_keep_focus', None)
+        if focus is not None and focus.track_id == keep:
+            if focus.view != (self.model.view_key or getattr(self, '_view_key', None)):
                 return
+            position = focus.position(self)
+            column = focus.column
+        else:
+            position = next((i for i, row in enumerate(self.model._rows) if row.get('id') == keep), None)
+            column = current.column() if current.isValid() else 0
+        if position is not None:
+            self.table.setCurrentIndex(self.model.index(position, column))
+            self.table.scrollTo(self.model.index(position, 0))
 
     def _queue_typed_search(self, text):
         # QLineEdit emits textEdited before textChanged for user input.
@@ -4920,11 +5035,20 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if not key:
             return
         idx = self.table.currentIndex()
-        tid = None
+        focus = None
         if idx.isValid() and idx.row() < len(self.model._rows):
-            tid = self.model._rows[idx.row()].get("id")
+            focus = _BrowserFocus.capture(self, key, idx)
+        elif self.model._published_filter:
+            hidden = getattr(self, '_keep_focus', None)
+            if hidden is not None and hidden.view == key:
+                focus = hidden
         if not hasattr(self, "_view_memory"):
             self._view_memory: dict = {}
+        # Keep legacy (track_id, scroll) seats readable.
+        if not hasattr(self, '_view_focus'):
+            self._view_focus = {}
+        self._view_focus[key] = focus
+        tid = focus.track_id if focus is not None else None
         self._view_memory[key] = (tid, self.table.verticalScrollBar().value())
 
     def _restore_view(self, key: str, *, prepared=False):
@@ -4944,13 +5068,21 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._pending_view_restore = (key, revision)
             return
         tid, scroll = getattr(self, "_view_memory", {}).get(key, (None, 0))
+        focus = getattr(self, '_view_focus', {}).get(key)
+        if focus is not None and focus.track_id != tid:
+            focus = None
+        self._keep_tid = tid
+        self._keep_focus = focus
         if tid:
             projection = self.model._projection
-            position = (projection.positions.get(tid) if projection is not None
-                        and self.model._rows is projection.rows else
-                        next((i for i, row in enumerate(self.model._rows) if row.get('id') == tid), None))
+            if focus is not None:
+                position = focus.position(self)
+            elif projection is not None and self.model._rows is projection.rows:
+                position = projection.positions.get(tid)
+            else:
+                position = next((i for i, row in enumerate(self.model._rows) if row.get('id') == tid), None)
             if position is not None:
-                idx = self.model.index(position, 0)
+                idx = self.model.index(position, focus.column if focus is not None else 0)
                 self.table.setCurrentIndex(idx)
                 self.table.scrollTo(idx, QAbstractItemView.PositionAtCenter)
                 return
@@ -5100,17 +5232,23 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         from .state_commit import StateCommitter
         if self._state_committer is None:
             self._state_committer = StateCommitter(self)
-        bag = list(self._state_committer.local.projected_playlist(name))
+        committer = self._state_committer
+        bag = committer.local.projected_playlist(name)
         repository=self._state_repository
         epoch=(repository.generation,repository.area.generation)
         def publish():
             if (self._state_repository is not repository
                     or (repository.generation,repository.area.generation)!=epoch):
                 self._flash_status('Library changed; drop the tracks again',8);return
+            # A nested drop or removal may be admitted before it appears in
+            # self.custom. Never replace that queued edit with the old bag.
+            if self._state_committer is not committer or committer.local.projected_playlist(name) != bag:
+                self._flash_status('Playlist changed; drop the tracks again', 8)
+                return
             updated=list(bag)
             for identity in ids:
                 if identity not in updated or allow_dupes:updated.append(identity)
-            if updated==bag:return
+            if tuple(updated) == bag:return
             self._submit_local_playlist(name, updated, 'Playlist updated ✓', guarded=ids)
         # Duplicate confirmation runs a nested event loop. Retain the original
         # playlist membership and song pins through any queued publication.
@@ -5377,6 +5515,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                         self._flash_status('Import changed during confirmation; drop the files again',10);return
                     if not admit():return
             if playlist and not self._local_import_current(local_destination,playlist):return
+            committer = self._state_committer
+            if playlist and committer is not None and committer.local.pending_for((playlist,)):
+                self._flash_status('Playlist changed; drop the files again', 10)
+                return
             # Confirmation may have admitted unrelated edits. Stage from those
             # current owners; unaccepted fresh imports never enter nested saves.
             before_imported=self.imported;before_custom=self.custom
@@ -10334,9 +10476,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return
         selection = self.table.selectionModel()
         selected = selected_track_rows(selection)
-        selected_rows = ([self.model._rows[row] for row in selected]
-                         if idx.row() in selected
-                         else [self.model._rows[idx.row()]])
+        indices = selected if idx.row() in selected else (idx.row(),)
+        selected_rows = [self.model._rows[row] for row in indices]
         ids = [row['id'] for row in selected_rows if row.get('id')]
         key = COLUMNS[idx.column()][0]
         menu = QMenu(self)
@@ -10389,7 +10530,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         # Playlist views expose both scopes: remove only from the current
         # playlist, or remove globally from SoundBox's Collection. Collection
         # and other derived all-track views expose only the global action.
-        self._add_track_removal_actions(menu, ids, selected_rows=selected_rows, binding=binding)
+        self._add_track_removal_actions(menu, ids, selected_rows=selected_rows,
+                                        selected_indices=indices, binding=binding)
         exec_transient_menu(menu, self.table.viewport().mapToGlobal(pos))
 
     def _add_track_reanalysis_action(self, menu: QMenu, ids: list[str], *, binding=None):
@@ -10411,7 +10553,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 self._track_menu_action(binding, lambda: self._open_in_finder(selected)),
             )
 
-    def _add_track_removal_actions(self, menu: QMenu, ids: list[str], *, selected_rows=None, binding=None):
+    def _add_track_removal_actions(self, menu: QMenu, ids: list[str], *, selected_rows=None,
+                                   selected_indices=None, binding=None):
         """Add the scope-explicit reversible removal actions for this view.
 
         Native ordinary playlists capture exact source occurrences; custom
@@ -10443,9 +10586,15 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 action.triggered.connect(self._track_menu_action(binding, lambda: self._native_submit_remove(captured)))
             else:action.setToolTip(error)
         elif cust_name:
-            menu.addAction("Remove from Playlist" if n == 1
-                           else f"Remove {n} tracks from Playlist",
-                           self._playlist_menu_action(binding, cust_name, lambda: self._remove_from_custom(cust_name, ids)))
+            positions = MainWindow._custom_removal_positions(
+                self.custom[cust_name], self.model, ids, selected_indices)
+            action = menu.addAction("Remove from Playlist" if n == 1 else f"Remove {n} tracks from Playlist")
+            if positions:
+                action.triggered.connect(self._playlist_menu_action(
+                    binding, cust_name, lambda: self._remove_from_custom(cust_name, ids, positions=positions)))
+            else:
+                action.setEnabled(False)
+                action.setToolTip('Playlist entries changed; reopen this menu')
         menu.addAction("Remove from Collection" if n == 1
                        else f"Remove {n} tracks from Collection",
                        self._track_menu_action(binding, lambda: self._delete_tracks(ids)))
@@ -10454,13 +10603,54 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         """A native playlist gesture must publish to rekordbox, never a local veto."""
         self._native_remove(display_path,ids)
 
-    def _remove_from_custom(self, name: str, ids: list[str]):
+    @staticmethod
+    def _custom_removal_positions(members, model, ids, indices):
+        """Map visible duplicates to their original positions before opening the menu."""
+        offsets = {identity: [] for identity in ids}
+        for index, identity in enumerate(members):
+            if identity in offsets:
+                offsets[identity].append(index)
+        if not all(offsets.values()):
+            return None
+        if indices is None or all(len(values) == 1 for values in offsets.values()):
+            return frozenset(index for values in offsets.values() for index in values)
+        # Copies of a song share filter terms and sort keys. Stable sorting
+        # preserves their relative order even when they share a row object.
+        chosen = set(indices)
+        counts = Counter()
+        positions = set()
+        for index, row in enumerate(model._rows):
+            identity = row.get('id')
+            if identity not in offsets:
+                continue
+            if counts[identity] >= len(offsets[identity]):
+                return None
+            if index in chosen:
+                positions.add(offsets[identity][counts[identity]])
+            counts[identity] += 1
+        unmatched = [key for key, values in offsets.items() if counts[key] != len(values)]
+        if unmatched:
+            # A collapsed track row represents the whole song.
+            totals = Counter(row.get('id') for row in model._all_rows)
+            for key in unmatched:
+                if counts[key] != 1 or totals[key] != 1:
+                    return None
+                positions.update(offsets[key])
+        return frozenset(positions)
+
+    def _remove_from_custom(self, name: str, ids: list[str], *, positions=None):
         """Custom SoundBox playlists are ours — remove for real."""
         from .state_commit import StateCommitter
         if self._state_committer is None:
             self._state_committer = StateCommitter(self)
-        drop = set(ids)
-        desired = [identity for identity in self._state_committer.local.projected_playlist(name) if identity not in drop]
+        current = self._state_committer.local.projected_playlist(name)
+        if positions is None:
+            drop = set(ids)
+            positions = {index for index, identity in enumerate(current) if identity in drop}
+        elif current != tuple(self.custom[name]):
+            self._flash_status('Playlist changes pending; choose the entries again', 6)
+            return
+        desired = [identity for index, identity in enumerate(current) if index not in positions]
         self._submit_local_playlist(name, desired, f'Removed {len(ids)} ✓', guarded=ids)
 
     def _submit_local_playlist(self, name, desired, message, *, guarded=()):
@@ -12579,6 +12769,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return 'USB changes need Retry or Discard before closing — SoundBox remains open'
         usb_settings=vars(self).get('usb_settings_controller')
         if usb_settings is not None:
+            if getattr(usb_settings, '_active', None) is not None:
+                return 'Finishing USB settings — SoundBox remains open'
             ack=getattr(usb_settings,'ack',None)
             retained_ack=bool(ack is not None and 'usb_settings_edits' in retained
                               and ack.retention_capture() is not None and not usb_settings.admission.pending)
@@ -12628,11 +12820,27 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         metadata_controller=getattr(self,'metadata_controller',None)
         unadmitted_metadata=bool(metadata_controller and getattr(metadata_controller,
             'can_quit_with_unadmitted_metadata',lambda:False)())
+        if (getattr(getattr(self, 'media_controller', None), 'active', None)
+                or getattr(getattr(self, 'native_analysis_controller', None), 'active', None)
+                or getattr(getattr(self, 'shared_import_controller', None), 'cancelling', False)
+                or getattr(getattr(self, 'shared_import_controller', None), 'conversion_tracks', None)
+                or getattr(getattr(self, 'removal_controller', None), 'preparing', False)):
+            return 'Finishing source saves — SoundBox remains open'
+        if (getattr(metadata_controller, '_state_commit_pending', False)
+                or getattr(getattr(metadata_controller, 'tasks', None), 'pending', 0)):
+            return 'Finishing metadata saves — SoundBox remains open'
         planning = bool(metadata_controller and getattr(metadata_controller,'planning_pending',False))
         from .quit_saves import METADATA
+        migration_pending = getattr(metadata_controller, 'migration_pending', False)
+        if quitting_prep and planning and getattr(metadata_controller, 'can_defer_planning', lambda: False)():
+            # A fresh source read re-derives these IDs. No editor gesture lives
+            # in this set. Persisted jobs below still require a checkpoint.
+            planning = False
+            migration_pending = any(key in settings for key in METADATA[1:])
         retained_metadata = (not planning and any(settings.get(key) for key in METADATA)
                              and all(key in retained for key in METADATA if settings.get(key)))
-        if metadata_controller and not unadmitted_metadata and not retained_metadata and (planning or getattr(metadata_controller,'migration_pending',False)):
+        if (metadata_controller and not unadmitted_metadata and not retained_metadata
+                and (planning or migration_pending)):
             migration=(settings.get('source_truth_alias_next') if 'source_truth_alias_next' in settings
                        else settings.get('source_truth_migration'))
             error=getattr(metadata_controller,'queue_error',lambda:'')()
@@ -12703,6 +12911,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
 
     def _defer_quit_for_saves(self, *, auto_close=False):
         if getattr(self,'_shutting_down',False):return False
+        if getattr(self, '_state_maintenance', False):
+            if auto_close or getattr(getattr(self, '_quit_saves', None), 'requested', False):
+                self._quit_after_maintenance = True
+                self._flash_status('Finishing backup or restore before closing…', 10)
+            return True
         prep = getattr(self, 'prep_controller', None)
         if prep is not None and (auto_close or getattr(prep, 'quit_requested', False)):
             prep.prepare_quit()
@@ -12728,7 +12941,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 pending_save_reason=lambda *, retained: MainWindow._pending_save_reason(self, retained=retained),
                 defer_quit_for_saves=lambda: MainWindow._defer_quit_for_saves(self))
             self._quit_saves = guard
-        if guard is not None:guard.defer(requested=auto_close)
+        if guard is not None:
+            guard.defer(requested=auto_close)
+            reason = guard.wait_reason or reason
         message = ('Checking saved edits before closing…' if guard is not None and guard.checkpoint is not None
                    else reason.replace('SoundBox remains open','closing when ready')
                    if guard is not None and guard.requested else reason)
@@ -12737,7 +12952,6 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
 
     def closeEvent(self, event):
         if (getattr(self, "_shutdown_waiting", False)
-                or getattr(self, "_state_maintenance", False)
                 or self._defer_quit_for_saves(auto_close=True)):
             event.ignore()
             return
@@ -12920,7 +13134,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         QTimer.singleShot(
             seconds * 1000, self,
             lambda: self._set_status_text("Ready")
-            if (self._status_generation == generation
+            if (not getattr(self, '_shutting_down', False)
+                and self._status_generation == generation
                 and getattr(self,'_status_message',self.status_label.text()) == msg) else None,
         )
 

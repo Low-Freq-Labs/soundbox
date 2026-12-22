@@ -230,6 +230,8 @@ double sb_deck_presentation_error_mean_ms(SBDeckRef deck);
 double sb_deck_presentation_error_stddev_ms(SBDeckRef deck);
 double sb_deck_presentation_error_max_ms(SBDeckRef deck);
 void sb_deck_reset_display_stats(SBDeckRef deck);
+// Timing only. No camera markers, GPU readback or drawable changes.
+int sb_deck_begin_timing_trace(SBDeckRef deck, uint32_t max_frames);
 int sb_deck_begin_frame_trace(
     SBDeckRef deck,
     uint32_t max_frames,

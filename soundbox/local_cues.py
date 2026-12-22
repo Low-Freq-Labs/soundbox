@@ -1,6 +1,8 @@
 """Revisioned cue drafts for captured imports awaiting native registration."""
 from copy import deepcopy
 
+from .prep_edits import cue_end_ms
+
 
 def validate(record):
     draft = record.get('cue_draft')
@@ -16,7 +18,7 @@ def validate(record):
         if (not isinstance(cue, dict) or cue.get('kind') not in ('hot', 'memory')
                 or type(cue.get('slot')) is not int or not 0 <= cue['slot'] < 8
                 or type(cue.get('position_ms')) is not int
-                or not 0 <= cue['position_ms'] <= record['duration'] * 1000
+                or not 0 <= cue['position_ms'] <= cue_end_ms(record['duration'])
                 or cue.get('type') != 'single' or cue.get('end_ms') != -1
                 or cue.get('label') != '' or (cue['kind'], cue['slot']) in occupied):
             raise ValueError('Invalid cue draft entry')
@@ -48,7 +50,7 @@ def edit(record, kind, slot, operation, position=None):
     else:
         if target is not None:
             return record
-        if type(position) is not int or not 0 <= position <= record['duration'] * 1000:
+        if type(position) is not int or not 0 <= position <= cue_end_ms(record['duration']):
             raise ValueError('Cue is outside the captured audio')
         if kind == 'memory' and any(c['kind'] == kind and c['position_ms'] == position for c in entries):
             return record

@@ -5,7 +5,7 @@
 SBDeck::SBDeck(NSView *parent) : parentView_(parent) {
     ring_.clear();
     createMetalView();
-    startAudioUnit();
+    if (!startAudioUnit()) outputFailedLocked();
     installDeviceListener();
     decodeThread_ = std::thread([this] { decodeLoop(); });
     startDisplayThread();
@@ -610,6 +610,10 @@ void sb_deck_reset_display_stats(SBDeckRef deck) {
     if (deck) {
         static_cast<SBDeck *>(deck)->resetDisplayStats();
     }
+}
+
+int sb_deck_begin_timing_trace(SBDeckRef deck, uint32_t max_frames) {
+    return deck && static_cast<SBDeck *>(deck)->beginTimingTrace(max_frames);
 }
 
 int sb_deck_begin_frame_trace(

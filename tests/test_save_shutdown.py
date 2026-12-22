@@ -40,6 +40,22 @@ class SaveBeforeQuit(unittest.TestCase):
         self.window = _Window()
         self.addCleanup(self.window.deleteLater)
 
+    def test_status_expiry_cannot_probe_retired_devices_during_shutdown(self):
+        window = self.window
+        window._set_status_count = mock.Mock()
+        window._set_status_text = mock.Mock(return_value=True)
+        window._status_generation = 1
+        window._status_message = 'USB playlist order saved'
+        window.status_label = mock.Mock()
+        MainWindow._flash_status(window, window._status_message, seconds=0)
+        window._shutting_down = True
+        self.app.processEvents()
+        window._set_status_text.assert_called_once_with(window._status_message)
+        window._shutting_down = False
+        MainWindow._flash_status(window, window._status_message, seconds=0)
+        self.app.processEvents()
+        window._set_status_text.assert_called_with('Ready')
+
     def test_queued_and_failed_saves_refuse_close_without_stopping_edits(self):
         from pathlib import Path
         from soundbox.library import Library,Track
@@ -238,6 +254,169 @@ class FailedSourceQuit(unittest.TestCase):
         event=QCloseEvent();self.w.closeEvent(event)
         self.assertFalse(event.isAccepted())
         self.assertFalse(self.w._shutting_down)
+
+    def seed_jobs(self):
+        from dataclasses import replace
+        from uuid import uuid4
+        from tests.test_source_jobs import jobs
+        w = self.w
+        w.settings.pop('rekordbox_playlist_edits')
+        w.lib.tracks_by_id['1'] = replace(w.lib.tracks_by_id['1'], source_uuid=str(uuid4()), source_native_id='1')
+        w.tag_controller.prep_priority = True
+        return jobs(w.lib)
+
+    def test_cmd_q_parks_title_behind_prepared_grid_and_failed_conversion(self):
+        from uuid import uuid4
+        from soundbox import prep_edits
+        w = self.w
+        media = self.seed_jobs()['media_conversion_jobs']
+        media[0].update(path='/synthetic/2.mp3', ids=['2'],
+            error='This compressed format needs a verified timing-preserving conversion; original retained')
+        uid = w.lib.tracks_by_id['1'].source_uuid
+        path = '/synthetic/1.wav'
+        scope = dict(source=str(w.lib.source), library_id=w.lib.source_library_id, native_id='1', path=path)
+        title = dict(**scope, id=uuid4().hex, local_id='1', track_uuid=uid, field='title',
+                     value='Saved title', request=None, retry=False, error='')
+        grid = prep_edits.operation(dict(**scope, version=2, id=str(uuid4()), track_id='1',
+            native_path=path, source_uuid=uid, native_ready=True, epoch=[1,2,3,4,5], sha256='',
+            duration=1.01, grid=[[1,0,120.0],[2,500,120.0],[3,1000,120.0]], cues=[],
+            operations=[], prepared=None, error=''), 'grid', 'double', 0)
+        grid['prepared'] = dict(operation_id=grid['operations'][0]['id'], kind='grid',
+            request=dict(track_id='1', track_uuid=uid, revision='a'*64, operation='double', value=0, nudges=[]))
+        grid['error'] = 'Unverified grid/audio end bounds'
+        prep_edits.validate([grid])
+        saved = dict(media_conversion_jobs=media, pending_metadata_edits=[title], pending_prep_edits=[grid])
+        w.settings.update(deepcopy(saved))
+        self.assertFalse(w.metadata_controller.queue_error())
+        self.assertTrue(w._save_state())
+        self.assertTrue(w.eventFilter(self.app, QEvent(QEvent.Quit)))
+        self.wait(lambda: self.shutdown.called)
+        self.shutdown.assert_called_once_with()
+        self.assertTrue({'media_conversion_jobs','pending_metadata_edits'} <= set(w._quit_saves.retained()))
+        restarted = read_state(w._state_repository.path)['settings']
+        for key in saved:
+            self.assertEqual(restarted[key], saved[key])
+
+    def test_close_preserves_combinations_of_idle_and_failed_source_jobs(self):
+        from itertools import product
+        from soundbox import rekordbox_tag_definitions
+        from soundbox.rekordbox_playlist_store import request_for
+        w = self.w
+        queues = self.seed_jobs()
+        scope = dict(source=str(w.lib.source), library_id=w.lib.source_library_id, error='')
+        queues['rekordbox_playlist_edits'] = [dict(**scope, request=request_for(
+            w.lib.source_playlist_catalog, 'create', name='Test playlist'))]
+        queues['pending_tag_definitions'] = [dict(**scope, request=rekordbox_tag_definitions.request_for(
+            w.lib.source_library_id, '1', '1', 'Test tag'))]
+        for states in product(('absent','idle','failed'), repeat=len(queues)):
+            if all(state == 'absent' for state in states):
+                continue
+            with self.subTest(states=states):
+                saved = {}
+                for key, state in zip(queues, states, strict=True):
+                    w.settings.pop(key, None)
+                    if state == 'absent':
+                        continue
+                    saved[key] = deepcopy(queues[key])
+                    if state == 'failed':
+                        saved[key][0]['error'] = 'Source unavailable'
+                        if key == 'analysis_jobs':
+                            saved[key][0]['state'] = 'failed'
+                w.settings.update(deepcopy(saved))
+                self.assertTrue(w._save_state())
+                self.assertFalse(w.playlist_controller.queue_error())
+                self.assertFalse(w.tag_definition_controller.queue_error())
+                self.shutdown.reset_mock()
+                self.close()
+                self.wait(lambda: self.shutdown.called)
+                self.shutdown.assert_called_once_with()
+                restarted = read_state(w._state_repository.path)['settings']
+                for key in saved:
+                    self.assertEqual(restarted[key], saved[key])
+
+    def test_idle_usb_preferences_can_park_but_active_usb_worker_must_join(self):
+        from desktop.usb_settings import UsbSettingsController, QUEUE
+        w = self.w
+        self.enterContext(mock.patch.object(UsbSettingsController, 'schedule'))
+        w.usb_settings_controller = usb = UsbSettingsController(w)
+        saved = [dict(operation_id='test', device='/synthetic/usb', role='generic_usb',
+                      uuid='device', token=1, mount_epoch='first', source=str(w.lib.source),
+                      source_kind=w.lib.source_kind, library_id=w.lib.source_library_id,
+                      repository_generation=1, changes=dict(device_name='Set'), error='')]
+        w.settings[QUEUE] = deepcopy(saved)
+        self.assertFalse(usb.queue_error())
+        self.assertTrue(w._save_state())
+        with mock.patch.object(usb, '_active', object()):
+            self.close()
+            QTest.qWait(80)
+            self.shutdown.assert_not_called()
+            self.assertIn('Finishing USB settings', w._quit_saves.wait_reason)
+        self.wait(lambda: self.shutdown.called)
+        self.assertIn(QUEUE, w._quit_saves.retained())
+        self.assertEqual(read_state(w._state_repository.path)['settings'][QUEUE], saved)
+
+    def test_parked_queues_wait_for_each_active_owner_then_close_once(self):
+        w = self.w
+        saved = self.seed_jobs()
+        saved['media_conversion_jobs'][0]['error'] = 'Conversion needs review'
+        w.settings.update(deepcopy(saved))
+        self.assertTrue(w._save_state())
+        for controller, field, busy in (
+                (w.media_controller, 'active', {'1'}),
+                (w.native_analysis_controller, 'active', '1'),
+                (w.shared_import_controller, 'cancelling', True),
+                (w.shared_import_controller, 'conversion_tracks', {'1'}),
+                (w.removal_controller, 'preparing', True),
+                (w.metadata_controller, '_state_commit_pending', True)):
+            with self.subTest(controller=type(controller).__name__, field=field):
+                self.shutdown.reset_mock()
+                with mock.patch.object(controller, field, busy):
+                    self.close()
+                    QTest.qWait(80)
+                    self.shutdown.assert_not_called()
+                    self.assertIsNone(w._quit_saves.checkpoint)
+                    self.assertIn('Finishing', w._quit_saves.wait_reason)
+                self.wait(lambda: self.shutdown.called)
+                self.shutdown.assert_called_once_with()
+                # New publication forces a fresh proof on the next iteration.
+                self.assertTrue(w._save_state())
+
+    def test_unsaved_idle_conversion_cannot_borrow_an_older_checkpoint(self):
+        w = self.w
+        jobs = self.seed_jobs()['media_conversion_jobs']
+        w.settings['media_conversion_jobs'] = deepcopy(jobs)
+        self.assertTrue(w._save_state())
+        w.settings['media_conversion_jobs'][0]['path'] = '/synthetic/changed.mp3'
+        self.close()
+        self.wait(lambda: w._quit_saves.error is not None)
+        self.shutdown.assert_not_called()
+        self.assertEqual(read_state(w._state_repository.path)['settings']['media_conversion_jobs'], jobs)
+
+    def test_repeated_quit_during_maintenance_waits_for_result_then_rechecks_saves(self):
+        w = self.w
+        for restoring in (False, True):
+            with self.subTest(restoring=restoring):
+                entered = threading.Event()
+                release = threading.Event()
+                self.addCleanup(release.set)
+                def operation():
+                    entered.set()
+                    return release.wait(5)
+                self.shutdown.reset_mock()
+                callback = '_on_restore_done' if restoring else '_on_backup_done'
+                with mock.patch.object(w, callback) as published:
+                    w._run_state_task(operation, restoring=restoring)
+                    self.wait(entered.is_set)
+                    self.assertTrue(w.eventFilter(self.app, QEvent(QEvent.Quit)))
+                    self.close()
+                    self.shutdown.assert_not_called()
+                    published.assert_not_called()
+                    release.set()
+                    self.wait(lambda: self.shutdown.called)
+                    published.assert_called_once_with(True)
+                    self.assertIsNone(w._backup_worker)
+                    self.assertIn('rekordbox_playlist_edits', w._quit_saves.retained())
+                    self.shutdown.assert_called_once_with()
 
     def test_failed_source_queue_is_verified_off_gui_retained_exactly_and_quit_finishes(self):
         entered=threading.Event();release=threading.Event();self.addCleanup(release.set)

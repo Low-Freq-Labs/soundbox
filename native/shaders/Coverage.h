@@ -230,14 +230,22 @@ inline IntervalSurface resolve_three_band_surface(
             if (pieceSpan<=0.0) continue;
             const float3 begin=mix(first,last,points[n]);
             const float3 end=mix(first,last,points[n+1]);
-            for (uint membership=1;membership<8;++membership) {
-                float h0=INFINITY,h1=INFINITY;
-                for (uint channel=0;channel<3;++channel) if (membership&(1u<<channel)) {
-                    h0=min(h0,begin[channel]);h1=min(h1,end[channel]);
-                }
-                areas[membership-1]+=pieceSpan*three_band_layer_area(
-                    h0,h1,distance,heightScale,antialias);
-            }
+            // Between crossings the three centered layers are nested.
+            // Every intersection is the smaller layer throughout this piece.
+            // Take minima here, before combining pieces with different orders.
+            const float lowArea=pieceSpan*three_band_layer_area(
+                begin.r,end.r,distance,heightScale,antialias);
+            const float midArea=pieceSpan*three_band_layer_area(
+                begin.g,end.g,distance,heightScale,antialias);
+            const float highArea=pieceSpan*three_band_layer_area(
+                begin.b,end.b,distance,heightScale,antialias);
+            areas[0]+=lowArea;
+            areas[1]+=midArea;
+            areas[2]+=min(lowArea,midArea);
+            areas[3]+=highArea;
+            areas[4]+=min(lowArea,highArea);
+            areas[5]+=min(midArea,highArea);
+            areas[6]+=min(lowArea,min(midArea,highArea));
         }
     }
     const float inverse=1.0/max(totalSpan,1e-6);
@@ -319,6 +327,21 @@ inline IntervalSurface resolve_interval_surface(
         // Independent 3BAND layers use their own fragment path below.
         const float3 color0 = saturate(encodedColors[segment]);
         const float3 color1 = saturate(encodedColors[segment + 1]);
+
+        // Linear edges cannot re-enter the pixel between two endpoints
+        // on the same side. A fully covered RGB segment has a linear
+        // palette, so its exact integral is the endpoint mean. BLUE still
+        // needs its radial palette integration even at full coverage.
+        if (signedPosition > max(upper0, upper1) + band
+                || signedPosition < min(lower0, lower1) - band) {
+            continue;
+        }
+        if (!blueMode && signedPosition < min(upper0, upper1) - band
+                && signedPosition > max(lower0, lower1) + band) {
+            result.coverage += segmentSpan;
+            result.premultipliedColor += (color0 + (color1 - color0) * 0.5) * segmentSpan;
+            continue;
+        }
 
         // Split at every change in coverage or BLUE's radial/color branch.
         // The color integral must follow the visible part of the pixel, not

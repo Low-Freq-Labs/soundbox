@@ -857,7 +857,16 @@ class SettingsPageMixin:
 
     def _run_state_task(self, operation, *, restoring: bool):
         from .workers import OneShotTask
+        def resume_quit():
+            # Restore can replace the whole repository. Re-enter normal Quit
+            # only after its result has been published and workers have joined.
+            if (not self._state_maintenance and not self._shutting_down
+                    and vars(self).pop('_quit_after_maintenance', False)):
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(0, self, self.close)
+
         if not self._begin_state_maintenance(restoring=restoring):
+            resume_quit()
             return
         worker = OneShotTask(operation)
         self._backup_worker = worker
@@ -876,6 +885,7 @@ class SettingsPageMixin:
                 self._on_restore_done(outcome)
             else:
                 self._on_backup_done(outcome)
+            resume_quit()
         worker.finished.connect(finished)
         self._start_pulse("Restoring" if restoring else "Backing up")
         worker.start()

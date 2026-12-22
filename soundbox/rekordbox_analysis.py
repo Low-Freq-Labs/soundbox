@@ -247,12 +247,26 @@ def read_three_band_preview(dat_path: str | Path) -> bytes:
     return b'' if any(value > 127 for value in rows) else rows
 
 
+def _native_rows(rows: list[list]) -> list[list]:
+    # Keep the ordinary packed reader cheap. A collapsed tail must resolve
+    # to exactly the same rows for playback, quantization and native edits.
+    if len(rows) >= 2 and rows[-1][1] == rows[-2][1]:
+        from .rekordbox_grid import Beat, native_grid_rows
+        from .rekordbox_write import WriteProofError
+        try:
+            beats = native_grid_rows(tuple(Beat(n, round(bpm * 100), ms) for n, ms, bpm in rows))
+        except WriteProofError:
+            return []
+        return rows[:len(beats)]
+    return rows
+
+
 def _beat_rows(dat_file) -> list[list]:
     grid = dat_file.get_tag("PQTZ")
-    return [
+    return _native_rows([
         [int(beat), int(round(float(time) * 1000)), round(float(bpm), 2)]
         for beat, bpm, time in zip(grid.beats, grid.bpms, grid.times)
-    ]
+    ])
 
 
 def read_beats(dat_path: str | Path) -> list[list]:
@@ -295,7 +309,7 @@ def read_beats(dat_path: str | Path) -> list[list]:
                         int(beat), int(position), round(tempo / 100.0, 2)])
             except struct.error:
                 return []
-            return rows
+            return _native_rows(rows)
         cursor = offset + 4
 
 

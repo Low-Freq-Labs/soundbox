@@ -38,6 +38,20 @@ longest gap, audio position advance and underruns. It avoids pixel readback
 during that timing window. The other two checks cover play/pause during zoom
 changes and the pixels entering at the right edge.
 
+Cadence windows arm a bounded timing trace without drawing markers or
+copying pixels. On failure the test adds the submitted target count,
+zero-time drops, pending callbacks, GPU completions past targetTimestamp and
+maximum callback, commit and target spacing. The reported timing window
+selects submitted frames by target presentation time. The pass decision uses
+actual presentations. A skipped target, a zero-time drawable and a late GPU
+completion are separate observations. None establishes the cause on its own.
+
+For a standalone trace use diagnostic_begin_timing_trace, then
+diagnostic_finish_frame_trace with an empty output directory. The CSV includes
+both display-link timestamps, the time immediately before commit, GPU start
+and end, and reported presentation. Finalization can wait for outstanding
+callbacks. Run it outside the measured interval.
+
 At 120 Hz a refresh takes about 8.33 ms. A 16.67 ms interval can be visible
 even when the average rate is high. Report the longest gap and distinguish
 startup, steady motion, zoom changes and seeks. A GPU completion timestamp

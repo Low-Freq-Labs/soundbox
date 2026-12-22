@@ -45,6 +45,9 @@ fixtures. Tests start after preparation joins. Up to six isolated offscreen
 processes keep module fixtures together; available cores/RAM bound concurrency.
 Cocoa follows serially. `--workers N` selects one through six offscreen processes.
 Measured module costs balance work; every discovered case remains eligible.
+Workers log failures as cases finish. Cocoa also logs each case at entry.
+If the native runner goes five minutes without advancing to the next case or
+finishing, an independent watchdog dumps thread stacks and exits unsuccessfully.
 
 Every discovered case must execute exactly once in the unmodified inventory
 across offscreen/Cocoa. The gate reconciles actual test-start identities, selection
@@ -69,11 +72,14 @@ physical transport replacements remain explicit limits. A test proving safe
 refusal does not prove that a normal supported user operation succeeds; an export
 size boundary needs a successful beyond-boundary readback as well.
 
-The final stage deliberately breaks nine production behaviors in a disposable
-copy: stale-save refusal, waveform integrity, source-audio integrity, duplicate
+The final stage deliberately breaks production behaviors in a disposable
+copy. It exercises stale-save refusal, waveform integrity, source-audio integrity, duplicate
 playlist occurrences, physical source identity, disabled write permission,
 newer-draft preservation during ACK, physical disk write exclusion and artwork
-identity during concurrent import. The corresponding behavioral tests must
+identity during concurrent import. It also reintroduces the restored prep error
+that blocked the first cue, lets an old cue refill outlive a seek, offers
+a cancelled Sync to the wrong iPod firmware profile and lets a duplicate
+confirmation overwrite an already accepted removal. Behavioral tests must
 catch each fault with assertions. Survivors, import errors, crashes, test errors,
 unhandled exceptions, skips and process timeouts get no detection credit. The full gate supplies unmodified
 controls; fault runs are separate experiments.

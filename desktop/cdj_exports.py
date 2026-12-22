@@ -177,6 +177,10 @@ class CdjExports(QObject):
         request.volume_uuid=facts.volume_uuid
         key = (path, target_role, identity.mount_epoch)
         lane = self.lanes.setdefault(key, CdjLane(path, target_role))
+        if lane.request is not None and (lane.pending_terminal is not None
+                or lane.state is not None and lane.state.cancellation.is_set()):
+            host._flash_status('USB export is stopping. Retry when it finishes.', 5)
+            return False
         if lane.request is None and lane.worker is None and lane.delta_worker is None:
             lane.session=ExportSession(request.source,
                 (path,identity.mount_token,identity.mount_epoch,facts.volume_uuid),'cdj')
@@ -207,14 +211,22 @@ class CdjExports(QObject):
         try:
             added=lane.session.accept(intents,source=request.source,
                 attachment=(path,identity.mount_token,identity.mount_epoch,facts.volume_uuid),domain='cdj')
+            retried = set(lane.session.retry_failed(intent.key for intent in intents))
         except (ValueError,RuntimeError) as error:
             host._flash_status(str(error),15)
             return False
-        if not added:
+        if not added and not retried:
             return True
-        for intent in intents:lane.requests.setdefault(intent.key,request)
+        # Preserve successful captures. A failed capture must be replaced
+        # so its cached exception cannot poison every later attempt.
+        needs_capture = False
+        for intent in intents:
+            previous = lane.requests.get(intent.key)
+            if previous is None or (intent.key in retried and isinstance(previous.capture, Exception)):
+                lane.requests[intent.key] = request
+                needs_capture = True
         if lane.request is None:lane.request=request
-        if not _source_edits_pending(host) and not _source_edits_error(host):
+        if needs_capture and not _source_edits_pending(host) and not _source_edits_error(host):
             try:
                 request.capture=capture_export(library,playlists,standalone=standalone,
                     titles=host.titles,artists=host.overrides,complete=not playlists and not standalone)
@@ -651,9 +663,13 @@ class CdjExports(QObject):
         lane.plan = result
         if lane.session is not None:self._retire_plans(lane)
         if result.overwritten_playlists and not lane.reviewed:
+            reviewed_request = lane.request
             answer = QMessageBox.question(self.host, 'Overwrite USB playlists?',
                 'Export will replace these USB playlists:\n\n' + '\n'.join(result.overwritten_playlists[:12]),
                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+            # The nested event loop can already retire a disconnected drive.
+            if lane.request is not reviewed_request:
+                return
             if answer != QMessageBox.Yes:
                 self._finish(lane, OperationCancelled('USB playlist overwrite cancelled'))
                 return

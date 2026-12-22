@@ -56,6 +56,10 @@ class LocalStateAdmission(QObject):
                   if library is not None else None)
         return repository, repository.generation, repository.area.generation, source
 
+    def pending_for(self, names):
+        """Opposing edits can restore the original value while both still need a destination."""
+        return any(request.name in names for request in self._requests)
+
     def projected_playlist(self, name):
         """Return an immutable membership value including admitted predecessors."""
         for request in reversed(self._requests):

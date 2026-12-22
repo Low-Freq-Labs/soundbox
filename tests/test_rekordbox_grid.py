@@ -1,10 +1,13 @@
 """Hermetic grid planning/opaque-byte tests; never discover live libraries."""
-import struct
 import hashlib
+import struct
 import unittest
 from dataclasses import replace
+from itertools import product
 from urllib.parse import quote
 
+from soundbox.grid_tempo_intents import resolve_grid_gesture
+from soundbox.prep_edits import grid_edit
 from soundbox.rekordbox_grid import (
     AmbiguousGridEnd, AnalysisImage, Beat, GridEdit, GridSnapshot, clear_secondary_grid, double_grid,
     duration_bounds, halve_grid, plan_grid_edit, read_grid, replace_grid, set_bar_start, shift_grid,
@@ -43,6 +46,54 @@ def content_file(track, dat, local_path='/synthetic/ANLZ0000.DAT'):
 
 
 class GridPlanningTests(unittest.TestCase):
+    def test_double_after_halves_and_nudge_keeps_short_terminal_anchor(self):
+        # The last four native intervals span 1653 ms. After two halves
+        # that is slightly shorter than the 36.25 BPM nominal period.
+        times = (0, 414, 828, 1241, 1655, 2069, 2483, 2897, 3308)
+        original = tuple(Beat(i % 4 + 1, 14500, ms) for i, ms in enumerate(times))
+        shifted = shift_grid(halve_grid(halve_grid(original)), 10)
+        rows = [[b.number, b.time_ms, b.tempo / 100] for b in shifted]
+        expected = [[1, 10, 72.5], [2, 837, 72.5], [3, 1665, 72.5],
+                    [4, 2491, 72.5], [1, 3318, 72.5]]
+        self.assertEqual(grid_edit(rows, 'double', 0, 3.311, native=True), expected)
+        dat = primary(shifted)
+        ext = container(section(b'PQT2', bytes.fromhex('000000000100000200000000') + bytes(32), 56),
+                        section(b'PWV3', struct.pack('>III', 1, 497, 0x960000) + bytes(497), 24))
+        with self.assertRaises(AmbiguousGridEnd):
+            transform_grid(dat, ext, 'double', require_pcm_tail=True)
+        after, _ = transform_grid(dat, ext, 'double', pcm_frames=(3311 * 48, 48000))
+        self.assertEqual([[b.number, b.time_ms, b.tempo / 100] for b in read_grid(after)], expected)
+        self.assertEqual(halve_grid(read_grid(after)), shifted)
+        # No extrapolation from an irregular tail when its midpoint falls
+        # exactly at EOF, or when the final interval is implausibly long.
+        for end, last in ((2.491, 3318), (3.311, 4600)):
+            with self.subTest(end=end, last=last), self.assertRaises(WriteProofError):
+                grid_edit(rows[:-1] + [[3, last, 36.25]], 'double', 0, end, native=True)
+
+    def test_repeated_final_timestamp_has_one_anchor_in_playback_and_native_edits(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from soundbox import rekordbox_analysis
+        prefix = (Beat(2, 14500, 689), Beat(3, 14500, 1103), Beat(4, 14500, 1290))
+        repeated = tuple(Beat(i % 4 + 1, 14500, 1290) for i in range(9))
+        raw = primary(prefix + repeated)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'ANLZ0000.DAT'
+            path.write_bytes(raw)
+            self.assertEqual(rekordbox_analysis.read(path, packed_only=True)['beats'],
+                             [[2, 689, 145.0], [3, 1103, 145.0], [4, 1290, 145.0]])
+            self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(read_grid(raw), prefix)
+        ext = container(section(b'PQT2', bytes.fromhex('000000000100000200000000') + bytes(32), 56),
+                        section(b'PCOB', b'preserve cues'))
+        self.assertEqual(transform_grid(raw, ext, 'downbeat', 1290),
+                         transform_grid(primary(prefix), ext, 'downbeat', 1290))
+        self.assertEqual(transform_grid(raw, ext, 'shift', 0), (raw, ext))
+        for bad in (prefix + (Beat(1, 14600, 1290),), prefix + (Beat(2, 14500, 1290),),
+                    prefix + repeated + (Beat(2, 14500, 1704),), repeated):
+            with self.subTest(bad=bad), self.assertRaises(WriteProofError):
+                read_grid(primary(bad))
+
     def test_manual_bpm_includes_exact_eof_only_with_stronger_evidence(self):
         rows = tuple(Beat(i % 4 + 1, 13801, 54 + (i * 6000000 + 6900) // 13801)
                      for i in range(297))
@@ -195,6 +246,16 @@ class GridPlanningTests(unittest.TestCase):
             at_zero = shift_grid(shift_grid(at_zero, -1655), 1655)
         self.assertEqual(at_zero, shift_grid(rows, -1))
 
+    def test_later_one_ms_drift_cannot_erase_the_zero_beat_on_reverse_nudge(self):
+        # A native 150 BPM intro stays exactly on 400 ms until a later
+        # segment drifts. An integral period cannot alternate rounding.
+        for drift in (-1, 1):
+            rows = tuple(Beat(i % 4 + 1, 15000, i * 400 + (drift if i >= 16 else 0))
+                         for i in range(64))
+            for delta in (1, 150, 801):
+                with self.subTest(drift=drift, delta=delta):
+                    self.assertEqual(shift_grid(shift_grid(rows, -delta), delta), rows)
+
     def test_half_millisecond_ties_keep_their_original_rounding_across_nudges(self):
         rows = tuple(Beat(i % 4 + 1, 12800, round(i * 60000 / 128)) for i in range(64))
         shifted = rows
@@ -294,6 +355,81 @@ class GridPlanningTests(unittest.TestCase):
             self.assertEqual(AnalysisImage.parse(before).section(kind),
                              AnalysisImage.parse(after).section(kind))
         self.assertEqual(clear_secondary_grid(after), after)
+
+    def test_missing_secondary_is_only_accepted_for_complete_native_ext_layouts(self):
+        detail = section(b'PWV3', struct.pack('>III', 1, 150, 0x960000) + bytes(150), 24)
+        parts = [section(b'PPTH', b'path'), detail, section(b'PCOB', b'a'), section(b'PCOB', b'b'),
+                 section(b'PCO2', b'c'), section(b'PCO2', b'd'), section(b'PWV5', b'e'), section(b'PWV4', b'f')]
+        dat = primary((Beat(1, 12000, 0), Beat(2, 12000, 500)))
+        for ext in (container(*parts), container(*parts, section(b'PSSI', b'opaque'))):
+            changed, preserved = transform_grid(dat, ext, 'shift', 5)
+            self.assertEqual(read_grid(changed)[0].time_ms, 5)
+            self.assertEqual(ext, preserved)
+        for ext in (container(*parts[:-1]), container(*parts, detail), container(*parts, section(b'PQT2', b'')),
+                    container(*parts[:1], section(b'PWV3', b''), *parts[2:])):
+            with self.assertRaises(WriteProofError):
+                transform_grid(dat, ext, 'shift', 5)
+
+    def test_all_ordered_gesture_triples_replay_through_native_bytes(self):
+        # A fractional end just after a saved beat. No actual source is opened.
+        frames, rate = 768017, 48000
+        beats = tuple(Beat(i % 4 + 1, 7500, i * 800) for i in range(21))
+        original = primary(beats)
+        companion = container(section(b'PQT2', bytes.fromhex('000000000100000200000000') + bytes(32), 56),
+                              section(b'PWV3', struct.pack('>III', 1, 2401, 0x960000) + bytes(2401), 24))
+        controls = (('shift', -1), ('shift', 150), ('downbeat', 3343),
+                    ('double', 0), ('halve', 0), ('bpm', 12345))
+        for sequence in product(controls, repeat=3):
+            with self.subTest(sequence=sequence):
+                dat, ext = original, companion
+                rows = [[b.number, b.time_ms, b.tempo / 100] for b in beats]
+                for gesture, value in sequence:
+                    operation, value = resolve_grid_gesture(rows, gesture, value)
+                    preview = grid_edit(rows, operation, value, frames / rate, native=True)
+                    try:
+                        dat, ext = transform_grid(dat, ext, operation, value)
+                    except AmbiguousGridEnd:
+                        dat, ext = transform_grid(dat, ext, operation, value, pcm_frames=(frames, rate))
+                    rows = [[b.number, b.time_ms, b.tempo / 100] for b in read_grid(dat)]
+                    self.assertEqual(rows, preview)
+                    if operation == 'downbeat':
+                        self.assertIn([1, value, rows[0][2]], rows)
+
+    def test_shifted_tail_without_pcm_requires_identical_rows_across_the_whole_interval(self):
+        ext = container(section(b'PQT2', bytes.fromhex('000000000100000200000000') + bytes(32), 56),
+                        section(b'PWV3', struct.pack('>III', 1, 151, 0x960000) + bytes(151), 24))
+        self.assertEqual(duration_bounds(ext), (1000, 1007))
+        # 151 samples at 150 Hz end at 1006.666... ms. The rounded
+        # upper bound is not itself a waveform sample boundary.
+        with self.assertRaisesRegex(WriteProofError, 'disagrees'):
+            transform_grid(primary((Beat(1, 12000, 0), Beat(2, 12000, 500))),
+                           ext, 'double', pcm_frames=(1007 * 48 + 1, 48000))
+        for offset in (8, 150, 250, 251, 253, 256, 257, 300):
+            dat = primary(tuple(Beat(i+1, 12000, offset + 500*i) for i in range(3)))
+            for op, value in (('double', 0), ('bpm', 14000)):
+                with self.subTest(offset=offset, operation=op):
+                    with self.assertRaises(AmbiguousGridEnd):
+                        transform_grid(dat, ext, op, value, require_pcm_tail=True)
+                    candidates = {transform_grid(dat, ext, op, value, pcm_frames=(frames, 8000))
+                                  for frames in range(8000, 8057)}
+                    if len(candidates) == 1:
+                        self.assertEqual(transform_grid(dat, ext, op, value), candidates.pop())
+                    else:
+                        with self.assertRaises(AmbiguousGridEnd):
+                            transform_grid(dat, ext, op, value)
+
+    def test_shifted_terminal_anchor_and_fractional_midpoint_keep_native_phase(self):
+        rows = [[1, 0, 120.0], [2, 500, 120.0], [3, 1000, 120.0]]
+        for step in (1, 2, 3, 5, 6, 9, 10, 15, 25, 30, 50, 75, 150):
+            with self.subTest(step=step):
+                for operation, value in (('shift', step), ('double', 0), ('shift', -step), ('halve', 0)):
+                    rows = grid_edit(rows, operation, value, 1.00025, native=True)
+                self.assertEqual(rows, [[1, 0, 120.0], [2, 500, 120.0], [3, 1000, 120.0]])
+        self.assertEqual(grid_edit(rows[:2], 'double', 0, 0.75025, native=True)[-1], [4, 750, 240.0])
+        self.assertEqual(grid_edit(rows[:2], 'double', 0, 0.75, native=True)[-1], [3, 500, 240.0])
+        self.assertEqual(grid_edit(rows[:2], 'double', 0, 0.74975, native=True)[-1], [3, 500, 240.0])
+        with self.assertRaises(WriteProofError):
+            grid_edit(rows[:2] + [[3, 3000, 120.0]], 'double', 0, 1.0, native=True)
 
     def test_rejects_malformed_ambiguous_and_unproved_shapes(self):
         beats = (Beat(1, 12000, 0), Beat(2, 12000, 500))

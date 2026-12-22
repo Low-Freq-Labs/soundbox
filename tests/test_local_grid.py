@@ -1,5 +1,6 @@
 """Unregistered-grid drafts: durable data, native separation and late delivery."""
 from copy import deepcopy
+from contextlib import contextmanager
 import hashlib
 from pathlib import Path
 import tempfile
@@ -65,6 +66,15 @@ class LocalGridDrafts(_LocalGridFixture, unittest.TestCase):
         self.assertFalse(native['bpm_estimated'])
         self.assertFalse(imported['bpm_estimated'])
         self.assertEqual(baseline, {'id': track.track_id, 'bpm': '90.00', 'key': '8A'})
+
+    def test_fractional_local_draft_survives_shift_and_manual_override(self):
+        edited = local_grid.edit(self.record, 'bpm', 14397)
+        half = local_grid.edit(edited, 'halve')
+        shifted = local_grid.edit(deepcopy(half), 'shift', 1)
+        restored = local_grid.edit(shifted, 'double')
+        self.assertEqual(local_grid.effective_result(restored)['bpm'], 143.97)
+        override = local_grid.edit(shifted, 'bpm', 7200)
+        self.assertEqual(local_grid.effective_result(local_grid.edit(override, 'double'))['bpm'], 144)
 
     def test_manual_bpm_preserves_detector_and_anchor_and_survives_restart_and_native_mapping(self):
         before = deepcopy(self.record)
@@ -141,6 +151,66 @@ class LocalGridDesktop(_LocalGridFixture, unittest.TestCase):
             if not controller.admission_pending:break
             QTest.qWait(5)
         self.assertFalse(controller.admission_pending)
+
+    def test_import_cue_first_then_grid_uses_analyzed_rows_immediately_and_after_restart(self):
+        from desktop.app import MainWindow
+        from desktop.model import TrackModel
+        track = Track('sb-local', 'Synthetic', '', self.audio.as_uri(), imported=True)
+        key = analysis.result_key(self.audio)
+
+        @contextmanager
+        def loaded(folder, *, first=False):
+            with mock.patch('soundbox.rekordbox_db.db_available', return_value=False), \
+                    mock.patch.object(MainWindow, '_refresh_devices'):
+                win = MainWindow(isolated_dir=folder)
+            try:
+                win.lib = Library({track.track_id: track}, [], 'synthetic')
+                if first:
+                    win.settings['analysis_results'] = {key: deepcopy(self.record)}
+                    self.assertTrue(win._save_state())
+                win.tag_controller.configure(win.lib, False)
+                win.grid_controller.configure()
+                pb = win.player_bar
+                pb._track_id, pb._src_path = track.track_id, str(self.audio)
+                pb._pending_autoplay, pb._native_error = False, ''
+                pb.cue_panel._loaded = True
+                record = win.settings['analysis_results'][key]
+                pb._analysis_parts = analysis.playback_data({}, record, self.audio)
+                win.model = TrackModel([win._row_for(track)])
+                with mock.patch.object(pb.player, 'set_grid'), mock.patch.object(pb.player, 'set_cues'), \
+                        mock.patch.object(pb, '_update_transport'):
+                    yield win
+            finally:
+                win.shutdown()
+                win.close()
+                win.deleteLater()
+                self.app.processEvents()
+
+        def edit(win):
+            controller = win.prep_controller
+            self.assertTrue(win._edit_grid('halve'))
+            self.assertTrue(win._edit_grid('double'))
+            self.assertEqual(win.player_bar._bpm, 119.85)
+            self.wait_admission(controller)
+            self.assertFalse(controller.admission_error)
+            saved = StateRepository(win._state_repository.path).load()['settings']['analysis_results'][key]
+            self.assertEqual(saved['beats'], self.record['beats'])
+            self.assertEqual(saved['grid_draft']['beats'][0], [1, 227, 119.85])
+            self.assertEqual([(cue['kind'], cue['position_ms']) for cue in local_cues.cues(saved)],
+                             [('hot', 1234), ('memory', 227)])
+
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                folder = self.root / ('reopened' if restart else 'immediate')
+                with loaded(folder, first=True) as win:
+                    self.assertTrue(win._edit_local_cue(track, 'hot', 0, 'add', 1234))
+                    self.assertTrue(win.prep_controller.admission_pending)
+                    if not restart:
+                        edit(win)
+                        continue
+                    self.wait_admission(win.prep_controller)
+                with loaded(folder) as win:
+                    edit(win)
 
     def test_prep_field_updates_real_rows_without_reload_and_retains_failed_intent_for_retry(self):
         from desktop.app import MainWindow

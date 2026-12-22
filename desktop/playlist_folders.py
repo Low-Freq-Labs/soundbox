@@ -34,12 +34,16 @@ class PlaylistFoldersMixin:
             return False
         return invoke
 
-    def _local_import_capture(self,name):
+    def _local_playlist_token(self, name):
         if name not in self.custom:return None
         if not hasattr(self,'_local_import_tokens'):self._local_import_tokens:dict[str,object]={}
-        token=self._local_import_tokens.setdefault(name,object())
         # Membership edits replace lists; only durable removal/rename ends this
         # destination's lineage. Logical source permits compatible readbacks.
+        return self._local_import_tokens.setdefault(name,object())
+
+    def _local_import_capture(self,name):
+        token = self._local_playlist_token(name)
+        if token is None:return None
         return name,token,*self._local_edit_capture()[1:]
 
     def _local_import_current(self,captured,name):
@@ -79,6 +83,10 @@ class PlaylistFoldersMixin:
         from .browser_columns import KEY as column_key,local_changes
         old_columns=self.settings.get(column_key);had_columns=column_key in self.settings
         members = previous if custom is None else custom
+        local = getattr(getattr(self, '_state_committer', None), 'local', None)
+        if local is not None and local.pending_for(previous.keys() - members.keys()):
+            self._flash_status('Save pending for this playlist; retry the edit after saving', 8)
+            return False
         column_changes=local_changes(self,previous,members,icon_rename)
         nodes = folders.reconcile(members, nodes)
         if column_changes is not None:self.settings[column_key]=column_changes
@@ -223,7 +231,7 @@ class PlaylistFoldersMixin:
         except KeyError:
             self._flash_status('That '+kind+' has changed; select it again');return
         names = [n['playlist'] for n, _ in folders.walk([node]) if 'playlist' in n]
-        members = {name:tuple(self.custom[name]) for name in names}
+        members = {name: (self._local_playlist_token(name), tuple(self.custom[name])) for name in names}
         label = node['name'] if kind == 'folder' else key
         detail = f' and its {len(names)} playlist(s)' if kind == 'folder' and names else ''
         if QMessageBox.question(self, 'Delete '+kind,
@@ -234,7 +242,9 @@ class PlaylistFoldersMixin:
         try:siblings, index, reviewed = folders.locate(current, kind, key)
         except KeyError:
             self._flash_status('That '+kind+' has changed; select it again');return
-        if reviewed != node or any(tuple(self.custom.get(name, ())) != ids for name, ids in members.items()):
+        if reviewed != node or any(self._local_playlist_token(name) is not token
+                                   or tuple(self.custom.get(name, ())) != ids
+                                   for name, (token, ids) in members.items()):
             self._flash_status('That '+kind+' has changed; review it again before deleting');return
         siblings.pop(index)
         if self._commit_local_tree(current, {name:ids for name, ids in self.custom.items() if name not in names}):

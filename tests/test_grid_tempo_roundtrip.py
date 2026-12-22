@@ -18,7 +18,7 @@ from soundbox import analysis, prep_edits, rekordbox_db
 from soundbox import rekordbox_grid as grid
 from soundbox import rekordbox_grid_store as stores
 from soundbox import rekordbox_write as writes
-from soundbox.grid_tempo_intents import resolve_grid_gesture
+from soundbox.grid_tempo_intents import plan_grid_step, resolve_grid_gesture
 from soundbox.mutation_domain import freeze_private_json
 from soundbox.state_repository import read_state
 from tests import test_prep_grid_fast_path as prep_fixture
@@ -78,6 +78,34 @@ class NativeTempoTransactions(unittest.TestCase):
         _, half = self.apply('halve')
         self.assertEqual(grid.read_grid(half.dat)[0], grid.Beat(1, 9000, 933))
         return half
+
+    def test_inverse_half_replays_cold_on_both_sides_of_sql_commit(self):
+        case = self.case
+        original = grid.read_grid(case.store.snapshot().dat)
+        _, _, _, history, _ = plan_grid_step(original_rows(), 'halve', 0, {})
+        _, snapshot = self.apply('halve')
+        rows = [[b.number, b.time_ms, b.tempo / 100] for b in grid.read_grid(snapshot.dat)]
+        action, target, _, remaining, frame = plan_grid_step(rows, 'double', 0, history)
+        self.assertFalse(remaining)
+        self.assertIsNotNone(frame)
+        request = grid.InverseHalf('2', source_fixture.UID, snapshot.revision, action, target,
+                                   inverse=tuple(frame))
+        for phase, outcome in (('published-DAT', 'rolled-back'), ('after-commit', 'committed')):
+            def interrupt(at):
+                if at == phase:
+                    raise RuntimeError('interrupted inverse')
+            with mock.patch.object(stores, '_fault', side_effect=interrupt), \
+                    self.assertRaisesRegex(RuntimeError, 'interrupted inverse'):
+                case.store.apply(request, expected_after=prep_edits.digest(original_rows()))
+            case.store = stores.PilotGridStore(case.authority, case.root)
+            self.assertEqual(case.store.recover(), outcome)
+            self.assertIsNone(case.store.recover())
+            if outcome == 'rolled-back':
+                self.assertEqual(case.store.snapshot(), snapshot)
+        after = case.store.snapshot()
+        self.assertEqual(grid.read_grid(after.dat), original)
+        self.assertEqual(after.track['BPM'], 9000)
+        self.assertEqual(hashlib.sha256(self.audio.read_bytes()).hexdigest(), self.audio_sha)
 
     def assert_final_source(self, snapshot):
         case = self.case
@@ -234,6 +262,73 @@ class QueuedTempoIntentions(unittest.TestCase):
         self.assertEqual([op['id'] for op in self.controller.pending[0]['operations']], ids)
         self.finish_source()
         self.assertEqual(self.case.native.applied, ids)
+
+    def test_queued_reverse_nudges_restore_exact_opening_after_fractional_subdivision(self):
+        self.gesture('downbeat', 0)
+        self.settle_admission()
+        self.case.ready_selection()
+        self.gesture('double')
+        original = deepcopy(self.controller.grid_view('7')[0])
+        for delta in (-1, -150, -150, -150, 50, 150, 150, 100, 1):
+            self.gesture('shift', delta)
+        self.assertTrue(self.controller.state_lane.fast_pending('7'))
+        self.assertEqual(self.controller.grid_view('7')[0], original)
+        self.settle_admission()
+        job = read_state(self.case.repository.path)['settings'][prep_edits.KEY][0]
+        self.assertTrue(any(step.get('pickups') for step in job['operations']))
+        self.assertEqual(job['grid'], original)
+        self.case.finish_selected()
+        self.assertEqual([[b.number, b.time_ms, b.tempo / 100]
+                          for b in grid.read_grid(self.case.native.dat)], original)
+
+    def test_inverse_halves_restore_clipped_fractional_grid_through_queue_and_native_ack(self):
+        self.gesture('downbeat', 0)
+        self.gesture('bpm', 14397)
+        self.settle_admission()
+        self.case.ready_selection()
+        original = deepcopy(self.controller.grid_view('7')[0])
+        for _ in range(3):
+            self.gesture('halve')
+        self.gesture('shift', -1)
+        for _ in range(3):
+            self.gesture('double')
+        self.gesture('shift', 1)
+        self.assertEqual(self.controller.grid_view('7')[0], original)
+        self.settle_admission()
+        job = read_state(self.case.repository.path)['settings'][prep_edits.KEY][0]
+        self.assertEqual(sum('inverse' in op for op in job['operations']), 3)
+        self.assertEqual(job['grid'], original)
+        self.assertNotIn('halves', job)
+        self.case.finish_selected()
+        saved = grid.read_grid(self.case.native.dat)
+        self.assertEqual([[b.number, b.time_ms, b.tempo / 100] for b in saved], original)
+
+    def test_fast_grid_uses_projected_remainders_across_reversed_nudges(self):
+        self.gesture('bpm', 14397)
+        self.settle_admission()
+        self.case.ready_selection()
+        for action, value in (('halve', 0), ('halve', 0), ('shift', 1),
+                              ('double', 0), ('shift', -1), ('double', 0)):
+            self.gesture(action, value)
+        self.assertTrue(self.controller.state_lane.fast_pending('7'))
+        self.assertEqual(self.controller.grid_view('7')[1], 143.97)
+        self.settle_admission()
+        job = read_state(self.case.repository.path)['settings'][prep_edits.KEY][0]
+        self.assertEqual([op['value'] for op in job['operations']], [14397, 0, 0, 1, 0, -1, 14397])
+        self.case.finish_selected()
+        self.assertEqual({beat.tempo for beat in grid.read_grid(self.case.native.dat)}, {14397})
+
+    def test_deferred_fractional_double_restores_the_correct_long_lead_tempo(self):
+        self.enterContext(mock.patch('desktop.prep_state._BULK_GRID_ROWS', 32))
+        self.gesture('bpm', 18001)
+        self.gesture('halve')
+        self.gesture('double')
+        self.settle_admission()
+        job = read_state(self.case.repository.path)['settings'][prep_edits.KEY][0]
+        self.assertEqual([(op['operation'], op['value']) for op in job['operations']],
+                         [('bpm', 18001), ('halve', 0), ('bpm', 18001)])
+        self.case.finish_selected()
+        self.assertEqual({beat.tempo for beat in grid.read_grid(self.case.native.dat)}, {18001})
 
     def test_deferred_double_resolves_actual_predecessor_off_gui_and_keeps_original_request_profile(self):
         self.enterContext(mock.patch('desktop.prep_state._BULK_GRID_ROWS', 32))

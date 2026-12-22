@@ -11,13 +11,14 @@ import unittest
 from unittest import mock
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from soundbox import prep_edits
 from soundbox import rekordbox_cue_store as cues
 from soundbox import rekordbox_grid_store as grids
 from soundbox import rekordbox_tags as tags
 from soundbox import rekordbox_write as offline
 from soundbox.rekordbox_grid import Beat, GridEdit, read_grid
 from tests.test_rekordbox_grid import primary, container, section, content_file
-from tests.test_rekordbox_grid_proof import fixture
+from tests.test_rekordbox_grid_proof import fixture, half_time_mp3_grid
 from tests.test_pcm_endpoint import wave_bytes
 
 UID = '11111111-2222-4333-8444-555555555555'
@@ -119,6 +120,48 @@ class GridSourceTransactions(unittest.TestCase):
             self.assertEqual(plan.call_count, 2)
         self.assertEqual(self.dat_path.read_bytes(), self.dat)
         self.assertEqual(self.ext_path.read_bytes(), self.ext)
+
+    def test_null_initial_revision_recovers_as_one_and_increments_next_edit(self):
+        conn = offline._connect(self.source)
+        try:
+            conn.execute("UPDATE djmdContent SET TrackInfoUpdated=NULL WHERE ID='2'")
+        finally:
+            conn.close()
+        self.crash('halve', 'after-commit', wal=True, value=0)
+        self.store = grids.PilotGridStore(self.authority, self.root)
+        self.assertEqual(self.store.recover(), 'committed')
+        saved = self.store.snapshot()
+        self.assertEqual((saved.track['TrackInfoUpdated'], saved.track['BPM']), ('1', 4500))
+        self.assertEqual({b.tempo for b in read_grid(saved.dat)}, {4500})
+        self.assertTrue(self.store.apply(self.request('double', 0)))
+        self.assertEqual(self.store.snapshot().track['TrackInfoUpdated'], '2')
+
+    def test_clipped_shift_preserves_the_exact_prefix_through_cold_recovery(self):
+        from soundbox.rekordbox_grid import PickupShift
+        starts = read_grid(self.dat)
+        delta = 1500
+        prefix = tuple((b.time_ms - delta, b.tempo) for b in starts if b.time_ms < delta)
+        for offset, phase in ((-delta, 'journal-ready'), (delta, 'after-commit'), (delta, 'decision-durable')):
+            request = PickupShift('2', UID, self.store.snapshot().revision, 'shift', offset, pickups=prefix)
+            def stop(point):
+                if point == phase:
+                    raise RuntimeError('interrupted shift')
+            with mock.patch.object(grids, '_fault', side_effect=stop), self.assertRaisesRegex(
+                    RuntimeError, 'interrupted shift'):
+                self.store.apply(request)
+            self.store = grids.PilotGridStore(self.authority, self.root)
+            if phase == 'after-commit':
+                # File-only shifts have identical SQL on both sides.
+                self.assertEqual(self.store.recover(), 'rolled-back')
+                self.assertEqual(self.store.snapshot().revision, request.revision)
+            elif offset < 0:
+                self.assertEqual(self.store.recover(), 'rolled-back')
+                self.assertTrue(self.store.apply(request))
+                self.assertEqual(read_grid(self.store.snapshot().dat)[0].time_ms,
+                                 starts[len(prefix)].time_ms - delta)
+            else:
+                self.assertEqual(self.store.recover(), 'committed')
+        self.assertEqual(read_grid(self.store.snapshot().dat), starts)
 
     def test_successful_grid_save_reconstructs_once_then_independently_recovers(self):
         request = self.request()
@@ -330,6 +373,62 @@ class GridSourceTransactions(unittest.TestCase):
         self.authority = replace(self.authority, schema_sha256=schema, manual_bpm_accepted=True)
         self.store = grids.PilotGridStore(self.authority, self.root)
 
+    def half_time_fixture(self):
+        conn = offline._connect(self.source)
+        try:
+            conn.execute("UPDATE djmdContent SET FileType=1, BPM=15000 WHERE ID='2'")
+        finally:
+            conn.close()
+        self.dat, self.ext = half_time_mp3_grid()
+        self.dat_path.write_bytes(self.dat)
+        self.ext_path.write_bytes(self.ext)
+        self.enable_manual_bpm()
+
+    def test_half_time_target_preserves_evidence_and_rejects_a_stale_explicit_request(self):
+        self.half_time_fixture()
+        before = self.store.snapshot()
+        for op, value in (('halve', 0), ('bpm', 14000), ('shift', -1), ('downbeat', 7510)):
+            with self.subTest(op=op), self.assertRaises(offline.WriteProofError):
+                self.store.apply(self.request(op, value))
+            self.assertEqual(self.store.snapshot(), before)
+            self.assertFalse(self.store.journal.exists())
+        request = self.request('double', 0)
+        with self.assertRaises(offline.ConflictError):
+            self.store.apply(request, expected_after='0' * 64)
+        conn = offline._connect(self.source)
+        try:
+            conn.execute("UPDATE djmdContent SET BPM=14999 WHERE ID='2'")
+        finally:
+            conn.close()
+        with self.assertRaises(offline.ConflictError):
+            self.store.apply(request)
+        self.assertEqual(self.dat_path.read_bytes(), before.dat)
+        self.assertEqual(self.ext_path.read_bytes(), before.ext)
+        self.assertFalse(self.store.journal.exists())
+
+    def test_half_time_double_survives_wal_recovery_then_bar_shift_halve_and_double(self):
+        self.half_time_fixture()
+        before = self.store.snapshot()
+        for phase in ('published-EXT', 'after-commit'):
+            self.crash('double', phase, wal=True)
+            self.store = grids.PilotGridStore(self.authority, self.root)
+            if phase == 'published-EXT':
+                self.assertEqual(self.store.recover(), 'rolled-back')
+                self.assertEqual(self.store.snapshot(), before)
+            else:
+                self.assertEqual(self.store.recover(), 'committed')
+        after = self.store.snapshot()
+        self.assertEqual(after.content_file, before.content_file)
+        self.assertEqual(after.track['BPM'], before.track['BPM'])
+        self.assertEqual(len(read_grid(after.dat)), 573)
+        for op, value, bpm in (('downbeat', 7510, 15000), ('shift', -1, 15000),
+                               ('halve', 0, 7500), ('shift', 1, 7500), ('double', 0, 15000)):
+            self.assertTrue(self.store.apply(self.request(op, value)))
+            after = self.store.snapshot()
+            self.assertEqual(after.track['BPM'], bpm)
+            self.assertEqual({b.tempo for b in read_grid(after.dat)}, {bpm})
+        self.assertEqual(self.extra_path.read_bytes(), b'never touch this companion')
+
     def ambiguous_fixture(self):
         audio = self.base / 'synthetic.wav'
         audio.write_bytes(wave_bytes())
@@ -346,6 +445,111 @@ class GridSourceTransactions(unittest.TestCase):
         self.ext_path.write_bytes(self.ext)
         self.enable_manual_bpm()
         return audio
+
+    def fractional_double_fixture(self):
+        audio = self.base / 'fractional.wav'
+        audio.write_bytes(wave_bytes(frames=48049, rate=48000))
+        conn = offline._connect(self.source)
+        conn.execute("UPDATE djmdContent SET FolderPath=?, BPM=12000 WHERE ID='2'", (str(audio),))
+        conn.close()
+        self.dat = primary((Beat(1, 12000, 1), Beat(2, 12000, 501), Beat(3, 12000, 1001)))
+        self.ext = container(section(b'PQT2', bytes.fromhex('000000000100000200000000') + bytes(32), 56),
+                             section(b'PWV3', struct.pack('>III', 1, 151, 0x960000) + bytes(151), 24))
+        self.dat_path.write_bytes(self.dat)
+        self.ext_path.write_bytes(self.ext)
+        return audio
+
+    def test_exact_waveform_boundary_plus_one_frame_replays_but_two_frames_conflict(self):
+        audio = self.fractional_double_fixture()
+        self.dat_path.write_bytes(primary((Beat(1, 12000, 0), Beat(2, 12000, 500), Beat(3, 12000, 1000))))
+        self.ext_path.write_bytes(container(
+            section(b'PQT2', bytes.fromhex('000000000100000200000000') + bytes(32), 56),
+            section(b'PWV3', struct.pack('>III', 1, 150, 0x960000) + bytes(150), 24)))
+        before = self.store.snapshot()
+        audio.write_bytes(wave_bytes(frames=48002, rate=48000))
+        with self.assertRaisesRegex(offline.WriteProofError, 'disagrees'):
+            self.store.apply(self.request('double', 0))
+        self.assertEqual(self.store.snapshot(), before)
+        audio.write_bytes(wave_bytes(frames=48001, rate=48000))
+        self.crash('double', 'after-commit', wal=True)
+        reopened = grids.PilotGridStore(self.authority, self.root)
+        self.assertEqual(reopened.recover(), 'committed')
+        self.assertEqual([b.time_ms for b in read_grid(reopened.snapshot().dat)], [0, 250, 500, 750, 1000])
+
+    def test_restored_hundredth_survives_rollback_and_committed_recovery(self):
+        self.fractional_double_fixture()
+        before = self.store.snapshot()
+        for phase in ('published-DAT', 'after-commit'):
+            self.crash('double', phase, wal=True, value=24001)
+            self.store = grids.PilotGridStore(self.authority, self.root)
+            if phase == 'published-DAT':
+                self.assertEqual(self.store.recover(), 'rolled-back')
+                self.assertEqual(self.store.snapshot(), before)
+            else:
+                self.assertEqual(self.store.recover(), 'committed')
+        after = self.store.snapshot()
+        self.assertEqual(after.track['BPM'], 24001)
+        self.assertEqual([(b.time_ms, b.tempo) for b in read_grid(after.dat)],
+                         [(ms, 24001) for ms in (1, 251, 501, 751, 1001)])
+
+    def test_double_at_fractional_end_crash_recovery_and_left_nudge(self):
+        audio = self.fractional_double_fixture()
+        original = audio.read_bytes()
+        before = self.store.snapshot()
+        for phase in ('published-DAT', 'after-commit'):
+            self.crash('double', phase, wal=True)
+            self.store = grids.PilotGridStore(self.authority, self.root)
+            if phase == 'published-DAT':
+                self.assertEqual(self.store.recover(), 'rolled-back')
+                self.assertEqual(self.store.snapshot(), before)
+            else:
+                self.assertEqual(self.store.recover(), 'committed')
+        current = self.store.snapshot()
+        receipt = json.loads(self.store.completed.read_bytes())
+        self.assertEqual(receipt['exact_pcm_end']['format'], 'pcm-wave-frames-v1')
+        self.assertEqual(current.track['BPM'], 24000)
+        self.assertEqual([b.time_ms for b in read_grid(current.dat)], [1, 251, 501, 751, 1001])
+        self.assertTrue(self.store.apply(self.request('shift', -2)))
+        self.assertEqual([b.time_ms for b in read_grid(self.store.snapshot().dat)], [249, 499, 749, 999])
+        self.assertEqual(audio.read_bytes(), original)
+
+    def test_alias_double_binds_canonical_audio_and_stops_on_redirect_during_recovery(self):
+        audio = self.fractional_double_fixture()
+        link = self.base / 'library'
+        link.symlink_to(audio.parent, target_is_directory=True)
+        conn = offline._connect(self.source)
+        conn.execute("UPDATE djmdContent SET FolderPath=? WHERE ID='2'", (str(link / audio.name),))
+        conn.close()
+        self.store = grids.PilotGridStore(self.authority, self.root, audio_path=audio)
+        record = self.prepared_record('double', 0)
+        self.assertEqual(record['exact_pcm_end']['path'], str(audio))
+        self.assertEqual(record['exact_pcm_end']['frames'], 48049)
+        link.unlink()
+        other = self.base / 'other'
+        other.mkdir()
+        (other / audio.name).write_bytes(audio.read_bytes())
+        link.symlink_to(other, target_is_directory=True)
+        cold = grids.PilotGridStore(self.authority, self.root)
+        with self.assertRaises(offline.RecoveryRequired):
+            cold.recover()
+        self.assertTrue(cold.journal.exists())
+        self.assertEqual(self.dat_path.read_bytes(), self.dat)
+        link.unlink()
+        link.symlink_to(audio.parent, target_is_directory=True)
+        self.assertEqual(cold.recover(), 'rolled-back')
+
+    def test_tempo_preview_mismatch_stops_before_publication_or_sql(self):
+        self.fractional_double_fixture()
+        before = self.state()
+        request = self.request('double', 0)
+        rows = [[1, 1, 120.0], [2, 501, 120.0], [3, 1001, 120.0]]
+        preview = prep_edits.grid_edit(rows, 'double', 0, 48049 / 48000, native=True)
+        with self.assertRaisesRegex(offline.ConflictError, 'pending grid intention'):
+            self.store.apply(request, expected_after=prep_edits.digest(preview[:-1]))
+        self.assertFalse(self.store.journal.exists())
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.dat_path.read_bytes(), self.dat)
+        self.assertTrue(self.store.apply(request, expected_after=prep_edits.digest(preview)))
 
     def test_exact_pcm_eof_save_and_wal_recovery_preserve_audio_and_metadata_contract(self):
         audio = self.ambiguous_fixture()

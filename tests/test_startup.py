@@ -74,6 +74,11 @@ original_ready = Startup._state_ready
 def state_ready(self, prepared):
     global returned
     window_type = self.runtime[0].MainWindow
+    original_restore = window_type._restore_startup_library
+    def restore(window):
+        phases.append(('library', returned, window.isVisible()))
+        return original_restore(window)
+    window_type._restore_startup_library = restore
     original_finish = window_type._finish_window_preparation
     def finish(window):
         phases.append(('settings', returned, window.isVisible()))
@@ -113,7 +118,7 @@ assert report.get('rows') == 3740, report
 assert report['settings'] == 6 and report['artwork'] and report['prepared_released'], report
 assert report['splash_closed'] and report['ticks'] >= 2, report
 assert report['max_gap'] < 2.0, report
-assert phases == [('constructed', False, False), ('settings', True, False)], phases
+assert phases == [('constructed', False, False), ('library', True, False), ('settings', True, False)], phases
 from soundbox.state_repository import read_state
 after = read_state(root / 'library.json')
 for key in ('custom', 'title_overrides', 'artist_overrides', 'artist_aliases', 'imported'):

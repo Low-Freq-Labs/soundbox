@@ -63,6 +63,7 @@
         "test_rekordbox_grid_proof",
         "test_prep_edit_pressure",
         "test_prep_edit_journeys",
+        "test_prep_grid_fast_path.PrepGridFastPath.test_first_set_after_restart_recovers_prepared_double_and_survives_another_restart",
         "test_prep_edit_stress_journey"
       ]
     },
@@ -266,6 +267,7 @@
       "name": "Device session boundaries",
       "proves": "Generated stock catalogs and pending intentions across planning, copy, readback, cancellation and durable acknowledgement.",
       "selectors": [
+        "test_ipod_session_matrix.IpodSessionMatrix.test_dual_cancel_reconnect_sync_and_compare_apple_and_rockbox_occurrences",
         "test_ipod_session_matrix.IpodSessionMatrix.test_writer_cancel_before_release",
         "test_ipod_session_matrix.IpodSessionMatrix.test_writer_cancel_after_release",
         "test_ipod_session_matrix.IpodSessionMatrix.test_writer_success",

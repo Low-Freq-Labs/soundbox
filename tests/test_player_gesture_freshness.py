@@ -1,14 +1,84 @@
-"""Real transport/gesture controls over a silent fake deck; no audio or sources."""
+"""Transport gestures and their prep intentions on a silent deck without sources."""
+import json
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication
 
 from desktop.native_deck import PlaybackState
 from desktop.player import PlayerBar
+from soundbox import prep_edits
+
+
+class CueEndpoint(unittest.TestCase):
+    def job(self, duration, cues=()):
+        return dict(version=2, id='11111111-2222-4333-8444-555555555555',
+            track_id='A', path='/synthetic/A.wav', epoch=[0] * 5,
+            native_ready=True, sha256='', duration=duration, source='/synthetic/master.db',
+            library_id='test', grid=[[1, 0, 120.0], [2, 500, 120.0], [3, 1000, 120.0]],
+            cues=prep_edits.cues(cues), operations=[], prepared=None, error='')
+
+    def test_native_rounded_cue_survives_grid_and_cue_queue_without_extending_capture(self):
+        duration = 3_795_642 / 44_100
+        self.assertLess(duration * 1000, 86069)
+        self.assertEqual(round(duration * 1000), 86069)
+        job = self.job(duration, [dict(kind='hot', slot=4, position_ms=86069),
+            dict(kind='memory', slot=0, position_ms=80000, type='loop', end_ms=86069)])
+        shifted = prep_edits.operation(job, 'grid', 'shift', -1)
+        added = prep_edits.operation(shifted, 'cue', 'add', page='hot', slot=1, position=86068)
+        restored = prep_edits.validate(json.loads(json.dumps([added])))[0]
+        self.assertEqual(restored['cues'][1:], job['cues'])
+        self.assertEqual(restored['grid'], [[2, 499, 120.0], [3, 999, 120.0]])
+        with self.assertRaisesRegex(ValueError, 'outside the loaded audio'):
+            prep_edits.operation(shifted, 'cue', 'add', page='hot', slot=1, position=86069)
+        restored['operations'][-1]['position'] = 86069
+        with self.assertRaisesRegex(ValueError, 'Invalid pending prep operation'):
+            prep_edits.validate([restored])
+        shifted['cues'][0]['position_ms'] = 86070
+        with self.assertRaisesRegex(ValueError, 'Invalid pending cue'):
+            prep_edits.validate([shifted])
+
+    def test_integral_cue_time_survives_seconds_conversion_and_queue_reload(self):
+        duration = 257.28
+        self.assertLess(duration * 1000, 257280)
+        job = prep_edits.operation(self.job(duration), 'cue', 'add',
+                                   page='memory', slot=0, position=257280)
+        restored = prep_edits.validate(json.loads(json.dumps([job])))[0]
+        self.assertEqual(restored['cues'][0]['position_ms'], 257280)
+        with self.assertRaisesRegex(ValueError, 'outside the loaded audio'):
+            prep_edits.operation(job, 'cue', 'add', page='hot', slot=0, position=257281)
+
+    def test_rounded_playhead_and_grid_row_cannot_place_cue_beyond_audio(self):
+        # A final frame at 171428.594 ms rounds up on both the deck clock
+        # and the grid. Only the earlier grid row is valid for Quantize.
+        seconds = 7_560_001 / 44_100
+        deck = SimpleNamespace(position=lambda: 171429, synchronize=lambda: None,
+                               prep_duration_seconds=lambda: seconds)
+        bar = SimpleNamespace(player=deck, _track_id='A', _src_path='A.wav',
+            _analysis_generation=1, _pending_autoplay=False, _native_error='',
+            cue_panel=SimpleNamespace(_loaded=True), _dur=171429,
+            _beat_grid=[171000, 171429, 171858], quantize_enabled=False)
+        captured = PlayerBar.capture_cue_position(bar)
+        self.assertEqual(captured, 171428)
+        self.assertLessEqual(captured, seconds * 1000)
+        self.assertEqual(PlayerBar.quantize_cue_position(bar, 171429), captured)
+        bar.quantize_enabled = True
+        for ms in (171300, captured, 171429):
+            self.assertEqual(PlayerBar.quantize_cue_position(bar, ms), 171000)
+        bar._beat_grid = [171429]
+        self.assertEqual(PlayerBar.quantize_cue_position(bar, 171429), captured)
+        # An exact whole millisecond can be one floating-point step low.
+        seconds = 1.001
+        bar._dur = 1001
+        bar._beat_grid = [500, 1001]
+        deck.position = lambda: 1001
+        self.assertEqual(PlayerBar.capture_cue_position(bar), 1001)
+        self.assertEqual(PlayerBar.quantize_cue_position(bar, 999), 1001)
+        deck.position = lambda: 1002
+        self.assertIsNone(PlayerBar.capture_cue_position(bar))
 
 
 class Deck:
@@ -85,6 +155,178 @@ class _PlayerFixture:
 
 
 class PlayerGestureFreshness(_PlayerFixture, unittest.TestCase):
+    def test_jump_repeat_during_source_fade_cannot_cancel_replacement(self):
+        for direction in (-1, 1):
+            with self.subTest(direction=direction):
+                pb, deck = self.player(True)
+                pb._beat_grid = list(range(0, 60_000, 500))
+                pb._jump_beats = 4
+                pb._waveform_ready = True
+                existing = set(pb.findChildren(QTimer))
+                release = pb.begin_beat_jump(direction)
+                timer, = [t for t in pb.findChildren(QTimer) if t not in existing and t.isActive()]
+                with mock.patch.object(pb, 'isActiveWindow', return_value=True):
+                    timer.timeout.emit()
+                    self.assertEqual(deck.pos, 20_000 + 4_000 * direction)
+                    callbacks = []
+                    del pb._animate_gain
+                    deck.ramp_gain = lambda _end, _duration, done: callbacks.append(done)
+                    cancelled = mock.Mock()
+                    pb.play_track('B', '/synthetic/B.wav', autoplay=None, on_cancelled=cancelled)
+                    self.assertTrue(pb._pause_pending)
+                    timer.timeout.emit()
+                    self.assertFalse(timer.isActive())
+                    release()
+                    callbacks.pop(0)()
+                    cancelled.assert_not_called()
+                    self.assertEqual(pb.current_track(), 'B')
+
+    def test_grid_key_repeat_stops_at_load_reservation_before_track_id_changes(self):
+        from desktop.app import MainWindow
+        for direction in ('left', 'right'):
+            with self.subTest(direction=direction):
+                host = QObject()
+                host.player_bar, _deck = self.player(False)
+                host._space_should_play = lambda _focus: True
+                host._edit_grid = mock.Mock(return_value=True)
+                release = MainWindow._dispatch_keyboard_action(host, 'grid.' + direction)
+                timer, = host.findChildren(QTimer)
+                timer.timeout.emit()
+                self.assertEqual(host._edit_grid.call_args_list, [mock.call(direction, track_id='A')] * 2)
+                host.player_bar.reserve_load_request()
+                timer.timeout.emit()
+                self.assertFalse(timer.isActive())
+                self.assertEqual(host._edit_grid.call_count, 2)
+                release()
+                self.app.sendPostedEvents(timer, QEvent.DeferredDelete)
+
+    def test_key_release_from_outgoing_song_cannot_end_new_pointer_audition(self):
+        for kind in ('hot', 'memory', 'session'):
+            with self.subTest(kind=kind):
+                pb, deck = self.player(False)
+                pb._waveform_ready = True
+                release = self.hold_keyboard_cue(pb, kind)
+                cues = [] if kind == 'session' else [dict(kind=kind, slot=0, position_ms=11_111)]
+                pb.play_track('B', '/synthetic/B.wav', autoplay=False, cues=cues)
+                pb._pending_start_ms = 11_111
+                pb._waveform_ready = True
+                pb._on_dur(90_000)
+                self.assertEqual(pb.current_track(), 'B')
+                if kind == 'session':
+                    pb._set_session_cue(11_111)
+                    button = pb.cue_btn
+                else:
+                    panel = pb.cue_panel
+                    panel.pages.setCurrentIndex(int(kind == 'memory'))
+                    button = (panel.hot_slots if kind == 'hot' else panel.memory_slots)[0]
+                self.assertFalse(button.isDown())
+                button.setDown(True)
+                button.pressed.emit()
+                self.assertTrue(pb._cue_preview_active)
+                release()
+                self.assertTrue(button.isDown())
+                self.assertEqual(deck.state, PlaybackState.PLAYING)
+                button.setDown(False)
+                button.released.emit()
+                self.assertEqual(deck.state, PlaybackState.PAUSED)
+                self.assertEqual(deck.pos, 11_111)
+
+    def hold_keyboard_cue(self, pb, kind):
+        from desktop.app import MainWindow
+        keyboard = SimpleNamespace(player_bar=pb, _keyboard_router=SimpleNamespace(held={}))
+        pb._update_transport()
+        pb._set_session_cue(10_000)
+        if kind == 'session':
+            return MainWindow._dispatch_keyboard_action(keyboard, 'transport.cue')
+        panel = pb.cue_panel
+        panel.set_cues([dict(kind=kind, slot=0, position_ms=10_000)])
+        panel.pages.setCurrentIndex(int(kind == 'memory'))
+        release = MainWindow._dispatch_keyboard_action(keyboard, 'cues.slot.0')
+        panel.toggle_page()
+        return release
+
+    def test_keyboard_cue_release_cannot_undo_new_seek_jump_or_waveform_grab(self):
+        for kind in ('session', 'hot', 'memory'):
+            for moving in ('paused', 'latched', 'playing'):
+                for command in ('seek', 'jump', 'grab'):
+                    with self.subTest(kind=kind, moving=moving, command=command):
+                        pb, deck = self.player(moving == 'playing')
+                        deck.synchronize = mock.Mock()
+                        deck.position = lambda current=deck: round(current.pos)
+                        release = self.hold_keyboard_cue(pb, kind)
+                        self.assertTrue(pb._cue_preview_active)
+                        self.assertEqual(deck.pos, 10_000)
+                        if moving == 'latched':
+                            pb.play_btn.click()
+                        if command == 'seek':
+                            target = 15_567
+                            pb.seek_ms(target)
+                        elif command == 'jump':
+                            pb._beat_grid = [10_000, 10_510, 11_066, 11_613, 12_154]
+                            pb._jump_beats = 4
+                            target = 12_154
+                            pb._beat_jump(1)
+                        else:
+                            target = 30_000
+                            self.grab(pb, True)
+                            release()
+                            self.assertTrue(pb.wave.is_dragging())
+                            self.release(pb, True)
+                        before = list(deck.positions)
+                        release()
+                        self.assertEqual(deck.positions, before)
+                        self.assertEqual(deck.pos, target)
+                        self.assertEqual(pb.wave._position_ms, target)
+                        self.assertEqual(pb.capture_grid_position(), target)
+                        plays = moving == 'latched' or (kind == 'hot' and moving == 'playing')
+                        self.assertEqual(deck.state == PlaybackState.PLAYING, plays)
+                        self.assertEqual(pb._wants_ordinary_playback(), plays)
+                        self.assertFalse(pb._cue_preview_active)
+                        self.assertFalse(pb.cue_panel._pressed_controls)
+
+    def test_outgoing_cue_release_during_source_fade_cannot_cancel_next_load(self):
+        for kind in ('session', 'hot', 'memory'):
+            for latched in (False, True):
+                with self.subTest(kind=kind, latched=latched):
+                    pb, deck = self.player(False)
+                    release = self.hold_keyboard_cue(pb, kind)
+                    if latched:
+                        pb.play_btn.click()
+                    callbacks = []
+                    del pb._animate_gain
+                    deck.ramp_gain = lambda _end, _duration, done: callbacks.append(done)
+                    cancelled = mock.Mock()
+                    pb.play_track('B', '/synthetic/B.wav', autoplay=None, on_cancelled=cancelled)
+                    self.assertEqual(pb.current_track(), 'A')
+                    self.assertTrue(pb._pause_pending)
+                    release()
+                    callbacks.pop(0)()
+                    cancelled.assert_not_called()
+                    self.assertEqual(pb.current_track(), 'B')
+                    pb._pending_start_ms = 1_234
+                    pb._waveform_ready = True
+                    pb._on_dur(90_000)
+                    self.assertEqual(deck.pos, 1_234)
+                    self.assertEqual(deck.state == PlaybackState.PLAYING, latched)
+                    self.assertFalse(pb._cue_preview_active)
+
+    def test_seek_before_first_preview_poll_stops_refill_and_keeps_new_cue_anchor(self):
+        pb, _ = self.player(False)
+        deck = RefillDeck()
+        pb.player = deck
+        release = self.hold_keyboard_cue(pb, 'memory')
+        self.assertTrue(deck.requested)
+        pb.seek_ms(18_700)
+        deck.refill()
+        self.assertFalse(deck.requested)
+        release()
+        self.assertEqual(deck.pos, 18_700)
+        self.assertEqual(deck.state, PlaybackState.PAUSED)
+        pb._cue_press()
+        self.assertEqual(pb._cue_ms, 18_700)
+        self.assertFalse(deck.requested)
+        pb._cue_release()
+
     def test_secondary_buttons_do_not_start_transport_drag_or_change_waveform_zoom(self):
         for button in (Qt.RightButton,Qt.MiddleButton):
             for x,y in ((300,100),(300,10),(50,40),(20,40)):
@@ -494,6 +736,29 @@ class CompleteDeckLoading(_PlayerFixture, unittest.TestCase):
         pb._on_analysis_overview(pb._src_path, pb._analysis_path, pb._analysis_generation,
             {**detail, '_overview_heights':b'\x80\xff', '_overview_rgb':b'\x0e\0\0'*2})
         pb._on_analysis_detail(pb._src_path, pb._analysis_path, pb._analysis_generation, detail)
+
+    def test_seek_during_first_cue_before_surface_keeps_position_and_only_ordinary_play(self):
+        for kind in ('session', 'hot', 'memory'):
+            for autoplay in (False, True):
+                with self.subTest(kind=kind, autoplay=autoplay):
+                    pb, deck, ready = self.pending(autoplay)
+                    if kind == 'session':
+                        pb._cue_press()
+                    else:
+                        pb._marker_cue_press(kind, 0, 8_000)
+                    pb.seek_ms(16_666)
+                    self.assertEqual(deck.pos, 16_666)
+                    self.assertFalse(ready)
+                    self.assertEqual(deck.plays, 0)
+                    if kind == 'session':
+                        pb._cue_release()
+                    else:
+                        pb._marker_cue_release(kind, 0)
+                    self.complete(pb)
+                    self.assertEqual(ready, [True])
+                    self.assertEqual(deck.pos, 16_666)
+                    self.assertEqual(pb.wave._position_ms, 16_666)
+                    self.assertEqual(deck.plays, int(autoplay and kind == 'hot'))
 
     def test_manifest_decoder_and_overview_never_start_before_complete_detail(self):
         for autoplay in (False,True):

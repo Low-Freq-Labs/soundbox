@@ -59,6 +59,135 @@ class IpodSessionMatrix(unittest.TestCase):
     def test_pending_sync_still_refuses_unverified_managed_links(self):
         self._exercise('writer', 'refuse')
 
+    def test_dual_cancel_reconnect_sync_and_compare_apple_and_rockbox_occurrences(self):
+        import json
+        import wave
+        from soundbox import dual_ipod
+        from soundbox.manifest import playlist_key
+
+        fixture = integration.NativeTargetIntegration()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        w, manager = fixture.window, fixture.manager
+        path, sibling = fixture.paths
+        root = Path(path)
+        firmware = root / '.rockbox'
+        firmware.mkdir()
+        config = firmware / 'config.cfg'
+        config.write_text('volume: -21\n')
+        profile = replace(w._device_profiles[path], kind='dual_boot', has_rockbox=True,
+                          rockbox_export=True, library_persistent_id=read_stock_ipod_header(path).library_persistent_id)
+        w._device_profiles[path] = profile
+        label, free, drift, _ = w._usb_device_rows[path]
+        w._usb_device_rows[path] = (label, free, drift, profile)
+        self.enterContext(mock.patch('desktop.stock_catalog_sync.device_fs', return_value='msdos'))
+        self.enterContext(mock.patch('desktop.stock_catalog_sync.device_facts',
+            side_effect=lambda device, **_options: fixture.facts[str(device)]))
+
+        def read():
+            ready = []
+            w._read_stock_device_view(path, profile, after_result=ready.append)
+            fixture.until(lambda: bool(ready))
+            self.assertEqual(ready, [None])
+
+        read()
+        original = manager.get(path)
+        database = root / 'iPod_Control/iTunes/iTunesDB'
+        prior = database.read_bytes()
+        entered, release = Event(), Event()
+        fixture.releases.append(release)
+        commit = dual_ipod.commit_dual_ipod_sync
+
+        def held(plan, **kwargs):
+            entered.set()
+            if not release.wait(7):
+                raise AssertionError('Held composite writer never released')
+            return commit(plan, **kwargs)
+
+        playlist = fixture.fixture.playlist
+        sources = {key: track.path.read_bytes() for key, track in w.lib.tracks_by_id.items()}
+        with mock.patch.object(dual_ipod, 'commit_dual_ipod_sync', side_effect=held):
+            w._begin_dual_ipod_sync(path, [playlist], preconfirmed=True, confirmed=True)
+            fixture.until(entered.is_set)
+            manager.cancel(path)
+            release.set()
+            fixture.until(lambda: original.request is None and not original.busy)
+        self.assertEqual(database.read_bytes(), prior)
+        self.assertEqual(config.read_text(), 'volume: -21\n')
+        self.assertFalse(list((root / 'Playlists').glob('*.m3u8')))
+        self.assertTrue(manager.needs_sync(path))
+        self.assertFalse(manager.needs_sync(sibling))
+        target = self._reconnect_across_profiles(fixture, path, profile)
+        self.assertIsNot(target, original)
+        playlist.keys = ['new', 'old', 'new']
+        self.assertEqual(manager.resume_selection(path)[0].keys, playlist.keys)
+        w._sync_device(path)
+        fixture.until(lambda: target.request is None and not target.busy and target.result is not None)
+        self.assertNotIsInstance(target.result, Exception, fixture.messages)
+        self.assertFalse(manager.needs_sync(path))
+        self.assertFalse(read_state(w._state_repository.path)['settings'].get(PENDING))
+        catalog = read_ipod(path)
+        files = {row['trackID']: Path(*row['location'].strip(':').split(':'))
+                 for row in get_ipod_tracks(catalog)}
+        manifest = json.loads((root / '.soundbox/manifest.json').read_bytes())
+        exported = manifest['playlists'][playlist_key(playlist)]
+        self.assertEqual(exported['name'], playlist.name)
+        self.assertEqual(exported['tracks'], playlist.keys)
+        self.assertIn(exported['native_device_name'], [p.get('Title') for p in catalog['mhlp']])
+        native = next(row for row in catalog['mhlp'] if row.get('Title') == exported['native_device_name'])
+        apple = [files[item['trackID']] for item in native['items']]
+        rockbox_file, = (root / 'Playlists').glob('*.m3u8')
+        rockbox = [Path(line.lstrip('/')) for line in rockbox_file.read_text('utf-8-sig').splitlines()
+                   if line and not line.startswith('#')]
+        self.assertEqual(rockbox, apple)
+        # Composite exports may tag the WAVE container. Verify the decoded
+        # samples, format, ordering and duplicate reference independently.
+        def pcm(file):
+            with wave.open(str(file)) as audio:
+                return audio.getparams(), audio.readframes(audio.getnframes())
+
+        self.assertEqual(len(apple), 3)
+        self.assertEqual(apple[0], apple[2])
+        self.assertNotEqual(apple[0], apple[1])
+        self.assertEqual([pcm(root / item) for item in apple],
+                         [pcm(w.lib.tracks_by_id[key].path) for key in playlist.keys])
+        self.assertEqual({key: track.path.read_bytes() for key, track in w.lib.tracks_by_id.items()}, sources)
+        self.assertIn('volume: -21', config.read_text())
+        self.assertEqual((Path(sibling) / database.relative_to(root)).read_bytes(), prior)
+
+    def _reconnect_across_profiles(self, fixture, path, original):
+        from soundbox.device_operations import DeviceSessionIdentity
+
+        w, manager = fixture.window, fixture.manager
+        pending = read_state(w._state_repository.path)['settings'][PENDING]
+        root = Path(path)
+        firmware = root / '.rockbox'
+        parked = root / 'offline-firmware'
+        dual = original.kind == 'dual_boot'
+        other = replace(original, kind='stock_ipod' if dual else 'dual_boot',
+                        has_rockbox=not dual, rockbox_export=not dual)
+        for profile in (other, original):
+            w._device_coordinator.disconnect(path)
+            if profile.has_rockbox:
+                if parked.exists():
+                    parked.rename(firmware)
+                else:
+                    firmware.mkdir()
+            else:
+                firmware.rename(parked)
+            w._device_profiles[path] = profile
+            label, free, drift, _ = w._usb_device_rows[path]
+            w._usb_device_rows[path] = (label, free, drift, profile)
+            w._device_coordinator.observe(DeviceSessionIdentity(path, root.stat().st_dev))
+            ready = []
+            manager.read(path, profile, after_result=ready.append)
+            fixture.until(lambda: bool(ready))
+            self.assertEqual(ready, [None])
+            self.assertEqual(manager.needs_sync(path), profile == original)
+            self.assertEqual(bool(manager.resume_selection(path)), profile == original)
+            self.assertEqual(read_state(w._state_repository.path)['settings'][PENDING], pending)
+        return manager.get(path)
+
     def _exercise(self, boundary, outcome):
         for count in (1, 2):
             with self.subTest(additions=count):
@@ -222,6 +351,7 @@ class IpodSessionMatrix(unittest.TestCase):
                 check_disk([], [first])
                 self.assertEqual(copies, [1])
                 return
+            target = self._reconnect_across_profiles(fixture, path, profile)
             window._sync_device(path)
             fixture.until(lambda: target.native_session is not session and settled())
             check_disk([first], [])

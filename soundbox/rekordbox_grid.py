@@ -6,8 +6,9 @@ verbatim rather than round-tripped through a general ANLZ serializer.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+import base64
 import hashlib
 import re
 import struct
@@ -25,7 +26,7 @@ class Beat:
 
 
 class AmbiguousGridEnd(WriteProofError):
-    """A manual-BPM row needs stronger EOF evidence than the 150-Hz stream."""
+    """A tempo row needs stronger EOF evidence than the 150-Hz stream."""
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,29 @@ class GridEdit:
     operation: str
     value: int = 0
     nudges: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class PickupShift(GridEdit):
+    """A nudge with exact, previously clipped timestamps and tempos."""
+    pickups: tuple[tuple[int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class InverseHalf(GridEdit):
+    """The exact parent of a verified Half, plus subsequent translation."""
+    inverse: tuple[int | None, str] = field(kw_only=True)
+
+
+def decode_grid_edit(request):
+    fields = {**request, 'nudges': tuple(request['nudges'])}
+    if 'pickups' in fields:
+        return PickupShift(**{**fields, 'pickups': tuple(map(tuple, fields['pickups']))})
+    if 'inverse' in fields:
+        if not valid_inverse(fields['inverse']):
+            raise WriteProofError('Invalid saved inverse Half')
+        return InverseHalf(**{**fields, 'inverse': tuple(fields['inverse'])})
+    return GridEdit(**fields)
 
 
 @dataclass(frozen=True)
@@ -140,6 +164,19 @@ def _validated(beats: tuple[Beat, ...]) -> tuple[Beat, ...]:
     return beats
 
 
+def native_grid_rows(beats: tuple[Beat, ...]) -> tuple[Beat, ...]:
+    """Keep the first anchor when a native file repeats its final timestamp."""
+    end = len(beats)
+    while end > 1 and beats[end - 1].time_ms == beats[end - 2].time_ms:
+        previous, current = beats[end - 2:end]
+        if current.tempo != previous.tempo or current.number != previous.number % 4 + 1:
+            raise WriteProofError('Conflicting beats at the native grid endpoint')
+        end -= 1
+    if end == 1 and len(beats) > 1:
+        raise WriteProofError('Repeated grid endpoint has no earlier anchor')
+    return _validated(beats[:end])
+
+
 def read_grid(raw: bytes) -> tuple[Beat, ...]:
     section = AnalysisImage.parse(raw).section(b'PQTZ')
     if section.header_size != 24:
@@ -147,8 +184,8 @@ def read_grid(raw: bytes) -> tuple[Beat, ...]:
     count = struct.unpack_from('>I', section.raw, 20)[0]
     if len(section.raw) != 24 + count * 8:
         raise WriteProofError('Primary grid count/length mismatch')
-    return _validated(tuple(Beat(*row) for row in
-                            struct.iter_unpack('>HHI', section.raw[24:])))
+    return native_grid_rows(tuple(Beat(*row) for row in
+                                  struct.iter_unpack('>HHI', section.raw[24:])))
 
 
 def replace_grid(raw: bytes, beats: tuple[Beat, ...]) -> bytes:
@@ -166,6 +203,14 @@ def replace_grid(raw: bytes, beats: tuple[Beat, ...]) -> bytes:
 def clear_secondary_grid(raw: bytes) -> bytes:
     """Native 6.8.7 invalidation, preserving every unrelated EXT byte."""
     image = AnalysisImage.parse(raw)
+    # Some native EXT files have no secondary grid at all. Recognize only
+    # the complete observed layouts. Never synthesize a section or accept
+    # a duplicate, truncated or unrecognized layout as an empty grid.
+    layout = tuple(s.kind for s in image.sections)
+    without_grid = (b'PPTH', b'PWV3', b'PCOB', b'PCOB', b'PCO2', b'PCO2', b'PWV5', b'PWV4')
+    if layout in (without_grid, without_grid + (b'PSSI',)):
+        duration_bounds(raw)
+        return raw
     section = image.section(b'PQT2')
     if (section.header_size != 56 or len(section.raw) < 56
             or section.raw[12:24] != bytes.fromhex('000000000100000200000000')
@@ -186,15 +231,52 @@ def _translate(beats: tuple[Beat, ...], delta_ms: int) -> tuple[Beat, ...]:
                             for b in beats if b.time_ms + delta_ms >= 0))
 
 
-def shift_grid(beats: tuple[Beat, ...], delta_ms: int) -> tuple[Beat, ...]:
+def valid_pickups(rows):
+    if not isinstance(rows, (list, tuple)) or len(rows) > 400000:
+        return False
+    previous = -0x100000000
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) != 2:
+            return False
+        time, tempo = row
+        if (type(time) is not int or not previous < time < 0
+                or type(tempo) is not int or not 1 <= tempo <= 65535):
+            return False
+        previous = time
+    return True
+
+
+def shift_grid(beats: tuple[Beat, ...], delta_ms: int, *, pickups=()) -> tuple[Beat, ...]:
     """Continue a regular grid back to zero without moving its surviving rows."""
     shifted = _translate(beats, delta_ms)
     first = shifted[0]
+    if pickups:
+        if (not delta_ms or not valid_pickups(pickups)
+                or len(shifted) + len(pickups) > 400000):
+            raise WriteProofError('Invalid clipped grid prefix')
+        if delta_ms < 0:
+            clipped = tuple((b.time_ms + delta_ms, b.tempo) for b in beats if b.time_ms + delta_ms < 0)
+            if tuple(map(tuple, pickups)) != clipped:
+                raise WriteProofError('Clipped grid prefix differs from the source')
+            return shifted
+        # Negative rows live only in the local intention. Until the last one
+        # crosses zero, extrapolating any further would invent a beat.
+        restored = tuple(Beat((first.number - 1 - len(pickups) + i) % 4 + 1,
+                              bpm, t + delta_ms)
+                         for i, (t, bpm) in enumerate(pickups) if t + delta_ms >= 0)
+        shifted = _validated(restored + shifted)
+        if len(restored) < len(pickups):
+            return shifted
+    return _extend_opening(shifted) if delta_ms else shifted
+
+
+def _extend_opening(shifted):
+    first = shifted[0]
     tempo = first.tempo
     period = 6_000_000  # milliseconds scaled by hundredths of BPM
-    if not delta_ms or first.time_ms < period // tempo or len(shifted) < 2:
+    if first.time_ms < period // tempo or len(shifted) < 2:
         return shifted
-    if any(beat.tempo != tempo for beat in beats):
+    if any(beat.tempo != tempo for beat in shifted):
         return shifted
 
     # Rounded timestamps constrain the true phase to within half a millisecond
@@ -202,9 +284,14 @@ def shift_grid(beats: tuple[Beat, ...], delta_ms: int) -> tuple[Beat, ...]:
     # like 60000/145 do not accumulate rounding errors across repeated nudges.
     low = high = first.time_ms * tempo
     low_time = first.time_ms
+    # An exact integral opening interval needs no phase estimate. A later
+    # segment drifting by one ms must not change that interval. Keep the
+    # rounding tolerance for files already alternating at the opening.
+    exact_opening = (shifted[1].time_ms - first.time_ms) * tempo == period
+    max_spread = 0 if exact_opening else tempo
     for index, beat in enumerate(shifted):
         residual = beat.time_ms * tempo - index * period
-        if max(high, residual) - min(low, residual) > tempo:
+        if max(high, residual) - min(low, residual) > max_spread:
             if index == 1:
                 return shifted
             # Later anchors can start a separate timing segment.
@@ -263,8 +350,8 @@ def duration_bounds(raw: bytes) -> tuple[int, int]:
     return (count - 1) * 1000 // 150, (count * 1000 + 149) // 150
 
 
-def double_grid(beats: tuple[Beat, ...], *,
-                end_bounds_ms: tuple[int, int] | None = None) -> tuple[Beat, ...]:
+def double_grid(beats: tuple[Beat, ...], *, restored_tempo: int = 0,
+                end_bounds_ms: tuple[int, int] | None = None, fractional_end: bool = False) -> tuple[Beat, ...]:
     _validated(beats)
     if len(beats) < 2:
         raise WriteProofError('Tempo doubling needs two verified grid rows')
@@ -273,6 +360,11 @@ def double_grid(beats: tuple[Beat, ...], *,
     if beats[0].time_ms * beats[0].tempo >= 6000000:
         raise WriteProofError('Unverified grid lead-in longer than one beat')
     tempo = beats[0].tempo * 2
+    # Only the single hundredth discarded by integer halving can be restored.
+    # Keep the normal midpoint, pickup and endpoint math for every timestamp.
+    if type(restored_tempo) is not int or restored_tempo not in (0, tempo + 1):
+        raise WriteProofError('Invalid grid operation')
+    tempo = restored_tempo or tempo
     result = []
     for i, beat in enumerate(beats):
         number = (beat.number - 1) * 2 % 4 + 1
@@ -290,13 +382,17 @@ def double_grid(beats: tuple[Beat, ...], *,
         lower, upper = end_bounds_ms
         if (type(lower) is not int or type(upper) is not int
                 or not 0 <= lower <= upper <= 0xffffffff
-                or beats[-1].time_ms > lower):
+                or beats[-1].time_ms > upper):
             raise WriteProofError('Unverified grid/audio end bounds')
+        if beats[-1].time_ms > lower:
+            raise AmbiguousGridEnd('Saved final beat falls in an unverified audio-end interval')
         following = (3 * beats[-1].time_ms - beats[-2].time_ms) // 2
-        if following < lower:
+        if following < lower or (fractional_end and following == lower == upper):
             result.append(Beat(result[-1].number % 4 + 1, tempo, following))
-        elif following <= upper:
-            raise WriteProofError('Final beat falls in an unverified audio-end interval')
+        # At a proven integer endpoint there is no audio starting at EOF.
+        # A nonzero uncertainty interval still requires source evidence.
+        elif following <= upper and lower != upper:
+            raise AmbiguousGridEnd('Final beat falls in an unverified audio-end interval')
     return _validated(tuple(result))
 
 
@@ -311,6 +407,103 @@ def halve_grid(beats: tuple[Beat, ...]) -> tuple[Beat, ...]:
     first = 0 if retained[0].number == 1 else 3
     return _validated(tuple(Beat((first + i) % 4 + 1, b.tempo // 2, b.time_ms)
                             for i, b in enumerate(retained)))
+
+
+def valid_inverse(frame):
+    return (isinstance(frame, (tuple, list)) and len(frame) == 2
+            and (frame[0] is None or type(frame[0]) is int and abs(frame[0]) <= 0xffffffff)
+            and isinstance(frame[1], str) and 60 <= len(frame[1]) <= 2_133_388)
+
+
+def _saved_interval(spacing, tempo, edge):
+    # Native midpoint rounding may differ by two milliseconds. A sequence
+    # of Halves can multiply that error along with the period, so limit
+    # the relative drift of slow intervals to 1/256 beat as well.
+    # Some native sources truncate the first or final interval. A saved edge
+    # can be shorter than a period, never longer than the ordinary bound.
+    if edge and 0 < spacing * tempo <= 6000000:
+        return True
+    tolerance = max(2, 6000000 // (256 * tempo))
+    return (spacing + tolerance) * (tempo + 1) >= 6000000 >= (spacing - tolerance) * tempo
+
+
+def capture_half(rows, pickups=()):
+    """Store only fixed-width timestamps and constant phase, never DAT bytes."""
+    tempo = round(rows[0][2] * 100)
+    if (not 2 <= tempo <= 65535 or len(rows) + len(pickups) > 400000
+            or rows[0][0] not in (1, 2, 3, 4) or rows[0][1] < 0 or rows[-1][1] > 0xffffffff
+            or not valid_pickups(pickups) or any(bpm != tempo for _, bpm in pickups)):
+        return None
+    for i in range(1, len(rows)):
+        spacing = rows[i][1] - rows[i - 1][1]
+        if spacing <= 0 or not _saved_interval(spacing, tempo, i in (1, len(rows) - 1)):
+            return None
+    raw = struct.pack('>BHI', rows[0][0], tempo, len(pickups))
+    raw += struct.pack(f'>{len(pickups)}I', *(-time for time, _ in pickups))
+    raw += struct.pack(f'>{len(rows)}I', *(row[1] for row in rows))
+    return [None, base64.b64encode(hashlib.sha256(raw).digest() + raw).decode('ascii')]
+
+
+def _translate_parent(beats, offset, prefix=()):
+    if offset is None:
+        return beats
+    if offset == 0:
+        # A nudge and its reverse may expose a legitimate earlier pickup.
+        # A direct Half/Double without a nudge never extrapolates one.
+        return beats if prefix else _extend_opening(beats)
+    if offset < 0 and beats[0].time_ms + offset < 0:
+        # Same as a nudge with a captured negative prefix: inferred earlier
+        # rows must not replace a beat known to be just before zero.
+        return _translate(beats, offset)
+    return shift_grid(beats, offset, pickups=prefix if offset > 0 else ())
+
+
+def inverse_half(beats, operation, value, frame, *, clipped=None):
+    """Prove the entire current grid before recovering any discarded beat."""
+    if not valid_inverse(frame) or operation not in ('bpm', 'double') or type(value) is not int:
+        raise WriteProofError('Invalid inverse Half request')
+    offset, encoded = frame
+    try:
+        packed = base64.b64decode(encoded, validate=True)
+    except ValueError as error:
+        raise WriteProofError('Invalid saved Half encoding') from error
+    raw = packed[32:]
+    if (len(raw) < 11 or len(raw) > 1_600_007 or len(raw) % 4 != 3
+            or hashlib.sha256(raw).digest() != packed[:32]):
+        raise WriteProofError('Damaged saved Half timestamps')
+    first, tempo, count = struct.unpack_from('>BHI', raw)
+    if (first not in (1, 2, 3, 4) or 7 + 4 * count >= len(raw)
+            or value != (tempo if operation == 'bpm' or tempo % 2 else 0)):
+        raise WriteProofError('Invalid inverse Half tempo or phase')
+    times = struct.iter_unpack('>I', raw[7:])
+    prefix = [(-next(times)[0], tempo) for _ in range(count)]
+    if not valid_pickups(prefix):
+        raise WriteProofError('Invalid inverse Half pickup')
+    parent = tuple(Beat((first - 1 + i) % 4 + 1, tempo, time)
+                   for i, (time,) in enumerate(times))
+    half = halve_grid(parent)
+    for i, (time, _) in enumerate(prefix):
+        following = prefix[i + 1][0] if i + 1 < count else parent[0].time_ms
+        if not _saved_interval(following - time, tempo, i == 0):
+            raise WriteProofError('Irregular inverse Half pickup')
+    for i, (left, right) in enumerate(zip(parent, parent[1:]), 1):
+        spacing = right.time_ms - left.time_ms
+        if not _saved_interval(spacing, tempo, i in (1, len(parent) - 1)):
+            raise WriteProofError('Irregular inverse Half interval')
+    translated = _translate_parent(half, offset)
+    if translated != beats:
+        raise WriteProofError('Saved Half does not match the current grid')
+    short = beats[0].time_ms * beats[0].tempo < 6000000
+    if (operation == 'double') != (len(beats) >= 2 and short):
+        raise WriteProofError('Invalid inverse Half operation')
+    if clipped is not None:
+        delta = offset or 0
+        clipped.extend([time + delta, tempo] for time, tempo in prefix if time + delta < 0)
+        for beat in parent:
+            if beat.time_ms + delta >= 0:
+                break
+            clipped.append([beat.time_ms + delta, beat.tempo])
+    return _translate_parent(parent, offset, prefix)
 
 
 def set_grid_bpm(beats: tuple[Beat, ...], tempo: int, *,
@@ -343,6 +536,27 @@ def set_grid_bpm(beats: tuple[Beat, ...], tempo: int, *,
     return _validated(tuple(result))
 
 
+def _tempo_input(beats: tuple[Beat, ...], end: int) -> tuple[Beat, ...]:
+    """Rebuild tempo from the audible prefix after a translation across EOF."""
+    if beats[-1].time_ms <= end:
+        return beats
+    _validated(beats)
+    tempo = beats[0].tempo
+    if any(b.tempo != tempo for b in beats):
+        raise WriteProofError('Cannot rebuild a variable-tempo grid across audio end')
+    stop = len(beats)
+    while stop > 1 and beats[stop - 1].time_ms > end:
+        spacing = beats[stop - 1].time_ms - beats[stop - 2].time_ms
+        # Native midpoints floor adjacent rounded timestamps. A second
+        # doubling can leave the final spacing one more millisecond off.
+        if abs(spacing * tempo - 6000000) > 2 * tempo:
+            raise WriteProofError('Irregular grid extends beyond audio end')
+        stop -= 1
+    if stop < 2:
+        raise WriteProofError('Tempo change needs two beats inside the audio')
+    return beats[:stop]
+
+
 def transform_beats(beats: tuple[Beat, ...], operation: str, value: int = 0,
                     nudges: tuple[int, ...] = (), *,
                     end_bounds_ms: tuple[int, int] | None = None) -> tuple[Beat, ...]:
@@ -357,8 +571,8 @@ def transform_beats(beats: tuple[Beat, ...], operation: str, value: int = 0,
             edited = shift_grid(edited, delta)
     elif operation == 'downbeat':
         edited = set_bar_start(beats, value)
-    elif operation == 'double' and value == 0:
-        edited = double_grid(beats, end_bounds_ms=end_bounds_ms)
+    elif operation == 'double':
+        edited = double_grid(beats, restored_tempo=value, end_bounds_ms=end_bounds_ms)
     elif operation == 'halve' and value == 0:
         edited = halve_grid(beats)
     elif operation == 'bpm':
@@ -368,25 +582,142 @@ def transform_beats(beats: tuple[Beat, ...], operation: str, value: int = 0,
     return edited
 
 
+def timed_grid_edit(beats: tuple[Beat, ...], operation: str, value: int, end: int, *,
+                    fractional: bool) -> tuple[Beat, ...]:
+    """Shared preview and verified-source arithmetic at known audio duration."""
+    if beats and (operation == 'double' or operation == 'bpm' and value != beats[0].tempo):
+        doubling = operation == 'double'
+        if doubling and len(beats) >= 3 and beats[-2].time_ms <= end < beats[-1].time_ms:
+            # Repeated halving keeps original timestamps but floors the BPM.
+            # A short final interval can therefore miss the nominal period.
+            # Both anchors survive when their midpoint falls inside the audio.
+            left, right = beats[-2:]
+            midpoint = (left.time_ms + right.time_ms) // 2
+            if ((right.time_ms - left.time_ms) * left.tempo <= 6_000_000
+                    and (midpoint < end or fractional and midpoint == end)):
+                return double_grid(beats, restored_tempo=value)
+        audible = _tempo_input(beats, end)
+        if doubling:
+            if len(audible) < len(beats):
+                # Keep a shifted terminal anchor for a subsequent reverse
+                # nudge when the inserted midpoint is still inside the audio.
+                anchor = beats[len(audible)]
+                midpoint = (audible[-1].time_ms + anchor.time_ms) // 2
+                if midpoint < end or fractional and midpoint == end:
+                    return double_grid(beats[:len(audible) + 1], restored_tempo=value)
+                return double_grid(audible, restored_tempo=value)
+            return double_grid(beats, restored_tempo=value, end_bounds_ms=(end, end), fractional_end=fractional)
+        beats = audible
+    return transform_beats(beats, operation, value, end_bounds_ms=(end, end))
+
+
 def transform_grid(dat: bytes, ext: bytes, operation: str, value: int = 0,
                    nudges: tuple[int, ...] = (), *,
-                   exact_end_ms: int | None = None) -> tuple[bytes, bytes]:
+                   exact_end_ms: int | None = None,
+                   pcm_frames: tuple[int, int] | None = None,
+                   require_pcm_tail: bool = False, pickups=(), inverse=()) -> tuple[bytes, bytes]:
     """Source planning always supplies the verified native duration bounds."""
     beats = read_grid(dat)
     bounds = duration_bounds(ext) if operation in ('double', 'bpm') else None
-    if exact_end_ms is not None:
+    if inverse:
+        if pickups or nudges or pcm_frames is not None or exact_end_ms is not None:
+            raise WriteProofError('Invalid inverse Half combination')
+        edited = inverse_half(beats, operation, value, inverse)
+    elif pickups:
+        if operation != 'shift' or nudges or pcm_frames is not None or exact_end_ms is not None:
+            raise WriteProofError('Invalid clipped grid operation')
+        edited = shift_grid(beats, value, pickups=pickups)
+    elif pcm_frames is not None:
+        frames, rate = pcm_frames
+        if (nudges or exact_end_ms is not None or bounds is None
+                or type(frames) is not int or type(rate) is not int or frames <= 0 or rate <= 0):
+            raise WriteProofError('PCM frame endpoint disagrees with native analysis bounds')
+        # A WAV may include the sample exactly on the final 150 Hz boundary.
+        # Accept that one frame only when the boundary itself is integral,
+        # never an extra frame beyond a rounded-up millisecond estimate.
+        boundary_sample = (bounds[1] * 150 % 1000 == 0
+                           and (frames - 1) * 1000 == bounds[1] * rate)
+        if not boundary_sample and not bounds[0] * rate <= frames * 1000 <= bounds[1] * rate:
+            raise WriteProofError('PCM frame endpoint disagrees with native analysis bounds')
+        # Native timestamps are whole milliseconds. Do not round a partial
+        # millisecond up to make another beat fit.
+        end = frames * 1000 // rate
+        edited = timed_grid_edit(beats, operation, value, end, fractional=bool(frames * 1000 % rate))
+    elif exact_end_ms is not None:
         if (operation != 'bpm' or type(exact_end_ms) is not int or bounds is None
                 or not bounds[0] <= exact_end_ms <= bounds[1]):
             raise WriteProofError('Exact PCM endpoint disagrees with native analysis bounds')
-        bounds = exact_end_ms, exact_end_ms
-    edited = transform_beats(beats, operation, value, nudges, end_bounds_ms=bounds)
+        edited = transform_beats(beats, operation, value, nudges, end_bounds_ms=(exact_end_ms, exact_end_ms))
+    else:
+        if (bounds and beats[-1].time_ms > bounds[1]
+                and (operation == 'double' or value != beats[0].tempo)):
+            # A translated tail can extend past the entire PWV3 interval.
+            # With a fixed audible prefix, Double has only one midpoint
+            # decision and BPM can only append more rows as the end advances.
+            # Equal results at both extremes therefore prove every endpoint
+            # in between, including fractional milliseconds.
+            lower, upper = bounds
+            if require_pcm_tail or nudges or any(lower < beat.time_ms <= upper for beat in beats):
+                raise AmbiguousGridEnd('Shifted grid needs a verified audio endpoint')
+            edited = timed_grid_edit(beats, operation, value, lower, fractional=False)
+            latest = timed_grid_edit(beats, operation, value, upper, fractional=False)
+            if edited != latest:
+                raise AmbiguousGridEnd('Shifted grid needs a verified audio endpoint')
+        else:
+            edited = transform_beats(beats, operation, value, nudges, end_bounds_ms=bounds)
     if edited == beats:
         return dat, ext
     return replace_grid(dat, edited), clear_secondary_grid(ext)
 
 
+def _primary_file(snapshot: GridSnapshot) -> dict[str, Any]:
+    track = snapshot.track
+    file = snapshot.content_file
+    path = track.get('AnalysisDataPath')
+    if (not file or type(path) is not str or not path.startswith('/PIONEER/USBANLZ/')
+            or file.get('ID') != track['UUID'] + '_' + quote(path, safe='')
+            or file.get('ContentID') != track['ID'] or file.get('Path') != path
+            or not file.get('UUID') or not re.fullmatch('[0-9a-f]{32}', file.get('Hash') or '')
+            or type(file.get('Size')) is not int or file['Size'] <= 0
+            or any(file.get(k) != 0 for k in ('rb_data_status', 'rb_local_data_status',
+                'rb_local_deleted', 'rb_file_hash_dirty', 'rb_file_size_dirty',
+                'rb_local_file_status', 'rb_in_progress', 'rb_process_type'))
+            or file.get('rb_local_synced') not in (0, 1)
+            or any(file.get(k) is not None for k in
+                   ('usn', 'rb_insync_hash', 'rb_insync_local_usn', 'rb_temp_path'))):
+        raise WriteProofError('Unverified manual BPM analysis-file metadata')
+    return file
+
+
+def mp3_grid_target(snapshot: GridSnapshot) -> int | None:
+    """Recognize a verified half-time MP3 grid without guessing the user's intent."""
+    track = snapshot.track
+    bpm = track.get('BPM')
+    if (track.get('FileType') != 1 or type(bpm) is not int
+            or not 1 <= bpm <= 65535 or not snapshot.content_file):
+        return None
+    beats = read_grid(snapshot.dat)
+    first, last = beats[0], beats[-1]
+    if len(beats) < 2 or bpm != 2 * first.tempo or any(b.tempo != first.tempo for b in beats):
+        return None
+    # The primary-file catalog must still describe these exact native bytes.
+    # A cleared or disagreeing secondary grid cannot corroborate this case.
+    try:
+        file = _primary_file(snapshot)
+        secondary = AnalysisImage.parse(snapshot.ext).section(b'PQT2')
+    except WriteProofError:
+        return None
+    if (file['Size'] != len(snapshot.dat) or file['Hash'] != hashlib.md5(snapshot.dat).hexdigest()
+            or secondary.header_size != 56 or len(secondary.raw) != 56 + 2 * len(beats)
+            or struct.unpack_from('>HHIHHII', secondary.raw, 24) != (
+                first.number, first.tempo, first.time_ms, last.number, last.tempo, last.time_ms, len(beats))):
+        return None
+    return bpm
+
+
 def plan_grid_edit(snapshot: GridSnapshot, counter: dict[str, Any], edit: GridEdit,
-                   *, timestamp: str, exact_end_ms: int | None = None) -> GridCandidate:
+                   *, timestamp: str, exact_end_ms: int | None = None,
+                   pcm_frames: tuple[int, int] | None = None) -> GridCandidate:
     """Plan exact target-only bytes/rows; callers own authority and durability."""
     track = snapshot.track
     if (not edit.track_id or not edit.track_uuid or track.get('ID') != edit.track_id
@@ -400,7 +731,10 @@ def plan_grid_edit(snapshot: GridSnapshot, counter: dict[str, Any], edit: GridEd
     if type(track.get('FileType')) is not int or track['FileType'] not in (1, 11, 12):
         raise WriteProofError('Unverified grid format')
     dat, ext = transform_grid(snapshot.dat, snapshot.ext, edit.operation, edit.value, edit.nudges,
-                              exact_end_ms=exact_end_ms)
+                              exact_end_ms=exact_end_ms, pcm_frames=pcm_frames,
+                              require_pcm_tail=track['FileType'] == 11,
+                              pickups=edit.pickups if isinstance(edit, PickupShift) else (),
+                              inverse=edit.inverse if isinstance(edit, InverseHalf) else ())
     if (dat, ext) == (snapshot.dat, snapshot.ext):
         return GridCandidate(dat, ext, ())
     beats, edited = read_grid(snapshot.dat), read_grid(dat)
@@ -415,11 +749,20 @@ def plan_grid_edit(snapshot: GridSnapshot, counter: dict[str, Any], edit: GridEd
             datetime.fromisoformat(timestamp.replace(' +', '+'))
         except ValueError as exc:
             raise WriteProofError('Unverified grid metadata timestamp') from exc
+        # A present SQL NULL is the initial revision on untouched imports.
+        # Never replace a conflicting SQL tempo. The only exception aligns
+        # the two verified analysis grids to that exact, explicitly chosen BPM.
         count = track.get('TrackInfoUpdated')
-        if (type(track.get('BPM')) is not int or track['BPM'] != beats[0].tempo
+        if count is None and 'TrackInfoUpdated' in track:
+            count = '0'
+        if (type(track.get('BPM')) is not int
                 or not isinstance(count, str) or len(count) > 18
                 or not count.isascii() or not count.isdigit()):
             raise WriteProofError('Unverified or stale BPM metadata')
+        if track['BPM'] != beats[0].tempo:
+            target = mp3_grid_target(snapshot)
+            if target is None or edit.operation not in ('double', 'bpm') or edited[0].tempo != target:
+                raise WriteProofError('Unverified or stale BPM metadata')
         increment = 4 if edit.operation == 'bpm' else 2
         if (counter.get('registry_id') != 'localUpdateCount'
                 or type(counter.get('int_1')) is not int
@@ -437,20 +780,7 @@ def plan_grid_edit(snapshot: GridSnapshot, counter: dict[str, Any], edit: GridEd
                    GridDelta('agentRegistry', 'localUpdateCount', counter,
                              {**counter, 'int_1': counter['int_1'] + increment}))
         if edit.operation == 'bpm':
-            file = snapshot.content_file
-            path = track.get('AnalysisDataPath')
-            if (not file or type(path) is not str or not path.startswith('/PIONEER/USBANLZ/')
-                    or file.get('ID') != track['UUID'] + '_' + quote(path, safe='')
-                    or file.get('ContentID') != track['ID'] or file.get('Path') != path
-                    or not file.get('UUID') or not re.fullmatch('[0-9a-f]{32}', file.get('Hash') or '')
-                    or type(file.get('Size')) is not int or file['Size'] <= 0
-                    or any(file.get(k) != 0 for k in ('rb_data_status', 'rb_local_data_status',
-                        'rb_local_deleted', 'rb_file_hash_dirty', 'rb_file_size_dirty',
-                        'rb_local_file_status', 'rb_in_progress', 'rb_process_type'))
-                    or file.get('rb_local_synced') not in (0, 1)
-                    or any(file.get(k) is not None for k in
-                           ('usn', 'rb_insync_hash', 'rb_insync_local_usn', 'rb_temp_path'))):
-                raise WriteProofError('Unverified manual BPM analysis-file metadata')
+            file = _primary_file(snapshot)
             changed_file = {**file, 'Hash': hashlib.md5(dat).hexdigest(), 'Size': len(dat),
                             'rb_local_usn': counter['int_1'] + 2, 'updated_at': timestamp}
             changes += (GridDelta('contentFile', file['ID'], file, changed_file),)
