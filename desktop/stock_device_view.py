@@ -752,6 +752,20 @@ class StockIpodPages(QWidget):
         self.confirm_model_button.setVisible(False)
         self.set_page(current_page if preserve_page else 0)
 
+    def set_missing_library(self, name, facts):
+        from .devices import MISSING_STOCK_LIBRARY
+        self.set_error(MISSING_STOCK_LIBRARY)
+        self._set_detail_rows("Identity", (
+            ("Device", name), ("Model", facts.model_number), ("Firmware", facts.firmware_version)))
+        self._set_detail_rows("Storage", (
+            ("Capacity", human(facts.capacity_bytes) if facts.capacity_bytes else ""),
+            ("File system", facts.filesystem_name)))
+        self._set_detail_rows("Database", (
+            ("Music library", MISSING_STOCK_LIBRARY),
+            ("First export", "Could not verify an empty iPod Classic")))
+        self._set_detail_rows("SoundBox", (
+            ("Export", "Requires an existing classic iPod library"),))
+
     def set_error(self, message: str, *, preserve_snapshot: bool = False):
         self._presented_snapshot = None
         if preserve_snapshot and self._has_snapshot:
@@ -789,7 +803,7 @@ class StockIpodPages(QWidget):
         from soundbox.device_readiness import stock_write_readiness
 
         readiness = stock_write_readiness(writable=snapshot.writable,
-            filesystem=snapshot.filesystem, stock_format=snapshot.stock_format,
+            filesystem=snapshot.filesystem, stock_format=snapshot.stock_format, dual_boot=composite is not None,
             firewire_guid=snapshot.firewire_guid or snapshot.usb_serial)
         if (self._has_snapshot and self._pending_playlist_order is None
                 and self._presented_snapshot == snapshot
@@ -854,7 +868,7 @@ class StockIpodPages(QWidget):
             ("DAC / codec", dac_label),
             ("Serial number", serial_label),
             ("Connection", connection_label),
-            ("Library persistent ID", f"{snapshot.library_persistent_id:016X}"),
+            ("Library persistent ID", "Pending first export" if snapshot.first_export else f"{snapshot.library_persistent_id:016X}"),
             ("Volume UUID", snapshot.volume_uuid),
         ))
         self._set_detail_rows("Storage", (
@@ -900,6 +914,10 @@ class StockIpodPages(QWidget):
                     f"{snapshot.checksum_scheme}")),
                 ("Playback state", snapshot.playback_status),
             )
+        if snapshot.first_export is not None:
+            capability = "Ready for first export"
+            database_rows = (("Music library", "Created on first export"),
+                             ("Artwork", "Created with the first cover"))
         self._set_detail_rows("Database", database_rows)
         self._set_detail_rows("SoundBox", (
             ("iTunes Sync", capability),

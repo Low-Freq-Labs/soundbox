@@ -64,8 +64,29 @@ class CachedWriteFacts(unittest.TestCase):
 
 
 class StockWriteReadiness(unittest.TestCase):
+    def test_confirmed_hfs_plus_is_stock_only(self):
+        import plistlib
+        from pathlib import Path
+        path = Path('/synthetic/Classic')
+        facts = devices.DeviceFacts(volume_uuid='fixture', writable=True)
+        for name, allowed in (('Journaled HFS+', True), ('HFS+', True), ('HFS', False),
+                              ('Case-sensitive HFS+', False), ('', False)):
+            info = dict(Internal=False, FilesystemType='hfs', FilesystemName=name)
+            result = SimpleNamespace(returncode=0, stdout=plistlib.dumps(info))
+            with self.subTest(name=name), mock.patch.multiple(
+                    devices, _EXTERNAL_CACHE={}, _FS_CACHE={}, _INFO_CACHE={}), \
+                    mock.patch.object(devices.subprocess, 'run', return_value=result):
+                self.assertTrue(devices._is_external(path))
+                fs = devices.device_fs(path)
+                for kind in ('stock_ipod', 'dual_boot', 'rockbox', 'generic_usb'):
+                    ready = devices.device_export_readiness(profile(kind, filesystem=fs), facts, 7)
+                    self.assertEqual(ready.ready, allowed and kind == 'stock_ipod')
+        self.assertFalse(stock_write_readiness(writable=False, filesystem='hfs+',
+                                               stock_format=stock_format()).ready)
+        self.assertFalse(stock_write_readiness(writable=True, filesystem='hfs+', stock_format=None).ready)
+
     def test_supported_catalog_format_needs_no_model_or_per_device_confirmation(self):
-        for filesystem in ('msdos', 'fat', 'FAT32', 'MS-DOS (FAT32)'):
+        for filesystem in ('msdos', 'fat', 'FAT32', 'MS-DOS (FAT32)', 'Mac OS Extended (Journaled)', 'HFS+'):
             with self.subTest(filesystem=filesystem):
                 result = stock_write_readiness(writable=True, filesystem=filesystem,
                                                stock_format=stock_format())

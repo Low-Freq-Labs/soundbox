@@ -109,17 +109,39 @@ See [CDJ export](cdj-usb-export.md) for formats and transaction limits.
 
 ## Stock iPod
 
-Writes require a supported observed model/database/signature profile on a writable
-FAT32 mount. Unknown devices, unsupported database histories and invalid hardware
-identity fail closed. Support is capability-based, not inferred from a folder name
-or an unrelated serial record.
+Stock iPods support writable FAT32 and confirmed HFS+ volumes, including
+Journaled HFS+. A generic HFS driver name alone cannot establish HFS+.
+Dual boot and Rockbox still require FAT32. Generic USB rules are unchanged.
+Existing music libraries must pass the database format and signing checks.
+A remembered model or directory name cannot grant write access.
+
+### First export to an empty Classic
+
+Connect in Apple USB mode, select playlists and choose **Export**. SoundBox
+prepares a proposed library in memory. The Device page shows **Ready for first
+export**. It creates no music or artwork database during discovery. Eligibility
+requires a writable, identified Classic, a matching USB signing ID and volume,
+empty music folders and no alternate catalog, artwork, history or recovery
+evidence. If the database is missing and the layout cannot be verified, the
+Device page keeps Eject available. Polling checks for a catalog without
+repeatedly attempting a full dashboard load.
+
+The first export requires a supported song. It checks the attachment and layout
+again, journals the operation and exclusively publishes a signed empty iTunesDB
+as the rollback point. It then writes selected media and available cover art,
+publishes the populated music database and verifies the result. If a transfer
+fails after initialization, a verified empty library can remain for retry.
+Unexpected files are preserved. First export does not format the volume or
+replace the Apple control files.
+
+### Hardware identity
 
 Connection inspection in Apple USB mode saves a small, portable
 `.soundbox/ipod-identity.txt` from observed Classic/Video hardware. This is plain
 text containing the directly observed Apple USB ID, its provenance and available
 device details; an existing music database or playlist export is not required.
 The existing serialized inspection owns enrollment: current mount and source
-guards, FAT32/write access, the actual Apple hardware observation and descriptor readback
+guards, supported writable filesystem, the actual Apple hardware observation and descriptor readback
 must agree. Missing parent directories are created. Recognized same-ID files gain
 missing Apple-observed serial/model/firmware and model-catalog family/generation/
 DAC facts, without requiring an export. Complete records are byte/inode no-ops;

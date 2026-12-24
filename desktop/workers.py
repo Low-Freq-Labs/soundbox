@@ -423,7 +423,7 @@ class DeviceScanWorker(QThread):
                  stock_models=None, known_paths=None,
                  known_mount_tokens=None, usb_views=None, usb_requests=None, prepare_usb=False,
                  defer_playlists=False, stock_catalog_witnesses=None, stock_catalog_store=None,
-                 art_cache=None, usb_setup_known=None, only_paths=None, skip_paths=()):
+                 art_cache=None, usb_setup_known=None, only_paths=None, skip_paths=(), missing_catalogs=()):
         super().__init__()
         self.lib = lib
         self.only_paths = None if only_paths is None else frozenset(map(str, only_paths))
@@ -434,6 +434,7 @@ class DeviceScanWorker(QThread):
         self.title_overrides = dict(title_overrides or {})
         self.stock_shadow_store = stock_shadow_store
         self.stock_models = dict(stock_models or {})
+        self.missing_catalogs = frozenset(missing_catalogs)
         self.known_paths = {str(path) for path in (known_paths or ())}
         self.known_mount_tokens = {
             str(path): int(token)
@@ -583,14 +584,22 @@ class DeviceScanWorker(QThread):
             devices = list_selected_devices(only_paths=self.only_paths, skip_paths=self.skip_paths)
         self.retry_discovery = discovery_needs_retry()
         verified_devices = []
+        absent_catalogs = set()
         for name, path, free in devices:
             try:
                 self.mount_tokens[path] = int(os.stat(path).st_dev)
             except OSError:
                 self.mount_tokens[path] = 0
             known_token = self.known_mount_tokens.get(path, 0)
-            if (known_token and self.mount_tokens[path]
-                    and self.mount_tokens[path] != known_token):
+            remounted = known_token and self.mount_tokens[path] and self.mount_tokens[path] != known_token
+            reprobe = False
+            if path in self.missing_catalogs and not remounted:
+                from soundbox.stock_ipod_capture import stock_database_still_missing
+                if stock_database_still_missing(path):
+                    absent_catalogs.add(path)
+                else:
+                    reprobe = True
+            if remounted or reprobe:
                 if not refresh_device_mount(path):
                     self.retry_discovery = True
                     continue
@@ -606,7 +615,7 @@ class DeviceScanWorker(QThread):
         self.new_paths = tuple(
             path for _name, path, _free, _profile in raw_profiles
             if (
-                path not in self.known_paths
+                path not in self.known_paths and path not in absent_catalogs
                 or (
                     self.known_mount_tokens.get(path)
                     and self.mount_tokens.get(path)
@@ -620,10 +629,12 @@ class DeviceScanWorker(QThread):
                 len(self.new_paths), time.monotonic() - started)
         # CDJ USBs are destinations for explicit playlist exports. Connection
         # never compares the source library against their existing contents.
-        needs_playlists = any(profile.kind != 'generic_usb' for _, _, _, profile in raw_profiles)
+        needs_playlists = any(profile.kind != 'generic_usb' and path not in absent_catalogs
+                              for _, path, _, profile in raw_profiles)
         if needs_playlists and self._defer_playlists:
             for _name,path,_free,profile in raw_profiles:
-                if profile.kind=='generic_usb':continue
+                if profile.kind == 'generic_usb' or path in absent_catalogs:
+                    continue
                 if self.cancellation.is_set() or self.isInterruptionRequested():
                     self.results=None;return
                 try:
@@ -660,7 +671,8 @@ class DeviceScanWorker(QThread):
             # Publish the first usable row with its actual sync status. The
             # disabled discovery row is already visible; dashboard preload must
             # not delay the first status check by another full read/pass.
-            if profile.kind != 'generic_usb' and self.lib is not None and self._playlist_capture_error is None:
+            if (path not in absent_catalogs and profile.kind != 'generic_usb'
+                    and self.lib is not None and self._playlist_capture_error is None):
                 try:
                     if artwork_error is not None:raise artwork_error
                     if path in self._drift_capture_errors:

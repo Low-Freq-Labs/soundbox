@@ -7,6 +7,16 @@ import re
 from .stock_ipod_format import StockWriteFormat
 
 
+FAT_FILESYSTEMS = frozenset({"msdos", "fat32", "fat"})
+HFS_PLUS_NAMES = frozenset({"hfs+", "journaled hfs+", "mac os extended", "mac os extended (journaled)"})
+
+
+def stock_filesystem_supported(filesystem: str, *, dual_boot: bool = False) -> bool:
+    """Require a confirmed format. The Darwin 'hfs' driver alone is ambiguous."""
+    name = str(filesystem or '').casefold()
+    return name in FAT_FILESYSTEMS or (not dual_boot and name in HFS_PLUS_NAMES)
+
+
 @dataclass(frozen=True)
 class DeviceWriteReadiness:
     ready: bool
@@ -19,13 +29,15 @@ class DeviceWriteReadiness:
 
 def stock_write_readiness(
         *, writable: bool, filesystem: str, stock_format: StockWriteFormat | None,
-        artwork: bool = False, firewire_guid: str = '') -> DeviceWriteReadiness:
+        artwork: bool = False, firewire_guid: str = '', dual_boot: bool = False) -> DeviceWriteReadiness:
     """Explain cached format capabilities; model labels grant no write authority."""
     if writable is not True:
         return DeviceWriteReadiness(False, 'The connected volume is read-only')
-    filesystem = str(filesystem or '').casefold().replace(' ', '')
-    if filesystem not in {'msdos', 'fat', 'fat32', 'ms-dos(fat32)', 'ms-dosfat32'}:
-        return DeviceWriteReadiness(False, 'iPod writes require FAT32')
+    if str(filesystem or '').casefold().replace(' ', '') in {'ms-dos(fat32)', 'ms-dosfat32'}:
+        filesystem = 'fat32'
+    if not stock_filesystem_supported(filesystem, dual_boot=dual_boot):
+        reason = 'Dual-boot iPods require FAT32' if dual_boot else 'Stock iPods require FAT32 or HFS+'
+        return DeviceWriteReadiness(False, reason)
     if stock_format is None:
         return DeviceWriteReadiness(False, 'The connected iPod database format has not been read')
     if getattr(stock_format, 'requires_fwid', False):

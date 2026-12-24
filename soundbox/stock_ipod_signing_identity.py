@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Iterator
 from xml.parsers.expat import ExpatError
 
 from .device_staging import new_file_output, open_parent, staged_output, PublicationOwnershipLost
+from .device_readiness import stock_filesystem_supported
 from .stock_ipod_identity import (
     StockIdentityObservation, hardware_model, model_from_serial, normalize_display_model,
 )
@@ -378,7 +379,8 @@ def enroll_connected_stock_identity(snapshot: StockIpodSnapshot | ConnectedApple
     guid = _guid(snapshot.usb_serial)
     if (not guid or snapshot.writable is not True or snapshot.identity_conflict
             or snapshot.usb_family not in {'iPod Classic', 'iPod Video'}
-            or str(snapshot.filesystem).casefold() not in {'fat32', 'fat', 'msdos', 'ms-dos fat32', 'ms-dos (fat32)'}):
+            or not (str(snapshot.filesystem).casefold() in {'ms-dos fat32', 'ms-dos (fat32)'}
+                    or stock_filesystem_supported(snapshot.filesystem, dual_boot=(snapshot.target / '.rockbox').exists()))):
         return False
     session = DeviceSession(snapshot.target, list(sources), create=False)
     if session.mount_identity != expected_mount_identity:

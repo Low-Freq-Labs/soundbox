@@ -173,6 +173,60 @@ class NativeTargetIntegration(unittest.TestCase):
         self.assertEqual(self.window._stock_view_warming, set())
         self.assertTrue(self.window.eject_btn.isEnabled())
 
+    def test_empty_hfs_classic_first_export_and_followup_use_real_desktop_route(self):
+        from soundbox.device_profile import inspect_device
+        from soundbox.stock_ipod_capture import capture_stock_ipod_native
+        from soundbox.stock_ipod_signing import verified_stock_signing_context
+        path = self.paths[0]
+        root = Path(path)
+        (root / 'iPod_Control').rename(self.fixture.base / 'unused-control')
+        control = root / 'iPod_Control'
+        for folder in ('Device', 'iTunes', 'Music/F00'):
+            (control / folder).mkdir(parents=True)
+        (control / 'iTunes/iTunesControl').touch()
+        (control / 'iTunes/iTunesLock').touch()
+        guid = '0011223344556677'
+        w = self.window
+        self.facts[path] = replace(self.facts[path], model_number='MC293', usb_mode='apple',
+            usb_family='iPod Classic', firmware_version='2.0.5', usb_serial=guid, firewire_guid=guid,
+            filesystem_name='Mac OS Extended (Journaled)')
+        self.enterContext(mock.patch('desktop.app.device_fs', return_value='hfs+'))
+        self.enterContext(mock.patch('desktop.stock_catalog_sync.device_fs', return_value='hfs+'))
+        self.enterContext(mock.patch('desktop.stock_catalog_sync.device_facts', return_value=self.facts[path]))
+        profile = inspect_device(root, 'hfs+', firewire_guid=guid)
+        w._device_profiles[path] = profile
+        w._usb_device_rows[path] = (root.name, self.facts[path].free_bytes, None, profile)
+        w._current_device_path = path
+        w._current_device_role = ''
+        w._stock_view_warming.add(path)
+        completed = []
+        self.manager.read(path, profile, after_result=completed.append)
+        self.until(lambda:bool(completed))
+        self.assertEqual(completed, [None])
+        initial = w._stock_view_cache[path][0]
+        self.assertIsNotNone(initial.first_export)
+        self.assertTrue(w.device_sync_btn.isEnabled())
+        self.assertFalse((control / 'iTunes/iTunesDB').exists())
+        self.assertFalse((control / 'Artwork').exists())
+        self.manager.dispatch('_begin_stock_ipod_sync', path, [self.fixture.playlist])
+        target = self.manager.get(path)
+        self.until(lambda:target.request is None and not target.busy)
+        self.assertFalse(self.messages, self.messages)
+        self.assertEqual(target.result.copied_tracks, 2)
+        snapshot = w._stock_view_cache[path][0]
+        self.assertIsNone(snapshot.first_export)
+        self.assertEqual(snapshot.identity_key, initial.identity_key)
+        self.assertEqual(w._stock_device_key(path), snapshot.identity_key)
+        self.assertEqual(len(snapshot.tracks), 2)
+        actual = capture_stock_ipod_native(path, include_artwork=True)
+        verified_stock_signing_context(actual.database, guid)
+        self.assertEqual(snapshot.database_sha256, actual.database_sha256)
+        self.manager.dispatch('_begin_stock_ipod_sync', path, [self.fixture.playlist])
+        self.until(lambda:target.request is None and not target.busy)
+        self.assertFalse(self.messages, self.messages)
+        self.assertEqual(len(w._stock_view_cache[path][0].tracks), 2)
+        self.assertEqual(len(list((control / 'Music').rglob('*.wav'))), 2)
+
     def test_actual_source_capture_and_stock_writer_finish_with_target_local_results(self):
         completed = []
         for path in self.paths:

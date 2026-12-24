@@ -23,6 +23,10 @@ class StockIpodCaptureError(ValueError):
     """The native catalogs could not be observed as one stable small set."""
 
 
+class MissingStockDatabase(StockIpodCaptureError):
+    """No classic catalog was found. This says nothing about existing media."""
+
+
 @dataclass(frozen=True)
 class StockIpodNativeCapture:
     target: Path
@@ -89,6 +93,15 @@ def _epoch(path: Path, target: Path) -> tuple[int, ...] | None:
             value.st_ctime_ns, value.st_mode)
 
 
+def stock_database_still_missing(root: str) -> bool:
+    """A poll hint only. Any uncertainty requires a full inspection."""
+    target = Path(root)
+    try:
+        return _epoch(target / "iPod_Control/iTunes/iTunesDB", target) is None
+    except (OSError, StockIpodCaptureError):
+        return False
+
+
 def _read(path: Path, target: Path, expected: tuple[int, ...] | None,
           limit: int) -> bytes | None:
     checkpoint()
@@ -146,7 +159,7 @@ def capture_stock_ipod_native(root: str | Path, *,
         limits.append(256 * 1024 * 1024)
     epochs = [_epoch(path, target) for path in paths]
     if epochs[0] is None:
-        raise StockIpodCaptureError("Stock iPod iTunesDB is missing")
+        raise MissingStockDatabase("Stock iPod iTunesDB is missing")
     values = [read_checked(path, epoch, limit)
               for path, epoch, limit in zip(paths, epochs, limits)]
     # A second complete pass notices same-size rewrites hidden by FAT epochs.

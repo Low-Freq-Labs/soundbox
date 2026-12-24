@@ -1,6 +1,6 @@
-# Installed SoundBox 250
+# Installed SoundBox 251
 
-Personal build 250 is installed at `/Applications/Soundbox.app`. Build 191 remains
+Personal build 251 is installed at `/Applications/Soundbox.app`. Build 191 remains
 the accepted ground-zero baseline. Guarded installation preserved canonical state,
 referenced records, preferences, permissions and the icon. Normal launch loaded
 3,284 tracks and 86 playlists. The executable and native deck mapped from
@@ -59,7 +59,10 @@ cover replacement or test online search accuracy.
   moving RGB or BLUE pose at the held sample. An immediate grab after a seek
   or reload ignores earlier frames. Keyboard and mouse holds share cue and
   jump controls without releasing the other input prematurely.
-- [iPods](DEVICES.md) use their firmware-specific route. Only generic USB drives
+- [iPods](DEVICES.md) use their firmware-specific route. On a confirmed blank stock
+  Classic, the first music export creates the music database and the first
+  cover creates the artwork database. Stock export supports HFS+ and FAT32.
+  Only generic USB drives
   offer [CDJ export](cdj-usb-export.md). Existing CDJ files on iPods stay untouched.
 - Up to five devices can export concurrently. Adding playlists extends the
   active session. Completion requires readback and durable acknowledgement.
@@ -68,23 +71,23 @@ cover replacement or test online search accuracy.
 
 ## Qualification and limits
 
-The complete render gate passed 8,878 cases including 163 Cocoa cases.
-All 13 fault checks detected their intended failures. Four copied recordings
-passed 936 mixed drag gestures. All 208 pause crops matched at the held sample.
-Two moving submissions lacked confirmation of presentation. All 20 targeted
-repeats confirmed both frames.
+The complete render gate passed 8,890 cases including 163 Cocoa cases.
+All 13 fault checks detected their intended failures. First export passed on
+disposable HFS+ images and a physical stock iPod Classic with Journaled HFS+.
+After eject and reconnect, both database hashes matched the export. All 55
+exported files matched their recorded sizes, and every track linked to all
+three thumbnail formats. The iPod recorded playback and SoundBox reported
+the linked playlist up to date. All 38 omissions matched the stock WAV limits.
 
-In a separate four-song sweep, 153 of 156 timing windows passed. Skyfall BLUE
-had three gaps above the 17.5 ms limit, reaching 29.17 ms. No audio underruns
-were recorded. Intermittent presentation gaps remain unresolved.
+Intermittent presentation gaps remain unresolved.
 Rapid edits on two-hour grids can queue previews for several seconds.
 Sustained metadata saves still produced event gaps up to 113 ms in stress tests.
 
 The personal package passed composition, signing, private path inventory
-and isolated native, process, SQL and AES checks. Build 250 was packaged
-from base revision `5aa80fb` with local changes. Its runtime source fingerprint
-is `38baf8554f9dd61d9b9890b0a2f589f36090a4d43aed075e1145b3494ae9c3d7`.
-The local installation receipt is in `build/source-review/install250`.
+and isolated native, process, SQL and AES checks. Build 251 was packaged
+from base revision `4fbf68c` with local changes. Its runtime source fingerprint
+is `676258d1dbcd62e1b59d8e8aee5cf454533e9e6703a9349d0fe9f7feae6d40cf`.
+The local installation receipt is in `build/source-review/install251`.
 
 Preserve the older partial-cancel recovery evidence. A remount may change the
 filesystem device number. A matching directory number and old committed plan

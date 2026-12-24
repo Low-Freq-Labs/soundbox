@@ -1,7 +1,8 @@
 # Current scope
 
-Keep [installed build 250](HANDOFF.md) in place for Sonny’s playback and
-library testing. Leave waveform and transport tuning paused pending feedback.
+Keep [installed build 251](HANDOFF.md) in place for Sonny’s playback and
+library testing. The HFS+ first export and reconnect check is complete.
+Leave waveform and transport tuning paused pending feedback.
 The [player guide](PLAYER.md) describes pause and mixed-input behavior.
 Keep the missing import and pending conversion warning distinct from playback.
 

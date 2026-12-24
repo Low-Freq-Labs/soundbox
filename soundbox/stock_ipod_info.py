@@ -20,6 +20,7 @@ from clickwheel.ipod import (  # type: ignore[import-untyped]
     parse_itunesdb,
 )
 
+from .stock_first_export import FirstStockExport
 from .stock_ipod_capture import StockIpodNativeCapture, capture_stock_ipod_native
 from .stock_ipod_format import StockWriteFormat, inspect_stock_write_format
 from .stock_ipod_identity import hardware_model, model_from_serial, normalize_display_model
@@ -122,6 +123,7 @@ class StockIpodSnapshot:
     firewire_guid: str = ""
     identity_conflict: bool = False
     play_counts_sha256: str = ""
+    first_export: FirstStockExport | None = None
 
 
 def playback_refresh_compatible(before: StockIpodSnapshot, after: StockIpodSnapshot) -> bool:

@@ -13,10 +13,8 @@ from pathlib import Path
 import plistlib
 import struct
 
+from .device_readiness import FAT_FILESYSTEMS, stock_filesystem_supported
 from .stock_ipod_format import StockWriteFormat, inspect_stock_write_format
-
-
-FAT_FILESYSTEMS = frozenset({"msdos", "fat32", "fat"})
 
 
 @dataclass(frozen=True)
@@ -141,7 +139,8 @@ def inspect_device(root: str | Path, filesystem: str = "", *, firewire_guid: str
     # Routing is derived from the mounted on-disk layout, not from a guessed
     # last-booted firmware. Dual boot uses the separately guarded composite
     # planner; this flag only describes whether the stock half is compatible.
-    stock_write = bool(fat and stock_format and stock_format.writable)
+    stock_write = bool(stock_format and stock_format.writable
+                       and stock_filesystem_supported(fs, dual_boot=has_rockbox))
     return DeviceProfile(
         kind=kind,
         label=label,

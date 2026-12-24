@@ -85,6 +85,8 @@ from .stock_artwork import (
     render_incremental_stock_artwork,
     render_stock_artwork,
 )
+from .device_readiness import stock_filesystem_supported
+from .stock_first_export import FirstStockExport, publish_first_artwork
 from .stock_ipod_shadow import (
     StockIpodShadow,
     StockIpodShadowStore,
@@ -317,6 +319,8 @@ class StockIpodSyncPlan:
     extension_context: object | None = field(default=None, repr=False, compare=False)
     partial_requested_playlist_keys: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
     extension_playlist_order: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
+    filesystem: str = ""
+    first_export: FirstStockExport | None = field(default=None, repr=False)
 
     @property
     def bytes_to_copy(self) -> int:
@@ -389,6 +393,7 @@ class StockIpodSyncPlan:
             "database_sha256_after": hashlib.sha256(
                 self.rendered_database).hexdigest(),
             "catalog_only": self.catalog_only,
+            **({"initial_empty_catalog": True} if self.first_export else {}),
             **({"preserve_play_counts": True} if self.preserve_play_counts else {}),
             "catalog_matched_tracks": len({match.local_id for row in self.catalog_recognition
                                            for match in row.tracks}),
@@ -1806,8 +1811,8 @@ def plan_stock_ipod_catalog_update(
     negative_sources = _negative_stock_sources(omission_cache_root, root)
     guard_paths = source_paths(library)
     session = DeviceSession(root, list(guard_paths), create=False)
-    if str(filesystem or "").lower() not in {"msdos", "fat32", "fat"}:
-        raise StockIpodError("Stock catalog updates require a confirmed FAT32 volume")
+    if not stock_filesystem_supported(filesystem, dual_boot=allow_dual_boot):
+        raise StockIpodError("Stock catalog updates require a confirmed FAT32 or stock-only HFS+ volume")
     model = normalize_model_number(model_number)
     dual_boot = (root / ".rockbox").exists()
     if dual_boot != allow_dual_boot:
@@ -2191,6 +2196,7 @@ def plan_stock_ipod_catalog_update(
     session.revalidate()
     planning.advance(label='Validated iPod export plan')
     return StockIpodSyncPlan(
+        filesystem=filesystem,
         target=root, target_mount_identity=session.mount_identity, model_number=model,
         database_relative_path=Path("iPod_Control/iTunes/iTunesDB"),
         database_sha256_before=captured.database_sha256, play_counts_sha256_before=play_hash,
@@ -2260,6 +2266,7 @@ def plan_stock_ipod_sync(
     playlist_order_candidate: bool = False,
     _partial_requested_playlist_keys: tuple[str, ...] | None = None,
     _planning_baseline=None,
+    first_export: FirstStockExport | None = None,
 ) -> StockIpodSyncPlan:
     """Render and validate a complete stock-iPod sync without target writes."""
     timings = PlanTimings('stock')
@@ -2278,9 +2285,9 @@ def plan_stock_ipod_sync(
     negative_sources = _negative_stock_sources(omission_cache_root, root)
     guard_paths = tuple(getattr(library, 'export_source_paths', ()))
     planning_session = DeviceSession(root, list(guard_paths), create=False)
-    if str(filesystem or "").lower() not in {"msdos", "fat32", "fat"}:
+    if not stock_filesystem_supported(filesystem, dual_boot=allow_dual_boot):
         raise StockIpodError(
-            f"Stock iPod writes require an explicitly confirmed FAT32 volume; "
+            f"Stock iPod writes require an explicitly confirmed FAT32 or stock-only HFS+ volume; "
             f"got {filesystem or 'unknown'}.")
     dual_boot = (root / ".rockbox").exists()
     if dual_boot and not allow_dual_boot:
@@ -2319,12 +2326,25 @@ def plan_stock_ipod_sync(
     # Resolve the small native baseline before opening any selected audio. A
     # matching shadow can retain an already accepted, unchanged Mac source
     # contract; legacy/missing/changed source proofs still acquire exact bytes.
-    database = _db_path(root)
-    try:
-        captured = (_planning_baseline.native if _planning_baseline is not None
-                    else capture_stock_ipod_native(root, include_artwork=True))
-    except StockIpodCaptureError as exc:
-        raise StockIpodError(str(exc)) from exc
+    if first_export is not None:
+        if (dual_boot or _planning_baseline is not None or not selected or usb_family != 'iPod Classic'
+                or first_export.guid != firewire_guid.upper() or filesystem != first_export.filesystem):
+            raise StockIpodError('First export requires the original Apple Classic attachment')
+        first_export.require_layout(root)
+        captured = first_export.native
+        database = planning_session.guard(Path('iPod_Control/iTunes/iTunesDB'))
+    elif _planning_baseline is not None:
+        # A first export can be extended before its journaled baseline has landed.
+        # Binding and commit still require a verified predecessor and live catalog.
+        database = (planning_session.guard(Path('iPod_Control/iTunes/iTunesDB'))
+                    if _planning_baseline.predecessor.first_export is not None else _db_path(root))
+        captured = _planning_baseline.native
+    else:
+        database = _db_path(root)
+        try:
+            captured = capture_stock_ipod_native(root, include_artwork=True)
+        except StockIpodCaptureError as exc:
+            raise StockIpodError(str(exc)) from exc
     original = captured.database
     planning.advance(label='Read iPod library')
     write_format = (_planning_baseline.predecessor.stock_format if _planning_baseline is not None else
@@ -3514,6 +3534,7 @@ def plan_stock_ipod_sync(
         catalog_warning = comparison.warning
         catalog_notice = comparison.notice
     plan = StockIpodSyncPlan(
+        filesystem=filesystem, first_export=first_export,
         target=root,
         source_guard_paths=guard_paths,
         target_mount_identity=planning_session.mount_identity,
@@ -3579,6 +3600,8 @@ def plan_stock_ipod_sync(
         extension_playlist_order=_captured_playlist_key_order(shadow_playlists,
             parsed.get('mhlp', ()) if rendered is original else check.get('mhlp', ())),
     )
+    if first_export is not None and not plan.copies:
+        raise StockIpodError('Select at least one supported song for the first iPod export')
     if not plan.requires_commit and not plan.dual_boot:
         noop_epochs = []
         for source in sorted({path for path in source_observations.values() if path is not None}):
@@ -3796,10 +3819,14 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
     if session.mount_identity != plan.target_mount_identity:
         raise StockIpodError(
             "iPod target was remounted after dry-run; make a fresh plan")
-    _db_path(plan.target)  # a compressed/SQLite layout may have appeared after planning
     database = session.guard(plan.database_relative_path)
     play_counts = session.guard(database.with_name("Play Counts"))
-    original_database = database.read_bytes()
+    if plan.first_export is None:
+        _db_path(plan.target)
+        original_database = database.read_bytes()
+    else:
+        plan.first_export.require_layout(plan.target)
+        original_database = plan.first_export.native.database
     if hashlib.sha256(original_database).hexdigest() != plan.database_sha256_before:
         raise StockIpodError("iTunesDB changed after dry-run; make a fresh plan")
     original_play_counts = play_counts.read_bytes() if play_counts.is_file() else None
@@ -3959,6 +3986,8 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
     # Peak transaction footprint: new media + recovery copies + staged DB
     # replacement. Keep a small fixed margin for FAT directory allocation.
     recovery_bytes = len(original_database) + len(plan.rendered_database)
+    if plan.first_export is not None:
+        recovery_bytes += len(original_database)
     recovery_bytes += sum(item.size for item in plan.artwork_before)
     if not plan.dual_boot:
         recovery_bytes += sum(item.size_before for item in plan.rewrites)
@@ -3973,6 +4002,12 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
             f"needs {required} bytes, has {free} bytes.")
     recovery_abs = session.guard(recovery)
     previous_retirement_warnings = resume_completed_payload_retirement(session, 'stock-ipod-recovery')
+    # First use has no prior catalog to retry against. Once the journal exists,
+    # finish the empty rollback point before honoring a cooperative cancellation.
+    initialization = finalization.enter_context(ExitStack())
+    if plan.first_export is not None:
+        checkpoint()
+        initialization.enter_context(cancellation_disabled())
     recovery_payloads = begin_recovery(session, recovery)
     payload_paths = [recovery / 'iTunesDB.before']
     phase_progress('Preparing iPod recovery', 0, 1, 'Saving the current iPod catalogs')
@@ -4034,6 +4069,10 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
     committed = False
     artwork_committed = False
     try:
+        if plan.first_export is not None:
+            plan.first_export.publish(session, recovery)
+            initialization.close()
+            checkpoint()
         partial_receipt = None
         try:
             for copy_item in plan.copies:
@@ -4214,8 +4253,13 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
             else:
                 for ithmb in plan.rendered_artwork.ithmb_files:
                     destination = session.guard(ithmb.relative_path)
-                    session.atomic_concat(
-                        [segment.path for segment in ithmb.segments], destination)
+                    if plan.first_export is not None:
+                        publish_first_artwork(session, ithmb.relative_path,
+                            (segment.path.read_bytes() for segment in ithmb.segments),
+                            ithmb.sha256, artwork_entities)
+                    else:
+                        session.atomic_concat(
+                            [segment.path for segment in ithmb.segments], destination)
                     if destination.stat().st_size != ithmb.size or _sha256(
                             destination) != ithmb.sha256:
                         raise StockIpodError(
@@ -4225,7 +4269,12 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                 require_finalization_current()
                 artwork_db = session.guard(
                     Path("iPod_Control") / "Artwork" / "ArtworkDB")
-                session.atomic_write(artwork_db, plan.rendered_artwork.artwork_db)
+                if plan.first_export is not None:
+                    payload = plan.rendered_artwork.artwork_db
+                    publish_first_artwork(session, artwork_db.relative_to(plan.target), (payload,),
+                                          hashlib.sha256(payload).hexdigest(), artwork_entities)
+                else:
+                    session.atomic_write(artwork_db, plan.rendered_artwork.artwork_db)
                 if _sha256(artwork_db) != hashlib.sha256(
                         plan.rendered_artwork.artwork_db).hexdigest():
                     raise StockIpodError("Committed ArtworkDB failed verification")
@@ -4235,7 +4284,16 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
         checkpoint()
         database_progress = _StockProgress('iTunes database', 1, 'Saving songs and playlists')
         with cancellation_disabled():
-            session.atomic_write(database, plan.rendered_database)
+            if plan.first_export is not None:
+                from .device_staging import staged_output
+                def require_first_catalog():
+                    _require_copy_cleanup_catalog(session, plan.database_relative_path, original_database)
+                    for entity in artwork_entities.values():
+                        stock_delete.verify(session, entity)
+                with staged_output(database, session.parent_fd, require_first_catalog) as output:
+                    output.write(plan.rendered_database)
+            else:
+                session.atomic_write(database, plan.rendered_database)
             committed = True
             if original_play_counts is not None and not plan.preserve_play_counts:
                 consumed = session.guard(recovery / "Play Counts.consumed")
@@ -4269,7 +4327,7 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                 except Exception as rollback_exc:
                     rollback_failures.append(f'Catalog ownership: {rollback_exc}')
                     catalog_safe = False
-            if catalog_safe and (artwork_committed or (
+            if catalog_safe and plan.first_export is None and (artwork_committed or (
                 plan.rendered_artwork is not None
                 and not plan.rendered_artwork.incremental
                 and (
@@ -4689,9 +4747,9 @@ def plan_stock_ipod_playlist_delete(
     phase_progress('Reading iPod playlists', 0, 1, '')
     root = Path(target).expanduser().resolve(strict=True)
     planning_session = DeviceSession(root, [], create=False)
-    if str(filesystem or "").lower() not in {"msdos", "fat32", "fat"}:
+    if not stock_filesystem_supported(filesystem, dual_boot=allow_dual_boot):
         raise StockIpodError(
-            f"Stock iPod writes require an explicitly confirmed FAT32 volume; "
+            f"Stock iPod writes require an explicitly confirmed FAT32 or stock-only HFS+ volume; "
             f"got {filesystem or 'unknown'}.")
     dual_boot = (root / ".rockbox").exists()
     if dual_boot:

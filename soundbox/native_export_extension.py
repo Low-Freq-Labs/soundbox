@@ -221,7 +221,7 @@ def extend_stock_export(base, library, playlists, *, titles=None, artists=None, 
     if len(names) != len(full_selected):
         raise StockIpodError('Successor native playlist names do not match the union')
     plan = plan_stock_ipod_sync(library, delta, base.target,
-        model_number=base.model_number, filesystem='fat32',
+        model_number=base.model_number, filesystem=base.filesystem,
         firewire_guid=base.stock_format.firewire_guid if base.stock_format is not None else '',
         derive_artists=True, title_overrides=titles, artist_overrides=artists,
         art_cache=art_cache, stock_art_cache=stock_art_cache or base.partial_artwork_cache,

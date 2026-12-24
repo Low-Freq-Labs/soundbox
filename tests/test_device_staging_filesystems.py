@@ -1,4 +1,4 @@
-"""Real generated FAT32/exFAT images; never discover or modify physical disks."""
+"""Real generated FAT32/exFAT/HFS+ images; never discover or modify physical disks."""
 import errno
 import hashlib
 import json
@@ -25,7 +25,7 @@ class DeviceStagingFilesystems(unittest.TestCase):
         cls.area = Path(tempfile.mkdtemp(prefix='sb-staging-filesystems-')).resolve()
         cls.images = []
         cls.addClassCleanup(cls._retire_images)
-        for name, filesystem in (('fat32', 'MS-DOS FAT32'), ('exfat', 'ExFAT')):
+        for name, filesystem in (('fat32', 'MS-DOS FAT32'), ('exfat', 'ExFAT'), ('hfs', 'HFS+J')):
             image = cls.area / (name + '.dmg')
             mount = cls.area / (name + '-mount')
             mount.mkdir()
@@ -36,9 +36,10 @@ class DeviceStagingFilesystems(unittest.TestCase):
                          '-layout', 'NONE', '-volname', 'SBTEST' + name.upper(),
                          '-nospotlight', str(image))
             with image.open('rb') as source:
-                boot = source.read(512)
-            signature = boot[82:90] if name == 'fat32' else boot[3:11]
-            if signature != (b'FAT32   ' if name == 'fat32' else b'EXFAT   '):
+                boot = source.read(1536)
+            offset, signature = {'fat32': (82, b'FAT32   '), 'exfat': (3, b'EXFAT   '),
+                                 'hfs': (1024, b'H+')}[name]
+            if boot[offset:offset + len(signature)] != signature:
                 raise AssertionError('Generated image has the wrong filesystem')
             # Creation can format through a temporary attachment too. Retain
             # uncertainty until the requested private mount is fully validated.
@@ -52,7 +53,7 @@ class DeviceStagingFilesystems(unittest.TestCase):
             matches = [row for row in entities if row.get('mount-point') == str(mount)]
             if len(matches) != 1 or not fixture['mounted']:
                 raise AssertionError('Generated image was not mounted at its private path')
-            if matches[0].get('volume-kind') != ('msdos' if name == 'fat32' else 'exfat'):
+            if matches[0].get('volume-kind') != ('msdos' if name == 'fat32' else name):
                 raise AssertionError('Attached image has the wrong filesystem kind')
             fixture['identity'] = (mount.stat().st_dev, mount.stat().st_ino)
             fixture['uncertain_attachment'] = False
@@ -108,6 +109,104 @@ class DeviceStagingFilesystems(unittest.TestCase):
         return {str(path.relative_to(target)): path.read_bytes()
                 for path in target.rglob('*.sbpart') if path.is_file()}
 
+    def test_journaled_hfs_classic_exports_music_and_creates_artwork(self):
+        from tests import test_stock_ipod_signing as classic
+        from soundbox import stock_ipod
+        from soundbox.device_profile import inspect_device
+        from soundbox.library import Playlist
+        from soundbox.stock_ipod_capture import capture_stock_ipod_native
+        from soundbox.stock_ipod_info import read_stock_ipod_snapshot
+
+        fixture = classic.ClassicSigningTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        f = fixture.fixture
+        f.add_new_wave()
+        f.images['new'] = f.images['alpha']
+        mount = next(image['mount'] for image in self.images if image['name'] == 'hfs')
+        target = mount / self._testMethodName
+        db = target / 'iPod_Control/iTunes/iTunesDB'
+        db.parent.mkdir(parents=True)
+        db.write_bytes(fixture.db.read_bytes())
+        profile = inspect_device(target, 'hfs+', firewire_guid=classic.GUID)
+        self.assertTrue(profile.stock_write)
+        self.assertFalse(profile.cdj_export)
+        playlist = Playlist('New', [], ['new'], pid='new')
+        plan = stock_ipod.plan_stock_ipod_sync(
+            f.library, [playlist], target, model_number='', filesystem=profile.filesystem,
+            firewire_guid=classic.GUID, usb_family='iPod Classic', art_cache=f.art,
+            stock_art_cache=f.stock_art)
+        self.assertEqual(plan.filesystem, 'hfs+')
+        self.assertIsNotNone(plan.rendered_artwork)
+        result = stock_ipod.commit_stock_ipod_sync(plan)
+        self.assertEqual(result.copied_tracks, 1)
+        captured = capture_stock_ipod_native(target, include_artwork=True)
+        self.assertTrue(captured.artwork_database)
+        snapshot = read_stock_ipod_snapshot(target, filesystem='Mac OS Extended (Journaled)',
+            firewire_guid=classic.GUID, usb_family='iPod Classic', native_capture=captured)
+        self.assertTrue(snapshot.stock_format.signature_verified)
+        self.assertTrue(snapshot.stock_format.supports_artwork)
+        self.assertIn('New', [row.title for row in snapshot.playlists])
+        self.assertEqual(len(snapshot.tracks), len(fixture.snapshot.tracks) + 1)
+        self.assertEqual(self.stages(target), {})
+
+    def test_empty_classic_first_export_on_journaled_hfs(self):
+        from tests import test_stock_ipod_catalog as catalogs
+        from soundbox import stock_ipod
+        from soundbox.library import Playlist
+        from soundbox.stock_first_export import prepare_first_export
+        from soundbox.stock_ipod_capture import MissingStockDatabase, capture_stock_ipod_native
+        from soundbox.stock_ipod_info import read_stock_ipod_snapshot
+
+        f = catalogs.StockCatalogTests()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        audio = f.add_new_wave()
+        f.images['new'] = f.images['alpha']
+        mount = next(image['mount'] for image in self.images if image['name'] == 'hfs')
+        root = mount / self._testMethodName
+        control = root / 'iPod_Control'
+        for folder in ('Device', 'iTunes', 'Music/F00', 'Music/F01'):
+            (control / folder).mkdir(parents=True)
+        db = control / 'iTunes/iTunesDB'
+        artwork = control / 'Artwork/ArtworkDB'
+        control_file = db.with_name('iTunesControl')
+        control_file.write_bytes(b'preserved')
+        db.with_name('iTunesLock').touch()
+        guid = '0011223344556677'
+        facts = SimpleNamespace(usb_mode='apple', usb_family='iPod Classic', firewire_guid=guid,
+            usb_serial=guid, writable=True, identity_conflict=False, volume_uuid='fixture')
+        first = prepare_first_export(root, facts, 'hfs+')
+        playlist = Playlist('New', [], ['new'], pid='new')
+        plan = stock_ipod.plan_stock_ipod_sync(f.library, [playlist], root,
+            model_number='', filesystem='hfs+', usb_family=facts.usb_family, firewire_guid=guid,
+            first_export=first, art_cache=f.art, stock_art_cache=f.stock_art)
+        self.assertFalse(db.exists())
+        self.assertFalse(artwork.exists())
+        self.assertFalse((root / '.soundbox').exists())
+        for foreign in (db, db.with_name('iTunesCDB'), control / 'Music/F00/other.mp3', artwork):
+            with self.subTest(foreign=foreign):
+                foreign.parent.mkdir(exist_ok=True)
+                foreign.write_bytes(b'other')
+                with self.assertRaises(MissingStockDatabase):
+                    stock_ipod.commit_stock_ipod_sync(plan)
+                self.assertEqual(foreign.read_bytes(), b'other')
+                foreign.unlink()
+        artwork.parent.rmdir()
+        result = stock_ipod.commit_stock_ipod_sync(plan)
+        self.assertEqual(result.copied_tracks, 1)
+        self.assertEqual(control_file.read_bytes(), b'preserved')
+        self.assertEqual(next((control / 'Music').rglob('*.wav')).read_bytes(), audio.read_bytes())
+        captured = capture_stock_ipod_native(root, include_artwork=True)
+        self.assertTrue(captured.artwork_database)
+        snapshot = read_stock_ipod_snapshot(root, filesystem='Mac OS Extended (Journaled)',
+            firewire_guid=guid, usb_family=facts.usb_family, native_capture=captured)
+        self.assertTrue(snapshot.stock_format.signature_verified)
+        self.assertTrue(snapshot.stock_format.supports_artwork)
+        self.assertEqual([row.title for row in snapshot.tracks], ['New new'])
+        self.assertIn('New', [row.title for row in snapshot.playlists])
+        self.assertEqual(self.stages(root), {})
+
     def test_atomic_write_handles_empty_and_first_cluster_allocation(self):
         for filesystem, target, _sources in self.targets():
             with self.subTest(filesystem=filesystem):
@@ -157,7 +256,7 @@ class DeviceStagingFilesystems(unittest.TestCase):
                 outcome.record_outcome(session,directory,'committed')
                 try:evidence.retire(session)
                 except OSError as error:
-                    # iPod writers admit FAT32 only. This exFAT image also
+                    # The exFAT image also
                     # verifies unsupported exclusive claims fail closed.
                     self.assertEqual(filesystem,'exfat')
                     self.assertIn(error.errno,(errno.ENOTSUP,errno.EOPNOTSUPP))

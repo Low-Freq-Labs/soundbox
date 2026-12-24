@@ -17,11 +17,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from soundbox.device_profile import DeviceProfile, inspect_device
-from soundbox.device_readiness import DeviceWriteReadiness, stock_write_readiness
+from soundbox.device_readiness import HFS_PLUS_NAMES, DeviceWriteReadiness, stock_write_readiness
 from soundbox.paths import is_external_device_path
 from soundbox.stock_ipod_identity import StockIdentityObservation, hardware_model, model_from_serial
 
 MAX_DEVICES = 5
+
+
+MISSING_STOCK_LIBRARY = "No iTunesDB found"
 
 
 def human(n) -> str:
@@ -110,7 +113,7 @@ def device_export_readiness(profile, facts: DeviceFacts, mount_token: int, *,
         return DeviceWriteReadiness(False, 'The connected device identity is unavailable')
     kind = getattr(profile, 'kind', '')
     if kind in {'stock_ipod', 'dual_boot'}:
-        return stock_write_readiness(writable=facts.writable,
+        return stock_write_readiness(writable=facts.writable, dual_boot=kind == 'dual_boot',
             filesystem=getattr(profile, 'filesystem', '') or getattr(stock_snapshot, 'filesystem', ''),
             stock_format=getattr(stock_snapshot if stock_snapshot is not None else profile, 'stock_format', None),
             firewire_guid=facts.firewire_guid)
@@ -424,13 +427,16 @@ def _is_external(path: Path) -> bool:
               and bool(info.get("Internal") is False
                        or info.get("Ejectable") or info.get("RemovableMedia")))
     _EXTERNAL_CACHE[key] = result  # definitive answer from a good probe — safe to keep
-    _FS_CACHE[key] = info.get("FilesystemType") or ""
+    filesystem = info.get("FilesystemType") or ""
+    if filesystem == "hfs" and str(info.get("FilesystemName", "")).casefold() in HFS_PLUS_NAMES:
+        filesystem = "hfs+"
+    _FS_CACHE[key] = filesystem
     _INFO_CACHE[key] = dict(info)
     return result
 
 
 def device_fs(path) -> str:
-    """Filesystem type of a probed volume ('msdos'=FAT, 'exfat', 'apfs', 'hfs', '')."""
+    """Filesystem type of a probed volume ('msdos'=FAT, 'exfat', 'apfs', 'hfs+', 'hfs', '')."""
     return _FS_CACHE.get(str(path), "")
 
 

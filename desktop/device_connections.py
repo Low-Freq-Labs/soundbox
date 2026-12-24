@@ -177,12 +177,17 @@ class DeviceConnections(QObject):
         setup = getattr(host, 'usb_setup_controller', None)
         raw_models = getattr(host, 'settings', {}).get('stock_ipod_models')
         profile = host._device_profiles.get(path)
-        known = (path in host._usb_device_rows and (not getattr(profile, 'has_stock_ipod', False)
-                 or path in getattr(host, '_stock_view_cache', {})))
+        from .devices import MISSING_STOCK_LIBRARY
+        cached = getattr(host, '_stock_view_cache', {}).get(path)
+        proposed = cached is not None and getattr(cached[0], 'first_export', None) is not None
+        waiting = proposed or getattr(host, '_stock_view_failures', {}).get(path) == MISSING_STOCK_LIBRARY
+        known = (path in host._usb_device_rows and not waiting
+                 and (not getattr(profile, 'has_stock_ipod', False) or cached is not None))
         excluded = frozenset(target for target in (self._kernel_rows() or {}) if self._busy(target))
         worker = DeviceScanWorker(None, defer_playlists=True, only_paths=(path,), skip_paths=excluded,
             stock_models=raw_models if isinstance(raw_models, dict) else {},
             known_paths=(path,) if known else (),
+            missing_catalogs=(path,) if waiting else (),
             known_mount_tokens={path: host._device_mount_tokens.get(path, 0)},
             usb_views={path: host._usb_view_cache[path]} if path in host._usb_view_cache else {},
             usb_requests=(path,) if path in host._usb_view_requests else (),
@@ -276,8 +281,13 @@ class DeviceConnections(QObject):
                 profile = host._device_profiles.get(path)
                 if profile is None or not getattr(profile, 'has_stock_ipod', False):
                     continue
-                if path in getattr(host, '_stock_view_cache', {}):
-                    continue
+                cached = getattr(host, '_stock_view_cache', {}).get(path)
+                if cached is not None:
+                    if getattr(cached[0], 'first_export', None) is None:
+                        continue
+                    # A real catalog appeared while the proposed first export was visible.
+                    host._stock_view_cache.pop(path)
+                    host._stock_view_pending.pop(path, None)
                 host._stock_view_warming.add(path)
                 host._start_ipod_loading_status()
                 host._read_stock_device_view(path, profile)

@@ -3108,6 +3108,58 @@ class StockIpodUI(unittest.TestCase):
             _win._schedule_waveform_recheck = old_schedule
             _win._preparing_library = old_preparing
 
+    def test_missing_ipod_catalog_waits_for_database_without_retrying_dashboard(self):
+        from desktop.devices import DeviceFacts, MISSING_STOCK_LIBRARY
+        from desktop.workers import DeviceScanWorker
+        from soundbox.device_profile import inspect_device
+        from soundbox.stock_ipod_capture import MissingStockDatabase, capture_stock_ipod_native
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            dev = str(root)
+            folder = root / 'iPod_Control/iTunes'
+            folder.mkdir(parents=True)
+            (folder / 'iTunesControl').touch()
+            with self.assertRaises(MissingStockDatabase) as missing:
+                capture_stock_ipod_native(dev, include_artwork=False)
+            facts = DeviceFacts(capacity_bytes=498700000000, filesystem_name='FAT32')
+            with mock.patch.object(_win, '_current_device_path', dev), \
+                    mock.patch.object(_win, '_current_device_role', ''), \
+                    mock.patch.object(_win, '_stock_snapshot', None), \
+                    mock.patch.object(_win, '_stock_view_warming', {dev}), \
+                    mock.patch.object(_win, '_device_profiles', {dev: inspect_device(dev, 'fat32')}), \
+                    mock.patch.object(_win, '_stock_view_failures', {}), \
+                    mock.patch('desktop.app.device_facts', return_value=facts):
+                _win._start_ipod_loading_status()
+                _win._on_stock_device_view(dev, missing.exception)
+                self.assertEqual(_win.status_label.text(), 'Ready')
+                self.assertNotIn(dev, _win._stock_view_cache)
+                self.assertNotIn(dev, _win._stock_view_warming)
+                self.assertEqual(_win._stock_view_failures[dev], MISSING_STOCK_LIBRARY)
+                details = [tree.topLevelItem(i).text(1)
+                           for tree in _win.stock_ipod_pages.detail_trees.values()
+                           for i in range(tree.topLevelItemCount())]
+                self.assertIn('498.7 GB', details)
+                self.assertIn(MISSING_STOCK_LIBRARY, details)
+                self.assertTrue(_win.eject_btn.isEnabled())
+                self.assertEqual(_win.device_sync_btn.toolTip(), MISSING_STOCK_LIBRARY)
+                self.assertFalse(_win.device_sync_btn.isEnabled())
+
+            def scan(token):
+                worker = DeviceScanWorker(None, missing_catalogs=(dev,), known_mount_tokens={dev: token})
+                with mock.patch('desktop.workers.list_devices', return_value=[('iPod', dev, 0)]), \
+                        mock.patch('desktop.workers.device_profile', side_effect=inspect_device), \
+                        mock.patch('desktop.workers.device_facts', return_value=facts), \
+                        mock.patch('desktop.workers.refresh_device_mount', return_value=True):
+                    worker._run_scan()
+                return worker.new_paths
+
+            token = root.stat().st_dev
+            self.assertEqual(scan(token), ())
+            self.assertEqual(scan(token + 1), (dev,))
+            (folder / 'iTunesDB').write_bytes(b'bad catalog')
+            self.assertEqual(scan(token), (dev,))
+
     def test_failed_initial_preload_never_publishes_partial_ipod(self):
         dev = "/Volumes/FAILED-PRELOAD"
         old_current = _win._current_device_path

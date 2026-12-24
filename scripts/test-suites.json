@@ -735,6 +735,7 @@
         "test_stock_export_sync_batch",
         "test_stock_delete_identity",
         "test_stock_delete_recovery_status",
+        "test_stock_first_export",
         "test_stock_first_export_actions",
         "test_stock_header_admission",
         "test_stock_ipod",

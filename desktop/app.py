@@ -263,7 +263,7 @@ from .browser_playback import (
 )
 
 from .device_browser import DeviceBrowserMixin, DeviceFileModel
-from .devices import device_facts, device_fs, human
+from .devices import MISSING_STOCK_LIBRARY, device_facts, device_fs, human
 from .settings_page import SettingsPageMixin
 from .rekordbox_playlists import NativePlaylistsMixin, PlaylistEditController
 from .track_info import TrackInfoMixin
@@ -6687,6 +6687,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     and (kind != 'generic_usb' or dev not in vars(self).get('_usb_orders', {})))
                 button.setEnabled(accepting and readiness.ready)
                 button.setToolTip(readiness.reason if not readiness.ready else '')
+            if getattr(self, '_stock_view_failures', {}).get(self._current_device_path) == MISSING_STOCK_LIBRARY:
+                button.setEnabled(False)
+                button.setToolTip(MISSING_STOCK_LIBRARY)
             if self.lib is None:
                 button.setEnabled(False)
                 button.setToolTip('Open a library to export playlists')
@@ -7143,6 +7146,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._present_usb_device(self._current_device_path)
         stale_stock_paths = (
             set(self._stock_view_cache)
+            | set(self._stock_view_failures)
             | set(self._stock_view_warming)
         ) - set(all_paths)
         for stale in stale_stock_paths:
@@ -7227,10 +7231,13 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
     def _stock_device_key(self, dev: str, profile=None) -> str:
         from soundbox.stock_ipod_info import stock_ipod_device_key
         profile = profile or self._device_profiles.get(dev)
-        library_id = int(
-            getattr(profile, "library_persistent_id", 0) or 0)
-        return stock_ipod_device_key(
-            device_facts(dev, cached_only=True).volume_uuid, library_id)
+        library_id = int(getattr(profile, "library_persistent_id", 0) or 0)
+        volume_uuid = device_facts(dev, cached_only=True).volume_uuid
+        # A first export establishes the ID after this attachment's initial profile probe.
+        cached = getattr(self, '_stock_view_cache', {}).get(dev)
+        if not library_id and cached and volume_uuid and getattr(cached[0], 'volume_uuid', '') == volume_uuid:
+            library_id = getattr(cached[0], 'library_persistent_id', 0)
+        return stock_ipod_device_key(volume_uuid, library_id)
 
     def _stored_stock_model(self, dev: str, profile=None) -> str:
         from soundbox.stock_ipod_identity import normalize_display_model, hardware_model
@@ -7290,12 +7297,21 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                         "stock-safe media is shared with Rockbox.")
                 else:
                     tip += "\nRockbox filesystem export rules are active."
+            elif profile.stock_preview and (cached := getattr(self, '_stock_view_cache', {}).get(path)):
+                if getattr(cached[0], 'first_export', None) is not None:
+                    tip += "\nReady for first export"
+                elif getattr(getattr(cached[0], 'stock_format', None), 'writable', False):
+                    tip += "\niTunes export and Sync available."
+                else:
+                    tip += "\n" + (getattr(getattr(cached[0], 'stock_format', None), 'reason', '')
+                                   or "Reading iPod database capabilities")
             elif profile.stock_preview and not profile.stock_write:
                 tip += "\n" + (getattr(getattr(profile, 'stock_format', None), 'reason', '')
                     or "Reading iPod database capabilities")
             elif profile.stock_write:
                 tip += "\niTunes export and Sync available."
-        if fs not in ("msdos", "fat32", "unknown") and not getattr(profile,'cdj_export',False):
+        if (fs not in ("msdos", "fat32", "unknown") and not getattr(profile, 'cdj_export', False)
+                and getattr(profile, 'kind', '') != 'stock_ipod'):
             tip += "\n⚠ Rockbox requires FAT32 — this device would need reformatting."
         return tip
 
@@ -7340,6 +7356,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     # iTunesDB/dashboard read. Selecting the row is presentation
                     # only—no second removable-volume pass.
                     self._on_stock_device_view(dev, cached)
+                elif self._stock_view_failures.get(dev) == MISSING_STOCK_LIBRARY:
+                    self._show_missing_stock_library(dev)
                 elif dev in self._stock_view_failures:
                     self.stock_ipod_pages.set_error(self._stock_view_failures[dev], preserve_snapshot=False)
                 else:
@@ -7488,6 +7506,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._stock_view_pending.pop(dev, None)
         from .workers import OneShotTask
         model = self._stored_stock_model(dev, profile)
+        previous = getattr(self, '_stock_view_cache', {}).get(dev)
+        allow_first_export = previous is None or getattr(previous[0], 'first_export', None) is not None
         library = self.lib
         from .source_jobs import ownership
         identity_source = ownership(library)
@@ -7558,7 +7578,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             from soundbox.stock_ipod_signing_identity import ConnectedAppleIdentity, enroll_connected_stock_identity
             try:
                 observed_identity = ConnectedAppleIdentity(Path(dev),
-                    writable=facts.writable, filesystem=facts.filesystem_name or device_fs(dev),
+                    writable=facts.writable, filesystem=device_fs(dev) or facts.filesystem_name,
                     usb_serial=getattr(facts, 'usb_serial', ''), usb_family=getattr(facts, 'usb_family', ''),
                     identity_conflict=getattr(facts, 'identity_conflict', False),
                     serial_number=getattr(facts, 'hardware_serial', ''),
@@ -7582,8 +7602,17 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     composite_capture = device_manifest.read_composite(dev)
                 else:
                     pre_composite_dual = True
-            native_capture = capture_stock_ipod_native(
-                dev, include_artwork=library is not None and not pre_composite_dual)
+            from soundbox.stock_ipod_capture import MissingStockDatabase
+            from soundbox.stock_first_export import prepare_first_export
+            first_export = None
+            try:
+                native_capture = capture_stock_ipod_native(
+                    dev, include_artwork=library is not None and not pre_composite_dual)
+            except MissingStockDatabase:
+                if not allow_first_export or getattr(profile, 'kind', '') != 'stock_ipod':
+                    raise
+                first_export = prepare_first_export(Path(dev), facts, device_fs(dev))
+                native_capture = first_export.native
             snapshot = read_stock_ipod_snapshot(
                 dev,
                 model_number=model,
@@ -7608,6 +7637,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 usb_family=getattr(facts, "usb_family", ""),
                 native_capture=native_capture,
             )
+            if first_export is not None:
+                return replace(snapshot, first_export=first_export, database_sha256='',
+                               sync_detail='Export a playlist to create the music library'), None
             observed_witness=witness_store.load(snapshot.identity_key)
             composite_data: CompositeDeviceData | None = None
             if composite_capture is not None:
@@ -8134,9 +8166,25 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
 
         finalize_at(0)
 
+    def _show_missing_stock_library(self, dev: str) -> None:
+        self._stock_snapshot = None
+        facts = device_facts(dev, cached_only=True)
+        self.stock_ipod_pages.set_missing_library(Path(dev).name, facts)
+
     def _on_stock_device_view(self, dev: str, result):
+        from soundbox.stock_ipod_capture import MissingStockDatabase
+        if isinstance(result, MissingStockDatabase) and dev not in self._stock_view_cache:
+            self._stock_view_failures[dev] = MISSING_STOCK_LIBRARY
+            self._stock_view_warming.discard(dev)
+            self._finish_ipod_loading_status()
+            if dev == self._current_device_path and not self._current_device_role:
+                self._show_missing_stock_library(dev)
+            self._update_device_action_state()
+            return
         from soundbox.stock_ipod_info import StockIpodSnapshot
         if isinstance(result, Exception):
+            if self._stock_view_failures.get(dev) == MISSING_STOCK_LIBRARY:
+                self._stock_view_failures.pop(dev)
             self._fail_initial_ipod_preload(dev)
             if dev != self._current_device_path or getattr(self,'_current_device_role','') != '':
                 LOG.warning("iPod dashboard preload failed for %s: %s", dev, result,
@@ -8191,7 +8239,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         raw_identity = self.settings.get("stock_ipod_identity")
         identity_records = dict(raw_identity) if isinstance(raw_identity, dict) else {}
         inherited_model = result.model
-        result = remember_identity(result, identity_records)
+        if result.first_export is None:
+            result = remember_identity(result, identity_records)
         if result.identity_conflict or inherited_model and not result.model:
             from soundbox.stock_ipod_identity import normalize_display_model
             legacy = self.settings.get('stock_ipod_models')
@@ -8203,7 +8252,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 legacy.pop(result.identity_key, None)
                 self.settings['stock_ipod_models'] = legacy
                 self._schedule_settings_save('stock_ipod_models')
-        if identity_records != raw_identity:
+        if result.first_export is None and identity_records != raw_identity:
             self.settings["stock_ipod_identity"] = identity_records
             self._schedule_settings_save('stock_ipod_identity')
         self._stock_view_failures.pop(dev, None)
@@ -8395,6 +8444,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         facts = device_facts(dev, cached_only=True)
         readiness = stock_write_readiness(writable=facts.writable,
             filesystem=device_fs(dev) or getattr(snapshot, 'filesystem', ''),
+            dual_boot=getattr(profile, 'kind', '') == 'dual_boot',
             stock_format=write_format,
             firewire_guid=getattr(facts, 'firewire_guid', ''))
         if not readiness.ready:
@@ -8486,6 +8536,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         facts = device_facts(dev, cached_only=True)
         self._validate_export_target(dev,facts)
         identity_key = self._stock_device_key(dev, profile)
+        cached = self._stock_view_cache.get(dev)
+        first_export = getattr(cached[0], 'first_export', None) if cached else None
         # First construction stays on the GUI owner, shared with the artwork
         # warmer; cached_property does not serialize concurrent first access.
         stock_art_cache = self.stock_art_cache
@@ -8499,6 +8551,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             inputs = captured.materialize()
             library, extra_playlists = inputs.library, inputs.extra
             facts = device_facts(dev, resolve_signing=True)
+            if first_export is not None:
+                first_export.require_hardware(facts, device_fs(dev))
             shadow = self.stock_ipod_shadow_store.load(identity_key) if reconcile else None
             selected = None if playlists is None else list(inputs.playlists)
             if selected is None:
@@ -8529,6 +8583,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 library,
                 selected,
                 dev,
+                first_export=first_export,
                 model_number=model,
                 filesystem=device_fs(dev),
                 derive_artists=True,
@@ -8650,6 +8705,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         def commit():
             verify_ipod_export_capture(_export_capture,art_cache)
             from soundbox.operation_control import user_cancelled
+            if getattr(plan, 'first_export', None) is not None:
+                plan.first_export.require_hardware(device_facts(dev, resolve_signing=True), device_fs(dev))
             return persist_ipod_export_witness(commit_stock_ipod_sync(plan,
                 should_finalize_partial=user_cancelled),store,plan.identity_key)
         worker = OneShotTask(commit)
@@ -8681,8 +8738,14 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._export_target_result(dev,result)
             self.progress.setVisible(False)
             from .export_wait import retain_source_cancellation
+            initialized = (getattr(plan, 'first_export', None) is not None
+                           and getattr(result, 'recovery_status', None) == 'rolled back')
+            if initialized:
+                self._read_stock_device_view(dev, self._device_profiles.get(dev))
             if not retain_source_cancellation(self):
-                self._flash_status('iPod Sync cancelled — previous library kept',15)
+                message = ('iPod export cancelled — empty library ready' if initialized
+                           else 'iPod Sync cancelled — previous library kept')
+                self._flash_status(message, 15)
             self._update_device_action_state()
             return
         if isinstance(result, Exception):

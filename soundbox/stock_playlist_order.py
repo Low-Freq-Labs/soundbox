@@ -13,6 +13,7 @@ from clickwheel.ipod import parse_itunesdb, get_ipod_tracks  # type: ignore[impo
 
 from .ipod_export_witness import verify_export_witness
 from .operation_control import CommittedOperationError, checkpoint
+from .device_readiness import stock_filesystem_supported
 from .stock_ipod_capture import capture_stock_ipod_native
 from .stock_ipod_catalog_state import StockCatalogWitness
 from .stock_ipod_native_preserve import _datasets, _list, _rebuilt_dataset, _mhods, _string
@@ -138,8 +139,8 @@ def plan_stock_playlist_order(target: str | Path, playlist_ids: Sequence[int], *
     checkpoint()
     root = Path(target).expanduser().resolve(strict=True)
     session = DeviceSession(root, [], create=False)
-    if str(filesystem).lower() not in {'fat', 'fat32', 'msdos'} or (root / '.rockbox').exists():
-        raise StockIpodError('Native playlist order requires a stock-only FAT32 iPod')
+    if not stock_filesystem_supported(filesystem) or (root / '.rockbox').exists():
+        raise StockIpodError('Native playlist order requires a stock-only FAT32 or HFS+ iPod')
     if Path(snapshot.target) != root:
         raise StockIpodError('The playlist order belongs to another iPod')
     _db_path(root)
@@ -167,7 +168,7 @@ def plan_stock_playlist_order(target: str | Path, playlist_ids: Sequence[int], *
             model=normalize_model_number(model_number), serial_number=snapshot.serial_number,
             database_sha256=captured.database_sha256, native_capture=captured)[0]:
         shadow = None
-    sync = StockIpodSyncPlan(target=root, target_mount_identity=session.mount_identity,
+    sync = StockIpodSyncPlan(target=root, filesystem=filesystem, target_mount_identity=session.mount_identity,
         model_number=normalize_model_number(model_number), database_relative_path=Path('iPod_Control/iTunes/iTunesDB'),
         database_sha256_before=captured.database_sha256,
         play_counts_sha256_before=captured.play_counts_sha256 if captured.play_counts is not None else None,
