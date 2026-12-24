@@ -93,7 +93,7 @@ class CrossDeviceJourneys(unittest.TestCase):
         if action == 'delete':
             pages = self.window.usb_device_pages
             row = next(item for item in pages._playlist_items.values() if item.text(0) == 'Other')
-            row.setCheckState(0, Qt.Checked)
+            row.setSelected(True)
             self.assertTrue(pages.delete_playlist_button.isEnabled())
             QTest.mouseClick(pages.delete_playlist_button, Qt.LeftButton)
         else:

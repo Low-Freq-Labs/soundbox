@@ -119,7 +119,7 @@ class StockProgressUI(unittest.TestCase):
                     worker, release = self.start(work, stock=stock)
                     try:
                         self.until(lambda:len(seen)==len(rows))
-                        self.assertEqual(seen,[0,0,110,318,525,732,940,940,955,970,980,990])
+                        self.assertEqual(seen,[0,0,110,330,550,770,989,990,990,990,990,990])
                         self.assertEqual(seen,sorted(seen))
                         self.assertNotIn(1000,seen)
                         self.assertEqual(worker.ipod_export_progress.name,'Actual title.wav')
@@ -203,7 +203,7 @@ class StockProgressUI(unittest.TestCase):
         self.assertEqual(host.status_label.text(),'1/2 '+name)
         self.assertEqual(host.progress.value(),110)
         self.assertEqual((host.progress.geometry(),host.cancel_btn.geometry()),controls)
-        next_phase.set();self.until(lambda:host.progress.value()==318)
+        next_phase.set();self.until(lambda:host.progress.value()==330)
         self.assertEqual(host.status_label.text(),'1/2 '+name)
         release.set();self.until(lambda:host._stock_commit_worker is None);footer.hide()
 
@@ -330,6 +330,7 @@ class StockProgressUI(unittest.TestCase):
         self.assertEqual(progress.value,first)
         progress.observe('iPod song work',1,2,'')
         self.assertGreater(progress.value,first);self.assertLess(progress.value,990)
+        progress.observe('iPod song verified',1,1,'Second.wav')
         progress.observe('iTunes cleanup',1,1,'')
         self.assertEqual(progress.value,990)
 

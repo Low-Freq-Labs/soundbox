@@ -1035,6 +1035,8 @@ class IpodExports(QObject):
             target.progress.presentation = ExportSessionPresentation()
         pending.accept(_intents(playlists), source=request['source'],
                        attachment=pending.binding.attachment, domain='ipod')
+        from .ipod_playlist_preview import include
+        include(target, playlists)
         target.progress.apply_snapshot(pending.snapshot())
         target.progress.show()
 
@@ -1045,7 +1047,8 @@ class IpodExports(QObject):
                           '_start_confirmed_dual_jobs'}:
             raise ValueError('Unknown native operation entry point')
         target = self.get(path)
-        if kwargs.get('action') == 'order':
+        queued_order = kwargs.pop('_queued_order', False)
+        if kwargs.get('action') == 'order' and not queued_order:
             target._playlist_order_drop = getattr(self.host, '_playlist_order_drop', None)
         source = _source(self.host)
         facts = device_facts(path, cached_only=True)
@@ -1056,7 +1059,7 @@ class IpodExports(QObject):
                for other in self.host._device_coordinator.mounts):
             raise ValueError('Connected devices share an ambiguous volume identity; native export is unavailable')
         request = dict(method=method, args=deepcopy(args), kwargs=dict(kwargs), source=source,
-                       volume_uuid=facts.volume_uuid)
+                       volume_uuid=facts.volume_uuid, queued_order=queued_order)
         if target.busy or target.request is not None:
             ordinary = (kwargs.get('action', 'sync') == 'sync' and kwargs.get('expected_manifest') is None
                         and kwargs.get('expected_playlist_rows') is None and not kwargs.get('respect_selected_order'))
@@ -1071,6 +1074,8 @@ class IpodExports(QObject):
                 and active_options.get('expected_playlist_rows') is None)
             if ordinary and active_ordinary and same_kind and args and args[0]:
                 if target.native_session is not None and target.native_session.add(list(args[0])):
+                    from .ipod_playlist_preview import include
+                    include(target, args[0])
                     get_device_export_footer(self.host).dismiss_failures()
                     self.select_device(path, 'ipod')
                     return True
@@ -1123,6 +1128,7 @@ class IpodExports(QObject):
                 target.requests.clear()
                 continue
             target.request = request
+            target._cancelling = False
             get_device_export_footer(self.host).begin(target.footer_key)
             target.result = None
             target._custody_id = None
@@ -1153,6 +1159,16 @@ class IpodExports(QObject):
         target._early_additions.clear()
         if target.native_session is not None:
             target.native_session.finish()
+        preview = target.request.get('playlist_preview') if target.request else None
+        session = target.native_session
+        if preview is not None:
+            preview.finish(session is not None and session.model.snapshot().phase == SessionPhase.COMPLETE
+                           and not session.stopped and not session.model.snapshot().errors
+                           and not isinstance(target.result, Exception)
+                           and not getattr(target.result, 'cancelled', False))
+        if preview is not None and target.path in vars(self.host).get('_ipod_order_admissions', {}):
+            target.status_label.setText('Saving playlist order')
+            target._deferred_completion = None
         completion = target._deferred_completion
         target._deferred_completion = None
         if target._playlist_order_drop is not None:

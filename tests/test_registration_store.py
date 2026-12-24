@@ -218,6 +218,19 @@ class RegistrationStore(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'Only integer PCM WAVE'):
                 self.writer.prepare(tracks)
 
+    def test_import_recovery_only_reads_existing_receipts_and_never_starts_a_float_conversion(self):
+        from test_wave_conversion import wave as float_wave
+        float_wave(self.audio)
+        before=self.audio.read_bytes()
+        tracks=[dict(id='new',path=str(self.audio))]
+        recovery=self.root/'originals'
+        operation=str(uuid4())
+        self.assertEqual(self.writer.convert_imports(tracks,recovery,operation,resume_only=True),[])
+        self.assertEqual(self.audio.read_bytes(),before)
+        self.assertFalse(recovery.exists())
+        receipt=self.writer.convert_imports(tracks,recovery,operation)
+        self.assertEqual(self.writer.convert_imports(tracks,recovery,operation,resume_only=True),receipt)
+
     def test_integer_wave_with_conversion_receipt_still_reconciles_and_checks_original(self):
         from test_wave_conversion import wave as float_wave
         from soundbox import wave_conversion
@@ -251,6 +264,15 @@ class RegistrationStore(unittest.TestCase):
         with mock.patch.object(self.writer.lease,'_lock',side_effect=WriteProofError('guard reached')):
             with self.assertRaisesRegex(WriteProofError,'guard reached'):
                 self.writer.convert_imports(tracks,recovery,operation)
+
+    def test_desktop_legacy_permission_preserves_registration_scope_and_enables_rotation(self):
+        path=self.root/'rekordbox-registration-authority.json'
+        raw=json.dumps(dict(format=store.AUTHORITY_FORMAT,**asdict(replace(self.authority,retain_full_backups=True))))
+        path.write_text(raw)
+        loaded=store.load_authority(path,self.source/'master.db','123')
+        self.assertEqual(loaded,self.authority)
+        self.assertEqual(path.read_text(),raw)
+        self.assertIsNone(store.load_authority(path,self.source/'master.db','another'))
 
     def test_bounded_retention_keeps_latest_pair_and_all_operation_receipts(self):
         self.writer.apply(self.request);first=self.writer.root/('registration-'+self.request['operation_id'])

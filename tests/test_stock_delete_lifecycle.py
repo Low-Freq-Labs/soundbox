@@ -54,7 +54,7 @@ class StockDeleteLifecycle(unittest.TestCase):
                               ['Favorites', '212', 'iTunes'])
         item.setData(0, Qt.UserRole, '812')
         QTreeWidgetItem(item, ['Song without a Mac association', '', 'iTunes'])
-        item.setCheckState(0, Qt.Checked)
+        item.setSelected(True)
         self.pages._playlist_delete_available = True
         self.pages._update_delete_playlist_button()
         self.tags = TagEditController(self.root / 'generated-state')

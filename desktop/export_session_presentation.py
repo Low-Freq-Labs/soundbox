@@ -25,6 +25,7 @@ class ExportSessionPresentation:
         self.native_ipod = native_ipod
         self.owner = None
         self.sequence = -1
+        self._ordinal = 0
         self.view = None
         self.preparation = 0
 
@@ -33,12 +34,22 @@ class ExportSessionPresentation:
             return False
         if snapshot.event_sequence < self.sequence:
             return False
-        self.owner = snapshot.operation_id, snapshot.binding
-        self.sequence = snapshot.event_sequence
         # Playlist entries are known immediately. Only a resolved plan can
         # measure the transfers remaining after reuse and overlap.
         total = snapshot.known_total + snapshot.retained_tracks + snapshot.pending_tracks
         ordinal = snapshot.active_ordinal + snapshot.retained_tracks
+        # An all-reused catalog stays at zero until publication, including
+        # while another selection is being planned or rejected.
+        if not snapshot.known_total and snapshot.phase != SessionPhase.COMPLETE:
+            ordinal = 0
+        # Admitted transfers and retained proofs only accumulate per operation.
+        # Reject a regressive sample with its stale filename and meter intact.
+        # The estimated denominator can still shrink after deduplication.
+        if ordinal < self._ordinal:
+            return False
+        self.owner = snapshot.operation_id, snapshot.binding
+        self.sequence = snapshot.event_sequence
+        self._ordinal = ordinal
         recalculating = snapshot.planning and snapshot.has_plan
         if recalculating:
             value = None
@@ -51,15 +62,13 @@ class ExportSessionPresentation:
                 value = self.preparation
             elif not snapshot.active_ordinal:
                 value = IpodExportProgress.PLAN_END
-                if not snapshot.known_total:
-                    ordinal = 0
             else:
                 fraction = (snapshot.active_work_done / snapshot.active_work_total
                             if snapshot.active_work_total else 0)
-                value = IpodExportProgress.song_value((snapshot.completed + fraction) / snapshot.known_total)
+                value = IpodExportProgress.song_value(
+                    (snapshot.completed + fraction) / snapshot.known_total,
+                    verified=snapshot.completed == snapshot.known_total)
         elif not snapshot.known_total:
-            # All-reused selections still need the catalog result.
-            ordinal = 0
             value = 0
         else:
             fraction = (snapshot.active_work_done / snapshot.active_work_total

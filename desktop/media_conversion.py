@@ -1,4 +1,4 @@
-"""Background format audit and per-song recoverable conversion; no user controls."""
+"""Read-only format inventory and recovery of earlier Collection conversions."""
 from copy import deepcopy
 import json
 import hashlib
@@ -363,7 +363,8 @@ class MediaConversionController(QObject):
                         and self.cache.get(job['path'],{}).get('facts',{}).get('status')=='compatible'
                         and (self.tags.data_root/'media-conversion-originals'/job['id']/'receipt.json').is_file()):
                     job['error']=''
-            for path,entry in self.cache.items():
+            candidates=() if compatibility.COLLECTION_RECOVERY_ONLY else self.cache.items()
+            for path,entry in candidates:
                 if entry['facts']['status']!='convert' or path in known or conversion_paths(path)&foreign:continue
                 ids=[t['id'] for t in entry['tracks']];native=[t['native'] for t in entry['tracks'] if t['native']]
                 queue.append(dict(id=str(uuid4()),source=str(lib.source),library_id=lib.source_library_id,
@@ -406,7 +407,8 @@ class MediaConversionController(QObject):
         if job is None:return
         job = deepcopy(job)
         hidden=set(w.hidden)|{tid for bag in w.removals.values() for tid in bag}
-        resume_only=not any(tid in lib.tracks_by_id and tid not in hidden for tid in job['ids'])
+        resume_only=compatibility.COLLECTION_RECOVERY_ONLY or not any(
+            tid in lib.tracks_by_id and tid not in hidden for tid in job['ids'])
         # Do not race completed detection/prep publication. New clicks still
         # capture and save their RAM intents while this one source job runs.
         if any((j.get('source'),j.get('library_id'))==(job['source'],job['library_id'])
@@ -423,7 +425,7 @@ class MediaConversionController(QObject):
                 self.schedule();return
         transition=[False]
         domains = []
-        if self._production_permission_admission and self.factory is None:
+        if not resume_only and self._production_permission_admission and self.factory is None:
             if self.tags.native_permission_intent_required(lib, 'conversion'):
                 domains.append('conversion')
             if (job['native'] and Path(job['path']).suffix.lower() != '.wav'
@@ -450,6 +452,9 @@ class MediaConversionController(QObject):
                     return dict(permission_attention=str(exc))
             try:
                 self.tags._recover_pending(lib)
+                if resume_only and self.factory is None:
+                    folder=self.tags.data_root/'media-conversion-originals'/job['id']
+                    if not folder.exists() and not folder.is_symlink():return dict(unstarted=True)
                 store=self.factory(lib) if self.factory else ConversionStore(self.authority(lib),self.tags.data_root)
                 for tid in job['ids']:w._prepare_grid_cache(tid)
                 try:result=store.convert(job['path'],job['id'],native=job['native'],resume_only=resume_only)

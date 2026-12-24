@@ -14,9 +14,14 @@ import tempfile
 import time
 
 from .media_probe import read_media_header
-from .wave_conversion import layout,render as render_float
+from .wave_conversion import layout,render as render_32
 
 PROFILE='cdj-2000-and-3000-v1'
+
+
+# Format inspection remains useful, but never authorizes a Collection rewrite.
+# Existing journaled operations still need recovery and acknowledgement.
+COLLECTION_RECOVERY_ONLY = True
 
 
 def inspect(path):
@@ -30,8 +35,8 @@ def inspect(path):
         if info is None:
             return dict(profile=PROFILE,status='unchecked',reason=str(exc))
         if info['channels'] not in (1,2):return dict(profile=PROFILE,status='unsupported',reason='Automatic downmixing needs a channel-layout choice')
-        return dict(profile=PROFILE,status='convert',reason='32-bit floating-point WAVE',
-                    codec='float32',sample_rate=info['rate'],channels=info['channels'],bits=32,
+        return dict(profile=PROFILE,status='convert',reason='32-bit floating-point WAVE' if info['codec']=='float32' else '32-bit integer WAVE',
+                    codec=info['codec'],sample_rate=info['rate'],channels=info['channels'],bits=32,
                     duration=info['frames']/info['rate'])
     facts=asdict(header);facts['duration']=float(header.duration)
     reason=''
@@ -110,7 +115,7 @@ def render(source,target,*,should_cancel=lambda:False):
     Keep supported clocks; halve 88.2/96 kHz to 44.1/48 kHz. CoreAudio's best
     sample-rate converter preserves duration. No normalization, tempo/key
     detection or native analysis/cue edits. Independent packed-sample readback
-    uses the same gain/clipping policy Sonny auditioned for the float importer.
+    checks one gain across all channels, reduced only for over-range peaks.
     """
     source,target=Path(source),Path(target)
     if source.resolve()==target.resolve() or target.exists() or target.suffix.lower()!='.wav':
@@ -124,8 +129,8 @@ def render(source,target,*,should_cancel=lambda:False):
     bits=24
     if facts.get('wave_format_tag')==65534 and rate==facts['sample_rate']:
         result=_canonical_pcm(source,target,facts);bits=facts['bits']
-    elif facts.get('codec')=='float32' and rate==facts['sample_rate']:
-        result=render_float(source,target,clip_overs=True)
+    elif facts.get('codec') in ('float32','pcm_s32le') and rate==facts['sample_rate']:
+        result=render_32(source,target,reduce_gain=True)
     else:
         with tempfile.TemporaryDirectory(prefix='soundbox-cdj-convert-',dir=target.parent) as area:
             decoded=Path(area)/'decoded.wav'
@@ -143,7 +148,7 @@ def render(source,target,*,should_cancel=lambda:False):
                         output.seek(0);raise ValueError('CoreAudio conversion failed: '+output.read(4096).decode(errors='replace'))
                 finally:
                     if process.poll() is None:process.terminate();process.wait()
-            result=render_float(decoded,target,clip_overs=True)
+            result=render_32(decoded,target,reduce_gain=True)
     after=read_media_header(target)
     if (after.sample_rate!=rate or after.channels!=facts['channels'] or after.bits!=bits
             or abs(float(after.duration)-facts['duration'])>1/rate):

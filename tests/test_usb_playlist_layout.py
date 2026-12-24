@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import QRect,Qt
+from PySide6.QtCore import QPoint,QRect,Qt
 from PySide6.QtGui import QIcon,QPainter,QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (QApplication,QHeaderView,QStyle,QStyleOptionHeader,
@@ -158,6 +158,12 @@ class UsbPlaylistLayout(unittest.TestCase):
         self.assertLess(stock_delete.right(),stock.width())
         self.assertEqual(self.stock.delete_playlist_button.text(),'Delete')
 
+    def test_overview_rounds_capacity_only(self):
+        snapshot = replace(self.snapshot, facts=replace(self.snapshot.facts, capacity_bytes=31_800_000_000))
+        self.pages.set_snapshot(snapshot, name='Generated', profile=self.profile, free=21_500_000_000, drift=0)
+        storage = self.pages.detail_trees['Storage']
+        self.assertEqual([storage.topLevelItem(i).text(1) for i in range(3)], ['32 GB', '10.3 GB', '21.5 GB'])
+
     def test_titles_counts_and_numbered_lazy_children_use_only_three_columns(self):
         first=self.item('11');folder=self.item('10')
         self.assertEqual([first.text(i) for i in range(3)],['First playlist','2','USB'])
@@ -175,36 +181,42 @@ class UsbPlaylistLayout(unittest.TestCase):
         self.assertEqual(self.pages._display_rows['31']['art'],'cover')
         self.assertFalse(first.child(0).flags() & Qt.ItemIsUserCheckable)
         self.assertFalse(first.flags() & (Qt.ItemIsDragEnabled|Qt.ItemIsDropEnabled))
-        self.assertTrue(folder.flags() & Qt.ItemIsUserCheckable)
-        self.assertFalse(first.flags() & Qt.ItemIsSelectable)
+        for row in (first, folder):
+            self.assertFalse(row.flags() & Qt.ItemIsUserCheckable)
+            self.assertTrue(row.flags() & Qt.ItemIsSelectable)
+            self.assertFalse(row.icon(0).isNull())
 
-    def test_real_checkbox_clicks_accumulate_delete_without_expanding_or_selecting(self):
+    def click_row(self, item, modifier=Qt.NoModifier):
+        tree=self.pages.playlist_tree
+        QTest.mouseClick(tree.viewport(), Qt.LeftButton, modifier, tree.visualItemRect(item).center())
+
+    def test_click_command_and_shift_select_playlists_without_expansion(self):
         self.pages.resize(900,500);self.pages.set_page(1);self.pages.show()
-        self.item('10').setExpanded(True);self.app.processEvents()
-        for identity in ('11','12'):
-            item=self.item(identity);tree=self.pages.playlist_tree
-            index=tree.indexFromItem(item)
-            option=QStyleOptionViewItem();option.initFrom(tree)
-            option.rect=tree.visualRect(index);tree.itemDelegateForIndex(index).initStyleOption(option,index)
-            check=tree.style().subElementRect(QStyle.SE_ItemViewItemCheckIndicator,option,tree)
-            self.assertFalse(check.isEmpty())
-            QTest.mouseClick(tree.viewport(),Qt.LeftButton,pos=check.center())
-            self.assertEqual(item.checkState(0),Qt.Checked)
-        self.assertEqual(self.pages._checked_playlist_ids(),('11','12'))
+        self.app.processEvents()
+        tree=self.pages.playlist_tree
+        self.assertEqual(self.pages.delete_playlist_button.text(), 'Delete')
+        self.assertFalse(self.pages.delete_playlist_button.isEnabled())
+        folder = self.item('10')
+        self.click_row(folder)
+        self.assertTrue(folder.isSelected())
+        self.assertFalse(folder.isExpanded())
+        arrow = QPoint(tree.indentation() // 2, tree.visualItemRect(folder).center().y())
+        QTest.mouseClick(tree.viewport(), Qt.LeftButton, pos=arrow)
+        self.assertTrue(folder.isExpanded())
+        self.click_row(self.item('11'))
+        self.click_row(self.item('12'), Qt.ControlModifier)
+        self.assertEqual(self.pages._selected_playlist_ids(), ('11','12'))
         self.assertFalse(self.item('11').isExpanded())
-        self.assertEqual(self.pages.playlist_tree.selectedItems(),[])
-        self.assertEqual(self.pages.delete_playlist_button.text(),'Delete 2 checked playlists…')
+        self.assertCountEqual(tree.selectedItems(), [self.item('11'), self.item('12')])
+        self.assertEqual(self.pages.delete_playlist_button.text(), 'Delete')
         self.pages.delete_playlist_button.click()
         self.assertEqual(self.deleted,[['11','12']])
-
-    def click_check(self,item):
-        tree=self.pages.playlist_tree
-        tree.scrollToItem(item);self.app.processEvents()
-        index=tree.indexFromItem(item);option=QStyleOptionViewItem();option.initFrom(tree)
-        option.rect=tree.visualRect(index);tree.itemDelegateForIndex(index).initStyleOption(option,index)
-        check=tree.style().subElementRect(QStyle.SE_ItemViewItemCheckIndicator,option,tree)
-        self.assertFalse(check.isEmpty())
-        QTest.mouseClick(tree.viewport(),Qt.LeftButton,pos=check.center())
+        self.item('11').setExpanded(True)
+        self.click_row(self.item('11'))
+        self.click_row(self.item('12'), Qt.ShiftModifier)
+        self.assertCountEqual(tree.selectedItems(), [self.item('11'), self.item('12')])
+        QTest.mouseClick(tree.viewport(), Qt.LeftButton, pos=arrow)
+        self.assertFalse(folder.isExpanded())
 
     def nested_folders(self):
         nested=CdjPlaylist('20','10','Nested',True,())
@@ -216,58 +228,45 @@ class UsbPlaylistLayout(unittest.TestCase):
         self.pages.resize(900,500);self.pages.set_page(1);self.pages.show();self.app.processEvents()
         return native
 
-    def test_folder_checkbox_cascades_nested_playlists_once_without_loading_or_navigating(self):
+    def test_folder_selection_covers_subtree_once_without_loading_or_navigating(self):
         self.nested_folders();loaded=[];self.pages.song_requested.connect(loaded.append)
         enriched=[];self.pages.row_enricher=lambda *args:enriched.append(args)
         with mock.patch('desktop.usb_device_view.QTreeWidgetItemIterator',
-                        side_effect=AssertionError('Folder checkbox traversed song rows')), \
+                        side_effect=AssertionError('Folder selection traversed song rows')), \
                 mock.patch.object(self.pages,'_update_delete_playlist_button',
                                   wraps=self.pages._update_delete_playlist_button) as update:
-            self.click_check(self.item('10'))
+            self.click_row(self.item('10'))
             update.assert_called_once_with()
-        self.assertEqual(self.pages._checked_playlist_ids(),('10',))
-        self.assertEqual(self.item('10').checkState(0),Qt.Checked)
-        self.assertEqual(self.item('20').checkState(0),Qt.Checked)
+        self.assertEqual(self.pages._selected_playlist_ids(),('10',))
+        self.assertEqual(self.pages.playlist_tree.selectedItems(),[self.item('10')])
         self.assertFalse(self.item('10').isExpanded());self.assertFalse(self.item('20').isExpanded())
         self.assertFalse(self.item('11').isExpanded());self.assertEqual(self.item('11').childCount(),0)
-        self.assertTrue(self.item('23').flags() & Qt.ItemIsUserCheckable)
-        self.assertEqual(self.pages.playlist_tree.selectedItems(),[])
         self.assertEqual(self.pages.stack.currentIndex(),1)
         self.assertEqual(loaded,[]);self.assertEqual(enriched,[]);self.assertEqual(self.actions,[])
-        self.assertEqual(self.pages.delete_playlist_button.text(),'Delete checked folder…')
+        self.assertEqual(self.pages.delete_playlist_button.text(),'Delete')
         self.pages.delete_playlist_button.click()
         self.assertEqual(self.deleted,[['10']])
         self.assertEqual(self.pages._states['generated']['checked'],['playlist:11','playlist:21','playlist:22','playlist:23'])
-        self.assertEqual(set(self.pages._states['generated']['folder_deletions']),{'10','20','23'})
-        # A nested folder overlaps its parent; toggling it never duplicates leaf IDs.
+        self.assertEqual(set(self.pages._states['generated']['folder_deletions']),{'10'})
         self.item('10').setExpanded(True);self.app.processEvents()
-        self.click_check(self.item('20'))
-        self.assertEqual(self.pages._checked_playlist_ids(),('11',))
-        self.assertEqual(self.item('10').checkState(0),Qt.PartiallyChecked)
-        self.assertEqual(self.item('20').checkState(0),Qt.Unchecked)
-        self.click_check(self.item('10'))
-        self.assertEqual(self.pages._checked_playlist_ids(),('10',))
-        self.assertEqual(self.item('10').checkState(0),Qt.Checked)
+        self.click_row(self.item('20'), Qt.ControlModifier)
+        self.assertEqual(self.pages._selected_playlist_ids(), ('10',))
+        self.click_row(self.item('10'), Qt.ControlModifier)
+        self.assertEqual(self.pages._selected_playlist_ids(), ('20',))
 
-    def test_folder_partial_state_refresh_preserves_only_checked_leaves_not_new_descendants(self):
+    def test_folder_refresh_preserves_only_known_leaves_not_new_descendants(self):
         native=self.nested_folders()
-        self.click_check(self.item('10'))
+        self.click_row(self.item('10'))
         self.item('10').setExpanded(True);self.item('20').setExpanded(True);self.app.processEvents()
-        self.click_check(self.item('21'))
-        self.assertEqual(self.item('10').checkState(0),Qt.PartiallyChecked)
-        self.assertEqual(self.item('20').checkState(0),Qt.PartiallyChecked)
-        self.assertEqual(set(self.pages._checked_playlist_ids()),{'11','22','23'})
-        self.click_check(self.item('21'))
-        self.assertEqual(self.item('10').checkState(0),Qt.Checked)
         added=CdjPlaylist('24','20','Added later',False,(),())
         self.publish(replace(self.snapshot,native=replace(native,playlists=(*native.playlists,added))))
         self.app.processEvents()
-        self.assertEqual(set(self.pages._checked_playlist_ids()),{'11','21','22','23'})
-        self.assertEqual(self.item('24').checkState(0),Qt.Unchecked)
-        self.assertEqual(self.item('10').checkState(0),Qt.PartiallyChecked)
-        self.assertEqual(self.item('20').checkState(0),Qt.PartiallyChecked)
+        self.assertEqual(set(self.pages._selected_playlist_ids()),{'11','21','22','23'})
+        self.assertFalse(self.item('24').isSelected())
+        self.assertFalse(self.item('10').isSelected())
+        self.assertFalse(self.item('20').isSelected())
         self.assertTrue(self.item('10').isExpanded());self.assertTrue(self.item('20').isExpanded())
-        self.assertTrue(self.item('23').flags() & Qt.ItemIsUserCheckable)
+        self.assertTrue(self.item('23').isSelected())
         self.assertTrue(all(token in {'playlist:11','playlist:21','playlist:22','playlist:23'}
                             for token in self.pages._states['generated']['checked']))
 
@@ -277,43 +276,43 @@ class UsbPlaylistLayout(unittest.TestCase):
         self.publish(replace(self.snapshot,native=native))
         self.pages.resize(900,500);self.pages.set_page(1);self.pages.show();self.app.processEvents()
         self.item('4').setExpanded(True);self.app.processEvents()
-        self.click_check(self.item('5'))
-        self.assertEqual(self.item('4').checkState(0),Qt.Checked)
-        self.assertEqual(self.pages._checked_playlist_ids(),('5',))
+        self.click_row(self.item('5'))
+        self.assertFalse(self.item('4').isSelected())
+        self.assertEqual(self.pages._selected_playlist_ids(),('5',))
         self.pages.delete_playlist_button.click();self.assertEqual(self.deleted,[['5']])
         self.publish(replace(self.snapshot,native=replace(native,playlists=(native.playlists[0],))))
         self.app.processEvents()
-        self.assertEqual(self.pages._checked_playlist_ids(),())
-        self.assertTrue(self.item('4').flags() & Qt.ItemIsUserCheckable)
-        self.click_check(self.item('4'))
-        self.assertEqual(self.pages._checked_playlist_ids(),('4',))
+        self.assertEqual(self.pages._selected_playlist_ids(),())
+        self.assertFalse(self.item('4').flags() & Qt.ItemIsUserCheckable)
+        self.click_row(self.item('4'))
+        self.assertEqual(self.pages._selected_playlist_ids(),('4',))
         self.pages.delete_playlist_button.click();self.assertEqual(self.deleted,[['5'],['4']])
 
     def test_restored_folder_intent_requires_known_subtree_and_every_terminal_checked(self):
-        native=self.nested_folders();self.click_check(self.item('10'))
+        native=self.nested_folders();self.click_row(self.item('10'))
         state=self.pages._states['generated']
         state['checked'].remove('playlist:21')
         state['folder_deletions']['unknown']=None
         self.pages._snapshot=replace(self.snapshot,notice='retain saved state')
         self.publish(replace(self.snapshot,native=replace(native)))
         self.app.processEvents()
-        self.assertEqual(set(self.pages._checked_playlist_ids()),{'11','22','23'})
-        self.assertEqual(self.item('10').checkState(0),Qt.PartiallyChecked)
-        self.assertEqual(self.item('21').checkState(0),Qt.Unchecked)
-        self.assertEqual(self.pages._explicit_folders,{'23'})
+        self.assertEqual(set(self.pages._selected_playlist_ids()),{'11','22','23'})
+        self.assertFalse(self.item('10').isSelected())
+        self.assertFalse(self.item('21').isSelected())
+        self.assertTrue(self.item('23').isSelected())
 
     def test_delete_refuses_stale_native_identity_busy_readonly_and_folder(self):
-        first=self.item('11');first.setCheckState(0,Qt.Checked)
+        first=self.item('11');first.setSelected(True)
         self.pages.set_playlist_deletion_available(False,'Busy')
         self.pages.delete_playlist_button.click();self.assertEqual(self.deleted,[])
         self.assertFalse(self.pages.delete_playlist_button.isEnabled())
         self.pages.set_playlist_deletion_available(True)
         self.assertTrue(self.pages.delete_playlist_button.isEnabled())
         first.setData(0,Qt.UserRole,replace(self.first,title='Replaced row'))
-        self.assertEqual(self.pages._checked_playlist_ids(),())
+        self.assertEqual(self.pages._selected_playlist_ids(),())
         self.pages._request_playlist_delete();self.assertEqual(self.deleted,[])
         readonly=replace(self.snapshot,facts=replace(self.snapshot.facts,writable=False))
-        self.publish(readonly);self.item('11').setCheckState(0,Qt.Checked)
+        self.publish(readonly);self.item('11').setSelected(True)
         self.assertFalse(self.pages.delete_playlist_button.isEnabled())
         self.pages._request_playlist_delete();self.assertEqual(self.deleted,[])
 
@@ -335,24 +334,25 @@ class UsbPlaylistLayout(unittest.TestCase):
 
     def test_refresh_preserves_checked_expanded_song_selection_and_scroll_state(self):
         self.item('10').setExpanded(True);first=self.item('11');first.setExpanded(True)
-        first.setCheckState(0,Qt.Checked)
+        first.setSelected(True)
         self.pages.playlist_tree.setCurrentItem(first.child(1))
+        first.setSelected(True)
         self.pages.set_page(1);self.pages._remember_view()
         before=dict(self.pages._states['generated'])
         self.publish(replace(self.snapshot))
         self.app.processEvents()
         self.assertTrue(self.item('10').isExpanded());self.assertTrue(self.item('11').isExpanded())
-        self.assertEqual(self.item('11').checkState(0),Qt.Checked)
+        self.assertTrue(self.item('11').isSelected())
         self.assertEqual(self.pages._token(self.pages.playlist_tree.currentItem()),before['selected'])
         self.assertEqual(self.pages.stack.currentIndex(),1)
         self.assertEqual(self.pages._states['generated']['checked'],['playlist:11'])
 
-    def test_checkbox_changes_do_not_walk_expanded_song_rows(self):
+    def test_selection_changes_do_not_walk_expanded_song_rows(self):
         self.pages._remember_view()
         with mock.patch('desktop.usb_device_view.QTreeWidgetItemIterator',
                         side_effect=AssertionError('Checkbox traversed songs')):
-            self.item('11').setCheckState(0,Qt.Checked)
-            self.item('12').setCheckState(0,Qt.Checked)
+            self.item('11').setSelected(True)
+            self.item('12').setSelected(True)
         self.assertEqual(self.pages._states['generated']['checked'],['playlist:11','playlist:12'])
 
     def test_m3u_counts_are_separate_and_have_no_native_delete_authority(self):

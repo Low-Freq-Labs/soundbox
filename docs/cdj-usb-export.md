@@ -74,9 +74,9 @@ Shared assets survive while either catalog references them, and physical cleanup
 requires exact ownership. There is no whole-drive orphan sweep.
 Unchanged explicit exports can finish without rewriting data.
 
-Delete reviews exact native leaves and IDs. A folder checkbox explicitly captures
-subtree deletion, including empty folders; checking every leaf does not authorize
-its parent. Delete preserves shared, unselected and unowned contents and rechecks
+Delete reviews exact native leaves and IDs. Selecting a folder explicitly
+includes its subtree, including empty folders. Selecting every leaf does not
+authorize deletion of its parent. Delete preserves shared, unselected and unowned contents and rechecks
 both catalogs and the manifest before applying the confirmed operation.
 Each delete owns its CDJ target through confirmation, planning, publication
 and readback. Another USB can export or delete independently. Writes sharing

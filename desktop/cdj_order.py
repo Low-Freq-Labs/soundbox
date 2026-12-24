@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from PySide6.QtCore import QMimeData, QModelIndex, QObject, QTimer, Qt
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, QMimeData, QModelIndex, QObject, QPersistentModelIndex, QTimer, Qt
 from PySide6.QtWidgets import QApplication
 
 from soundbox.cdj_usb import CdjPlaylist
@@ -59,8 +59,48 @@ class UsbPlaylistTree(DevicePlaylistTree):
     def mousePressEvent(self, event):
         self._drag_seat = self._seat()
         self._drag_position = event.position().toPoint()
+        self._drag_origin = None
+        item = self.itemAt(self._drag_position)
+        if (event.button() == Qt.LeftButton and item is not None
+                and self.visualItemRect(item).contains(self._drag_position)):
+            if isinstance(item.data(0, Qt.UserRole), CdjPlaylist):
+                self._drag_origin = QPersistentModelIndex(self.indexFromItem(item))
+                if event.modifiers() & Qt.ShiftModifier and self._range_anchor.isValid():
+                    self._select_range(item, event.modifiers())
+                    event.accept()
+                    return
+                self._range_anchor = self._drag_origin
+            else:
+                self._range_anchor = QPersistentModelIndex()
         TrackBrowserTree.mousePressEvent(self, event)
-        self._drag_origin = self._container_press[0] if self._container_press else None
+
+    def _select_range(self, item, modifiers):
+        first = self.itemFromIndex(QModelIndex(self._range_anchor))
+        selection = QItemSelection()
+        active = False
+        for row in self._visible_playlists():
+            if row is first or row is item:
+                if active or first is item:
+                    selection.select(self.indexFromItem(row), self.indexFromItem(row))
+                    break
+                active = True
+            if active:
+                selection.select(self.indexFromItem(row), self.indexFromItem(row))
+        else:
+            selection = QItemSelection(self.indexFromItem(item), self.indexFromItem(item))
+        mode = QItemSelectionModel.Select if modifiers & Qt.ControlModifier else QItemSelectionModel.ClearAndSelect
+        self.selectionModel().select(selection, mode | QItemSelectionModel.Rows)
+        self.setCurrentItem(item, 0, QItemSelectionModel.NoUpdate)
+
+    def _visible_playlists(self):
+        pending = [self.invisibleRootItem()]
+        while pending:
+            row = pending.pop()
+            if row is not self.invisibleRootItem():
+                yield row
+                if not row.isExpanded() or not row.data(0, Qt.UserRole).folder:
+                    continue
+            pending.extend(row.child(i) for i in reversed(range(row.childCount())))
 
     def startDrag(self, _actions):
         origin = self._drag_origin
@@ -72,6 +112,11 @@ class UsbPlaylistTree(DevicePlaylistTree):
         row = item.data(0, Qt.UserRole)
         if not isinstance(row, CdjPlaylist) or not preorder(binding[0].playlists):
             return
+        selected = [candidate for candidate in self.pages._playlist_items.values() if candidate.isSelected()]
+        moving = selected if item in selected else [item]
+        if any(candidate.parent() is not item.parent() for candidate in moving):
+            return
+        self._moving = moving
         mime = QMimeData()
         mime.setData(self.MIME, row.id.encode())
         self._drag_active = True
@@ -108,7 +153,7 @@ class UsbPlaylistTree(DevicePlaylistTree):
             anchor = self.topLevelItem(self.topLevelItemCount() - 1)
         while anchor is not None and not isinstance(anchor.data(0, Qt.UserRole), CdjPlaylist):
             anchor = anchor.parent()
-        if anchor is None or anchor is source or anchor.parent() is not source.parent():
+        if anchor is None or anchor in self._moving or anchor.parent() is not source.parent():
             return None
         after = position.y() > self.visualItemRect(anchor).center().y()
         last = anchor
@@ -129,23 +174,28 @@ class UsbPlaylistTree(DevicePlaylistTree):
         source = request[0]
         anchor, after, _ = destination
         parent = source.parent() or self.invisibleRootItem()
-        previous = parent.indexOfChild(source)
-        index = parent.indexOfChild(anchor) + int(after)
-        if previous < index:
-            index -= 1
-        if previous == index:
+        original = [parent.child(i) for i in range(parent.childCount())]
+        moving = [row for row in original if row in self._moving]
+        remaining = [row for row in original if row not in self._moving]
+        if len(moving) != len(self._moving) or anchor not in remaining:
+            return
+        index = remaining.index(anchor) + int(after)
+        updated = remaining[:index] + moving + remaining[index:]
+        if updated == original:
             return
         expanded = [item for item in self.pages._playlist_items.values() if item.isExpanded()]
         blocked = self.blockSignals(True)
         try:
-            parent.insertChild(index, parent.takeChild(previous))
+            parent.takeChildren()
+            parent.addChildren(updated)
             _, attachment, role = self._source_binding
             drop = Drop(self.pages._snapshot, attachment, role, self.order())
             self.pages.playlist_order_requested.emit(drop)
             if drop.accepted:
                 event.acceptProposedAction()
             else:
-                parent.insertChild(previous, parent.takeChild(index))
+                parent.takeChildren()
+                parent.addChildren(original)
             for item in expanded:
                 item.setExpanded(True)
         finally:

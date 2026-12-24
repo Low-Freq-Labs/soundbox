@@ -7,7 +7,7 @@ admits only the exact before/before, before/after or after/after affected state.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from copy import deepcopy
 import hashlib
 import json
@@ -400,7 +400,10 @@ def load_authority(path: Path, source: Path, library_id: str):
         data=json.loads(read_authority_payload(path,source,library_id,'playlists'))
         data['pilot_playlist_ids']=tuple(data.get('pilot_playlist_ids',()))
         result=PlaylistAuthority(**data)
-        return result if result.database==str(source) and result.library_id==library_id else None
+        if result.database!=str(source) or result.library_id!=library_id:return None
+        # Full-pair retention belongs to explicitly constructed acceptance
+        # stores. Desktop edits rotate even with an old pilot permission file.
+        return replace(result,retain_full_backups=False) if result.retain_full_backups else result
     except (OSError,ValueError,KeyError,TypeError,WriteProofError):
         return None
 

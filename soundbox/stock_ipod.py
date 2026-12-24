@@ -4211,6 +4211,7 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                 sum(item.size for item in plan.rendered_artwork.ithmb_files))
             if plan.rendered_artwork.publish_artwork_db:
                 artwork_total += len(plan.rendered_artwork.artwork_db)
+        artwork_started = time.monotonic_ns()
         artwork_progress = _StockProgress('iTunes artwork', artwork_total, 'Saving cover art')
         session.revalidate()
         if _sha256(database) != plan.database_sha256_before:
@@ -4282,6 +4283,8 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                 artwork_progress.advance(len(plan.rendered_artwork.artwork_db), 'ArtworkDB')
         require_finalization_current()
         checkpoint()
+        database_started = time.monotonic_ns()
+        record_metric('ipod_artwork_elapsed_ns', database_started - artwork_started)
         database_progress = _StockProgress('iTunes database', 1, 'Saving songs and playlists')
         with cancellation_disabled():
             if plan.first_export is not None:
@@ -4303,6 +4306,7 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                 recovery_payloads = recovery_payloads.remember(session, (consumed.relative_to(plan.target),))
             session.revalidate()
         database_progress.advance(label='Saved songs and playlists')
+        record_metric('ipod_database_elapsed_ns', time.monotonic_ns() - database_started)
     except Exception as original_exc:
         with cancellation_disabled():
             rollback_failures: list[str] = []

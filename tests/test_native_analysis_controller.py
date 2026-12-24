@@ -407,12 +407,13 @@ class NativeAnalysisQueue(unittest.TestCase):
         self.enterContext(mock.patch.object(NativeAnalysisController,'schedule_discovery'))
         self.controller=NativeAnalysisController(w);w.native_analysis_controller=self.controller
         self.controller.discover();self.assertEqual(self.controller.pending,[])
-        # Retain an earlier build's unstarted WAV-default intention. New builds
-        # leave unsupported FLAC analysis local until conversion completes.
+        # Reproduce a legacy conversion with an unstarted WAV-default intention.
         old=dict(id=str(uuid4()),source=str(w.lib.source),library_id='456',local_id=track.track_id,
             native_id='123',uuid=track.source_uuid,record=deepcopy(self.record),error='')
         w.settings[KEY]=[old];self.assertTrue(w._save_state())
-        self.media.discover();self.wait(lambda:not self.media.pending and not w.tag_controller.owned and path.with_suffix('.wav').is_file())
+        with mock.patch('soundbox.cdj_compatibility.COLLECTION_RECOVERY_ONLY',False):
+            self.media.discover()
+            self.wait(lambda:not self.media.pending and not w.tag_controller.owned and path.with_suffix('.wav').is_file())
         target=path.with_suffix('.wav');self.record=w.settings['analysis_results'][result_key(target)]
         self.assertEqual(str(w.lib.tracks_by_id[track.track_id].path),str(target))
         self.assertEqual(self.controller.pending,[old]);self.controller.pump()

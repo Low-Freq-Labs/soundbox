@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QMessageBox
 from .task_owner import DeferredCall
 
 from desktop.native_timing import phase
-from soundbox import rekordbox_db, shared_imports as jobs, wave_conversion, analysis, analysis_jobs, imports,media_conversion_jobs
+from soundbox import cdj_compatibility, rekordbox_db, shared_imports as jobs, wave_conversion, analysis, analysis_jobs, imports,media_conversion_jobs
 from soundbox.rekordbox_registration_store import RegistrationStore, load_authority
 from soundbox.rekordbox_playlist_store import (PlaylistStore, load_authority as playlist_authority,
     request_for, validate_request as validate_playlist_request)
@@ -293,8 +293,9 @@ class SharedImportController(QObject):
             domains.append('playlists')
         permission = (self.tags.capture_native_permission_intent(lib, tuple(domains), selected_values)
                       if domains else None)
+        resume_only = cdj_compatibility.COLLECTION_RECOVERY_ONLY
         conversion_permissions = {}
-        if self.registration_factory is None and not job.get('media_ready', False):
+        if not resume_only and self.registration_factory is None and not job.get('media_ready', False):
             for item in job['tracks']:
                 path = Path(item['path'])
                 operation = str(uuid5(UUID(job['id']), str(path)))
@@ -359,7 +360,6 @@ class SharedImportController(QObject):
                         return dict(membership=self._playlist(lib).prepare_retry(job['membership']))
             if job['request'] is None and not job.get('media_ready',False):
                 from soundbox.media_conversion_store import ConversionStore,load_authority as media_authority
-                from soundbox import cdj_compatibility
                 for item in job['tracks']:
                     path = Path(item['path'])
                     operation = str(uuid5(UUID(job['id']), str(path)))
@@ -373,16 +373,19 @@ class SharedImportController(QObject):
                         path=Path(item['path'])
                         operation=str(uuid5(UUID(job['id']),str(path)))
                         if item['id'] in media_receipts:continue
+                        if resume_only:
+                            folder=media._folder(operation)
+                            if not folder.exists() and not folder.is_symlink():continue
                         track=lib.tracks_by_id.get(item['id'])
                         native=[dict(id=track.native_id,uuid=track.source_uuid)] if track and track.source_uuid else []
                         getattr(w,'_prepare_grid_cache',lambda _tid:None)(item['id'])
                         def before_relocation():
                             if str(path) in metadata_waiting_paths:raise _ConversionMetadataPending()
                         with phase('import_media_conversion'):
-                            try:receipt=media.convert(path,operation,native=native,before_relocation=before_relocation)
+                            try:receipt=media.convert(path,operation,native=native,before_relocation=before_relocation,resume_only=resume_only)
                             except _ConversionMetadataPending:return dict(conversion_metadata_waiting=True)
                             finally:transitions[operation]=media._folder(operation).exists()
-                        if not receipt.get('unchanged'):
+                        if not receipt.get('unchanged') and not receipt.get('unstarted'):
                             from .media_conversion import finish_conversion_locator
                             receipt=finish_conversion_locator(receipt,lib,self.tags.data_root,readback=self._membership_readback)
                             intent=dict(id=operation,path=str(path),ids=[item['id']],native=native,
@@ -391,7 +394,7 @@ class SharedImportController(QObject):
                                 {'library':receipt['library']} if 'library' in receipt else {}))
                 with phase('import_conversion'):
                     converted=store.convert_imports(job['tracks'],self.tags.data_root/'wave-conversion-originals',
-                        job['id'],expected=expected,acknowledged=acknowledged,
+                        job['id'],expected=expected,acknowledged=acknowledged,resume_only=resume_only,
                         before_replace=getattr(w,'_prepare_grid_cache',lambda _tid:None))
                 if converted:return dict(conversions=converted)
                 return dict(media_ready=True)

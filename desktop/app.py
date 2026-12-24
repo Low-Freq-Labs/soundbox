@@ -263,7 +263,7 @@ from .browser_playback import (
 )
 
 from .device_browser import DeviceBrowserMixin, DeviceFileModel
-from .devices import MISSING_STOCK_LIBRARY, device_facts, device_fs, human
+from .devices import MISSING_STOCK_LIBRARY, device_capacity, device_facts, device_fs, human, ipod_capacity
 from .settings_page import SettingsPageMixin
 from .rekordbox_playlists import NativePlaylistsMixin, PlaylistEditController
 from .track_info import TrackInfoMixin
@@ -6260,12 +6260,12 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
     def _device_label(
             self, name: str, capacity, drift: int | None, fs: str = "",
             profile=None) -> str:
-        kind = {'stock_ipod': 'iTunes iPod', 'rockbox': 'Rockbox iPod',
-                'dual_boot': 'Custom iPod', 'generic_usb': 'USB'}.get(
+        kind = {'stock_ipod': 'iPod', 'rockbox': 'Rockbox iPod',
+                'dual_boot': 'iPod', 'generic_usb': 'USB'}.get(
                     getattr(profile, 'kind', ''), getattr(profile, 'label', 'USB'))
         parts = [name, kind]
         if isinstance(capacity, (int, float)) and not isinstance(capacity, bool) and capacity > 0:
-            parts.append(human(capacity))
+            parts.append(ipod_capacity(capacity)[1] if kind == 'iPod' else device_capacity(capacity))
         return ' · '.join(parts)
 
     def _on_volume_mount_changed(self):
@@ -8291,6 +8291,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._finish_ipod_loading_status()
         self._update_device_action_state()
         if dev != self._current_device_path or getattr(self,'_current_device_role','') != '':
+            from .ipod_order_intentions import _joined_order_readback, present
+            if _joined_order_readback(self, dev):
+                present(self, dev, None)
             LOG.info(
                 "iPod dashboard preloaded: %s (%d tracks, %d playlists)",
                 dev, len(result.tracks), len(result.playlists))
@@ -8315,6 +8318,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             getattr(profile, "kind", "") in {"stock_ipod", "dual_boot"})
         from .ipod_order_intentions import present as present_order
         present_order(self, dev, self.stock_ipod_pages)
+        from .ipod_playlist_preview import restore
+        restore(self, dev)
         self._update_device_action_state()
 
     def _usb_reformat_menu_current(self,dev,role,mount,volume_uuid):
@@ -9077,7 +9082,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 result = exc
         from soundbox.dual_playlist_order import PlaylistOrderNeedsSync
         if (isinstance(result, PlaylistOrderNeedsSync) and _export_capture is not None
-                and self._dual_active_action == 'order'):
+                and self._dual_active_action == 'order'
+                and not (getattr(self, 'request', None) or {}).get('queued_order')):
             # Save already holds durable order custody. Finish the required
             # selected export with that exact sequence, retaining every normal
             # capture, permission, journal and readback guard.
@@ -9730,7 +9736,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._finalize_ipod_operation(dev, complete)
 
     def _begin_stock_playlist_delete(self, selections, *, _intent=None):
-        """Plan deletion of the checked user playlists from the stock iPod."""
+        """Plan deletion of the selected user playlists from the stock iPod."""
         from soundbox.stock_ipod import plan_stock_ipod_playlist_delete
         if self._shutting_down or self._state_maintenance:
             return
@@ -9945,7 +9951,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             *,
             confirmed: bool = False,
     ):
-        """Remove checked schema-3 playlists through the unified planner."""
+        """Remove selected schema-3 playlists through the unified planner."""
         from .export_dialog import device_failure_text
         try:
             current_manifest = self._cached_composite_manifest(dev)
@@ -11646,6 +11652,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         completed_forced = set(
             getattr(w, "completed_forced_track_ids", ()))
         self._finish_worker("_wf_fill_worker", w)
+        # A new worker only signals changes from its full-speed default.
+        self._prep_power_policy = "ac"
         self._preparing_library = False
         self._prep_storage_pause = None
         self._prep_progress = None

@@ -1139,13 +1139,13 @@ class DeviceLabels(unittest.TestCase):
 
     def test_drift_keeps_capacity_label_and_uses_tooltip(self):
         s = _win._device_label("IPOD", 5_000_000_000, 2)
-        self.assertEqual(s, 'IPOD · USB · 5.0 GB')
+        self.assertEqual(s, 'IPOD · USB · 5 GB')
         self.assertIn('⚠ Sync needed', _win._device_tip('/Volumes/X', 1_000_000_000, drift=2))
         self.assertNotIn("2 changes", s)
 
     def test_non_fat_warning(self):
         s = _win._device_label("IPOD", 5_000_000_000, 0, "exfat")
-        self.assertEqual(s, 'IPOD · USB · 5.0 GB')
+        self.assertEqual(s, 'IPOD · USB · 5 GB')
         with mock.patch('desktop.app.device_fs', return_value='exfat'):
             tip = _win._device_tip('/Volumes/X', 1_000_000_000)
         self.assertIn('requires FAT32', tip)
@@ -1153,19 +1153,19 @@ class DeviceLabels(unittest.TestCase):
 
     def test_fat_shows_capacity_without_free_label(self):
         s = _win._device_label("IPOD", 5_000_000_000, 0, "msdos")
-        self.assertEqual(s, 'IPOD · USB · 5.0 GB')
+        self.assertEqual(s, 'IPOD · USB · 5 GB')
         self.assertNotIn('free', s)
 
     def test_tooltip_warns_non_fat(self):
         tip = _win._device_tip("/Volumes/X", 1_000_000_000)
         self.assertIn("Filesystem", tip)
 
-    def test_dual_boot_label_is_explicit(self):
+    def test_dual_boot_label_uses_simple_ipod_name(self):
         from types import SimpleNamespace
         profile = SimpleNamespace(kind='dual_boot', label="iTunes/Rockbox")
         label = _win._device_label(
             "IPOD", 5_000_000_000, 0, "msdos", profile)
-        self.assertEqual(label, 'IPOD · Custom iPod · 5.0 GB')
+        self.assertEqual(label, 'IPOD · iPod · 5 GB')
 
     def test_rockbox_membership_persists_custom_playlist_and_refreshes(self):
         from types import SimpleNamespace
@@ -2954,7 +2954,7 @@ class StockIpodUI(unittest.TestCase):
             item = _win.device_tree.topLevelItem(0)
             self.assertEqual(item.data(0, DEVPATH_ROLE), dev)
             self.assertEqual(item.text(0),
-                             "PUBLISH-AFTER-PRELOAD · Custom iPod · 256.0 GB")
+                             "PUBLISH-AFTER-PRELOAD · iPod · 256 GB")
             self.assertIn("Sync needed", item.toolTip(0))
             self.assertIn("Capacity: 256.0 GB", item.toolTip(0))
             self.assertIn("1.0 KB free", item.toolTip(0))
@@ -3139,7 +3139,7 @@ class StockIpodUI(unittest.TestCase):
                 details = [tree.topLevelItem(i).text(1)
                            for tree in _win.stock_ipod_pages.detail_trees.values()
                            for i in range(tree.topLevelItemCount())]
-                self.assertIn('498.7 GB', details)
+                self.assertIn('500 GB', details)
                 self.assertIn(MISSING_STOCK_LIBRARY, details)
                 self.assertTrue(_win.eject_btn.isEnabled())
                 self.assertEqual(_win.device_sync_btn.toolTip(), MISSING_STOCK_LIBRARY)
@@ -3433,6 +3433,14 @@ class StockIpodUI(unittest.TestCase):
                 "rockbox": ("/Music/Fixture/Unsafe/Unsafe.wav",),
             }, True, 9),
         )
+        overview = dual.overview
+        self.assertIs(dual.device_content.currentWidget(), overview)
+        self.assertEqual(overview.device.rows['Model'][2].text(), 'MA446')
+        self.assertEqual(overview.library.rows['Managed tracks'][2].text(), '2')
+        self.assertEqual(overview.library.rows['Rockbox-only tracks'][2].text(), '1')
+        self.assertFalse(overview.audio.rows['Rockbox'][1].isHidden())
+        self.assertEqual(overview.audio.rows['Rockbox'][2].text(), 'MP3, WAV, AIFF, FLAC, M4A')
+        self.assertIn('16-bit PCM', overview.audio.rows['iTunes'][2].text())
         dual_database = {
             dual.detail_trees["Database"].topLevelItem(index).text(0):
             dual.detail_trees["Database"].topLevelItem(index).text(1)
@@ -3525,7 +3533,7 @@ class StockIpodUI(unittest.TestCase):
             drifted.playlist_tree.topLevelItem(0).childCount(), 0)
         dual_calls = []
         dual.delete_playlists_requested.connect(dual_calls.append)
-        dual.playlist_tree.topLevelItem(0).setCheckState(0, Qt.Checked)
+        dual.playlist_tree.topLevelItem(0).setSelected(True)
         dual.delete_playlist_button.click()
         self.assertEqual(
             dual_calls, [(('managed:managed', 'testinggggg'),)])
@@ -3576,13 +3584,13 @@ class StockIpodUI(unittest.TestCase):
         standalone.playlist_tree.setCurrentItem(
             standalone.playlist_tree.topLevelItem(0).child(0))
         self.assertFalse(standalone.delete_playlist_button.isEnabled())
-        standalone.playlist_tree.topLevelItem(0).setCheckState(0, Qt.Checked)
+        standalone.playlist_tree.topLevelItem(0).setSelected(True)
         self.assertTrue(standalone.delete_playlist_button.isEnabled())
         self.assertEqual(
             standalone.delete_playlist_button.text(),
             "Delete",
         )
-        standalone.playlist_tree.topLevelItem(1).setCheckState(0, Qt.Checked)
+        standalone.playlist_tree.topLevelItem(1).setSelected(True)
         self.assertEqual(
             standalone.delete_playlist_button.text(),
             "Delete",
@@ -3592,9 +3600,9 @@ class StockIpodUI(unittest.TestCase):
             (str(huge_playlist_id), "testinggggg"),
             (str(second_playlist_id), "House"),
         )])
-        standalone.playlist_tree.topLevelItem(0).setCheckState(0, Qt.Unchecked)
-        standalone.playlist_tree.topLevelItem(1).setCheckState(0, Qt.Unchecked)
-        standalone.playlist_tree.topLevelItem(2).setCheckState(0, Qt.Checked)
+        standalone.playlist_tree.topLevelItem(0).setSelected(False)
+        standalone.playlist_tree.topLevelItem(1).setSelected(False)
+        standalone.playlist_tree.topLevelItem(2).setSelected(True)
         standalone.delete_playlist_button.click()
         self.assertEqual(calls[-1], (("5", "Videos"),))
         standalone.set_page(2)
@@ -9476,6 +9484,29 @@ class WaveformFill(unittest.TestCase):
         self.assertEqual(tasks, [1, 1])
         self.assertEqual(forced.completed_forced_track_ids, {"0"})
 
+    def test_battery_eco_only_at_or_below_quarter_charge_while_unplugged(self):
+        from desktop.workers import WaveformFillWorker
+
+        worker = WaveformFillWorker(self.lib, Path(self.cache) / "track_analysis")
+        changes = []
+        worker.power_policy_changed.connect(changes.append)
+        for source, low_power, percent, expected in (
+                ("battery", False, 74, "ac"),
+                ("battery", False, 25.1, "ac"),
+                ("battery", False, 25, "battery"),
+                ("battery", False, 0, "battery"),
+                ("ac", False, 12, "ac"),
+                ("battery", False, 24, "battery"),
+                ("battery", False, 26, "ac"),
+                ("battery", True, 74, "low-power"),
+                ("battery", True, 20, "low-power")):
+            worker._last_power_check = worker._last_low_power_check = -60.0
+            with mock.patch.object(worker, "_system_power_policy",
+                                   return_value=(source, low_power, percent)):
+                worker._refresh_power_policy()
+            self.assertEqual(worker._power_policy, expected)
+        self.assertEqual(changes, ["battery", "ac", "battery", "ac", "low-power"])
+
     def test_loaded_track_bypasses_bulk_playback_and_low_power_deferral(self):
         from desktop.workers import WaveformFillWorker
 
@@ -9883,6 +9914,24 @@ class WaveformFill(unittest.TestCase):
             track_analysis.load(
                 canonical, "0", self.paths[0])["beats"],
             corrected)
+
+    def test_new_preparation_does_not_inherit_previous_eco_label(self):
+        with (mock.patch.object(_win, "_finish_worker"),
+              mock.patch.object(_win, "_schedule_waveform_recheck"),
+              mock.patch.object(_win, "_waveform_rescan_pending", False, create=True),
+              mock.patch.object(_win, "_preparing_library", True),
+              mock.patch.object(_win, "_prep_progress", None),
+              mock.patch.object(_win, "_prep_storage_pause", None),
+              mock.patch.object(_win, "_prep_power_policy", "ac"),
+              mock.patch.object(_win, "_start_pulse") as pulse,
+              mock.patch.object(_win, "_stop_pulse"),
+              mock.patch.object(_win, "_set_status_text")):
+            _win._on_analysis_power_policy("battery")
+            pulse.assert_called_with("Preparing · Battery Eco", keep_count=False)
+            _win._on_library_prep_finished(object())
+            pulse.reset_mock()
+            _win._on_analysis_tasks_ready(2)
+            pulse.assert_called_once_with("Preparing your library", keep_count=False)
 
     def test_preparation_status_waits_until_scan_finds_real_work(self):
         from unittest.mock import patch

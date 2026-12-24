@@ -56,6 +56,9 @@ class SettingsPageMixin:
         install(QApplication.instance()).update()
         if hasattr(self, 'wordmark'):
             self.wordmark.set_accent(color)
+        pages = vars(self).get('stock_ipod_pages')
+        if pages is not None:
+            pages.overview.set_accent(color)
         if hasattr(self, '_theme_color'):
             swatch = QPixmap(16, 16)
             swatch.fill(QColor(color))

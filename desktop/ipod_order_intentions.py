@@ -134,6 +134,38 @@ def admit(host, keys, token, ready):
         host.stock_ipod_pages.retain_playlist_order(token)
         host._flash_status('Playlist order remains unsaved — refresh this iPod before retrying', 15)
         return
+    def valid():
+        return (host._current_device_path == dev and host._current_device_role == ''
+                and host.stock_ipod_pages.playlist_order_token is token)
+
+    _store(host, dev, values, cached, attachment, ready, valid,
+           lambda: host.stock_ipod_pages.retain_playlist_order(token))
+
+
+def store_export_order(host, dev, values, cached, attachment, ready):
+    """Only the joined export's exact committed membership can enter order custody."""
+    from .stock_device_view import _regular_user_playlists
+    stock = cached[1] is None
+    keys = ({str(row.playlist_id) for row in _regular_user_playlists(cached[0])} if stock
+            else set(cached[1].manifest['playlists']))
+
+    def valid():
+        latest = host._stock_view_cache.get(dev)
+        return (latest is not None and (latest[1] is None) == stock
+                and _identity(latest[0]) == _identity(cached[0])
+                and latest[0].database_sha256 == cached[0].database_sha256
+                and (stock or latest[1].manifest == cached[1].manifest)
+                and getattr(host._device_profiles.get(dev), 'kind', '') == ('stock_ipod' if stock else 'dual_boot'))
+
+    if (not valid() or len(values) != len(keys) or set(values) != keys
+            or pending(host, dev) is not None
+            or dev in vars(host).get('_ipod_order_admissions', {})):
+        host._flash_status('Review the pending playlist order before saving another order.', 15)
+        return
+    _store(host, dev, values, cached, attachment, ready, valid, lambda: None)
+
+
+def _store(host, dev, values, cached, attachment, ready, valid, retain):
     identity = _identity(cached[0])
     source = _source(host)
     payload = json.dumps([identity, source], sort_keys=True, separators=(',', ':')).encode()
@@ -141,7 +173,7 @@ def admit(host, keys, token, ready):
     records = host.settings.get(KEY, {})
     if (not isinstance(records, dict)
             or record_id in records and not _valid_record(records[record_id])):
-        host.stock_ipod_pages.retain_playlist_order(token)
+        retain()
         host._flash_status('The saved playlist order needs attention before it can be replaced', 20)
         return
     record = dict(version=1, id=record_id, revision=uuid4().hex, identity=identity,
@@ -149,7 +181,7 @@ def admit(host, keys, token, ready):
                   order=list(values), baseline=cached[0].database_sha256)
     previous = deepcopy(records.get(record_id))
     if previous is not None and previous['order'] == list(values) and _order_owned(host, dev):
-        host.stock_ipod_pages.retain_playlist_order(token)
+        retain()
         host._flash_status('Playlist order is saved locally — waiting for this iPod to finish', 15)
         host._update_device_action_state()
         return
@@ -164,7 +196,7 @@ def admit(host, keys, token, ready):
     def failed(error):
         if stages.get(dev) is owner:
             stages.pop(dev, None)
-        host.stock_ipod_pages.retain_playlist_order(token)
+        retain()
         host._flash_status('Playlist order could not be saved locally — ' + str(error), 20)
 
     def saved():
@@ -172,12 +204,11 @@ def admit(host, keys, token, ready):
             return
         stages.pop(dev, None)
         if (host._shutting_down or host._device_coordinator.mounts.get(dev) != attachment
-                or host._current_device_path != dev or host._current_device_role != ''
-                or host.stock_ipod_pages.playlist_order_token is not token):
-            host.stock_ipod_pages.retain_playlist_order(token)
+                or not valid()):
+            retain()
             return
         if _order_owned(host, dev):
-            host.stock_ipod_pages.retain_playlist_order(token)
+            retain()
             host._flash_status('Playlist order is saved locally — retry Save after this iPod finishes', 15)
             host._update_device_action_state()
             return
@@ -195,7 +226,8 @@ def admit(host, keys, token, ready):
 def present(host, dev, pages):
     """Restore saved intention over matching cached rows, without device reads."""
     host = _host(host)
-    _bind_order_owner(host, dev, pages)
+    if pages is not None:
+        _bind_order_owner(host, dev, pages)
     record = pending(host, dev)
     if record is None:
         return False
@@ -213,11 +245,14 @@ def present(host, dev, pages):
         manifest_order = tuple(manifest.get('playlist_order', ()))
         observed = native if native == manifest_order else ()
     else:
-        observed = tuple(str(row.playlist_id) for row in cached[0].playlists if row.kind == 'Playlist')
+        from .stock_device_view import _regular_user_playlists
+        observed = tuple(str(row.playlist_id) for row in _regular_user_playlists(cached[0]))
     # A fresh joined snapshot may satisfy the intention after a prior write or
     # an interrupted acknowledgement. Never infer completion from displayed draft.
     if observed == order and (not _order_write_owned(host, dev) or _joined_order_readback(host, dev)):
         acknowledge(host, dev, record)
+        return False
+    if pages is None:
         return False
     if pages._set_playlist_order(order):
         pages._draft_playlist_order = order

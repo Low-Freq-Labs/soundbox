@@ -161,7 +161,7 @@ class SidebarLayout(unittest.TestCase):
     def test_narrow_sidebar_elides_labels_and_wider_sidebar_reveals_them(self):
         w = self.window
         playlist = 'A long readable playlist name with 212 songs'
-        device = 'SONNY · Custom iPod · 1.0 TB'
+        device = 'LONG DEVICE NAME · iPod · 1 TB'
         QTreeWidgetItem(w.tree, [playlist])
         QTreeWidgetItem(w.device_tree, [device])
         drawn = []
@@ -209,16 +209,31 @@ class SidebarLayout(unittest.TestCase):
                 self.assertEqual(w.tree.topLevelItem(0).text(0), playlist)
                 self.assertEqual(w.device_tree.topLevelItem(0).text(0), device)
 
-    def test_device_labels_keep_total_capacity_and_explicit_ipod_types(self):
-        for kind, label in (('stock_ipod', 'iTunes iPod'), ('rockbox', 'Rockbox iPod'),
-                            ('dual_boot', 'Custom iPod'), ('generic_usb', 'USB')):
+    def test_device_labels_keep_total_capacity_and_unify_stock_and_dual(self):
+        for kind, label in (('stock_ipod', 'iPod'), ('rockbox', 'Rockbox iPod'),
+                            ('dual_boot', 'iPod'), ('generic_usb', 'USB')):
             for drift in (None, 0, 3):
                 with self.subTest(kind=kind, drift=drift):
                     actual = self.window._device_label('SONNY', 10 ** 12, drift, 'msdos',
                         SimpleNamespace(kind=kind, label='ignored legacy label'))
-                    self.assertEqual(actual, f'SONNY · {label} · 1.0 TB')
+                    total = '1 TB' if label == 'iPod' else '1.0 TB'
+                    self.assertEqual(actual, f'SONNY · {label} · {total}')
                     self.assertNotIn('free', actual)
                     self.assertNotIn('  ', actual)
+
+    def test_ipod_capacity_snaps_only_just_below_common_sizes(self):
+        for kind in ('dual_boot', 'stock_ipod'):
+            for mb, label in ((498600, '500 GB'), (490000, '500 GB'), (489900, '490 GB'),
+                              (500100, '500 GB'), (510500, '512 GB'), (159200, '160 GB'),
+                              (995000, '1 TB'), (256000, '256 GB')):
+                with self.subTest(kind=kind, capacity=mb):
+                    actual = self.window._device_label('SONNY', mb * 10**6, None, profile=SimpleNamespace(kind=kind))
+                    self.assertEqual(actual, f'SONNY · iPod · {label}')
+
+    def test_usb_sidebar_uses_whole_gigabytes(self):
+        for mb, label in ((1000, '1 GB'), (31490, '31 GB'), (31500, '32 GB'), (127800, '128 GB')):
+            actual = self.window._device_label('Export USB', mb * 10**6, None, profile=SimpleNamespace(kind='generic_usb'))
+            self.assertEqual(actual, f'Export USB · USB · {label}')
 
     def test_device_scan_uses_cached_capacity_and_refreshes_label_in_place(self):
         w = self.window

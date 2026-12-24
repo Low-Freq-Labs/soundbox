@@ -780,7 +780,22 @@ class SharedImports(unittest.TestCase):
         self.assertEqual(self.window.tag_controller.registration_update_status,'Verifying audio…')
         self.assertGreater(self.controller.not_before,0)
 
+    def test_float_import_preserves_original_even_when_it_exceeds_pcm_range(self):
+        import numpy as np
+        import soundfile as sf
+        track=self.admit(('original',))[0]
+        sf.write(track.path,np.tile([[-1.33,1.2]],(44100,1)),44100,subtype='FLOAT')
+        before=track.path.read_bytes()
+        self.window.imported[track.track_id]['size']=len(before)
+        self.window._analysis_priority_pending=lambda:True
+        self.controller.schedule()
+        self.wait(lambda:self.controller.pending[0].get('media_ready') and not self.window.tag_controller.owned)
+        self.assertEqual(track.path.read_bytes(),before)
+        self.assertFalse(self.window.settings.get('wave_conversions'))
+        self.assertFalse((self.root/'state/wave-conversion-originals').exists())
+
     def test_float_import_converts_before_registration_and_preserves_saved_grid_and_key(self):
+        self.enterContext(mock.patch('soundbox.cdj_compatibility.COLLECTION_RECOVERY_ONLY',False))
         import numpy as np
         import soundfile as sf
         import hashlib
@@ -813,6 +828,7 @@ class SharedImports(unittest.TestCase):
         self.assertFalse(self.controller.converting(track.track_id))
 
     def test_float_conversion_save_failure_replays_same_file_and_native_intention(self):
+        self.enterContext(mock.patch('soundbox.cdj_compatibility.COLLECTION_RECOVERY_ONLY',False))
         import numpy as np
         import soundfile as sf
         from soundbox import wave_conversion
@@ -840,7 +856,8 @@ class SharedImports(unittest.TestCase):
         self.assertEqual(len(self.load(self.database).tracks_by_id),2)
         self.assertEqual(self.window.lib.playlists[0].keys,[track.track_id])
 
-    def test_float_overs_use_approved_same_gain_clipping_and_registered_float_is_never_converted(self):
+    def test_float_overs_use_peak_safe_gain_and_registered_float_is_never_converted(self):
+        self.enterContext(mock.patch('soundbox.cdj_compatibility.COLLECTION_RECOVERY_ONLY',False))
         import numpy as np
         import soundfile as sf
         track=self.admit(('overs',))[0]
@@ -851,7 +868,11 @@ class SharedImports(unittest.TestCase):
         self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
         self.assertEqual(sf.info(track.path).subtype,'PCM_24')
         receipt=self.window.settings['wave_conversions'][0]
-        self.assertEqual(receipt['gain'],1);self.assertGreater(receipt['clipped_samples'],0)
+        gain=(1-2**-23)/float(np.float32(1.33))
+        self.assertAlmostEqual(receipt['gain'],gain)
+        self.assertEqual(receipt['clipped_samples'],0)
+        samples,_=sf.read(track.path)
+        np.testing.assert_allclose(samples,np.tile([[-1.33,1.2]],(44100*8,1))*gain,atol=2**-23,rtol=0)
         self.assertEqual(next((self.root/'state/wave-conversion-originals').rglob('original.wav')).read_bytes(),before)
         # A pre-existing native float record has no conversion authority.
         track=self.admit(('registered-float',))[0]
@@ -865,6 +886,7 @@ class SharedImports(unittest.TestCase):
         self.assertEqual(track.path.read_bytes(),before)
 
     def test_later_file_error_cannot_strand_an_already_converted_song_or_its_order(self):
+        self.enterContext(mock.patch('soundbox.cdj_compatibility.COLLECTION_RECOVERY_ONLY',False))
         import numpy as np
         import soundfile as sf
         tracks=self.admit(('floating','broken'))

@@ -72,6 +72,32 @@ class _ArtCache:
 
 
 class CompositeDriftEfficiencyTests(unittest.TestCase):
+    def test_sidecar_cleanup_pins_each_written_directory_once_and_preserves_unrelated_files(self):
+        from soundbox.dual_ipod import _clean_exact_appledouble
+        from soundbox.sync import DeviceSession
+        with tempfile.TemporaryDirectory() as area:
+            root = Path(area).resolve()
+            session = DeviceSession(root, [])
+            paths = set()
+            for name in ('Music', 'Playlists'):
+                folder = root / name
+                folder.mkdir()
+                paths.update(Path(name) / str(i) for i in range(1200))
+                (folder / '._3').write_bytes(b'Finder')
+                (folder / '._unrelated').write_bytes(b'keep')
+                (folder / '._4').symlink_to(folder / '._unrelated')
+                (folder / '3').write_bytes(b'original')
+            with mock.patch.object(session, 'parent_fd', wraps=session.parent_fd) as opened:
+                self.assertEqual(_clean_exact_appledouble(session, paths), 2)
+                self.assertEqual(opened.call_count, 2)
+            for name in ('Music', 'Playlists'):
+                folder = root / name
+                self.assertFalse((folder / '._3').exists())
+                self.assertTrue((folder / '._4').is_symlink())
+                self.assertEqual((folder / '._unrelated').read_bytes(), b'keep')
+                self.assertEqual((folder / '3').read_bytes(), b'original')
+
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

@@ -49,6 +49,7 @@ class NativeExportSession:
         from .export_session_presentation import ExportSessionPresentation
         target.progress.presentation = ExportSessionPresentation(native_ipod=True)
         self.kind = kind
+        self.final_detail = 'Finalizing'
         self.source = capture.source
         self.model = ExportSession(self.source, (target.path, target.identity.mount_epoch), 'ipod')
         self.plan = None
@@ -324,10 +325,19 @@ class NativeExportSession:
         steps = getattr(worker, '_native_session_steps', ())
         if self.stopped or not steps:
             return
+        detail = {'iTunes artwork': 'Saving artwork', 'iTunes database': 'Saving library',
+                  'iTunes cleanup': 'Finalizing', 'iPod playlists': 'Saving playlists',
+                  'iPod cleanup': 'Cleaning up'}.get(stage)
+        if detail:
+            if detail != self.final_detail:
+                self.final_detail = detail
+                self.render()
+            return
         if stage != 'iPod song work' and total != len(steps):
             return
         index = done - 1 if type(done) is int else -1
         if stage == 'iPod song' and 0 <= index < len(steps) and label == steps[index][1]:
+            self.final_detail = 'Finalizing'
             worker._native_session_asset = steps[index][0]
             self.model.start_asset(steps[index][0], label)
         elif stage == 'iPod song work':
@@ -346,6 +356,13 @@ class NativeExportSession:
         view = target.progress.session_view
         if view is not None:
             text = (view.counter + ' ' + view.filename).strip() if view.filename else 'Planning iPod'
+            finalizing = (view.value == 990 and snapshot.completed == snapshot.known_total
+                          and snapshot.completed > 0 and not view.errors and not self.stopped)
+            if finalizing:
+                text = 'Finalizing' if target._device_finalization_refreshing else self.final_detail
+            if target.footer_panel.finalizing != finalizing:
+                target.footer_panel.finalizing = finalizing
+                target.footer_panel.arrange()
             if view.errors:
                 target.status_label.setToolTip('\n'.join(view.errors))
             target._status_message = text

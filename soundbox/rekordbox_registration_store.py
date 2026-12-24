@@ -2,11 +2,11 @@
 
 This domain inserts new content rows and advances only the local native counter.
 Exact-path reuse never edits an existing song. Registration SQL preserves audio,
-cues, analysis, playlists and XML. The explicit float-import conversion is a
-separate recoverable phase before registration. A library/version authority is
+cues, analysis, playlists and XML. The desktop reconciles earlier WAV
+conversion receipts before registration. A library/version authority is
 required; Cue transport supplies guards/locking, never registration permission.
 """
-from dataclasses import dataclass,asdict
+from dataclasses import dataclass,asdict,replace
 import json
 import os
 from pathlib import Path
@@ -62,7 +62,10 @@ def load_authority(path,source,library_id):
         if data.pop('format',None)!=AUTHORITY_FORMAT:return None
         data['file_types']=tuple(data.get('file_types',()))
         authority=RegistrationAuthority(**data)
-        return authority if authority.database==str(source) and authority.library_id==library_id else None
+        if authority.database!=str(source) or authority.library_id!=library_id:return None
+        # Full-pair retention belongs to explicitly constructed acceptance
+        # stores. Desktop edits rotate even with an old pilot permission file.
+        return replace(authority,retain_full_backups=False) if authority.retain_full_backups else authority
     except (OSError,TypeError,ValueError,KeyError,WriteProofError):return None
 
 
@@ -296,13 +299,13 @@ class RegistrationStore:
             return request
 
     def convert_imports(self, tracks, recovery_root, operation_id, *, expected=None, acknowledged=(),
-                        reduce_gain=False, clip_overs=True, before_replace=lambda _tid:None):
+                        resume_only=False, reduce_gain=True, clip_overs=False, before_replace=lambda _tid:None):
         """Explicit import-only audio exception; native registration stays separate.
 
         No registered path/alias is ever replaced. Hold the common source lock,
         require the accepted catalog, and recheck native ownership before each
-        publication. Sonny selected same-gain clipped PCM24 after auditioning
-        original/clipped/reduced copies. The GUI persists each identity transfer
+        publication. Preserve gain unless peaks exceed PCM range.
+        The GUI persists each identity transfer
         before prepare(); this never broadens the accepted native format profile.
         """
         from . import wave_conversion as conversion
@@ -313,11 +316,17 @@ class RegistrationStore:
         # conversion work and grants no source action; registration retains its
         # own fresh lock/recovery/apps/authority checks immediately afterward.
         candidates=[track for track in tracks if Path(track['path']).suffix.lower()=='.wav']
-        # Integer PCM has no conversion action. A bounded header observation
+        # 16/24-bit PCM has no conversion action. A bounded header observation
         # may skip this domain's catalog capture, but never a conversion receipt
         # or uncertain path/header. Registration still captures and hashes the
         # actual bytes afterward; this observation grants no registration facts.
         recovery=Path(recovery_root)
+        if resume_only:
+            pending=[]
+            for track in candidates:
+                receipt=recovery/operation_id/result_key(Path(track['path']))/'receipt.json'
+                if receipt.exists() or receipt.is_symlink():pending.append(track)
+            candidates=pending
         if candidates and recovery==recovery.resolve() and str(UUID(operation_id))==operation_id:
             pending=[]
             for track in candidates:
@@ -361,7 +370,7 @@ class RegistrationStore:
                 try:
                     receipt = conversion.convert(path,Path(recovery_root),operation_id,track['id'],
                         expected_sha256=expected.get(track['id']),reduce_gain=reduce_gain,
-                        clip_overs=clip_overs,guard=guard)
+                        clip_overs=clip_overs,guard=guard,resume_only=resume_only)
                 except ValueError as exc:raise ValueError(f'{path.name}: {exc}') from exc
                 if receipt is not None:
                     # Persist this identity transfer before touching another

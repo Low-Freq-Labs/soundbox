@@ -1,14 +1,21 @@
-# Installed SoundBox 253
+# Installed SoundBox 255
 
-Personal build 253 is installed at `/Applications/Soundbox.app`. Build 191 remains
+Personal build 255 is installed at `/Applications/Soundbox.app`. Build 191 remains
 the accepted ground-zero baseline. Guarded installation preserved canonical state,
 referenced records, preferences, permissions and the icon. Normal launch loaded
 3,284 tracks and 86 playlists. The executable and native deck mapped from
 the installed bundle. After startup, the full portable state matched
 the pre-install capture. All 3,326 referenced records were verified before launch.
-The pending grid and title edits and conversion warning remain saved.
+Startup rewrote the manifest without changing portable state.
+Collection preserves original audio. Legacy conversion recovery remains available.
+Desktop playlist edits and song registrations each retain one verified
+before/after database pair. Unfinished recovery stays protected.
 One previously reported imported track remains absent from the native Collection.
 The previous app, completed captures and duplicate packaging were moved to Trash.
+
+Battery Eco limits preparation only on battery at 25% charge or less.
+New scans clear the previous Eco label. macOS Low Power Mode still pauses
+bulk preparation on battery.
 
 ## Fresh libraries and browsing
 
@@ -71,6 +78,9 @@ cover replacement or test online search accuracy.
   Only generic USB drives offer [CDJ export](cdj-usb-export.md). Existing CDJ files on iPods stay untouched.
 - Stock and dual-boot iPods use the first 10% for planning. The first
   transfer starts at 11%. Reused tracks still count toward the total.
+  Final publication and cleanup show their current stage at 99%.
+- Select playlists by clicking their names. Expand using the disclosure arrow.
+  iPod order changes require Save. USB order changes save automatically.
 - Up to five devices can export concurrently. Adding playlists extends the
   active session. Completion requires readback and durable acknowledgement.
   Cancel can preserve a verified subset. iPods retain the full request for Sync.
@@ -78,23 +88,24 @@ cover replacement or test online search accuracy.
 
 ## Qualification and limits
 
-The complete render gate passed 8,903 cases including 164 Cocoa cases.
+The complete render gate passed 8,934 cases including 168 Cocoa cases.
 All 13 fault checks detected their intended failures.
 A disposable FAT32 image passed dual-boot setup and export with a linked
 folder and a direct path to one test recording. Readback verified the signed
 Apple catalog, shared audio and Rockbox playlist. A repeat sync had no changes.
-No physical iPod was mounted at launch. The original large export has yet to
-be retried on the installed build.
+The last large dual-boot export completed in one commit. No physical iPod
+was mounted at launch, so the new progress display and cleanup timings
+have only been tested on disposable data.
 
 Intermittent presentation gaps remain unresolved.
 Rapid edits on two-hour grids can queue previews for several seconds.
 Sustained metadata saves still produced event gaps up to 113 ms in stress tests.
 
 The personal package passed composition, signing, private path inventory
-and isolated native, process, SQL and AES checks. Build 253 was packaged
-from base revision `65896c0` with local changes. Its runtime source fingerprint
-is `0a0f58f4427fe14386faf9d539dd55212505683d3b93bce6a22ea87a7e67e5b0`.
-The local installation receipt is in `build/source-review/install253`.
+and isolated native, process, SQL and AES checks. Build 255 was packaged
+from base revision `7fe03f3` with local changes. Its runtime source fingerprint
+is `142f04160ea408a76941b5042900727942081ca7b2e8367c9b963f3ed0ca034e`.
+The local installation receipt is in `build/source-review/install255`.
 
 Preserve the older partial-cancel recovery evidence. A remount may change the
 filesystem device number. A matching directory number and old committed plan

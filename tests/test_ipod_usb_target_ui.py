@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import QMimeData, QPoint, QPointF, QTimer, Qt
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QTimer
 from PySide6.QtWidgets import QApplication
 
 from desktop.devices import DeviceFacts
@@ -164,7 +164,7 @@ class IpodUsbTargets(unittest.TestCase):
         native=CdjLibrary((CdjPlaylist('checked','0','Checked',False,()),),'Generated USB',0,0,(),0,())
         w._usb_view_cache[self.usb]=UsbSnapshot(self.usb_root,self.token,self.facts,native=native)
         w._present_usb_device(self.usb)
-        w.usb_device_pages._playlist_items['checked'].setCheckState(0,Qt.Checked)
+        w.usb_device_pages._playlist_items['checked'].setSelected(True)
         w._update_device_action_state()
         self.assertTrue(w.usb_device_pages.delete_playlist_button.isEnabled())
         worker=object();w._device_coordinator.begin(DeviceCommand(mount,'commit-cdj'),worker,Phase.EXECUTING)
@@ -250,25 +250,25 @@ class UsbPlaylistDeleteSelection(unittest.TestCase):
 
     def test_checked_leaves_and_explicit_empty_folder_delete_exact_ids_and_reject_stale_menu(self):
         tree=self.pages.playlist_tree;first,second,folder=(tree.topLevelItem(i) for i in range(3))
-        first.setCheckState(0,Qt.Checked);second.setCheckState(0,Qt.Checked)
-        self.assertEqual(self.pages._checked_playlist_ids(),('1','2'))
+        first.setSelected(True);second.setSelected(True)
+        self.assertEqual(self.pages._selected_playlist_ids(),('1','2'))
         with mock.patch.object(tree,'itemAt',return_value=first),mock.patch('desktop.usb_device_view.exec_transient_menu',
                 side_effect=lambda menu,_pos:menu.actions()[0].trigger()):self.pages._playlist_context_menu(QPoint(0,0))
         self.assertEqual(self.deleted,[['1','2']])
-        first.setCheckState(0,Qt.Unchecked);second.setCheckState(0,Qt.Unchecked)
-        folder.setCheckState(0,Qt.Checked)
-        self.assertEqual(self.pages._checked_playlist_ids(),('3',))
+        first.setSelected(False);second.setSelected(False)
+        folder.setSelected(True)
+        self.assertEqual(self.pages._selected_playlist_ids(),('3',))
         with mock.patch.object(tree,'itemAt',return_value=folder),mock.patch('desktop.usb_device_view.exec_transient_menu',
                 side_effect=lambda menu,_pos:menu.actions()[0].trigger()):self.pages._playlist_context_menu(QPoint(0,0))
         self.assertEqual(self.deleted,[['1','2'],['3']])
-        folder.setCheckState(0,Qt.Unchecked)
-        first.setCheckState(0,Qt.Checked)
+        folder.setSelected(False)
+        first.setSelected(True)
         def replaced(menu,_pos):
             self.pages.set_snapshot(replace(self.snapshot),name='Generated',profile=self.profile,free=0,drift=0)
             menu.actions()[0].trigger()
         with mock.patch.object(tree,'itemAt',return_value=first),mock.patch('desktop.usb_device_view.exec_transient_menu',side_effect=replaced):
             self.pages._playlist_context_menu(QPoint(0,0))
         self.assertEqual(self.deleted,[['1','2'],['3']])
-        self.pages.playlist_tree.topLevelItem(0).setCheckState(0,Qt.Checked)
+        self.pages.playlist_tree.topLevelItem(0).setSelected(True)
         self.pages.set_playlist_deletion_available(False)
-        self.assertFalse(self.pages._checked_playlist_ids())
+        self.assertFalse(self.pages._selected_playlist_ids())

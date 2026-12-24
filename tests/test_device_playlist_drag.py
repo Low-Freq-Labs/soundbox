@@ -51,6 +51,54 @@ class DevicePlaylistDrag(unittest.TestCase):
         self.tree.dropEvent(event)
         return event
 
+    def test_click_cmd_shift_arrow_and_group_drag(self):
+        first, second, third = (self.tree.topLevelItem(i) for i in range(3))
+        song = QTreeWidgetItem(first, ['Song'])
+        self.app.processEvents()
+
+        def click(item, modifiers=Qt.NoModifier):
+            QTest.mouseClick(self.tree.viewport(), Qt.LeftButton, modifiers, self.tree.visualItemRect(item).center())
+
+        for item in (first, second, third):
+            self.assertFalse(item.flags() & Qt.ItemIsUserCheckable)
+            self.assertFalse(item.icon(0).isNull())
+        click(first)
+        self.assertFalse(first.isExpanded())
+        self.assertEqual(self.tree.selectedItems(), [first])
+        click(third, Qt.ControlModifier)
+        self.assertCountEqual(self.tree.selectedItems(), [first, third])
+        click(third, Qt.ControlModifier)
+        self.assertEqual(self.tree.selectedItems(), [first])
+        arrow = QPoint(self.tree.indentation() // 2, self.tree.visualItemRect(first).center().y())
+        QTest.mouseClick(self.tree.viewport(), Qt.LeftButton, pos=arrow)
+        self.assertTrue(first.isExpanded())
+        click(first)
+        self.assertTrue(first.isExpanded())
+        click(third, Qt.ShiftModifier)
+        self.assertCountEqual(self.tree.selectedItems(), [first, second, third])
+        self.assertFalse(song.isSelected())
+        click(second, Qt.ControlModifier)
+        def execute(tree, mime, label, actions):
+            self.assertTrue(self.drop(third, second, mime=mime).accepted)
+
+        grip = self.tree.visualItemRect(third).center()
+        grip.setX(self.tree.visualItemRect(third).left() + 12)
+        with mock.patch('desktop.stock_device_view._start_chip_drag', side_effect=execute) as drag:
+            QTest.mousePress(self.tree.viewport(), Qt.LeftButton, pos=grip)
+            moved = QPointF(grip + QPoint(0, -20))
+            QApplication.sendEvent(self.tree.viewport(), QMouseEvent(
+                QEvent.MouseMove, moved, moved, Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+            drag.assert_called_once()
+            QTest.mouseRelease(self.tree.viewport(), Qt.LeftButton, pos=grip)
+        self.assertEqual(self.pages._managed_playlist_order(), (str(2**63 + 17), '33', '22'))
+        self.assertCountEqual(self.tree.selectedItems(), [first, third])
+        requests = []
+        self.pages.delete_playlists_requested.connect(requests.append)
+        self.pages.delete_playlist_button.click()
+        self.assertEqual(requests, [((str(2**63 + 17), 'First'), ('33', 'Third'))])
+        QTest.mouseClick(self.tree.viewport(), Qt.LeftButton, pos=arrow)
+        self.assertFalse(first.isExpanded())
+
     def test_stock_drop_stages_unsigned_ids_and_save_writes_only_final_order_once(self):
         first, second = self.tree.topLevelItem(0), self.tree.topLevelItem(1)
         self.assertEqual([button.text() for button in (self.pages.sync_playlist_button,
@@ -69,26 +117,27 @@ class DevicePlaylistDrag(unittest.TestCase):
         self.assertEqual(self.saved,[order]);self.assertFalse(self.pages._playlist_order_ready())
         self.assertFalse(self.pages.save_playlist_button.isEnabled())
         self.pages.save_playlist_button.click();self.assertEqual(self.saved,[order])
-        first.setCheckState(0,Qt.Checked)
+        first.setSelected(True)
         self.assertTrue(self.pages.delete_playlist_button.isEnabled())
-        first.setCheckState(0,Qt.Unchecked)
+        first.setSelected(False)
         self.assertFalse(self.pages.delete_playlist_button.isEnabled())
 
-    def test_reorder_and_refusal_preserve_checks_expansion_song_current_and_system_slots(self):
+    def test_reorder_and_refusal_preserve_selection_expansion_song_current_and_system_slots(self):
         first, second = self.tree.topLevelItem(0), self.tree.topLevelItem(1)
         videos = self.tree.takeTopLevelItem(3); self.tree.insertTopLevelItem(1, videos)
         song = QTreeWidgetItem(first, ['A selected song'])
-        first.setExpanded(True); first.setCheckState(0, Qt.Checked)
+        first.setExpanded(True)
         self.tree.setCurrentItem(song); song.setSelected(True)
+        first.setSelected(True)
         self.app.processEvents()
         self.assertTrue(self.drop(first, second, after=True).accepted)
         self.assertIs(self.tree.topLevelItem(1), videos)
-        self.assertTrue(first.isExpanded()); self.assertEqual(first.checkState(0), Qt.Checked)
-        self.assertIs(self.tree.currentItem(), song); self.assertEqual(self.tree.selectedItems(), [song])
+        self.assertTrue(first.isExpanded()); self.assertTrue(first.isSelected())
+        self.assertIs(self.tree.currentItem(), song); self.assertCountEqual(self.tree.selectedItems(), [song, first])
         self.pages.restore_playlist_order()
         self.assertEqual(self.pages._managed_playlist_order(), (str(2**63 + 17), '22', '33'))
         self.assertIs(self.tree.topLevelItem(1), videos)
-        self.assertIs(self.tree.currentItem(), song); self.assertEqual(self.tree.selectedItems(), [song])
+        self.assertIs(self.tree.currentItem(), song); self.assertCountEqual(self.tree.selectedItems(), [song, first])
         self.assertTrue(self.pages._playlist_order_ready())
 
     def test_system_song_external_ambiguous_busy_and_stale_drags_never_save(self):
@@ -121,27 +170,28 @@ class DevicePlaylistDrag(unittest.TestCase):
         self.assertEqual(self.pages._managed_playlist_order(), ('22', str(2**63 + 17), '33'))
         self.assertTrue(self.pages._playlist_order_ready())
 
-    def test_fresh_order_snapshot_preserves_exact_song_checks_and_expansion_after_positional_restore(self):
+    def test_fresh_order_snapshot_preserves_exact_song_selection_and_expansion_after_positional_restore(self):
         track = StockIpodTrackSnapshot(1, 7, 'Song', 'Artist', '', '', 'WAV', 100, 1000, 1411,
                                       44100, 0, 0, 0, 0, 0, ':iPod_Control:Music:Song.wav', 0, 0)
         original = snapshot(self.first, self.second, self.third, VIDEOS, tracks=(track,))
         self.pages.set_snapshot(original)
         first, second = self.tree.topLevelItem(0), self.tree.topLevelItem(1)
-        first.setCheckState(0, Qt.Checked); first.setExpanded(True)
+        first.setExpanded(True)
         self.tree.setCurrentItem(first.child(0)); first.child(0).setSelected(True)
+        first.setSelected(True)
         self.app.processEvents()
         self.drop(first, second, after=True)
         self.pages.save_playlist_button.click()
         fresh = replace(original, playlists=(self.second, self.first, self.third, VIDEOS))
         self.pages.set_snapshot(fresh)
         moved = self.tree.topLevelItem(1)
-        self.assertEqual(moved.checkState(0), Qt.Checked); self.assertTrue(moved.isExpanded())
+        self.assertTrue(moved.isSelected()); self.assertTrue(moved.isExpanded())
         self.assertIs(self.tree.currentItem(), moved.child(0))
         # The controller's older saved row positions are reapplied first.
         self.tree.setCurrentItem(self.tree.topLevelItem(0)); moved.setExpanded(False)
         self.pages.restore_playlist_order_seat()
         self.assertIs(self.tree.currentItem(), moved.child(0))
-        self.assertEqual(self.tree.selectedItems(), [moved.child(0)]); self.assertTrue(moved.isExpanded())
+        self.assertCountEqual(self.tree.selectedItems(), [moved, moved.child(0)]); self.assertTrue(moved.isExpanded())
 
     def test_equivalent_drop_is_a_noop_and_blank_end_drop_keeps_videos_anchored(self):
         first, second = self.tree.topLevelItem(0), self.tree.topLevelItem(1)
@@ -165,6 +215,42 @@ class DevicePlaylistDrag(unittest.TestCase):
         self.assertEqual(self.saved, [])
         self.pages.save_playlist_button.click()
         self.assertEqual(self.saved, [('b', 'a')])
+
+    def test_incoming_row_drag_moves_preview_without_saving_or_enabling_delete(self):
+        from types import SimpleNamespace
+        from desktop.ipod_playlist_preview import include
+        from soundbox.library import Playlist
+        path = str(self.snapshot.target)
+        host = SimpleNamespace(stock_ipod_pages=self.pages, _current_device_path=path, _current_device_role='',
+            _stock_view_cache={path: (self.snapshot, None)}, _device_profiles={path: SimpleNamespace(kind='stock_ipod')},
+            lib=SimpleNamespace(source='demo', source_kind='test', source_library_id='test'))
+        request = dict(method='_begin_stock_ipod_sync', kwargs={}, source=('demo', 'test', 'test'))
+        target = SimpleNamespace(current=lambda: True, request=request, path=path, host=host, _cancelling=False)
+        include(target, [Playlist('New', [], ['song'], pid='new'), Playlist('Second', [], ['song'], pid='second')])
+        self.app.processEvents()
+        self.assertEqual(self.tree.topLevelItemCount(), 5)
+        incoming = self.tree.findItems('New', Qt.MatchExactly)[0]
+        self.assertFalse(incoming.flags() & Qt.ItemIsUserCheckable)
+        first = self.tree.topLevelItem(0)
+        point = self.tree.visualItemRect(incoming).center()
+
+        def execute(tree, mime, label, actions):
+            self.assertTrue(self.drop(incoming, first, mime=mime).accepted)
+
+        with mock.patch('desktop.stock_device_view._start_chip_drag', side_effect=execute) as drag:
+            QTest.mousePress(self.tree.viewport(), Qt.LeftButton, pos=point)
+            event = QMouseEvent(QEvent.MouseMove, QPointF(point + QPoint(20, 0)), QPointF(point + QPoint(20, 0)),
+                                Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+            QApplication.sendEvent(self.tree.viewport(), event)
+            drag.assert_called_once()
+            QTest.mouseRelease(self.tree.viewport(), Qt.LeftButton, pos=point)
+        self.assertEqual(request['playlist_preview'].order, ('source:new', str(2**63 + 17), 'source:second', '33'))
+        self.assertEqual(self.saved, [])
+        self.assertTrue(self.pages.save_playlist_button.isEnabled())
+        self.assertEqual(request['playlist_preview'].saved_order, ())
+        self.assertFalse(self.pages.delete_playlist_button.isEnabled())
+        request['playlist_preview'].finish(False)
+        self.assertEqual(self.pages._managed_playlist_order(), self.pages._committed_playlist_order)
 
     def test_actual_parent_press_and_motion_start_drag_without_toggling_or_losing_song_focus(self):
         first, second = self.tree.topLevelItem(0), self.tree.topLevelItem(1)
@@ -242,7 +328,7 @@ class DevicePlaylistDrag(unittest.TestCase):
 
     def test_unsaved_order_survives_loading_and_unrelated_refresh_but_not_authoritative_order_change(self):
         first,second=self.tree.topLevelItem(0),self.tree.topLevelItem(1)
-        first.setCheckState(0,Qt.Checked);first.setExpanded(True)
+        first.setSelected(True);first.setExpanded(True)
         self.drop(first,second,after=True)
         draft=self.pages._managed_playlist_order()
         self.pages.set_loading(preserve_page=True)
@@ -252,7 +338,7 @@ class DevicePlaylistDrag(unittest.TestCase):
         self.assertEqual(self.pages._managed_playlist_order(),draft)
         self.assertTrue(self.pages.save_playlist_button.isEnabled());self.assertEqual(self.saved,[])
         moved=self.tree.topLevelItem(1)
-        self.assertEqual(moved.checkState(0),Qt.Checked);self.assertTrue(moved.isExpanded())
+        self.assertTrue(moved.isSelected());self.assertTrue(moved.isExpanded())
         self.pages.set_snapshot(replace(refreshed,playlists=(self.third,self.second,self.first,VIDEOS)))
         self.assertFalse(self.pages.save_playlist_button.isEnabled());self.assertEqual(self.saved,[])
         self.assertEqual(self.pages._managed_playlist_order(),('33','22',str(2**63+17)))

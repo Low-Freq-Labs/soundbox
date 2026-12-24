@@ -24,6 +24,7 @@ import logging
 import math
 import os
 import secrets
+import stat as stat_mod
 from pathlib import Path
 import time
 from typing import Any, Callable, Sequence
@@ -44,7 +45,7 @@ from .transaction_outcome import (RecoveryPayloads, begin_recovery, record_outco
                                   resume_completed_payload_retirement, _RETIREMENT)
 from . import stock_delete
 from .operation_control import (
-    checkpoint, cancellation_disabled, CommittedOperationError, OperationCancelled, record_metric,
+    checkpoint, cancellation_disabled, CommittedOperationError, OperationCancelled, phase_progress, record_metric,
 )
 from .stock_plan_observations import PlanTimings
 from .device_plan_selection import compose_playlist_snapshots
@@ -107,17 +108,26 @@ def _clean_exact_appledouble(
     relative_paths: set[Path],
 ) -> int:
     """Remove only sidecars corresponding to files this transaction wrote."""
-    removed = 0
+    # Pin each touched directory once. Missing sidecars need one no-follow
+    # lookup each, without repeated absolute path walks or a media inventory.
+    groups: dict[Path, list[str]] = {}
     for relative in relative_paths:
-        sidecar = relative.with_name(f"._{relative.name}")
+        groups.setdefault(relative.parent, []).append('._' + relative.name)
+    removed = 0
+    for directory, names in groups.items():
         try:
-            candidate = session.guard(sidecar)
-            if candidate.is_file():
-                candidate.unlink()
-                removed += 1
+            with session.parent_fd(directory / names[0]) as (parent, _):
+                for name in names:
+                    try:
+                        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                        if not stat_mod.S_ISREG(info.st_mode) or info.st_dev != session.mount_identity[0]:
+                            continue
+                        session.revalidate()
+                        os.unlink(name, dir_fd=parent)
+                        removed += 1
+                    except OSError:
+                        continue  # Missing or busy Finder metadata is non-critical.
         except OSError:
-            # The payload and manifest are already verified. Finder clutter is
-            # non-critical and can be retried by the normal device cleaner.
             continue
     return removed
 
@@ -2995,6 +3005,8 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
         if should_finalize_partial is not None:
             finalization.enter_context(cancellation_disabled())
         session.revalidate()
+        publication_started = time.monotonic_ns()
+        phase_progress('iPod playlists', 0, 1, 'Saving playlists')
         for playlist_item in changed_playlists:
             checkpoint()
             require_finalization_current()
@@ -3255,7 +3267,11 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
             *(item.relative_path for item in plan.stock.rewrites),
             manifest_path.relative_to(plan.target),
         }
+        cleanup_started = time.monotonic_ns()
+        record_metric('dual_publication_elapsed_ns', cleanup_started - publication_started)
+        phase_progress('iPod cleanup', 0, 1, 'Cleaning up')
         _clean_exact_appledouble(session, written_paths)
+        record_metric('dual_sidecar_elapsed_ns', time.monotonic_ns() - cleanup_started)
         _clean_empty_rockbox_dirs(
             session,
             {item.relative_path for item in plan.orphan_deletes}
@@ -3288,6 +3304,7 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
             catalog_notice=plan.stock.catalog_notice,
             catalog_warning=' '.join(dict.fromkeys(value for value in
                 (stock_result.catalog_warning, plan.stock.catalog_warning, witness_warning) if value)))
+        record_metric('dual_cleanup_elapsed_ns', time.monotonic_ns() - cleanup_started)
         return DualIpodCommitResult(
             stock=stock_result,
             copied_media=len(plan.media_copies),

@@ -30,6 +30,25 @@ def fixture(root):
 
 
 class ExistingMediaConversion(unittest.TestCase):
+    def test_queued_legacy_job_never_starts_a_new_conversion_of_full_scale_pcm(self):
+        import wave as pcm_wave
+        with pcm_wave.open(str(self.audio),'wb') as output:
+            output.setnchannels(2);output.setsampwidth(2);output.setframerate(96000)
+            output.writeframes(bytes.fromhex('ff7f0080')*96000)
+        original=self.audio.read_bytes()
+        result=self.writer.convert(self.audio,self.op,native=self.native,resume_only=True)
+        self.assertTrue(result['unstarted'])
+        folder=self.writer._folder(self.op)
+        self.assertFalse(folder.exists())
+        folder.mkdir(parents=True)
+        backup=folder/'original.wav'
+        backup.write_bytes(original)
+        with self.assertRaises(RecoveryRequired):
+            self.writer.convert(self.audio,self.op,native=self.native,resume_only=True)
+        self.assertEqual(self.audio.read_bytes(),original)
+        self.assertEqual(backup.read_bytes(),original)
+        self.assertFalse((folder/'plan.json').exists())
+
     def test_compatible_cloud_style_source_is_inspected_only_from_captured_bytes(self):
         import wave as pcm_wave
         with pcm_wave.open(str(self.audio),'wb') as output:

@@ -9,7 +9,7 @@ and detecting a mount grants no permission to rewrite it.
 | --- | --- | --- |
 | Generic USB | Native CDJ catalogs, selected media/analysis/artwork and CDJ settings | Explicit Export, selected Delete and Eject |
 | Stock iPod | Supported native iTunesDB/signature/artwork and managed media | Firmware-specific Sync/Delete |
-| Custom iPod (dual iTunes/Rockbox) | Stock database plus Rockbox files/playlists | One coordinated transaction |
+| Dual-boot iPod (iTunes/Rockbox) | Stock database plus Rockbox files/playlists | One coordinated transaction |
 | Rockbox | Managed files, M3U playlists and SoundBox manifest | Filesystem Sync/Delete |
 
 Each device appears once in the sidebar and export chooser. Use a separate
@@ -70,8 +70,8 @@ or Sync records the additional fields. A saved numbered iPod name matches only
 the same playlist key and its unchanged source name.
 
 Every export rejects overlap with the full captured source library, audio and
-analysis path set. Playback/export preserves originals; conversion and confirmed
-Collection disposal are separate operations.
+analysis path set. Playback and export preserve originals. Legacy conversion
+recovery and confirmed Collection disposal are separate operations.
 
 ## CDJ USB
 
@@ -96,8 +96,11 @@ export. Unknown journals and changed baselines stop writes.
 
 USB tabs expose Overview, Playlists, Category, Sort, Column, Color and My Settings.
 Opening the USB browser starts preparing My Settings in short GUI turns.
-An immediate tab switch finishes the form before revealing it. Tab and current
-song changes retain checked and expanded playlists without scanning song rows.
+An immediate tab switch finishes the form before revealing it. The USB playlist
+tree uses click, Command-click and Shift-click to select rows. Click the arrow
+to expand a folder or playlist. Drag the six-dot grip to reorder siblings.
+USB moves save automatically. Delete reviews the selected playlists and
+folders. Selection changes do not scan expanded song rows.
 Overview readback reuses fields while the attachment, available controls and
 offered choices match. Refreshing values preserves drafts without activating
 controls. Remounts, changed choices and explicit resets rebuild the fields.
@@ -114,6 +117,19 @@ Journaled HFS+. A generic HFS driver name alone cannot establish HFS+.
 Dual boot and Rockbox still require FAT32. Generic USB rules are unchanged.
 Existing music libraries must pass the database format and signing checks.
 A remembered model or directory name cannot grant write access.
+
+The Device page shows the name and original hardware generation above the
+current volume capacity, used and free space, and filesystem. The sidebar,
+USB Overview and iPod Device show whole GB for capacity. Used and Free keep
+one decimal place. The sidebar labels stock and dual-boot devices as iPod.
+For these players the sidebar and Device page round up
+to a common drive size only within 2% of that size. System estimates the gap
+between this nominal size and the formatted volume. Used includes all files
+on the volume. The heading combines Used and System. Hover for measured bytes.
+Free space and export checks always use the actual volume. A modified iPod
+can have more storage than its original model. Device and Library show hardware details
+and committed counts. Supported audio lists SoundBox export formats for iTunes
+and, on dual-boot players, Rockbox. Rockbox plays the shared tracks too.
 
 ### Automatic setup for a dual-boot Classic
 
@@ -239,9 +255,26 @@ commit, playlists and the composite manifest publish in coordinated order. A lat
 failure retains the inner rollback material until the outer transaction finishes.
 Two independent exporters must not race over the same device.
 
-The iPod playlist page has Export, Save and Delete. Moving parents stages their
-order; further moves remain local until Save, and moving back disables Save.
-Save is enabled only for changed order; Delete requires checked playlists.
+During a stock or dual-boot export, the Playlists tab shows every playlist
+in selected folders and any playlists added separately. New rows show the requested count
+and **Exporting**. These rows have no playback or deletion authority. Dragging
+stages the iPod order. Click Save to queue that arrangement for the end of
+the export. Later additions append to it. Further moves require another Save.
+Switching views preserves the arrangement. Cancellation, disconnection
+or failure discards the preview and leaves the verified device view authoritative.
+
+After successful readback, SoundBox checks the device identity, catalog and
+exact playlist membership before saving the queued order locally. On stock
+iPods it reorders playlists by native ID. On dual-boot iPods it updates the
+Apple and Rockbox orders together. Changed content requires review or Sync.
+No second media transfer starts automatically from the queued order.
+
+Click an iPod playlist to highlight it. Use the disclosure arrow to show or
+hide songs. Command-click toggles individual playlists and Shift-click selects
+a range of playlists, skipping expanded songs. Drag a selected playlist by
+its six-dot grip to move the selected group in the same relative order.
+Outside an export, Save applies staged moves. Moving back to the original order
+disables Save. Delete acts on selected eligible playlists.
 Save durably records the exact device/source-bound order before planning. A failed
 attempt retains the visible arrangement for retry, and Needs Sync survives restart
 and reconnect. Repeated moves and fixed positions do not change the final order
@@ -251,7 +284,7 @@ Only matching native/composite readback retires the order intention. Save remain
 disabled while its device operation or durable acknowledgement owns the order.
 A newer saved arrangement survives an older writer; an intervening capture refresh
 cannot acknowledge it before that writer's joined final readback.
-Unrelated refreshed device facts preserve the draft, checks and selected song.
+Unrelated refreshed device facts preserve the draft, selection and expanded rows.
 Authoritative identity/order changes invalidate an older draft. The saved dual
 order writes matching `1. Name` native titles and Rockbox catalogue filenames;
 ordinals widen together beyond nine playlists to retain alphabetical ordering.
@@ -307,7 +340,7 @@ completed payload cleanup before acknowledgement.
 
 Dashboard committed counts retain their last readback. Separate pending rows use
 existing worker verification events for new/updated songs and artwork activity;
-they perform no additional device scans. Device Info uses the exact presented
+they require no extra device scans or per-song journal writes. Device Info uses the exact presented
 snapshot and locally prepared artwork without opening device/source files on the
 Info gesture. Unknown duration is distinct from zero, and long Time cells retain
 full HH:MM:SS with measured minimum widths.
@@ -335,7 +368,12 @@ The footer shows the selected track count at 0% through initial confirmation.
 Stock and dual-boot iPods use the first 10% for planning. The first completed
 check shows at least 1%, and the first song starts at 11%. Copying and
 verification advance the bar while the counter includes reused tracks.
-Only successful readback and acknowledgement show 100%.
+The counter identifies the active track, so it can reach the total during the
+last copy. The bar stays below 99% until the final transfer is verified, then
+shows 99% during artwork, catalog publication and final readback. The footer
+shows the artwork, library, playlist or cleanup phase when space permits.
+Only successful readback and acknowledgement
+show 100%.
 For CDJ, matching the selection starts progress at 1% when no confirmation
 is pending. Staging, rendering and destination checks account for the first
 20%. The counter advances only on reuse or transfer. The remaining progress
@@ -361,8 +399,6 @@ work or another target. Source capture and successor catalog publication retain
 fresh source, mount, native baseline, journal, readback and ACK guards. Internal
 catalog boundaries do not announce completion or reset the continuous session.
 
-Pending dashboard counts use existing transfer/verification events, including
-artwork activity, without additional media reads or per-song journal writes.
 Cancellation waits for its active capture/delta worker and finalization to join.
 During finalization the bar stays below 100% until readback and durable
 acknowledgement succeed. Only then can the footer show Playlist Export Completed.

@@ -30,7 +30,7 @@ class StockPlaybackView(unittest.TestCase):
         w = self.win; pages = self.pages
         old = w._stock_snapshot
         root = self.tree.topLevelItem(0)
-        root.setCheckState(0, Qt.Checked)
+        root.setSelected(True)
         pages.music_table.setCurrentIndex(pages.music_model.index(0, 0))
         song_index = pages.music_table.currentIndex()
         seat = self.case.seat(pages, self.tree)
@@ -45,7 +45,7 @@ class StockPlaybackView(unittest.TestCase):
         with mock.patch.object(pages, 'set_snapshot', side_effect=AssertionError('History reset the device views')):
             MainWindow._on_stock_device_view(w, w._current_device_path, (fresh, None))
         self.assertEqual(self.case.seat(pages, self.tree), seat)
-        self.assertEqual(root.checkState(0), Qt.Checked)
+        self.assertTrue(root.isSelected())
         self.assertEqual(pages._sync_revision, revision)
         self.assertEqual(pages.music_table.currentIndex(), song_index)
         self.assertEqual((reset.count(), changed.count()), (0, 1))
@@ -67,7 +67,7 @@ class StockPlaybackView(unittest.TestCase):
         w = self.win; pages = self.pages
         old = w._stock_snapshot
         root = self.tree.topLevelItem(0)
-        root.setCheckState(0, Qt.Checked)
+        root.setSelected(True)
         pages.music_table.setCurrentIndex(pages.music_model.index(0, 0))
         pages.music_table.setColumnWidth(1, 321)
         width = pages.music_table.columnWidth(1)
@@ -82,7 +82,7 @@ class StockPlaybackView(unittest.TestCase):
         self.assertEqual(reset.count(), 0)
         self.assertIs(self.tree.topLevelItem(0), root)
         self.assertEqual(self.case.seat(pages, self.tree), seat)
-        self.assertEqual(root.checkState(0), Qt.Checked)
+        self.assertTrue(root.isSelected())
         self.assertEqual(pages._sync_revision, revision)
         self.assertEqual(pages.music_table.columnWidth(1), width)
         self.assertEqual(actions.call_count, 2)
@@ -90,14 +90,14 @@ class StockPlaybackView(unittest.TestCase):
 
     def test_collection_to_cached_stock_device_reuses_complete_tree(self):
         root = self.tree.topLevelItem(0)
-        root.setCheckState(0, Qt.Checked)
+        root.setSelected(True)
         self.win._show_collection()
         reset = QSignalSpy(self.pages.music_model.modelReset)
         item = self.win.device_tree.currentItem()
         self.win._on_device_click(item, 0)
         self.assertEqual(reset.count(), 0)
         self.assertIs(self.tree.topLevelItem(0), root)
-        self.assertEqual(root.checkState(0), Qt.Checked)
+        self.assertTrue(root.isSelected())
 
     def test_status_patch_tracks_complete_presentation_values(self):
         old = self.win._stock_snapshot
@@ -144,8 +144,10 @@ class StockPlaybackView(unittest.TestCase):
         self.assertTrue(self.pages.set_snapshot(replace(fresh)))
         self.assertEqual(changes.count(), before)
         self.assertFalse(self.pages.delete_playlist_button.isEnabled())
-        self.tree.topLevelItem(0).setCheckState(0, Qt.Checked)
-        self.assertEqual(changes.count(), before+1)
+        selections = QSignalSpy(self.tree.itemSelectionChanged)
+        self.tree.topLevelItem(0).setSelected(True)
+        self.assertEqual(selections.count(), 1)
+        self.assertEqual(changes.count(), before)
         self.assertTrue(self.pages.delete_playlist_button.isEnabled())
         self.assertEqual(self.pages.delete_playlist_button.text(), 'Delete')
 
@@ -233,6 +235,24 @@ class StockPlaybackView(unittest.TestCase):
         self.assertTrue(self.pages.set_playback_snapshot(changed))
         self.assertFalse(self.pages.set_snapshot(changed))
 
+    def test_nominal_capacity_preserves_free_space_and_separates_estimated_system(self):
+        pages = StockIpodPages()
+        self.addCleanup(pages.deleteLater)
+        snapshot = replace(self.win._stock_snapshot, capacity_bytes=498_600_000_000, free_bytes=490_800_000_000)
+        pages.set_snapshot(snapshot)
+        view = pages.overview
+        self.assertEqual(view.used.text(), '9.2 GB of 500 GB used')
+        self.assertEqual([label.text() for label in view.legend.values()],
+                         ['Used  7.8 GB', 'System  1.4 GB', 'Free  490.8 GB'])
+        self.assertFalse(view.legend['System'].parentWidget().isHidden())
+        self.assertIn('Estimated', view.legend['System'].toolTip())
+        self.assertAlmostEqual(view.bar.fraction, 7.8 / 500)
+        self.assertAlmostEqual(view.bar.system_fraction, 1.4 / 500)
+        self.assertIn('498,600,000,000', view.used.toolTip())
+        pages.set_snapshot(replace(snapshot, capacity_bytes=500_000_000_000))
+        self.assertTrue(view.legend['System'].parentWidget().isHidden())
+        self.assertEqual(view.bar.system_fraction, 0)
+
     def test_storage_totals_use_common_decimal_units_on_initial_and_history_refresh(self):
         pages = StockIpodPages(); self.addCleanup(pages.deleteLater)
         snapshot = replace(self.win._stock_snapshot, capacity_bytes=1_024_300_000_000,
@@ -242,6 +262,9 @@ class StockPlaybackView(unittest.TestCase):
             tree = pages.detail_trees['Storage']
             return {tree.topLevelItem(i).text(0): tree.topLevelItem(i).text(1)
                     for i in range(tree.topLevelItemCount())}
+        self.assertIs(pages.device_content.currentWidget(), pages.overview)
+        self.assertEqual(pages.overview.used.text(), '24.3 GB of 1,024 GB used')
+        self.assertTrue(pages.overview.audio.rows['Rockbox'][1].isHidden())
         shown = values()
         self.assertEqual([shown[key] for key in ('Capacity', 'Used', 'Free')],
                          ['1,024.3 GB', '24.3 GB', '1,000.0 GB'])
@@ -254,6 +277,9 @@ class StockPlaybackView(unittest.TestCase):
         tree = pages.detail_trees['Storage']
         free_row = next(tree.topLevelItem(i) for i in range(tree.topLevelItemCount())
                         if tree.topLevelItem(i).text(0) == 'Free')
+        self.assertEqual(pages.overview.legend['Free'].toolTip(), f'{current.free_bytes:,} bytes')
+        self.assertEqual(pages.overview.used.text(), '24.5 GB of 1,024 GB used')
+        self.assertAlmostEqual(pages.overview.bar.fraction, 1 - current.free_bytes / current.capacity_bytes)
         self.assertEqual(free_row.toolTip(1), f'{current.free_bytes:,} bytes')
         number = lambda key: Decimal(shown[key].split()[0].replace(',', ''))
         self.assertEqual(number('Capacity'), number('Used') + number('Free'))

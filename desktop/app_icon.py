@@ -15,7 +15,7 @@ from . import theme
 LOG = logging.getLogger('soundbox')
 
 
-def accented_image(value: str, size: int = 1024) -> QImage:
+def accented_image(value: str, size: int = 1024, *, monogram=False) -> QImage:
     """Render Sonny's vector icon with only its named accent shapes recolored."""
     root = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[1]))
     svg = ET.fromstring((root/'assets/soundbox-original-sb-icon.svg').read_bytes())
@@ -25,8 +25,11 @@ def accented_image(value: str, size: int = 1024) -> QImage:
     roles = {'ink': {'fill': '#08080c'}, 'accent': {'fill': color},
              'shade': {'fill': '#050508', 'opacity': '.25'},
              'shine': {'fill': '#fff', 'opacity': '.65'}}
+    if monogram:
+        svg.set('viewBox', '0 0 256 256')
     for child in list(svg):
-        if child.tag.rsplit('}', 1)[-1] == 'style':
+        kind = child.tag.rsplit('}', 1)[-1]
+        if kind == 'style' or (monogram and kind == 'rect'):
             svg.remove(child)
     for node in svg.iter():
         for role in node.get('class', '').split():

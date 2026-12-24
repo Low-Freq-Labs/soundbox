@@ -91,7 +91,7 @@ class TrackBrowserGestures(unittest.TestCase):
         self.assertIs(self.tree.currentItem(), self.track)
         self.assertEqual(self.tree.selectedItems(), [self.track])
 
-    def test_stock_playlist_click_keeps_order_actions_and_checked_deletion(self):
+    def test_stock_playlist_click_keeps_order_actions_and_selected_deletion(self):
         from desktop.stock_device_view import StockIpodPages
         pages = StockIpodPages()
         self.addCleanup(pages.close)
@@ -104,8 +104,8 @@ class TrackBrowserGestures(unittest.TestCase):
             item = QTreeWidgetItem(tree, [key])
             item.setData(0, Qt.UserRole, 'managed:' + key)
             item.setData(0, Qt.UserRole + 3, key)
-            item.setFlags((item.flags() & ~Qt.ItemIsSelectable) | Qt.ItemIsUserCheckable)
-            item.setCheckState(0, Qt.Unchecked)
+            item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
+            item.setIcon(0, tree.grip)
             QTreeWidgetItem(item, ['Song'])
         pages._playlist_order_available = True
         pages._has_snapshot = pages._playlist_sync_available = True
@@ -116,18 +116,19 @@ class TrackBrowserGestures(unittest.TestCase):
         rect = tree.visualItemRect(first)
         QTest.mouseClick(tree.viewport(), Qt.LeftButton, pos=QPoint(rect.left() + 85, rect.center().y()))
         self.assertIs(tree.currentItem(), first)
-        self.assertEqual(tree.selectedItems(), [])
+        self.assertEqual(tree.selectedItems(), [first])
+        self.assertFalse(first.isExpanded())
+        self.assertFalse(first.flags() & Qt.ItemIsUserCheckable)
+        QTest.mouseClick(tree.viewport(), Qt.LeftButton, pos=QPoint(rect.left() - 8, rect.center().y()))
         self.assertTrue(first.isExpanded())
         self.assertTrue(pages._playlist_order_ready())
-        QTest.keyClick(tree, Qt.Key_Space)
-        self.assertEqual(first.checkState(0), Qt.Checked)
         self.assertTrue(pages.delete_playlist_button.isEnabled())
         orders = []
         pages.playlist_order_requested.connect(orders.append)
         pages._drop_playlist_order(('two', 'one'))
         self.assertEqual(pages._managed_playlist_order(), ('two', 'one'))
         self.assertIs(tree.currentItem(), first)
-        self.assertFalse(first.isSelected())
+        self.assertTrue(first.isSelected())
         self.assertEqual(orders, [])
         self.assertTrue(pages.save_playlist_button.isEnabled())
         pages.save_playlist_button.click()

@@ -156,8 +156,9 @@ Use bounded retry, cancellation and captured local bytes for transformation.
   their own intentional acquisition paths.
 - Ctime-only cloud metadata changes can preserve a committed sync contract without
   renewing its original source proof. New/changed/relocated sources still verify.
-- Preserve all native aliases when a shared source converts. Conversion and
-  locator publication keep separate receipts but the original content identity.
+- Collection never starts new conversions. When recovering an earlier conversion,
+  preserve all native aliases and the original content identity. Conversion and
+  locator publication keep separate receipts.
 - File conversion is not bare native registration. Do not INSERT a duplicate row
   or use a chooser to approximate an existing locator transaction.
 - Source originals retained by conversion are user data. Do not delete them as

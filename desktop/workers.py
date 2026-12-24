@@ -1084,6 +1084,7 @@ class WaveformFillWorker(QThread):
     MIGRATION_RESUME_FREE_BYTES = 7 * 1024 ** 3
     STACK_BYTES = 16 * 1024 ** 2
     LARGE_BACKLOG = 25
+    BATTERY_ECO_PERCENT = 25.0
     BATTERY_CPU_SHARE = 0.45
     LOW_BATTERY_CPU_SHARE = 0.20
 
@@ -1110,7 +1111,6 @@ class WaveformFillWorker(QThread):
         self._last_power_check = 0.0
         self._last_low_power_check = 0.0
         self._low_power_mode = False
-        self._battery_percent = 100.0
         self._bulk_task_count = 0
         self._active_task_path = ""
         self._budget_cpu = time.thread_time()
@@ -1204,9 +1204,8 @@ class WaveformFillWorker(QThread):
             import psutil
             battery = psutil.sensors_battery()
             on_battery = bool(battery is not None and not battery.power_plugged)
-            if battery is not None:
-                percent = max(
-                    0.0, min(100.0, float(battery.percent or 0.0)))
+            if battery is not None and battery.percent is not None:
+                percent = float(battery.percent)
         except Exception:  # noqa: BLE001 - power probing is advisory
             on_battery = False
         low_power = False
@@ -1232,14 +1231,19 @@ class WaveformFillWorker(QThread):
         check_low_power = now - self._last_low_power_check >= 30.0
         source, low_power, percent = self._system_power_policy(check_low_power)
         self._last_power_check = now
-        self._battery_percent = percent
         if check_low_power:
             self._last_low_power_check = now
             self._low_power_mode = low_power
-        policy = (
-            "low-power"
-            if source == "battery" and self._low_power_mode else source)
+        policy = "ac"  # Existing full-speed policy, including healthy batteries.
+        if source == "battery":
+            if self._low_power_mode:
+                policy = "low-power"
+            elif 0.0 <= percent <= self.BATTERY_ECO_PERCENT:
+                policy = "battery"
         if policy != self._power_policy:
+            if policy == "battery":
+                self._budget_cpu = time.thread_time()
+                self._budget_wall = now
             self._power_policy = policy
             self.power_policy_changed.emit(policy)
             LOG.info("Library preparation power policy: %s", policy)
@@ -1273,11 +1277,9 @@ class WaveformFillWorker(QThread):
             cpu = max(0.0, now_cpu - self._budget_cpu)
             wall = max(1e-6, now_wall - self._budget_wall)
             # Battery policy changes only the bulk worker's duty cycle, never
-            # its analysis result. A genuinely large backlog becomes gentler
-            # below 50%; small libraries and healthier batteries stay brisk.
+            # its analysis result. Large backlogs use the smaller Eco budget.
             share = self.BATTERY_CPU_SHARE
-            if (self._battery_percent < 50.0
-                    and self._bulk_task_count >= self.LARGE_BACKLOG):
+            if self._bulk_task_count >= self.LARGE_BACKLOG:
                 share = self.LOW_BATTERY_CPU_SHARE
             rest = max(0.0, cpu / share - wall)
             if rest:

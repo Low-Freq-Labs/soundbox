@@ -79,10 +79,11 @@ class UsbPreferenceDemand(unittest.TestCase):
         tree = self.pages.playlist_tree
         item = tree.topLevelItem(0)
         item.setExpanded(True)
-        item.setCheckState(0, Qt.Checked)
+        item.setSelected(True)
         with mock.patch('desktop.usb_device_view.QTreeWidgetItemIterator',
                         side_effect=AssertionError('Navigation walked the expanded songs')):
             tree.setCurrentItem(item.child(254))
+            item.setSelected(True)
             self.pages.set_page(6)
         state = self.pages._states['generated']
         self.assertEqual(state['selected'], 'song:playlist:1:254:/repeated.wav')

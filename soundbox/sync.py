@@ -300,6 +300,7 @@ class DeviceSession:
             if space.f_bavail * space.f_frsize < expected_size:
                 raise OSError(f'Insufficient device space for {destination.name}')
             output = publication.output
+            copy_started = time.monotonic_ns()
             phase_progress('Copying to device', 0, expected_size, destination.name)
             progress('copying', 0, force=True)
             digest = hashlib.sha256()
@@ -339,7 +340,11 @@ class DeviceSession:
                     or source_epoch != _copy_epoch(canonical.lstat())
                     or source.resolve(strict=True) != canonical):
                 raise OSError('Source payload changed before verified publication')
+            publish_started = time.monotonic_ns()
             publication.publish()
+            verify_started = time.monotonic_ns()
+            record_metric('device_copy_elapsed_ns', publish_started - copy_started)
+            record_metric('device_publish_elapsed_ns', verify_started - publish_started)
             verified_before = publication.require_current()
             phase_progress('Verifying device copy', 0, expected_size, destination.name)
             progress('verifying', 0, force=True)
@@ -363,6 +368,7 @@ class DeviceSession:
             # Close the read-only source before yielding a successful receipt.
             # A provider close error must still retire our unindexed output.
             input_file.close()
+            record_metric('device_verify_elapsed_ns', time.monotonic_ns() - verify_started)
             record_metric('device_bytes_verified', verified_size)
             progress('verifying', verified_size, force=True)
             receipt = VerifiedCopyReceipt(self, destination, expected_size, expected_sha256,

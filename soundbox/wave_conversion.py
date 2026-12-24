@@ -1,4 +1,4 @@
-"""Recoverable import-only float32 WAVE -> PCM24, explicitly requested by Sonny.
+"""Recoverable import-only 32-bit WAVE -> PCM24.
 
 This exception never applies to registered native audio or to exporters. The
 caller owns the shared source lane and rechecks the native catalog before the
@@ -129,16 +129,19 @@ def layout(path):
         if tag == 65534:
             if length != 40 or struct.unpack_from('<HH', fmt, 16) != (22, bits):
                 raise ValueError('Invalid extensible WAVE framing')
-            if fmt[24:] != bytes.fromhex('0300000000001000800000aa00389b71'):return None
-        elif tag != 3:return None
+            if fmt[28:] != bytes.fromhex('00001000800000aa00389b71'):return None
+            tag = struct.unpack_from('<I', fmt, 24)[0]
+            if tag not in (1,3):return None
+        elif tag not in (1,3) or bits != 32:return None
         elif length not in (16,18) or length == 18 and fmt[16:] != b'\0\0':
-            raise ValueError('Unsupported float WAVE extension')
-        if (bits != 32 or not 1 <= channels <= 8 or not 8000 <= rate <= 192000
+            raise ValueError('Unsupported 32-bit WAVE extension')
+        if bits != 32:return None
+        if (not 1 <= channels <= 8 or not 8000 <= rate <= 192000
                 or align != channels*4 or byte_rate != rate*align or data[0][2] % align):
-            raise ValueError('Unsupported float32 WAVE framing')
+            raise ValueError('Unsupported 32-bit WAVE framing')
         frames = data[0][2]//align
         if not 0 < frames/rate <= 86400:raise ValueError('Unsupported WAVE duration')
-        return dict(chunks=chunks, channels=channels, rate=rate, frames=frames, data=data[0])
+        return dict(codec="pcm_s32le" if tag == 1 else "float32", chunks=chunks, channels=channels, rate=rate, frames=frames, data=data[0])
 
 
 def _blocks(stream, info):
@@ -147,9 +150,12 @@ def _blocks(stream, info):
     while remaining:
         block_size = (1024*1024)//(info['channels']*4)*(info['channels']*4)
         raw = stream.read(min(block_size, remaining))
-        if not raw or len(raw) % 4:raise ValueError('Truncated float WAVE samples')
+        if not raw or len(raw) % 4:raise ValueError('Truncated 32-bit WAVE samples')
         remaining -= len(raw)
-        yield np.frombuffer(raw, dtype='<f4').astype(np.float64)
+        if info['codec'] == 'pcm_s32le':
+            yield np.frombuffer(raw, dtype='<i4').astype(np.float64) / (1 << 31)
+        else:
+            yield np.frombuffer(raw, dtype='<f4').astype(np.float64)
 
 
 @contextmanager
@@ -172,7 +178,7 @@ def render(source, target, *, reduce_gain=False, clip_overs=False):
         raise ValueError('WAVE rendering requires separate source and destination files')
     import numpy as np
     info = layout(source)
-    if info is None:raise ValueError('Expected a float32 WAVE')
+    if info is None:raise ValueError('Expected a 32-bit WAVE')
     peak = 0.0; overrange_samples = 0
     with Path(source).open('rb') as stream:
         for samples in _blocks(stream, info):
@@ -229,7 +235,7 @@ def _fault(phase):pass
 
 
 def convert(path, root, operation_id, track_id, *, expected_sha256=None, reduce_gain=False,
-            clip_overs=False, guard=lambda:None):
+            clip_overs=False, guard=lambda:None, resume_only=False):
     """Recover exact before/after states; never overwrite an unrelated occupant."""
     path, root = Path(path), Path(root)
     if str(UUID(operation_id)) != operation_id or path != path.resolve(strict=True):
@@ -238,7 +244,8 @@ def convert(path, root, operation_id, track_id, *, expected_sha256=None, reduce_
     if root.resolve() != root or path.is_relative_to(root) or root.is_relative_to(path):
         raise ValueError('Conversion recovery must be outside the music directory')
     receipt_path = directory/'receipt.json'; original = directory/'original.wav'
-    if not receipt_path.exists() and not receipt_path.is_symlink() and layout(path) is None:return None
+    if not receipt_path.exists() and not receipt_path.is_symlink():
+        if resume_only or layout(path) is None:return None
     if path.is_relative_to('/Volumes'):raise ValueError('Device originals cannot be converted')
     _regular(path)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -269,6 +276,7 @@ def convert(path, root, operation_id, track_id, *, expected_sha256=None, reduce_
         receipt['epoch'] = _published_epoch(path,receipt['after_sha256'],guard)
         atomic_bytes(receipt_path,json.dumps(receipt).encode())
         return receipt
+    if resume_only:raise ValueError("Conversion receipt disappeared before recovery")
     guard()
     with acquire_source(SourceContract(path,sha256=expected_sha256), directory) as snapshot:
         if layout(snapshot.path) is None:raise ValueError('Float WAVE changed during acquisition')

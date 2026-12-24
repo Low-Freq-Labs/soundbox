@@ -15,8 +15,8 @@ for the package identity and verification scope.
 - Discover each user's paths and bind operations to the actual selected source.
   Provider admission controls personal integrations. Never ship user accounts,
   credentials, curation, photographs, device state or authority files.
-- Playback and ordinary export preserve original audio. Conversion and confirmed
-  removal have their own source/resource ownership and recovery rules.
+- Playback and ordinary export preserve original audio. Legacy conversion recovery
+  and confirmed removal have separate ownership and recovery rules.
 
 ## Canonical state
 
@@ -84,6 +84,10 @@ removal retain separate authority types and protocol restrictions.
 exclusion and recovery transport. Domain-specific SQL, payloads and replay remain
 with their own stores.
 
+- Desktop playlist edits and song registrations each rotate one verified
+  before/after database pair, even with a legacy full-backup permission file.
+  Keep operation receipts and XML. Explicit acceptance stores retain their own
+  pairs. Never prune unknown, uncommitted or interrupted recovery by age.
 - Native SQL runs on owned workers with fresh closed-rekordbox/agent checks.
   A prepared UI badge or cached process result cannot grant source access.
 - Bind actual source path, physical identity, DBID, full schema, domain/profile,
@@ -167,6 +171,14 @@ slot bytes/epoch, and disables only the selected grant. Unfinished RAM metadata
 admission blocks revocation before admission closes. It grants no native SQL.
 
 ## Prep, analysis and media
+
+Battery Eco limits background preparation only when unplugged at 25% charge
+or less. macOS Low Power Mode separately pauses bulk preparation on battery.
+
+[Collection media](cdj-media-compatibility.md) stays byte-identical on import
+and discovery. The desktop conversion paths only reconcile previously prepared
+operations. Retain exact originals and recovery evidence for those operations.
+Device export uses its own separate copies.
 
 Cue/grid intentions retain their exact source/song/UUID/path and original order.
 Immediate previews are pending presentation, not native success. A newer gesture
@@ -292,7 +304,10 @@ for concrete implementation and test traps.
   successor catalogs. Reuse admitted media and bindings; do not restart full target
   scans or old-media preparation. Show initial selection size at 0%. Pending
   additions immediately update the count while the percentage is recalculated.
-  Displayed counts include retained audio. Transfer receipts count copies separately.
+  Within an export the current song number never decreases. The estimated
+  total can shrink when overlaps resolve or an addition fails. Counts include
+  retained audio. All-reused selections wait at zero until publication.
+  Transfer receipts count copies separately.
   Native iPod playlist names use leaf names without folder prefixes.
 - Reserve 100% and the completion message for successful joined readback and
   durable request acknowledgement. Intake during acknowledgement extends the
@@ -302,6 +317,11 @@ for concrete implementation and test traps.
   source intention and separately versioned partial receipt. iPod Needs Sync
   survives reconnect; CDJ continues through Export. Non-user stops do not acquire
   partial-publication authority. Zero usable songs preserve existing playlists.
+- During stock or dual-boot export, projected playlist rows and their drag order belong
+  to that request and attachment. Only Save queues an order for publication.
+  Successful joined readback and matching
+  catalog membership precede local order admission. Automatic ordering cannot
+  widen into a media sync. Preview rows never authorize deletion or playback.
 - Playlist order Save retains its exact intention durably before planning.
   Failed attempts preserve the draft and Needs Sync; drag history is irrelevant.
   Retain committed destination projections with unchanged source ancestry, and

@@ -1,9 +1,12 @@
 # Collection media compatibility
 
-The compatibility path prepares supported Collection media for the common profile
-of the original CDJ-2000 and CDJ-3000. It is separate from USB export, which
-preserves source audio. Header qualification is bounded and explicit; it is not
-an every-sample corruption scan or a guarantee of physical player acceptance.
+The common CDJ-2000 and CDJ-3000 profile describes file compatibility.
+SoundBox preserves the original audio on import, during background scans and
+on retry. File format, sample rate, bit depth, extended headers and clipping
+never trigger a Collection rewrite. A format outside the accepted native
+registration or analysis profile may remain pending with its original intact.
+USB exports preserve source audio. Header qualification cannot guarantee
+physical player acceptance.
 
 ## Common profile
 
@@ -11,35 +14,28 @@ Compatible files stay byte-identical. The conservative common uncompressed profi
 is integer PCM WAV/AIFF, 16 or 24 bits at 44.1 or 48 kHz. Supported MPEG-1 Layer III
 and AAC LC use their format limits at those rates. FLAC/ALAC support differs
 between the two players and does not make them part of their common profile.
-32-bit float WAV is outside that conservative profile.
+32-bit float and signed integer WAV files are outside that conservative profile.
 
 Actual bounded media headers determine technical facts; suffixes and cached native
 bit-depth fields are insufficient. Dataless cloud files remain deferred rather
 than being counted as healthy or hydrated automatically. Missing files and unknown
 layouts remain explicit. Native placeholders and Graveyard-only paths are not
-conversion targets. Extended PCM headers have their own canonicalization path;
-this does not claim that every such file failed on hardware.
+conversion targets. An extended PCM header alone does not establish a playback
+failure. Collection keeps these files as supplied.
 
-## File conversion
+## Conversion recovery
 
-`soundbox.cdj_compatibility` prepares verified PCM24 output, canonicalizes supported
-extended PCM headers without changing sample payloads and preserves ordered
-non-format chunks. High-rate PCM uses the supported common-rate resampling path.
-Float conversion keeps gain; over-range samples can clip rather than triggering
-automatic gain reduction. There is no guessed downmix, loudness normalization or
-analysis-detector rerun.
+Collection runs in recovery-only mode. A compatibility result describes the
+file and cannot authorize a new conversion. An old unstarted job retires
+without changing audio. A prepared plan, published receipt or unfinished
+journal must still reconcile its frozen identities and exact original bytes.
+Keep recovery evidence if those checks fail.
 
-The file-only store handles its supported same-path WAVE replacement and
-unregistered lossless-to-WAVE cases. It has no source SQL authority and cannot
-rewrite native packets or XML. Exact originals and minimal recovery precede
-replacement. Originals belong to the user and remain recoverable; completed
-diagnostic copies are not a second whole-library archive.
-
-Each operation freezes the real source, path aliases, current bytes and target
-placement. Fresh ownership, source separation, recovery and cancellation guards
-remain necessary at publication. A compatible file is not rewritten merely to
-update a cached technical field. Unsupported timing or format cases remain
-blocked rather than being silently repaired.
+The copy renderer and transaction stores remain available for previously
+prepared work and isolated recovery tests. Neither background discovery
+nor the import fallback starts a new transaction. Recovery preserves the
+original file, revalidates content and ownership, and verifies the prepared
+output before acknowledgement. File recovery grants no source SQL authority.
 
 ## Registered source locators
 
@@ -58,13 +54,10 @@ Unfinished source or media recovery blocks conflicting work.
 
 ## Intent and lifecycle
 
-The original legacy global conversion opt-in retains its established automatic
-Collection discovery. New scoped permission binds the source/domain; every
-operation still needs its own frozen selection and fresh guards. It does not
-enable unrelated whole-library discovery. Only explicit accepted jobs are
-scheduled through this route, and browsing alone grants no permission. Explicit
-import/analysis completion stages its exact native-publication work in the
-durable checkpoint so a crash cannot lose that accepted intent.
+An existing global conversion grant allows format inspection and recovery.
+Neither a legacy grant nor a scoped permission enables new audio replacement.
+Registration and analysis retain their own permissions, source identities and
+durable checkpoints.
 
 Conversion, locator publication and native analysis have distinct permissions and
 shared source/device exclusions. Retry resumes the frozen operation under fresh

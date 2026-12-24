@@ -13,7 +13,7 @@ class IpodExportProgress:
 
     PLAN_END = 100
     SONG_START = 110
-    SONG_END = 940
+    SONG_END = 990
 
     def __init__(self, *, dual=False):
         self.dual = dual
@@ -38,8 +38,11 @@ class IpodExportProgress:
         return self.SONG_START + round((span * self.job_completed + self.job_weight * work) / self.batch_weight)
 
     @classmethod
-    def song_value(cls, fraction):
-        return cls.SONG_START + round((cls.SONG_END - cls.SONG_START) * fraction)
+    def song_value(cls, fraction, *, verified=False):
+        # The last file can report all bytes before its verification callback.
+        if verified and fraction >= 1:
+            return cls.SONG_END
+        return min(cls.SONG_END - 1, cls.SONG_START + round((cls.SONG_END - cls.SONG_START) * fraction))
 
     def observe(self, stage, done, total, label):
         if type(done) is not int or type(total) is not int or done < 0 or total < 0:
@@ -58,8 +61,8 @@ class IpodExportProgress:
         elif stage == 'iPod song work' and self.total:
             value = self._export_value(self.song_value((self.song - 1 + fraction) / self.total))
         elif stage == 'iPod song verified' and total:
-            value = self._export_value(self.song_value(fraction))
-        elif self.exporting and stage in {'iTunes artwork', 'iTunes database', 'iTunes cleanup'}:
+            value = self._export_value(self.song_value(fraction, verified=True))
+        elif self.exporting and not self.total and stage in {'iTunes artwork', 'iTunes database', 'iTunes cleanup'}:
             self.finalizing = not self.name
             base, span = {'iTunes artwork': (940, 30), 'iTunes database': (970, 10),
                           'iTunes cleanup': (980, 10)}[stage]

@@ -57,18 +57,18 @@ class StockFirstExportActions(unittest.TestCase):
     def test_system_videos_only_offers_export_and_preserves_separate_delete(self):
         pages = self.pages(VIDEOS); item = pages.playlist_tree.topLevelItem(0)
         pages.playlist_tree.setCurrentItem(item); self.assert_action(pages)
-        item.setCheckState(0, Qt.Checked); pages.delete_playlist_button.click()
+        item.setSelected(True); pages.delete_playlist_button.click()
         self.assertEqual(self.deletions, [(('5', 'Videos'),)])
 
     def test_unselected_manual_playlist_still_offers_an_additional_export(self):
         pages = self.pages(FAVORITES)
         self.assertIsNone(pages.playlist_tree.currentItem()); self.assert_action(pages)
 
-    def test_hidden_current_row_never_changes_clean_export_into_playlist_update(self):
+    def test_selected_current_row_never_changes_clean_export_into_playlist_update(self):
         pages = self.pages(FAVORITES, VIDEOS); item = pages.playlist_tree.topLevelItem(0)
         self.assertEqual(item.childCount(), 0)
         pages.playlist_tree.setCurrentItem(item)
-        self.assertEqual(pages.playlist_tree.selectedItems(), [])
+        self.assertEqual(pages.playlist_tree.selectedItems(), [item])
         self.assertEqual(item.data(0, Qt.UserRole + 1), str(FAVORITES_ID))
         self.assert_action(pages)
 

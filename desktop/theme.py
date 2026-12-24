@@ -314,6 +314,8 @@ QTreeWidget#ExportDevices::indicator {{ width: 20px; height: 20px; }}
     height: {BROWSER_ROW_HEIGHT}px; padding: 0px 6px; color: {TEXT};
 }}
 
+#StockDevicePlaylists::item:selected {{ background: {PURPLE}; color: @ON_ACCENT@; }}
+
 /* track table */
 QTableView {{
     background: {ROW}; alternate-background-color: {ROW_ALT};

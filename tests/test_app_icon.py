@@ -61,6 +61,25 @@ class ApplicationIcon(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_device_screen_recolors_only_monogram_and_keeps_gradient(self):
+        from desktop.ipod_overview import IpodOverview
+        overview = IpodOverview()
+        self.addCleanup(overview.deleteLater)
+        def rendered(color):
+            overview.set_accent(color)
+            return pixels(overview.player.pixmap().toImage().convertToFormat(
+                app_icon.QImage.Format_RGBA8888))
+        white = rendered('#ffffff')
+        cyan = rendered('#00ffff')
+        changed = (white != cyan).any(axis=2)
+        self.assertGreater(changed.sum(), 500)
+        # QLabel returns a screen-scaled pixmap, including on 1x offscreen displays.
+        scale = int(overview.player.pixmap().devicePixelRatio())
+        self.assertEqual(changed.shape, (102 * scale, 62 * scale))
+        self.assertFalse(changed[:8 * scale].any() or changed[44 * scale:].any())
+        self.assertFalse(changed[:, :12 * scale].any() or changed[:, 50 * scale:].any())
+        self.assertGreater(np.count_nonzero((cyan[:, :, :3] == (0, 255, 255)).all(axis=2)), 300)
+
     def test_authored_purple_is_exact_and_saved_colors_preserve_alpha_and_neutral_frame(self):
         source = app_icon.accented_image('#7b2fbe')
         original = pixels(source)

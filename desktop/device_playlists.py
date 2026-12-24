@@ -45,7 +45,7 @@ def create_playlist_page(tree: QTreeWidget, *, selection_mode=QAbstractItemView.
     actions.setContentsMargins(12, 0, 12, 10)
     primary = QPushButton('Export')
     save = QPushButton('Save')
-    delete = QPushButton('Delete' if order_save else 'Delete checked playlists…')
+    delete = QPushButton('Delete')
     for button in (primary, save, delete):
         button.setObjectName('Ghost')
         button.setEnabled(False)

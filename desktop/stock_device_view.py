@@ -8,13 +8,14 @@ import json
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
-from PySide6.QtCore import QAbstractTableModel, QItemSelectionModel, QMimeData, QModelIndex, QPersistentModelIndex, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import QAbstractTableModel, QItemSelection, QItemSelectionModel, QMimeData, QModelIndex, QPersistentModelIndex, QPointF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QGridLayout,
     QHeaderView,
+    QLabel,
     QPushButton,
     QStackedWidget,
     QTableView,
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
     from soundbox.stock_ipod_info import StockIpodSnapshot
 from soundbox.manifest import composite_library_counts
 
-from .devices import human
+from .devices import human, ipod_capacity
 from .browser_scrollbar import BrowserRows
 from .device_playlists import create_playlist_page, duration_column_width
 from .trees import BrowserDetailTree, TrackBrowserTree, _start_chip_drag
@@ -39,6 +40,21 @@ from . import theme
 _ORDER_KEY = Qt.UserRole + 3
 
 
+def _grip():
+    image = QPixmap(32, 32)
+    image.setDevicePixelRatio(2)
+    image.fill(Qt.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setBrush(QColor(theme.TEXT_DIM))
+    painter.setPen(Qt.NoPen)
+    for x in (5, 9):
+        for y in (3, 7, 11):
+            painter.drawEllipse(x, y, 2, 2)
+    painter.end()
+    return QIcon(image)
+
+
 class DevicePlaylistTree(TrackBrowserTree):
     """Only same-view, freshly captured parent drags can request an order save."""
     MIME = 'application/x-soundbox-device-playlist-order-v1'
@@ -46,6 +62,8 @@ class DevicePlaylistTree(TrackBrowserTree):
     def __init__(self, pages):
         super().__init__(pages)
         self.pages = pages
+        self.grip = _grip()
+        self._range_anchor = QPersistentModelIndex()
         self._drag_origin = None
         self._drag_seat = None
         self._drag_active = False
@@ -55,6 +73,22 @@ class DevicePlaylistTree(TrackBrowserTree):
         self.setDragDropMode(QAbstractItemView.DragDrop)
         self.setDefaultDropAction(Qt.MoveAction)
         self.setDropIndicatorShown(False)
+
+    def drawBranches(self, painter, rect, index):
+        if not self.selectionModel().isSelected(index) or not self.model().hasChildren(index):
+            super().drawBranches(painter, rect, index)
+            return
+        # Keep the disclosure chevron visible even on white selection fills.
+        painter.save()
+        painter.fillRect(rect, QColor(theme.PURPLE))
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor(theme.ON_ACCENT), 1.5, Qt.SolidLine, Qt.RoundCap))
+        painter.translate(rect.right() + 1 - self.indentation() / 2, rect.center().y() + 1)
+        if self.isExpanded(index):
+            painter.rotate(90)
+        painter.drawLine(QPointF(-1.5, -3), QPointF(1.5, 0))
+        painter.drawLine(QPointF(1.5, 0), QPointF(-1.5, 3))
+        painter.restore()
 
     def _seat(self):
         return (self.currentItem(), self.currentColumn(), self.selectedItems(),
@@ -75,12 +109,30 @@ class DevicePlaylistTree(TrackBrowserTree):
     def mousePressEvent(self, event):
         self._drag_seat = self._seat()
         item = self.itemAt(event.position().toPoint())
-        self._drag_origin = (QPersistentModelIndex(self.indexFromItem(item))
-            if event.button() == Qt.LeftButton and item is not None and item.parent() is None
-            and item.data(0, _ORDER_KEY) else None)
         self._drag_position = event.position().toPoint()
+        self._drag_origin = None
+        if event.button() == Qt.LeftButton and item is not None:
+            index = QPersistentModelIndex(self.indexFromItem(item))
+            if item.parent() is None and self.visualItemRect(item).contains(self._drag_position):
+                if item.data(0, _ORDER_KEY):
+                    self._drag_origin = index
+                if event.modifiers() & Qt.ShiftModifier and self._range_anchor.isValid():
+                    # Select only playlist siblings, even across expanded tracks.
+                    first, last = sorted((self._range_anchor.row(), index.row()))
+                    selection = QItemSelection(self.model().index(first, 0), self.model().index(last, 0))
+                    mode = QItemSelectionModel.Select if event.modifiers() & Qt.ControlModifier else QItemSelectionModel.ClearAndSelect
+                    self.selectionModel().select(selection, mode | QItemSelectionModel.Rows)
+                    self.setCurrentItem(item, 0, QItemSelectionModel.NoUpdate)
+                    event.accept()
+                    return
+                self._range_anchor = index
+            elif item.parent() is not None:
+                self._range_anchor = QPersistentModelIndex()
         super().mousePressEvent(event)
-        if self._container_press is None:self._drag_origin = None
+
+    def mouseReleaseEvent(self, event):
+        self._drag_origin = None
+        super().mouseReleaseEvent(event)
 
     def mouseMoveEvent(self, event):
         if (self._drag_origin is not None and self._drag_origin.isValid()
@@ -93,14 +145,17 @@ class DevicePlaylistTree(TrackBrowserTree):
 
     def _order_mime(self, item):
         mime = QMimeData()
+        selected = [self.topLevelItem(i) for i in range(self.topLevelItemCount())
+                    if self.topLevelItem(i).isSelected()]
+        moving = selected if item in selected else [item]
         mime.setData(self.MIME, json.dumps(dict(revision=self.pages._sync_revision,
+            moving=[row.data(0, _ORDER_KEY) for row in moving],
             order=self.pages._managed_playlist_order(), identity=item.data(0, _ORDER_KEY))).encode())
         return mime
 
     def startDrag(self, _actions):
         origin = self._drag_origin
         self._drag_origin = None
-        self._container_press = None
         if origin is None or not origin.isValid() or not self.pages._playlist_order_ready():return
         item = self.itemFromIndex(QModelIndex(origin))
         seat = self._drag_seat
@@ -124,10 +179,16 @@ class DevicePlaylistTree(TrackBrowserTree):
             order = self.pages._managed_playlist_order()
             if (captured['revision'] != self.pages._sync_revision or captured['order'] != list(order)
                     or captured['identity'] not in order):return None
-            return captured['identity'], order
+            moving = captured['moving']
+            if not isinstance(moving, list) or captured['identity'] not in moving:
+                return None
+            keys = set(moving)
+            if moving != [key for key in order if key in keys]:
+                return None
+            return moving, order
         except (ValueError, TypeError, KeyError):return None
 
-    def _destination(self, position, identity):
+    def _destination(self, position, moving):
         item = self.itemAt(position)
         while item is not None and item.parent() is not None:item = item.parent()
         if item is None:
@@ -138,7 +199,7 @@ class DevicePlaylistTree(TrackBrowserTree):
         else:
             after = position.y() > self.visualItemRect(item).center().y()
         anchor = item.data(0, _ORDER_KEY)
-        if not anchor or anchor == identity:return None
+        if not anchor or anchor in moving:return None
         last = item
         if after:
             while last.isExpanded() and last.childCount():last = last.child(last.childCount() - 1)
@@ -162,9 +223,12 @@ class DevicePlaylistTree(TrackBrowserTree):
         destination = self._destination(event.position().toPoint(), request[0]) if request else None
         self._insert_y = None;self.viewport().update()
         if destination is None:event.ignore();return
-        identity, previous = request;anchor, after, _y = destination
-        order = [key for key in previous if key != identity]
-        order.insert(order.index(anchor) + int(after), identity)
+        moving, previous = request
+        anchor, after, _y = destination
+        keys = set(moving)
+        order = [key for key in previous if key not in keys]
+        at = order.index(anchor) + int(after)
+        order[at:at] = moving
         if tuple(order) == previous:event.ignore();return
         self.pages._drop_playlist_order(tuple(order))
         event.acceptProposedAction()
@@ -531,7 +595,12 @@ class StockIpodPages(QWidget):
         self.confirm_model_button.setObjectName("Ghost")
         self.confirm_model_button.clicked.connect(self.confirm_model_requested)
         general_layout.addWidget(self.confirm_model_button, 2, 0, 1, 2, Qt.AlignLeft)
-        self.stack.addWidget(general)
+        from .ipod_overview import IpodOverview
+        self.device_content = QStackedWidget()
+        self.device_content.addWidget(general)
+        self.overview = IpodOverview()
+        self.device_content.addWidget(self.overview)
+        self.stack.addWidget(self.device_content)
 
         self.music_model = StockMusicModel(self)
         self.music_table = QTableView()
@@ -558,11 +627,17 @@ class StockIpodPages(QWidget):
         self._music_widths_applied = False
         self.stack.addWidget(self.music_table)
 
-        playlist_page = create_playlist_page(DevicePlaylistTree(self), order_save=True)
+        playlist_page = create_playlist_page(DevicePlaylistTree(self),
+            selection_mode=QAbstractItemView.ExtendedSelection, order_save=True)
+        self._export_preview = None
         self.playlist_tree = playlist_page.tree
+        self.order_hint = QLabel()
+        self.order_hint.setStyleSheet(f"color: {theme.TEXT}; padding-left: 8px;")
+        self.order_hint.hide()
+        playlist_page.page.layout().itemAt(1).layout().insertWidget(3, self.order_hint)
         self.playlist_tree.customContextMenuRequested.connect(
             self._playlist_context_menu)
-        self.playlist_tree.itemChanged.connect(
+        self.playlist_tree.itemSelectionChanged.connect(
             self._update_delete_playlist_button)
         self.playlist_tree.currentItemChanged.connect(
             self._sync_playlist_button)
@@ -673,6 +748,7 @@ class StockIpodPages(QWidget):
                 item.setData(0, Qt.UserRole + 20, 'pending-export')
             elif item.text(1) != value:
                 item.setText(1, value)
+        self.overview.set_pending(rows)
         self._export_counts_attachment = attachment if counts is not None else None
         return True
 
@@ -703,8 +779,10 @@ class StockIpodPages(QWidget):
         if not self._has_snapshot or not self.music_model.set_playback(snapshot):
             return False
         self._update_detail_values('Database', {'Playback state': snapshot.playback_status})
-        self._update_detail_values('Storage', _storage_sizes(snapshot.capacity_bytes, snapshot.free_bytes))
+        storage = _storage_sizes(snapshot.capacity_bytes, snapshot.free_bytes)
+        self._update_detail_values('Storage', storage)
         self._set_storage_tooltips(snapshot)
+        self.overview.set_storage(snapshot, storage)
         self.set_sync_status(snapshot.sync_state, snapshot.sync_detail,
                              snapshot.sync_local_changes, snapshot.sync_committed_at)
         from soundbox.stock_ipod_info import playback_refresh_compatible
@@ -738,6 +816,7 @@ class StockIpodPages(QWidget):
         self._sync_revision += 1
         self._sync_playlist_button()
         self.music_model.set_snapshot(None)
+        self._clear_export_preview()
         self.playlist_tree.clear()
         self._playlist_delete_available = False
         self.delete_playlist_button.setEnabled(False)
@@ -747,6 +826,7 @@ class StockIpodPages(QWidget):
         self._pending_playlist_order_token = None
         self._draft_playlist_order = None
         self._update_playlist_drag_state()
+        self.device_content.setCurrentIndex(0)
         self._clear_details()
         QTreeWidgetItem(self.general_tree, ["Reading iPod…", "Read-only database scan"])
         self.confirm_model_button.setVisible(False)
@@ -758,7 +838,7 @@ class StockIpodPages(QWidget):
         self._set_detail_rows("Identity", (
             ("Device", name), ("Model", facts.model_number), ("Firmware", facts.firmware_version)))
         self._set_detail_rows("Storage", (
-            ("Capacity", human(facts.capacity_bytes) if facts.capacity_bytes else ""),
+            ("Capacity", ipod_capacity(facts.capacity_bytes)[1] if facts.capacity_bytes else ""),
             ("File system", facts.filesystem_name)))
         self._set_detail_rows("Database", (
             ("Music library", MISSING_STOCK_LIBRARY),
@@ -776,6 +856,7 @@ class StockIpodPages(QWidget):
         self._sync_revision += 1
         self._sync_playlist_button()
         self.music_model.set_snapshot(None)
+        self._clear_export_preview()
         self.playlist_tree.clear()
         self._playlist_delete_available = False
         self.delete_playlist_button.setEnabled(False)
@@ -785,6 +866,7 @@ class StockIpodPages(QWidget):
         self._pending_playlist_order_token = None
         self._draft_playlist_order = None
         self._update_playlist_drag_state()
+        self.device_content.setCurrentIndex(0)
         self._clear_details()
         QTreeWidgetItem(self.general_tree, ["Device details unavailable", str(message)])
         self.confirm_model_button.setVisible(False)
@@ -825,9 +907,11 @@ class StockIpodPages(QWidget):
         retain_draft = (draft is not None and self._pending_playlist_order is None
             and self._draft_order_scope == order_scope)
         self._authoritative_order_scope = order_scope
+        self._clear_export_preview()
         self._presented_snapshot = None
         self._order_refresh_seat = (self._capture_playlist_order_seat()
             if (self._pending_playlist_order is not None or retain_draft) and self._snapshot_scope == scope else None)
+        new_attachment = self._snapshot_scope != scope
         self._snapshot_scope = scope
         self._has_snapshot = True
         self._sync_revision += 1
@@ -859,7 +943,7 @@ class StockIpodPages(QWidget):
         playlist_rows = _composite_playlist_rows(
             snapshot, composite, song_rows)
         capability = "Sync ready" if readiness.ready else readiness.reason
-        self._set_detail_rows("Identity", (
+        identity_rows = (
             ("Name", snapshot.volume_name),
             ("Family", snapshot.family),
             ("Generation", snapshot.generation),
@@ -870,7 +954,8 @@ class StockIpodPages(QWidget):
             ("Connection", connection_label),
             ("Library persistent ID", "Pending first export" if snapshot.first_export else f"{snapshot.library_persistent_id:016X}"),
             ("Volume UUID", snapshot.volume_uuid),
-        ))
+        )
+        self._set_detail_rows("Identity", identity_rows)
         self._set_detail_rows("Storage", (
             ("Capacity", storage['Capacity']),
             ("Used", storage['Used']),
@@ -932,6 +1017,15 @@ class StockIpodPages(QWidget):
             "Change confirmed model…" if snapshot.model else "Confirm model…")
         self.confirm_model_button.setVisible(False)
 
+        dual = composite is not None or snapshot.sync_state == 'composite_untracked'
+        library = dict(database_rows)
+        if composite_counts is None:
+            library['iTunes tracks'] = str(len(snapshot.tracks))
+        message = capability if snapshot.first_export is not None or not readiness.ready else ''
+        if new_attachment:
+            self.overview.verticalScrollBar().setValue(0)
+        self.overview.present(snapshot, dict(identity_rows), library, storage, dual, message)
+        self.device_content.setCurrentWidget(self.overview)
         self.music_model.set_snapshot(snapshot, composite)
         self._playlist_delete_available = readiness.ready
         self._playlist_sync_available = readiness.ready
@@ -960,14 +1054,9 @@ class StockIpodPages(QWidget):
                          and playlist.stock_playlist_id in regular_ids
                          and playlist.stock_playlist_id.isdecimal() and int(playlist.stock_playlist_id) > 0 else '')
             parent.setData(0, _ORDER_KEY, order_key)
-            parent.setFlags(parent.flags() & ~Qt.ItemIsSelectable)
-            if playlist.managed:
-                # Keep deletion choice independent from row focus/expansion so
-                # several managed playlists can be selected together.
-                parent.setFlags(parent.flags() | Qt.ItemIsUserCheckable)
-                parent.setCheckState(0, Qt.Unchecked)
-            else:
-                parent.setFlags(parent.flags() & ~Qt.ItemIsUserCheckable)
+            parent.setFlags(parent.flags() & ~Qt.ItemIsUserCheckable)
+            if order_key:
+                parent.setIcon(0, self.playlist_tree.grip)
             for index, entry in enumerate(playlist.entries, 1):
                 child = QTreeWidgetItem(
                     parent,
@@ -1040,21 +1129,20 @@ class StockIpodPages(QWidget):
             return None
         return playlist_id, item.text(0)
 
-    def _checked_playlist_items(self) -> list[QTreeWidgetItem]:
+    def _selected_playlist_items(self) -> list[QTreeWidgetItem]:
         return [
             self.playlist_tree.topLevelItem(index)
             for index in range(self.playlist_tree.topLevelItemCount())
-            if self.playlist_tree.topLevelItem(index).checkState(0) == Qt.Checked
+            if self.playlist_tree.topLevelItem(index).isSelected()
             and self._playlist_identity(
                 self.playlist_tree.topLevelItem(index)) is not None
         ]
 
     def _update_delete_playlist_button(self, *_args):
-        checked = self._checked_playlist_items()
-        count = len(checked)
+        count = len(self._selected_playlist_items())
         self.delete_playlist_button.setText('Delete')
         self.delete_playlist_button.setEnabled(
-            self._playlist_delete_available
+            self._playlist_delete_available and self._export_preview is None
             and count > 0)
 
     def set_playlist_deletion_available(self, enabled: bool):
@@ -1064,7 +1152,7 @@ class StockIpodPages(QWidget):
         self._update_delete_playlist_button()
 
     def _request_playlist_delete(self):
-        self._emit_playlist_delete(self._checked_playlist_items())
+        self._emit_playlist_delete(self._selected_playlist_items())
 
     def _managed_playlist_order(self) -> tuple[str, ...]:
         return tuple(str(self.playlist_tree.topLevelItem(index).data(0, _ORDER_KEY))
@@ -1081,8 +1169,29 @@ class StockIpodPages(QWidget):
             tuple(sorted((key, row.get('device_name'), row.get('native_device_name'))
                 for key, row in manifest.get('playlists', {}).items())))
 
+    def _clear_export_preview(self):
+        if self._export_preview is None:
+            return
+        self._export_preview = None
+        tree = self.playlist_tree
+        for index in reversed(range(tree.topLevelItemCount())):
+            item = tree.topLevelItem(index)
+            original = item.data(0, Qt.UserRole + 10)
+            if original is not None:
+                item.setData(0, _ORDER_KEY, original[0])
+                item.setText(2, original[1])
+                item.setData(0, Qt.UserRole + 10, None)
+            elif item.data(0, _ORDER_KEY) and not item.data(0, Qt.UserRole):
+                tree.takeTopLevelItem(index)
+        self._set_playlist_order(self._committed_playlist_order)
+        self._sync_revision += 1
+        self._update_playlist_drag_state()
+        self._update_delete_playlist_button()
+
     def _playlist_order_ready(self):
         order = self._managed_playlist_order()
+        if self._export_preview is not None:
+            return bool(self._export_preview.current() and len(order) > 1 and len(set(order)) == len(order))
         owned = getattr(self, '_playlist_order_owned', None)
         return bool(self._playlist_order_available and self._playlist_action_ready()
                     and not (owned is not None and owned())
@@ -1091,7 +1200,18 @@ class StockIpodPages(QWidget):
 
     def _update_playlist_drag_state(self):
         ready = self._playlist_order_ready()
-        self.save_playlist_button.setEnabled(bool(ready and self._draft_playlist_order is not None))
+        preview = self._export_preview
+        self.order_hint.setVisible(bool(preview and ready))
+        changed = self._draft_playlist_order is not None
+        if preview:
+            changed = bool(preview.order and preview.order != (preview.saved_order or preview.initial_order))
+            if changed:
+                self.order_hint.setText('Save to apply this order after export')
+            elif preview.saved_order:
+                self.order_hint.setText('Order will apply when export finishes')
+            else:
+                self.order_hint.setText('Drag to reorder during export')
+        self.save_playlist_button.setEnabled(ready and changed)
         for index in range(self.playlist_tree.topLevelItemCount()):
             item = self.playlist_tree.topLevelItem(index)
             flags = item.flags() & ~Qt.ItemIsDragEnabled & ~Qt.ItemIsDropEnabled
@@ -1121,12 +1241,23 @@ class StockIpodPages(QWidget):
         if self.playlist_tree._drag_active and self.playlist_tree._drag_seat is not None:
             self.playlist_tree._restore_seat(self.playlist_tree._drag_seat)
         self._sync_revision += 1
+        if self._export_preview is not None:
+            self._export_preview.order = tuple(order)
+            self._update_playlist_drag_state()
+            return
         self._draft_playlist_order = order if order != self._committed_playlist_order else None
         self._draft_order_scope = self._authoritative_order_scope if self._draft_playlist_order is not None else None
         self._update_playlist_drag_state()
 
     def _save_playlist_order(self):
-        if not self._playlist_order_ready() or self._draft_playlist_order is None:return
+        if not self._playlist_order_ready():
+            return
+        if self._export_preview is not None:
+            self._export_preview.saved_order = self._export_preview.order
+            self._update_playlist_drag_state()
+            return
+        if self._draft_playlist_order is None:
+            return
         order = self._draft_playlist_order
         self._pending_playlist_order = order
         self._pending_playlist_order_token = object()
@@ -1172,7 +1303,7 @@ class StockIpodPages(QWidget):
     def _capture_playlist_order_seat(self):
         tree = self.playlist_tree
         return dict(rows={self._playlist_seat_key(tree.topLevelItem(i))[0]:
-                          (tree.topLevelItem(i).isExpanded(), tree.topLevelItem(i).checkState(0))
+                          tree.topLevelItem(i).isExpanded()
                           for i in range(tree.topLevelItemCount())},
                     current=self._playlist_seat_key(tree.currentItem()) if tree.currentItem() is not None else None,
                     column=tree.currentColumn(), selected=[self._playlist_seat_key(item) for item in tree.selectedItems()],
@@ -1196,10 +1327,9 @@ class StockIpodPages(QWidget):
             index, reference = child
             candidate = parent.child(index)
             return candidate if candidate is not None and candidate.data(0, Qt.UserRole + 4) == reference else None
-        for identity, (expanded, checked) in seat['rows'].items():
+        for identity, expanded in seat['rows'].items():
             if len(rows.get(identity, ())) != 1:continue
             parent = rows[identity][0];parent.setExpanded(expanded)
-            if parent.flags() & Qt.ItemIsUserCheckable:parent.setCheckState(0, checked)
         current = find(seat['current'])
         if current is not None:tree.setCurrentItem(current, seat['column'], QItemSelectionModel.NoUpdate)
         tree.clearSelection()
@@ -1218,7 +1348,7 @@ class StockIpodPages(QWidget):
             identity for item in items
             if (identity := self._playlist_identity(item)) is not None
         )
-        if not self._playlist_delete_available or not identities:
+        if self._export_preview is not None or not self._playlist_delete_available or not identities:
             return
         self.delete_playlists_requested.emit(identities)
 
@@ -1228,7 +1358,9 @@ class StockIpodPages(QWidget):
             return
         if item.parent() is not None:
             item = item.parent()
-        self.playlist_tree.setCurrentItem(item)
+        if not item.isSelected():
+            self.playlist_tree.setCurrentItem(item, 0, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+        selected = self._selected_playlist_items()
         menu = QMenu(self.playlist_tree)
         action = menu.addAction(self._primary_action)
         revision = self._sync_revision
@@ -1238,11 +1370,10 @@ class StockIpodPages(QWidget):
                 return
             self._request_primary_action()
         action.triggered.connect(requested)
-        action = menu.addAction("Delete this playlist from iPod…")
+        action = menu.addAction("Delete selected playlists from iPod…" if len(selected) > 1 else "Delete this playlist from iPod…")
         action.setEnabled(
-            self._playlist_delete_available
+            self._playlist_delete_available and self._export_preview is None
             and self._playlist_identity(item) is not None)
         action.triggered.connect(
-            lambda _checked=False, selected=item:
-            self._emit_playlist_delete([selected]))
+            lambda _checked=False: revision == self._sync_revision and self._emit_playlist_delete(selected))
         exec_transient_menu(menu, self.playlist_tree.viewport().mapToGlobal(position))

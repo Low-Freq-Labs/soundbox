@@ -39,6 +39,25 @@ def human(n) -> str:
     return f"{f:.1f} TB"
 
 
+def device_capacity(capacity):
+    """Keep device totals compact without changing usage or free-space precision."""
+    if 1_000_000_000 <= capacity < 1_000_000_000_000:
+        return f'{int((capacity + 500_000_000) // 1_000_000_000):,} GB'
+    return human(capacity)
+
+
+def ipod_capacity(capacity):
+    """Display only. Allow up to 2% below a common decimal drive size."""
+    for gb in (4, 5, 6, 8, 10, 15, 16, 20, 30, 32, 40, 60, 64, 80, 120, 128,
+               160, 240, 250, 256, 480, 500, 512, 960, 1000, 1024, 2000, 2048):
+        nominal = gb * 1_000_000_000
+        if nominal * 98 // 100 <= capacity <= nominal:
+            return nominal, f'{gb // 1000} TB' if gb % 1000 == 0 else f'{gb:,} GB'
+    if capacity >= 1_000_000_000:
+        return capacity, f'{int((capacity + 500_000_000) // 1_000_000_000):,} GB'
+    return capacity, human(capacity)
+
+
 # diskutil is slow; a volume's external-ness never changes, so cache per path.
 # We ONLY cache a definitive answer from a SUCCESSFUL diskutil probe. A transient
 # failure (diskutil timed out because the stick was busy, a momentary hiccup) must

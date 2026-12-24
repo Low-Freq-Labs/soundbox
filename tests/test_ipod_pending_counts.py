@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import Qt
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication, QTreeWidgetItem
 
@@ -111,14 +110,13 @@ class PendingCountPresentation(unittest.TestCase):
         return {tree.topLevelItem(at).text(0):tree.topLevelItem(at).text(1)
                 for at in range(tree.topLevelItemCount())}
 
-    def test_updates_preserve_committed_rows_song_selection_checks_and_drafts(self):
+    def test_updates_preserve_committed_rows_song_and_playlist_selection_and_drafts(self):
         model = self.pages.music_model
         model.tracks = (DeviceSongRow('Title', '', 'FLAC', 10, None, 0, 0, '/Music/a.flac', 0, 'Rockbox'),)
         self.pages.music_table.setCurrentIndex(model.index(0, 0))
         reset = QSignalSpy(model.modelReset)
         root = QTreeWidgetItem(self.pages.playlist_tree, ['Set'])
-        root.setFlags(root.flags() | Qt.ItemIsUserCheckable)
-        root.setCheckState(0, Qt.Checked)
+        root.setSelected(True)
         self.pages._draft_playlist_order = ('set',)
         self.assertTrue(self.pages.set_export_counts(self.counts, attachment=self.attachment))
         self.counts.observe('iPod song', 1, 2, 'rockbox.flac')
@@ -128,7 +126,7 @@ class PendingCountPresentation(unittest.TestCase):
         self.assertEqual(self.rows()['iTunes tracks'], '1')
         self.assertEqual(reset.count(), 0)
         self.assertEqual(self.pages.music_table.currentIndex(), model.index(0, 0))
-        self.assertEqual(root.checkState(0), Qt.Checked)
+        self.assertTrue(root.isSelected())
         self.assertEqual(self.pages._draft_playlist_order, ('set',))
 
     def test_wrong_mount_and_stale_attachment_cannot_update_or_clear_counts(self):

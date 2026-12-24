@@ -108,7 +108,7 @@ class UsbReorder(unittest.TestCase):
 
     def test_nested_and_root_moves_coalesce_while_device_is_polled(self):
         host = self.host()
-        self.item('One').setCheckState(0, Qt.Checked)
+        self.item('One').setSelected(True)
         self.item('One').setExpanded(True)
         before = self.tree.order()
         self.assertFalse(self.move('One', 'Three'))
@@ -133,8 +133,21 @@ class UsbReorder(unittest.TestCase):
         self.assertEqual(self.plan.call_args.kwargs['target_role'], 'generic_usb')
         self.assertEqual(preorder(self.read().native.playlists), expected)
         self.assertFalse(host._usb_order_pending())
-        self.assertEqual(self.item('One').checkState(0), Qt.Checked)
+        self.assertTrue(self.item('One').isSelected())
         self.assertTrue(self.item('One').isExpanded())
+
+    def test_selected_sibling_group_saves_automatically_in_visual_order(self):
+        self.host()
+        folder, one, two, three, four = self.tree.order()
+        self.item('Four').setSelected(True)
+        self.item('Three').setSelected(True)
+        self.assertTrue(self.move('Four', 'Folder', after=False))
+        expected = (three, four, folder, one, two)
+        self.assertEqual(self.tree.order(), expected)
+        self.assertCountEqual(self.tree.selectedItems(), [self.item('Three'), self.item('Four')])
+        self.deliver(self.save())
+        self.assertEqual(preorder(self.read().native.playlists), expected)
+        self.assertFalse(self.window._usb_order_pending())
 
     def test_usb_newer_drag_uses_the_first_readback(self):
         host = self.host('generic_usb')

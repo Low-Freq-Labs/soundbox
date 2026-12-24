@@ -24,7 +24,10 @@ class NativeSessionIntegration(unittest.TestCase):
 
     def setUp(self):
         self.fixture = f = integration.NativeTargetIntegration()
-        f.setUp()
+        # The stock order controller requires a canonical mount path, like /Volumes.
+        import tempfile
+        with mock.patch('tempfile.tempdir', str(Path(tempfile.gettempdir()).resolve())):
+            f.setUp()
         self.addCleanup(f.doCleanups)
 
     def test_dual_footer_reports_planning_and_first_transfer_from_real_workers(self):
@@ -65,6 +68,7 @@ class NativeSessionIntegration(unittest.TestCase):
         first = next(row for row in seen if row[1] == 1)
         self.assertEqual(first[2:4], (110, '11%'))
         self.assertTrue(first[4])
+        self.assertIn((990, '99%'), [row[2:4] for row in seen])
         self.assertEqual(bar.value(), 1000)
 
     def test_addition_prepares_only_extra_media_while_original_writer_is_still_running(self):
@@ -184,6 +188,191 @@ class NativeSessionIntegration(unittest.TestCase):
         self.assertEqual(data['playlists']['second']['tracks'], ['new', 'extra'])
         self.assertEqual(data['playlists']['second']['native_device_name'], '2. Second')
 
+    def test_queued_dual_order_after_folder_and_separate_addition(self):
+        self._queued_order()
+
+    def test_queued_dual_order_survives_switching_devices(self):
+        self._queued_order(switch=True)
+
+    def test_cancelling_discards_preview_and_does_not_publish_an_order(self):
+        self._queued_order(cancel=True)
+
+    def test_queued_stock_order_after_folder_and_separate_addition(self):
+        self._queued_stock_order(switch=False)
+
+    def test_queued_stock_order_survives_switching_devices(self):
+        self._queued_stock_order(switch=True)
+
+    def test_unsaved_stock_order_stays_local_after_export(self):
+        self._queued_stock_order(switch=False, save=False)
+
+    def _queued_stock_order(self, *, switch, save=True):
+        from desktop.ipod_order_intentions import pending
+        f = self.fixture
+        w = f.window
+        path = f.paths[0]
+        self.enterContext(mock.patch('desktop.stock_playlist_order.device_facts', return_value=f.facts[path]))
+        self.enterContext(mock.patch('desktop.stock_playlist_order.device_fs', return_value='msdos'))
+        folder = [Playlist(name, ['Folder'], ['new'], pid=name) for name in ('A', 'B')]
+        extra = Playlist('C', [], ['old'], pid='C')
+        w.lib.playlists.extend([*folder, extra])
+        w._sync_playlists_cache = None
+        self.assertTrue(w._save_state(invalidate_views=False))
+        w._current_device_path = path
+        w._current_device_role = ''
+        read = []
+        f.manager.read(path, w._device_profiles[path], after_result=read.append)
+        f.until(lambda: bool(read))
+        pages = w.stock_ipod_pages
+        pages.set_page(2)
+        entered, release = Event(), Event()
+        f.releases.append(release)
+        plans = []
+        real = stock_ipod.commit_stock_ipod_sync
+
+        def commit(plan, *args, **kwargs):
+            plans.append(plan)
+            if len(plans) == 1:
+                entered.set()
+                if not release.wait(6):
+                    raise AssertionError('Initial stock writer was never released')
+            return real(plan, *args, **kwargs)
+
+        with mock.patch.object(stock_ipod, 'commit_stock_ipod_sync', side_effect=commit):
+            f.manager.dispatch('_begin_stock_ipod_sync', path, folder)
+            f.until(entered.is_set)
+            target = f.manager.get(path)
+            self.assertEqual(pages._managed_playlist_order(), ('202', 'source:A', 'source:B'))
+            pages._drop_playlist_order(('202', 'source:B', 'source:A'))
+            f.manager.dispatch('_begin_stock_ipod_sync', path, [extra])
+            self.assertEqual(pages._managed_playlist_order(), ('202', 'source:B', 'source:A', 'source:C'))
+            pages._drop_playlist_order(('source:C', '202', 'source:B', 'source:A'))
+            self.assertTrue(pages.save_playlist_button.isEnabled())
+            if save:
+                pages.save_playlist_button.click()
+                self.assertFalse(pages.save_playlist_button.isEnabled())
+            self.assertEqual(len(plans), 1)
+            if switch:
+                w._current_device_path = f.paths[1]
+                pages.set_loading()
+            release.set()
+            f.until(lambda: target.request is None and not target.busy
+                    and path not in vars(w).get('_ipod_order_admissions', {}) and not w._device_operation_owned())
+            if not save:
+                self.assertEqual(len(plans), 2)
+                self.assertIsNone(pending(w, path))
+                self.assertTrue(pages.save_playlist_button.isEnabled(), (pages._draft_playlist_order,
+                    pages._playlist_order_ready(), pages._playlist_actions_reason, pages._managed_playlist_order()))
+                self.assertEqual(pages.playlist_tree.topLevelItem(0).text(0), 'C')
+                self.assertNotEqual(w._stock_view_cache[path][0].playlists[0].title, 'C')
+                return
+            self.assertEqual(len(plans), 3)
+            self.assertFalse(plans[-1].copies)
+            f.until(lambda: pending(w, path) is None)
+        self.assertIsNone(pages._export_preview)
+        native = parse_itunesdb(io.BytesIO((Path(path) / 'iPod_Control/iTunes/iTunesDB').read_bytes()))
+        self.assertEqual([row['Title'] for row in native['mhlp'] if not row.get('isMaster')],
+                         ['C', 'Keep Me', 'B', 'A'])
+
+    def test_unsaved_dual_order_stays_local_after_export(self):
+        self._queued_order(save=False)
+
+    def _queued_order(self, *, switch=False, cancel=False, save=True):
+        from dataclasses import replace
+        from desktop.ipod_order_intentions import pending
+        from soundbox import dual_ipod, manifest
+        f = self.fixture
+        w = f.window
+        path = f.paths[0]
+        (Path(path) / '.rockbox').mkdir()
+        w._device_profiles[path] = replace(w._device_profiles[path], kind='dual_boot',
+            has_rockbox=True, rockbox_export=True)
+        folder = [Playlist(name, ['Folder'], ['new'], pid=name) for name in ('A', 'B')]
+        extra = Playlist('C', [], ['old'], pid='C')
+        w.lib.playlists.extend([*folder, extra])
+        w._sync_playlists_cache = None
+        self.assertTrue(w._save_state(invalidate_views=False))
+        w._current_device_path = path
+        w._current_device_role = ''
+        read = []
+        f.manager.read(path, w._device_profiles[path], after_result=read.append)
+        f.until(lambda: bool(read))
+        pages = w.stock_ipod_pages
+        pages.set_page(2)
+        entered, release = Event(), Event()
+        f.releases.append(release)
+        plans = []
+        real = dual_ipod.commit_dual_ipod_sync
+
+        def commit(plan, *args, **kwargs):
+            plans.append(plan)
+            if len(plans) == 1:
+                entered.set()
+                if not release.wait(6):
+                    raise AssertionError('Initial dual writer was never released')
+            return real(plan, *args, **kwargs)
+
+        with mock.patch.object(dual_ipod, 'commit_dual_ipod_sync', side_effect=commit):
+            f.manager.dispatch('_start_confirmed_dual_jobs', path, folder)
+            f.until(entered.is_set)
+            target = f.manager.get(path)
+            self.assertEqual(pages._managed_playlist_order(), ('A', 'B'))
+            self.assertTrue(pages._playlist_order_ready())
+            pages._drop_playlist_order(('B', 'A'))
+            f.manager.dispatch('_begin_dual_ipod_sync', path, [extra], preconfirmed=True, confirmed=True)
+            self.assertEqual(pages._managed_playlist_order(), ('B', 'A', 'C'))
+            self.assertFalse(pages.delete_playlist_button.isEnabled())
+            pages._drop_playlist_order(('C', 'B', 'A'))
+            self.assertEqual(len(plans), 1)
+            self.assertTrue(pages.save_playlist_button.isEnabled())
+            if save:
+                pages.save_playlist_button.click()
+                self.assertTrue(pages.order_hint.text().startswith('Order will apply'))
+            if switch:
+                w._current_device_path = f.paths[1]
+                pages.set_loading()
+                self.assertIsNone(pages._export_preview)
+                w._current_device_path = path
+                w._on_stock_device_view(path, w._stock_view_cache[path])
+                self.assertEqual(pages._managed_playlist_order(), ('C', 'B', 'A'))
+                w._current_device_path = f.paths[1]
+                pages.set_loading()
+            if cancel:
+                target.cancel()
+            release.set()
+            f.until(lambda: target.request is None and not target.busy
+                    and path not in vars(w).get('_ipod_order_admissions', {}))
+            if cancel:
+                self.assertEqual(len(plans), 1)
+                self.assertIsNone(pending(w, path))
+                self.assertIsNone(pages._export_preview)
+                self.assertEqual(pages._managed_playlist_order(), pages._committed_playlist_order)
+                return
+            if not save:
+                self.assertEqual(len(plans), 2)
+                self.assertIsNone(pending(w, path))
+                self.assertTrue(pages.save_playlist_button.isEnabled())
+                self.assertEqual(pages._managed_playlist_order(), ('C', 'B', 'A'))
+                self.assertEqual(manifest.load_composite(Path(path))['playlist_order'], ['A', 'B', 'C'])
+                return
+            self.assertEqual(len(plans), 3, (target.result, f.messages))
+            self.assertFalse(plans[-1].stock.copies)
+            self.assertFalse(plans[-1].media_copies)
+            f.until(lambda: pending(w, path) is None)
+        self.assertIsNone(pages._export_preview)
+        data = manifest.load_composite(Path(path))
+        self.assertEqual(data['playlist_order'], ['C', 'B', 'A'])
+        if switch:
+            self.assertFalse(pages._has_snapshot)
+            w._current_device_path = path
+            w._on_stock_device_view(path, w._stock_view_cache[path])
+        self.assertEqual(pages._managed_playlist_order(), ('C', 'B', 'A'))
+        native = parse_itunesdb(io.BytesIO((Path(path) / 'iPod_Control/iTunes/iTunesDB').read_bytes()))
+        self.assertEqual([row['Title'] for row in native['mhlp'] if row.get('Title') in
+                          {'1. C', '2. B', '3. A'}], ['1. C', '2. B', '3. A'])
+        for name in ('1. C', '2. B', '3. A'):
+            self.assertTrue((Path(path) / 'Playlists' / (name + '.m3u8')).is_file())
+
     def test_cancel_during_C_preserves_B_and_all_full_source_intentions(self):
         from desktop.ipod_exports import PENDING
         from soundbox.operation_control import OperationCancelled
@@ -263,6 +452,9 @@ class NativeSessionIntegration(unittest.TestCase):
             f.until(entered.is_set)
             target = f.manager.get(path)
             self.assertTrue(target._device_finalization_refreshing)
+            self.assertEqual(target.progress.text(), '99%')
+            self.assertTrue(target.footer_panel.finalizing)
+            self.assertEqual(target.status_label.text(), 'Finalizing')
             f.manager.dispatch('_begin_stock_ipod_sync', path, [second])
             f.until(lambda:target.native_session.prepared is not None)
             self.assertIsNone(target._stock_commit_worker)

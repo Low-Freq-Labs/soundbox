@@ -59,7 +59,7 @@ class Host(QObject):
         self.tag_controller.configure(self.lib,True)
 
 
-class BackgroundConversion(unittest.TestCase):
+class ConversionFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
     def setUp(self):
@@ -126,6 +126,85 @@ class BackgroundConversion(unittest.TestCase):
     def controller_compatibility_inspect():
         from soundbox import cdj_compatibility
         return cdj_compatibility.inspect
+
+    def check_flac_import(self,*,legacy):
+        import numpy as np
+        import soundfile as sf
+        from desktop.shared_imports import SharedImportController
+        from soundbox import shared_imports
+        from soundbox.media_probe import read_media_header
+        path=self.audio.with_name('new-song.flac');sf.write(path,np.zeros((44100*5,2)),44100,subtype='PCM_24')
+        before=path.read_bytes()
+        w=self.window;tid='sb-new-flac';track=Track(tid,'New song','',path.as_uri(),imported=True)
+        w.lib.tracks_by_id[tid]=track;w.imported[tid]=dict(path=str(path),size=path.stat().st_size,file_bookmark='old',added='keep')
+        config=dict(format=store.AUTHORITY_FORMAT,**asdict(self.writer.authority))
+        (self.root/'data/rekordbox-media-conversion-authority.json').write_text(json.dumps(config))
+        prepared=[]
+        class Registration:
+            def convert_imports(self,*_args,**_kwargs):return []
+            def prepare(self,tracks,**_kwargs):
+                header=read_media_header(Path(tracks[0]['path']));prepared.append((tracks[0],header))
+                raise RuntimeError('compatible preparation reached')
+        controller=SharedImportController(w,registration_factory=lambda _:Registration());self.addCleanup(controller.stop)
+        destination=dict(kind='custom',name='Keep my destination')
+        w.settings[shared_imports.KEY]=shared_imports.admit([],w.lib,[track],destination,{})
+        with mock.patch('desktop.shared_imports.assert_rekordbox_closed',return_value=None):
+            controller.schedule();self.wait(lambda:bool(prepared) and not w.tag_controller.owned)
+        if not legacy:
+            self.assertEqual(path.read_bytes(),before)
+            self.assertFalse(path.with_suffix('.wav').exists())
+            self.assertEqual(w.imported[tid]['file_bookmark'],'old')
+            self.assertEqual(w.settings[shared_imports.KEY][0]['destination'],destination)
+            self.assertEqual(prepared[0][0]['path'],str(path))
+            self.assertEqual(prepared[0][1].family,'flac')
+            w._rebind_playback_path.assert_not_called()
+            return
+        target=path.with_suffix('.wav');self.assertEqual(w.imported[tid]['path'],str(target));self.assertNotIn('file_bookmark',w.imported[tid])
+        self.assertEqual(w.settings[shared_imports.KEY][0]['destination'],destination)
+        self.assertEqual(prepared[0][0]['path'],str(target));self.assertEqual(prepared[0][1].bits,24)
+        self.assertFalse(path.exists());self.assertEqual(w.lib.tracks_by_id[tid].path,target)
+        w._rebind_playback_path.assert_called_once_with(tid,str(path),str(target),previous=(
+            (str(w.lib.source),w.lib.source_kind,w.lib.source_library_id),
+            (tid,tid,'',str(path),str(path),'')))
+        self.assertEqual(json.loads(w.state.read_text())['imported'][tid]['path'],str(target))
+
+
+
+class CollectionPreservation(ConversionFixture):
+    def test_float_scan_and_queued_job_leave_source_untouched(self):
+        before=self.audio.read_bytes()
+        self.controller.discover()
+        self.wait(lambda:self.controller._cache_identity is not None and not self.controller.tasks.pending)
+        self.assertFalse(self.controller.pending)
+        job=dict(id=str(uuid4()),source=str(self.source/'master.db'),library_id='123',
+                 path=str(self.audio),ids=['1'],native=[dict(id='1',uuid=UUID)],error='')
+        self.window.settings[jobs.KEY]=[job]
+        self.controller.pump()
+        self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
+        self.assertFalse(self.writer._folder(job['id']).exists())
+        self.assertEqual(self.audio.read_bytes(),before)
+
+    def test_background_scan_skips_full_scale_high_rate_extended_pcm(self):
+        import numpy as np
+        import soundfile as sf
+        sf.write(self.audio,np.tile([[-1.,1.]],(96000,1)),96000,format='WAVEX',subtype='PCM_24')
+        before=self.audio.read_bytes()
+        self.controller.discover()
+        self.wait(lambda:self.controller._cache_identity is not None and not self.controller.tasks.pending)
+        self.assertFalse(self.controller.pending)
+        self.assertEqual(self.audio.read_bytes(),before)
+        self.writer.convert(self.audio,str(uuid4()),resume_only=True)
+        self.assertEqual(self.audio.read_bytes(),before)
+
+    def test_new_flac_keeps_path_bookmark_and_destination_before_native_registration(self):
+        self.check_flac_import(legacy=False)
+
+
+class BackgroundConversion(ConversionFixture):
+    """Exercise the historical writer and its recovery/ACK oracles on TEMP libraries."""
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(store.compatibility,'COLLECTION_RECOVERY_ONLY',False))
 
     def test_foreign_head_and_reused_detection_id_do_not_starve_current_conversion(self):
         from soundbox import analysis_jobs
@@ -353,7 +432,7 @@ class BackgroundConversion(unittest.TestCase):
         from desktop.shared_imports import SharedImportController
         from soundbox import shared_imports
         from soundbox.media_probe import read_media_header
-        sf.write(self.audio,np.zeros((96000*5,2)),96000,subtype='PCM_16')
+        sf.write(self.audio,np.zeros((96000*5,2)),96000,subtype='FLOAT')
         w=self.window;w._native_pending_changed=mock.Mock();w._analysis_worker=None
         w.imported['1']=dict(path=str(self.audio),size=self.audio.stat().st_size,added='keep')
         config=dict(format=store.AUTHORITY_FORMAT,**asdict(self.writer.authority))
@@ -384,36 +463,8 @@ class BackgroundConversion(unittest.TestCase):
         self.assertEqual(prepared[0][2],receipt['after_sha256'])
         self.assertEqual(w.imported['1']['size'],self.audio.stat().st_size)
 
-    def test_new_flac_rebinds_path_bookmark_and_destination_before_native_registration(self):
-        import numpy as np
-        import soundfile as sf
-        from desktop.shared_imports import SharedImportController
-        from soundbox import shared_imports
-        from soundbox.media_probe import read_media_header
-        path=self.audio.with_name('new-song.flac');sf.write(path,np.zeros((44100*5,2)),44100,subtype='PCM_24')
-        w=self.window;tid='sb-new-flac';track=Track(tid,'New song','',path.as_uri(),imported=True)
-        w.lib.tracks_by_id[tid]=track;w.imported[tid]=dict(path=str(path),size=path.stat().st_size,file_bookmark='old',added='keep')
-        config=dict(format=store.AUTHORITY_FORMAT,**asdict(self.writer.authority))
-        (self.root/'data/rekordbox-media-conversion-authority.json').write_text(json.dumps(config))
-        prepared=[]
-        class Registration:
-            def convert_imports(self,*_args,**_kwargs):return []
-            def prepare(self,tracks,**_kwargs):
-                header=read_media_header(Path(tracks[0]['path']));prepared.append((tracks[0],header))
-                raise RuntimeError('compatible preparation reached')
-        controller=SharedImportController(w,registration_factory=lambda _:Registration());self.addCleanup(controller.stop)
-        destination=dict(kind='custom',name='Keep my destination')
-        w.settings[shared_imports.KEY]=shared_imports.admit([],w.lib,[track],destination,{})
-        with mock.patch('desktop.shared_imports.assert_rekordbox_closed',return_value=None):
-            controller.schedule();self.wait(lambda:bool(prepared) and not w.tag_controller.owned)
-        target=path.with_suffix('.wav');self.assertEqual(w.imported[tid]['path'],str(target));self.assertNotIn('file_bookmark',w.imported[tid])
-        self.assertEqual(w.settings[shared_imports.KEY][0]['destination'],destination)
-        self.assertEqual(prepared[0][0]['path'],str(target));self.assertEqual(prepared[0][1].bits,24)
-        self.assertFalse(path.exists());self.assertEqual(w.lib.tracks_by_id[tid].path,target)
-        w._rebind_playback_path.assert_called_once_with(tid,str(path),str(target),previous=(
-            (str(w.lib.source),w.lib.source_kind,w.lib.source_library_id),
-            (tid,tid,'',str(path),str(path),'')))
-        self.assertEqual(json.loads(w.state.read_text())['imported'][tid]['path'],str(target))
+    def test_legacy_flac_rebinds_path_bookmark_and_destination_before_native_registration(self):
+        self.check_flac_import(legacy=True)
 
     def registered_flac_binding(self,*,refuse_ack=False,alias=False):
         import numpy as np

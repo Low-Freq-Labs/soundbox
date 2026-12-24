@@ -15,7 +15,7 @@ import os
 from pathlib import Path, PurePosixPath
 import stat
 
-from PySide6.QtCore import QEvent, Qt, Signal, QTimer
+from PySide6.QtCore import QEvent, QItemSelectionModel, Qt, Signal, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView, QGridLayout, QLineEdit, QPushButton, QScrollArea, QStackedWidget,
     QTreeWidgetItem, QTreeWidgetItemIterator, QVBoxLayout, QWidget, QLabel, QHBoxLayout,
@@ -24,7 +24,7 @@ from .choices import ComboBox as QComboBox
 
 from soundbox.cdj_usb import CdjLibrary, CdjPlaylist, CdjSong, DISPLAY_FIELDS
 
-from .devices import DeviceFacts, human
+from .devices import DeviceFacts, device_capacity, human
 from .device_playlists import create_playlist_page
 from .stock_device_view import StockIpodPages
 from .cdj_order import UsbPlaylistTree
@@ -291,13 +291,12 @@ class UsbDevicePages(QWidget):
         self._folder_descendants={}
         self._folder_ancestors={}
         self._folder_signatures={}
-        self._explicit_folders=set()
         self._primary_enabled=False
         self.export_playlist_button=playlist_page.primary
         self.export_playlist_button.clicked.connect(self._request_primary_action)
         self.delete_playlist_button=playlist_page.delete
         self.delete_playlist_button.clicked.connect(self._request_playlist_delete)
-        self.playlist_tree.itemChanged.connect(self._on_playlist_check_changed)
+        self.playlist_tree.itemSelectionChanged.connect(self._playlist_selection_changed)
         self.playlist_tree.itemDoubleClicked.connect(self._activate_song)
         self.playlist_tree.itemActivated.connect(self._activate_song)
         self._last_activation = None
@@ -511,7 +510,7 @@ class UsbDevicePages(QWidget):
         self._rows('Identity', (('Name', name), ('Type', getattr(profile, 'label', 'USB')),
                    ('Device', facts.device_identifier), ('Mount', target)))
         capacity = facts.capacity_bytes
-        self._rows('Storage', (('Capacity', human(capacity) if capacity else 'Unknown'),
+        self._rows('Storage', (('Capacity', device_capacity(capacity) if capacity else 'Unknown'),
                    ('Used', human(max(0, capacity-free)) if capacity and free is not None else 'Unknown'),
                    ('Free', human(free) if free is not None else 'Unknown'), ('Filesystem', facts.filesystem_name),
                    ('Volume access', ('Writable' if facts.writable else 'Read-only')
@@ -579,7 +578,6 @@ class UsbDevicePages(QWidget):
         self._folder_descendants={}
         self._folder_ancestors={}
         self._folder_signatures={}
-        self._explicit_folders=set()
         self.playlist_tree.clear()
         if not available:
             QTreeWidgetItem(self.playlist_tree, [notice or ('Playlists unavailable' if snapshot else 'Reading playlists…'),
@@ -608,10 +606,9 @@ class UsbDevicePages(QWidget):
             for playlist in native.playlists:
                 item = QTreeWidgetItem([playlist.title, '' if playlist.folder else str(len(playlist.entries)),
                                        'Folder' if playlist.folder else 'USB'])
-                item.setFlags(item.flags() & ~Qt.ItemIsSelectable & ~Qt.ItemIsDragEnabled
+                item.setFlags(item.flags() & ~Qt.ItemIsDragEnabled
                               & ~Qt.ItemIsDropEnabled & ~Qt.ItemIsUserCheckable)
-                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-                item.setCheckState(0, Qt.Unchecked)
+                item.setIcon(0, self.playlist_tree.grip)
                 items[playlist.id] = item
                 item.setData(0, Qt.UserRole, playlist)
                 if playlist.entries:
@@ -637,7 +634,7 @@ class UsbDevicePages(QWidget):
             if playlist.skipped:
                 kind += f' · {playlist.skipped} skipped'
             item = QTreeWidgetItem(self.playlist_tree, [playlist.title, str(len(playlist.entries)), kind])
-            item.setFlags(item.flags() & ~Qt.ItemIsSelectable & ~Qt.ItemIsUserCheckable
+            item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable
                           & ~Qt.ItemIsDragEnabled & ~Qt.ItemIsDropEnabled)
             item.setToolTip(0, '/' + playlist.location)
             item.setData(0, Qt.UserRole, playlist)
@@ -648,12 +645,11 @@ class UsbDevicePages(QWidget):
         while iterator.value():
             item = iterator.value()
             playlist=item.data(0,Qt.UserRole)
-            if not isinstance(playlist,CdjPlaylist) or playlist.folder:
+            if not isinstance(playlist, (CdjPlaylist, UsbPlaylist)):
                 item.setFlags(item.flags() & ~Qt.ItemIsSelectable)
             iterator += 1
         self._restore_view()
         self._restoring = False
-        self._update_folder_check_states()
         self._update_delete_playlist_button()
 
     def set_playlist_deletion_available(self,available,reason=''):
@@ -680,93 +676,62 @@ class UsbDevicePages(QWidget):
             ids.append(str(playlist.id))
         return tuple(ids) if len(set(ids))==len(ids) else ()
 
-    def _checked_playlist_ids(self):
-        roots={identity for identity in self._explicit_folders
-               if not set(self._folder_ancestors.get(identity,())) & self._explicit_folders}
-        covered=set(roots)
-        for identity in roots:covered.update(self._folder_descendants.get(identity,()))
-        checked=[item for identity,item in self._playlist_items.items() if identity in roots]
-        checked.extend(item for item in self._checked_leaf_items() if item.data(0,Qt.UserRole).id not in covered)
-        return self._playlist_ids(checked)
+    def _selected_playlist_ids(self):
+        selected = {key for key, item in self._playlist_items.items() if item.isSelected()}
+        roots = [item for key, item in self._playlist_items.items()
+                 if key in selected and selected.isdisjoint(self._folder_ancestors.get(key, ()))]
+        return self._playlist_ids(roots)
 
-    def _checked_leaf_items(self):
-        return [item for item in self._playlist_items.values()
-                if isinstance((playlist:=item.data(0,Qt.UserRole)),CdjPlaylist)
-                and (not playlist.folder or playlist.id not in self._folder_descendants)
-                and item.flags() & Qt.ItemIsUserCheckable and item.checkState(0)==Qt.Checked]
+    def _selection_state(self):
+        # Keep the existing portable leaf list and exact folder signatures.
+        # A restored folder may never silently include a new descendant.
+        selected = set()
+        folders = {}
+        for key, item in self._playlist_items.items():
+            if not item.isSelected():
+                continue
+            if key in self._folder_signatures:
+                folders[key] = self._folder_signatures[key]
+            selected.update(self._folder_leaf_ids.get(key, (key,)))
+        return dict(checked=[self._token(item) for key, item in self._playlist_items.items() if key in selected],
+                    folder_deletions=folders)
 
-    def _update_folder_check_states(self):
-        checked={item.data(0,Qt.UserRole).id for item in self._checked_leaf_items()}
-        blocked=self.playlist_tree.blockSignals(True)
-        try:
-            for identity,leaves in self._folder_leaf_ids.items():
-                count=sum(leaf in checked for leaf in leaves)
-                state=Qt.Unchecked if not count else Qt.Checked if count==len(leaves) else Qt.PartiallyChecked
-                item=self._playlist_items[identity]
-                if item.checkState(0)!=state:item.setCheckState(0,state)
-        finally:self.playlist_tree.blockSignals(blocked)
-
-    def _on_playlist_check_changed(self,item,column):
-        if self._restoring or column!=0:return
-        playlist=item.data(0,Qt.UserRole)
-        if not isinstance(playlist,CdjPlaylist) or self._playlist_items.get(playlist.id) is not item:return
-        blocked=self.playlist_tree.blockSignals(True)
-        try:
-            if playlist.folder:
-                state=Qt.Checked if item.checkState(0)==Qt.Checked else Qt.Unchecked
-                affected={playlist.id,*self._folder_descendants.get(playlist.id,())}
-                self._explicit_folders.difference_update(affected)
-                self._explicit_folders.difference_update(self._folder_ancestors.get(playlist.id,()))
-                if state==Qt.Checked:
-                    self._explicit_folders.update(identity for identity in affected if identity in self._folder_signatures)
-                for identity in self._folder_leaf_ids.get(playlist.id,()):
-                    leaf=self._playlist_items[identity]
-                    if leaf.checkState(0)!=state:leaf.setCheckState(0,state)
-            elif item.checkState(0)!=Qt.Checked:
-                self._explicit_folders.difference_update(self._folder_ancestors.get(playlist.id,()))
-            self._update_folder_check_states()
-        finally:self.playlist_tree.blockSignals(blocked)
-        self._remember_checked()
+    def _playlist_selection_changed(self):
+        if self._restoring:
+            return
         self._update_delete_playlist_button()
-
-    def _update_delete_playlist_button(self, *_args):
-        ids=self._checked_playlist_ids()
-        count=len(ids)
-        folders=sum(self._playlist_items[identity].data(0,Qt.UserRole).folder for identity in ids)
-        self.delete_playlist_button.setText('Delete checked playlists and folders…' if folders and folders<count else
-            'Delete checked folder…' if folders==1 else f'Delete {folders} checked folders…' if folders else
-            'Delete checked playlist…' if count==1 else f'Delete {count} checked playlists…' if count else 'Delete checked playlists…')
-        self.delete_playlist_button.setEnabled(bool(ids))
-
-    def _request_playlist_delete(self):
-        ids=self._checked_playlist_ids()
-        if ids:self.delete_requested.emit(list(ids))
-
-    def _remember_checked(self, *_args):
-        if self._restoring or not self._view_key:return
+        if not self._view_key:
+            return
         self._view_gesture_generation += 1
-        state=self._states.get(self._view_key)
-        if not isinstance(state,dict):
+        state = self._states.get(self._view_key)
+        if not isinstance(state, dict):
             self._remember_view()
             return
-        state['checked']=[self._token(item) for item in self._checked_leaf_items()]
-        state['folder_deletions']={identity:self._folder_signatures[identity] for identity in self._explicit_folders}
+        state.update(self._selection_state())
         self.view_changed.emit()
+
+    def _update_delete_playlist_button(self, *_args):
+        self.delete_playlist_button.setEnabled(bool(self._selected_playlist_ids()))
+
+    def _request_playlist_delete(self):
+        ids = self._selected_playlist_ids()
+        if ids:
+            self.delete_requested.emit(list(ids))
 
     def _playlist_context_menu(self,pos):
         item=self.playlist_tree.itemAt(pos)
         playlist=item.data(0,Qt.UserRole) if item is not None else None
         if not isinstance(playlist,CdjPlaylist):return
-        self.playlist_tree.setCurrentItem(item)
-        checked=self._checked_playlist_ids()
-        ids=checked if str(playlist.id) in checked else self._playlist_ids([item])
+        if not item.isSelected():
+            self.playlist_tree.setCurrentItem(item, 0, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+        ids = self._selected_playlist_ids()
         if not ids:return
         snapshot=self._snapshot
         menu=QMenu(self);action=menu.addAction('Delete folder' if len(ids)==1 and playlist.folder else
-            'Delete playlist' if len(ids)==1 else 'Delete checked playlists and folders')
+            'Delete playlist' if len(ids)==1 else 'Delete selected playlists and folders')
         def remove():
             if self._snapshot is not snapshot:return
-            current=self._checked_playlist_ids() if str(playlist.id) in checked else self._playlist_ids([item])
+            current = self._selected_playlist_ids()
             if current==ids:self.delete_requested.emit(list(ids))
         action.triggered.connect(remove)
         exec_transient_menu(menu,self.playlist_tree.mapToGlobal(pos))
@@ -798,26 +763,21 @@ class UsbDevicePages(QWidget):
                 state['page'] = self.stack.currentIndex()
                 self.view_changed.emit()
             return
-        expanded, checked = [], []
+        expanded = []
         iterator = QTreeWidgetItemIterator(self.playlist_tree)
         while iterator.value():
             item = iterator.value()
             if item.isExpanded():
                 expanded.append(self._token(item))
-            if (isinstance((playlist:=item.data(0,Qt.UserRole)),CdjPlaylist)
-                    and (not playlist.folder or playlist.id not in self._folder_descendants)
-                    and item.flags() & Qt.ItemIsUserCheckable and item.checkState(0)==Qt.Checked):
-                checked.append(self._token(item))
             iterator += 1
-        self._states[self._view_key] = dict(page=self.stack.currentIndex(),expanded=expanded,checked=checked,
-            folder_deletions={identity:self._folder_signatures[identity] for identity in self._explicit_folders},
+        self._states[self._view_key] = dict(page=self.stack.currentIndex(), expanded=expanded, **self._selection_state(),
             selected=self._token(self.playlist_tree.currentItem()),
             scroll=self.playlist_tree.verticalScrollBar().value(),
             overview_scroll=self.overview_scroll.verticalScrollBar().value())
         self.view_changed.emit()
 
     def _remember_navigation(self, *_):
-        """Changing the tab or current song leaves expansion and checks intact."""
+        """Remember focus separately from row selection and expansion."""
         if self._restoring or not self._view_key:
             return
         state = self._states.get(self._view_key)
@@ -861,21 +821,24 @@ class UsbDevicePages(QWidget):
                 token = self._token(item)
                 if token in state.get('expanded',[]):
                     item.setExpanded(True)
-                playlist=item.data(0,Qt.UserRole)
-                if (token in state.get('checked',[]) and isinstance(playlist,CdjPlaylist)
-                        and (not playlist.folder or playlist.id not in self._folder_descendants)
-                        and item.flags() & Qt.ItemIsUserCheckable):
-                    item.setCheckState(0,Qt.Checked)
                 if token and token == state.get('selected'):
-                    self.playlist_tree.setCurrentItem(item)
+                    self.playlist_tree.setCurrentItem(item, 0, QItemSelectionModel.NoUpdate)
+                    if isinstance(item.data(0, Qt.UserRole), (CdjSong, UsbPlaylist)):
+                        item.setSelected(True)
                 iterator += 1
-            folders=state.get('folder_deletions',{})
-            if isinstance(folders,dict):
-                for identity,binding in folders.items():
-                    terminals=self._folder_leaf_ids.get(identity,(identity,))
-                    if (identity in self._folder_signatures and self._folder_signatures[identity]==binding and all(
-                            self._playlist_items[leaf].checkState(0)==Qt.Checked for leaf in terminals)):
-                        self._explicit_folders.add(identity)
+            leaves = {key for key, item in self._playlist_items.items()
+                      if key not in self._folder_descendants and self._token(item) in state.get('checked', [])}
+            folders = state.get('folder_deletions', {})
+            if isinstance(folders, dict):
+                for key, signature in folders.items():
+                    if key not in self._folder_signatures or self._folder_signatures[key] != signature:
+                        continue
+                    terminals = self._folder_leaf_ids.get(key, (key,))
+                    if all(leaf in leaves for leaf in terminals):
+                        self._playlist_items[key].setSelected(True)
+            for key in leaves:
+                if not any(self._playlist_items[parent].isSelected() for parent in self._folder_ancestors[key]):
+                    self._playlist_items[key].setSelected(True)
             self.set_page(int(state.get('page',0)))
         finally:
             self._restoring = restoring

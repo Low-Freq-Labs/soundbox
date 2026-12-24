@@ -23,6 +23,26 @@ class CommonPlayerFormats(unittest.TestCase):
         sf.write(path,samples,rate,subtype=subtype)
         return path,samples
 
+    def test_explicit_copy_preserves_peak_shape_and_never_changes_source(self):
+        for fmt,subtype in [('WAV','FLOAT'),('WAVEX','FLOAT'),('WAV','PCM_32'),('WAVEX','PCM_32'),
+                            ('WAVEX','PCM_24'),('WAV','PCM_16'),('FLAC','PCM_24'),('AIFF','PCM_24')]:
+            with self.subTest(fmt=fmt,subtype=subtype):
+                path=self.root/(subtype+'.'+('wav' if fmt.startswith('WAV') else fmt.lower()))
+                samples=np.tile([[-2.625,.25],[1.2,-.5],[1.2,-.5]],(14700,1))
+                sf.write(path,samples,44100,format=fmt,subtype=subtype)
+                before=path.read_bytes()
+                eligible=subtype in ('FLOAT','PCM_32')
+                if eligible:
+                    target=self.root/(fmt+subtype+'-safe.wav')
+                    source,_=sf.read(path)
+                    result=compatibility.render(path,target)['measurements']
+                    gain=(1-2**-23)/2.625 if subtype=='FLOAT' else 1
+                    self.assertAlmostEqual(result['gain'],gain)
+                    self.assertEqual(result['clipped_samples'],0)
+                    self.assertEqual(sf.info(target).subtype,'PCM_24')
+                    np.testing.assert_allclose(sf.read(target)[0],source*gain,rtol=0,atol=2**-23)
+                self.assertEqual(path.read_bytes(),before)
+
     def test_standard_pcm_is_accepted_and_float_high_rate_and_flac_are_candidates(self):
         for name,rate,subtype,expected in (('normal.wav',44100,'PCM_24','compatible'),
                 ('normal.aiff',48000,'PCM_16','compatible'),('float.wav',44100,'FLOAT','convert'),

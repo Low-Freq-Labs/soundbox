@@ -322,6 +322,21 @@ class SourcePlaylists(unittest.TestCase):
         pointer=json.loads((self.recovery/'playlist-latest.json').read_bytes())
         self.assertEqual(pointer['current']['archive'],two.name)
 
+    def test_desktop_legacy_permission_preserves_scope_but_rotates_new_database_pairs(self):
+        from dataclasses import asdict
+        path=self.root/'rekordbox-playlist-authority.json'
+        raw=json.dumps({**asdict(self.authority),'retain_full_backups':True})
+        path.write_text(raw)
+        authority=store.load_authority(path,self.database,self.authority.library_id)
+        self.assertEqual(authority,self.authority)
+        self.writer=store.PlaylistStore(authority,self.recovery)
+        for name in ('First','Second','Third'):
+            self.writer.apply(self.request('create',name=name))
+        self.assertEqual(len(list(self.recovery.glob('playlist-*/before.db'))),1)
+        self.assertEqual(len(list(self.recovery.glob('playlist-*/after.db'))),1)
+        self.assertEqual(len(list(self.recovery.glob('playlist-*/result.json'))),3)
+        self.assertEqual(path.read_text(),raw)
+
     def test_acceptance_pairs_are_never_adopted_by_normal_retirement(self):
         from dataclasses import replace
         proof=store.PlaylistStore(replace(self.authority,retain_full_backups=True),self.recovery)
