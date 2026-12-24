@@ -262,11 +262,14 @@ for concrete implementation and test traps.
 - Stock, Rockbox, dual and generic USB targets have distinct capabilities.
   Capture physical mount/session/UUID and role; names or display model facts do
   not grant writes. Recheck source separation and target identity before commit.
-- Stock-only writers accept FAT32 or confirmed HFS+. First export requires
+- Stock-only writers accept FAT32 or confirmed HFS+. Stock-only setup requires
   a current Apple Classic attachment, an empty native layout, an explicit
   selected export and exclusive publication of the journaled empty baseline.
-  Discovery cannot initialize music or artwork databases. Rockbox and dual
-  writes remain FAT32-only.
+  Rockbox and dual writes remain FAT32-only. On a verified empty dual-boot
+  Classic, owned Apple USB inspection initializes the signed empty iTunesDB
+  after portable identity enrollment. Recheck hardware, attachment, layout,
+  command and source ownership, journal before exclusive publication and
+  verify readback. Polling never initializes catalogs. Artwork waits for export.
 - Only generic USBs admit CDJ operations. Reject legacy secondary roles and
   iPod, Rockbox or hidden `.PIONEER` layouts at setup and publication. Preserve
   any existing CDJ files on an iPod.

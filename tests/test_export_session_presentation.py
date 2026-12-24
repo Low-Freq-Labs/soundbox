@@ -44,6 +44,28 @@ class ExpandablePresentation(unittest.TestCase):
         accept(owner, 'second', tuple(str(i) for i in range(158)))
         check(251)
 
+    def test_ipod_reused_songs_count_without_advancing_first_copy_or_pending_addition(self):
+        owner = session()
+        accept(owner, 'first', ('saved', 'new'))
+        display = ExportSessionPresentation(native_ipod=True)
+        owner.resolve_delta(owner.take_delta(), (audio('saved', 'saved', reused=True),
+                            audio('new', 'new')), verified_ids=('saved',))
+        display.update(owner.snapshot())
+        self.assertEqual((display.view.counter, display.view.percent_text), ('1/2', '10%'))
+        owner.start_asset('new', 'New.wav')
+        display.update(owner.snapshot())
+        self.assertEqual((display.view.counter, display.view.percent_text), ('2/2', '11%'))
+        accept(owner, 'more', ('next',))
+        display.update(owner.snapshot())
+        self.assertTrue(display.view.uncertain)
+        self.assertIsNone(display.view.value)
+        owner.resolve_delta(owner.take_delta(), (audio('next', 'next'),))
+        display.update(owner.snapshot())
+        self.assertEqual((display.view.counter, display.view.percent_text), ('2/3', '11%'))
+        owner.verify_asset('new')
+        display.update(owner.snapshot())
+        self.assertEqual(display.view.value, 525)
+
     def test_pending_addition_keeps_current_counter_filename_and_lowers_real_percent_after_admission(self):
         owner = self.owner()
         display = ExportSessionPresentation()

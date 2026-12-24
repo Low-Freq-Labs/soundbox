@@ -344,6 +344,51 @@ class DualIpodSyncTests(unittest.TestCase):
             usb_family='iPod Video',
         )
 
+    def symlink_collection(self):
+        from soundbox.artwork import ArtCache, ArtResult
+
+        link = self.base / "Music Library"
+        link.symlink_to(self.sources, target_is_directory=True)
+        linked = link / self.safe.name
+        self.library.source_kind = "rekordbox-db"
+        self.library.source_library_id = "fixture"
+        direct = replace(self.library.tracks_by_id["safe"], source_uuid="uuid-A",
+                         location_uri=self.safe.resolve().as_uri())
+        alias = replace(direct, track_id="alias", source_uuid="uuid-B",
+                        source_native_path=str(linked), location_uri=linked.resolve().as_uri())
+        self.library.tracks_by_id.update(safe=direct, alias=alias)
+        self.playlist.keys = ["safe", "alias", "safe"]
+        rows = {tid: dict(track.to_row(), id=tid) for tid, track in self.library.tracks_by_id.items()}
+        self.art_cache = ArtCache(self.base / "collection" / "art").for_library(self.library)
+        for tid, color, origin in [("alias", "blue", "manual"), ("safe", "red", "auto")]:
+            data = io.BytesIO()
+            Image.new("RGB", (256, 256), color).save(data, "JPEG")
+            self.art_cache.store_ok(tid, ArtResult(data.getvalue(), "image/jpeg", 1.,
+                                                  "https://example.test/cover", "Cover"), origin=origin)
+        preferred = self.art_cache.canonical_image_path("alias")
+        self.assertEqual(self.art_cache.image_path("safe"), preferred)
+        return rows, preferred
+
+    def test_symlink_and_direct_records_share_collection_cover_on_both_outputs(self):
+        rows, preferred = self.symlink_collection()
+        plan = self._plan(display_rows=rows)
+        self.assertEqual(plan.stock.shadow_artwork["101"]["source_sha256"], _hash(preferred))
+        commit_dual_ipod_sync(plan)
+        tracks = get_ipod_tracks(read_ipod(self.ipod))
+        self.assertEqual(len(tracks), 1)
+        self.assertTrue((self.ipod / "iPod_Control/Artwork/ArtworkDB").is_file())
+        manifest = device_manifest.load_composite(self.ipod)
+        covers = [path for path, row in manifest["files"].items() if row["kind"] == "rockbox-artwork"]
+        self.assertTrue(covers)
+        for path in covers:
+            self.assertEqual(manifest["files"][path]["source_sha256"], _hash(preferred))
+            with Image.open(self.ipod / path.lstrip("/")) as picture:
+                self.assertGreater(picture.convert("RGB").getpixel((0, 0))[2], 230)
+        drift = dual_ipod.composite_device_drift(self.library, self.ipod, art_cache=self.art_cache,
+                                                 display_rows=rows)
+        self.assertFalse(drift.changed)
+        self.assertFalse(self._plan(display_rows=rows).requires_commit)
+
     def test_small_playlist_capture_is_reused_only_within_plan(self):
         commit_dual_ipod_sync(self._plan())
         manifest = device_manifest.load_composite(self.ipod)

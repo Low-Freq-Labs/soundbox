@@ -115,7 +115,22 @@ Dual boot and Rockbox still require FAT32. Generic USB rules are unchanged.
 Existing music libraries must pass the database format and signing checks.
 A remembered model or directory name cannot grant write access.
 
-### First export to an empty Classic
+### Automatic setup for a dual-boot Classic
+
+Connect the writable FAT32 iPod to SoundBox once in Apple USB mode. Leave
+Rockbox installed. SoundBox saves the Apple hardware identity and, when the
+native music layout is empty and verified, creates and reads back a signed
+empty iTunesDB. No confirmation, Apple Music sync or playlist export is needed.
+Subsequent connections through Rockbox can use the saved ID after verifying
+the current catalog signature.
+
+Setup preserves Apple preferences, Rockbox settings and existing catalogs.
+It stops if it finds unindexed Apple music, artwork, playback history,
+conflicting identity, unexpected library files or prior recovery evidence.
+The first playlist export establishes the shared playlist manifest. Artwork
+is created with the first cover.
+
+### First export to an empty stock-only Classic
 
 Connect in Apple USB mode, select playlists and choose **Export**. SoundBox
 prepares a proposed library in memory. The Device page shows **Ready for first
@@ -168,11 +183,21 @@ Generation/DAC are derived from the known model rather than trusted saved labels
 Saved provenance remains visible and never becomes a fresh hardware observation
 in the Mac cache or grants writer admission.
 
-Shared-file song aliases compare exported musical values and captured artwork
-contents. Identical pictures stored under different song IDs share one native
-audio record; a cache filename alone is not a conflicting cover. Image epochs
-and prepared image digests stay bound through planning. Genuine metadata/cover
-differences retain their explicit refusal rather than silently collapse values.
+### Shared recordings and cover art
+
+When distinct visible rekordbox UUIDs share a resolved file URI, Collection
+and export use one picture even if one path passes through a folder symlink.
+Manual artwork wins, then a cover beats an avatar, then the newest saved image
+wins with a stable ID tie-break. Blocks and exclusions keep choices separate.
+Each record retains its original image, cues and native path. A change to either
+picture invalidates outstanding export selections for both records.
+
+Shared-file aliases compare exported musical values and captured image contents.
+Identical pictures stored under different IDs can share one native audio record.
+Image epochs and prepared digests stay bound through planning. Conflicting
+musical values or incompatible images still stop publication.
+
+### Stock media and artwork publication
 
 The stock route validates MP3 or stereo PCM16/44.1-kHz WAV and native database
 fields before publication. Media conversion for a destination produces separate
@@ -307,6 +332,10 @@ to retry after the worker finishes. A disconnected drive's overwrite prompt
 cannot authorize another request.
 
 The footer shows the selected track count at 0% through initial confirmation.
+Stock and dual-boot iPods use the first 10% for planning. The first completed
+check shows at least 1%, and the first song starts at 11%. Copying and
+verification advance the bar while the counter includes reused tracks.
+Only successful readback and acknowledgement show 100%.
 For CDJ, matching the selection starts progress at 1% when no confirmation
 is pending. Staging, rendering and destination checks account for the first
 20%. The counter advances only on reuse or transfer. The remaining progress

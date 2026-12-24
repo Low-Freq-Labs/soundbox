@@ -27,6 +27,46 @@ class NativeSessionIntegration(unittest.TestCase):
         f.setUp()
         self.addCleanup(f.doCleanups)
 
+    def test_dual_footer_reports_planning_and_first_transfer_from_real_workers(self):
+        from dataclasses import replace
+        f = self.fixture
+        path = f.paths[0]
+        (Path(path) / '.rockbox').mkdir()
+        profile = replace(f.window._device_profiles[path], kind='dual_boot',
+                          has_rockbox=True, rockbox_export=True)
+        f.window._device_profiles[path] = profile
+        read = []
+        f.manager.read(path, profile, after_result=read.append)
+        f.until(lambda: bool(read))
+        self.assertEqual(read, [None])
+        target = f.manager.get(path)
+        bar = target.progress
+        applied = bar.apply_snapshot
+        seen = []
+
+        def record(snapshot):
+            result = applied(snapshot)
+            if result and target.native_session is not None:
+                seen.append((snapshot.has_plan, snapshot.active_ordinal, bar.value(), bar.text(),
+                             bar.session_view.filename))
+            return result
+
+        with mock.patch.object(bar, 'apply_snapshot', side_effect=record):
+            f.manager.dispatch('_begin_dual_ipod_sync', path, [f.fixture.playlist],
+                               preconfirmed=True, confirmed=True)
+            f.until(lambda: target.request is None and not target.busy and target.result is not None)
+        self.assertNotIsInstance(target.result, Exception, f.messages)
+        planning = [value for planned, _, value, _, _ in seen if not planned]
+        self.assertTrue(any(0 < value < 100 for value in planning), planning)
+        self.assertEqual(planning, sorted(planning))
+        self.assertTrue(all(not name for planned, _, _, _, name in seen if not planned))
+        before = [(value, text) for planned, ordinal, value, text, _ in seen if planned and not ordinal]
+        self.assertIn((100, '10%'), before)
+        first = next(row for row in seen if row[1] == 1)
+        self.assertEqual(first[2:4], (110, '11%'))
+        self.assertTrue(first[4])
+        self.assertEqual(bar.value(), 1000)
+
     def test_addition_prepares_only_extra_media_while_original_writer_is_still_running(self):
         f = self.fixture
         path = f.paths[0]

@@ -70,6 +70,95 @@ class ClassicFirstExport(unittest.TestCase):
         with self.assertRaises(MissingStockDatabase):
             self.first()
 
+    def dual_layout(self):
+        from soundbox.stock_ipod_signing_identity import ConnectedAppleIdentity, enroll_connected_stock_identity
+        (self.root / '.rockbox').mkdir()
+        info = self.root.stat()
+        mount = info.st_dev, info.st_ino
+        observed = ConnectedAppleIdentity(self.root, writable=True, filesystem='msdos',
+            usb_serial=self.guid, usb_family='iPod Classic', identity_conflict=False)
+        self.assertTrue(enroll_connected_stock_identity(observed, (), usb_mode='apple',
+            expected_mount_identity=mount, revalidate=lambda: None))
+        return dict(sources=(), expected_mount=mount, revalidate=lambda: None,
+                    observe=lambda: (self.facts, 'msdos'))
+
+    def test_dual_setup_requires_live_apple_hardware_and_empty_native_layout(self):
+        from soundbox.stock_first_export import initialize_connected_dual
+        options = self.dual_layout()
+        for changes in (dict(usb_mode='rockbox'), dict(identity_conflict=True), dict(writable=False),
+                        dict(usb_family='iPod Video'), dict(usb_serial=''), dict(volume_uuid='')):
+            with self.subTest(changes=changes), self.assertRaises(MissingStockDatabase):
+                initialize_connected_dual(self.root, replace(self.facts, **changes), 'msdos', **options)
+        with self.assertRaises(MissingStockDatabase):
+            initialize_connected_dual(self.root, self.facts, 'hfs+', **options)
+        for name in ('iPod_Control/Music/F00/song', 'iPod_Control/iTunes/iTunesDB',
+                     'iPod_Control/iTunes/Play Counts', 'iPod_Control/iTunes/iTunesCDB',
+                     '.soundbox/manifest.json', '.soundbox/._ipod-identity.txt',
+                     '.soundbox/dual-recovery', '.soundbox/stock-ipod-recovery'):
+            with self.subTest(name=name):
+                item = self.root / name
+                item.write_bytes(b'preserve')
+                with self.assertRaises(MissingStockDatabase):
+                    initialize_connected_dual(self.root, self.facts, 'msdos', **options)
+                self.assertEqual(item.read_bytes(), b'preserve')
+                item.unlink()
+        self.assertFalse((self.control / 'iTunes/iTunesDB').exists())
+        self.assertFalse((self.root / '.soundbox/stock-ipod-recovery').exists())
+
+    def test_dual_setup_rechecks_hardware_after_journaling(self):
+        from soundbox.stock_first_export import initialize_connected_dual
+        options = self.dual_layout()
+        recovery = self.root / '.soundbox/stock-ipod-recovery'
+
+        def observe():
+            if recovery.exists():
+                return replace(self.facts, usb_mode='rockbox'), 'msdos'
+            return self.facts, 'msdos'
+
+        options['observe'] = observe
+        with self.assertRaises(MissingStockDatabase):
+            initialize_connected_dual(self.root, self.facts, 'msdos', **options)
+        self.assertFalse((self.control / 'iTunes/iTunesDB').exists())
+        self.assertEqual(len(list(recovery.glob('*/plan.json'))), 1)
+
+    def test_dual_setup_preserves_late_catalog_and_unfinished_journal(self):
+        from soundbox.stock_first_export import initialize_connected_dual
+        options = self.dual_layout()
+        database = self.control / 'iTunes/iTunesDB'
+        recovery = self.root / '.soundbox/stock-ipod-recovery'
+
+        def observe():
+            if recovery.exists():
+                database.write_bytes(b'new owner')
+            return self.facts, 'msdos'
+
+        options['observe'] = observe
+        with self.assertRaises(FileExistsError):
+            initialize_connected_dual(self.root, self.facts, 'msdos', **options)
+        self.assertEqual(database.read_bytes(), b'new owner')
+        self.assertEqual(len(list(recovery.glob('*/plan.json'))), 1)
+        database.unlink()
+        with self.assertRaises(MissingStockDatabase):
+            initialize_connected_dual(self.root, self.facts, 'msdos', **options)
+        self.assertFalse(database.exists())
+
+    def test_dual_setup_cancel_during_journal_finishes_verified_empty_library(self):
+        from soundbox.stock_first_export import initialize_connected_dual
+        from soundbox.operation_control import checkpoint
+        options = self.dual_layout()
+        event = Event()
+
+        def current():
+            if (self.root / '.soundbox/stock-ipod-recovery').exists():
+                event.set()
+            checkpoint()
+
+        options['revalidate'] = current
+        with operation_scope(event), self.assertRaises(OperationCancelled):
+            initialize_connected_dual(self.root, self.facts, 'msdos', **options)
+        self.assertTrue(event.is_set())
+        self.assertFalse(self.snapshot().tracks)
+
     def test_add_playlist_during_initial_export_keeps_hfs_and_one_library(self):
         from soundbox.library import Playlist
         from soundbox.native_export_extension import extend_stock_export, bind_stock_successor

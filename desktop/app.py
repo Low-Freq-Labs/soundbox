@@ -7576,6 +7576,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     raise OperationCancelled('The source boundary kept changing during iPod identity inspection')
                 identity_lane_current()
             from soundbox.stock_ipod_signing_identity import ConnectedAppleIdentity, enroll_connected_stock_identity
+            identity_checked = False
             try:
                 observed_identity = ConnectedAppleIdentity(Path(dev),
                     writable=facts.writable, filesystem=device_fs(dev) or facts.filesystem_name,
@@ -7588,6 +7589,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                         usb_mode=getattr(facts, 'usb_mode', ''),
                         expected_mount_identity=identity_mount, revalidate=identity_current):
                     LOG.info('Portable iPod identity saved from connected Apple USB observation')
+                identity_checked = True
             except (OSError, ValueError, RuntimeError) as exc:
                 if isinstance(exc, OperationCancelled) or getattr(exc, 'recovery_status', '') == 'recovery required':
                     raise
@@ -7609,10 +7611,19 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 native_capture = capture_stock_ipod_native(
                     dev, include_artwork=library is not None and not pre_composite_dual)
             except MissingStockDatabase:
-                if not allow_first_export or getattr(profile, 'kind', '') != 'stock_ipod':
+                if not allow_first_export:
                     raise
-                first_export = prepare_first_export(Path(dev), facts, device_fs(dev))
-                native_capture = first_export.native
+                if pre_composite_dual and identity_checked:
+                    from soundbox.stock_first_export import initialize_connected_dual
+                    native_capture = initialize_connected_dual(
+                        Path(dev), facts, device_fs(dev), sources=identity_sources,
+                        expected_mount=identity_mount, revalidate=identity_current,
+                        observe=lambda: (device_facts(dev, resolve_signing=True), device_fs(dev)))
+                elif getattr(profile, 'kind', '') == 'stock_ipod':
+                    first_export = prepare_first_export(Path(dev), facts, device_fs(dev))
+                    native_capture = first_export.native
+                else:
+                    raise
             snapshot = read_stock_ipod_snapshot(
                 dev,
                 model_number=model,
@@ -8666,7 +8677,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if noop_result is not None:
             self._publish_ipod_export_witness(dev,noop_result)
             self._export_target_result(dev,noop_result)
-        self._set_device_progress(max(150, self.progress.value()))
+        self._set_device_progress(max(IpodExportProgress.PLAN_END, self.progress.value()))
         summary_suffix,omission_details=stock_export_summary(result)
         if not result.requires_commit:
             def complete():
@@ -8714,7 +8725,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         worker.ipod_pending_counts = IpodPendingCounts.from_plan(plan)
         self._stock_commit_worker = worker
         self._exporting = True
-        self._set_device_progress(max(150, self.progress.value()))
+        self._set_device_progress(max(IpodExportProgress.PLAN_END, self.progress.value()))
         self.cancel_btn.setVisible(False)
         self._start_pulse('Exporting')
         worker.finished.connect(
@@ -9144,7 +9155,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if noop_result is not None:
             self._publish_ipod_export_witness(dev,noop_result)
             self._export_target_result(dev,noop_result)
-        plan_end = 150 if getattr(self, '_ipod_export_progress', None) is not None else _DUAL_PLAN_PROGRESS_END
+        plan_end = IpodExportProgress.PLAN_END if getattr(self, '_ipod_export_progress', None) is not None else _DUAL_PLAN_PROGRESS_END
         self._set_device_progress(max(plan_end, self.progress.value()))
         summary = result.summary()
         if not result.requires_commit:

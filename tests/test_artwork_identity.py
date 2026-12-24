@@ -1,6 +1,7 @@
 """Generated ownership, saved-owner migration and source-ABA controls."""
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -36,6 +37,51 @@ class ArtworkIdentity(unittest.TestCase):
         self.addCleanup(area.cleanup)
         self.root = Path(area.name) / 'art'
         self.legacy = ArtCache(self.root)
+
+    def test_shared_recording_selects_manual_then_newest_without_rewriting_sources(self):
+        lib = library()
+        lib.tracks_by_id['2'] = Track('2', 'Song', 'Artist', 'file:///generated/song.wav',
+                                     source_uuid='uuid-B')
+        cache = self.legacy.for_library(lib)
+        cache.store_ok('1', result('red'), origin='auto')
+        cache.store_ok('2', result('blue'), origin='auto')
+        first = cache.canonical_image_path('1')
+        second = cache.canonical_image_path('2')
+        os.utime(first, (100, 100))
+        self.assertEqual(cache.image_path('1'), second)
+        cache.store_ok('1', result('green'))
+        os.utime(first, (100, 100))
+        self.assertEqual(cache.export_image_snapshot('2'), first.read_bytes())
+        self.assertNotEqual(first.read_bytes(), second.read_bytes())
+        selected = cache.selection_token(['2'])
+        single = cache.split_selection(selected)['2']
+        self.assertTrue(cache.selection_current(single))
+        cache.store_ok('1', result('yellow'))
+        self.assertFalse(cache.selection_current(single))
+        self.assertFalse(cache.selection_current(selected))
+        cache.store_ok('2', result('blue'))
+        os.utime(first, (100, 100))
+        self.assertEqual(cache.image_path('1'), second)
+        lib.tracks_by_id['2'].location_uri = 'file:///other/song.wav'
+        moved = cache.for_library(lib)
+        self.assertEqual(moved.image_path('1'), first)
+        self.assertEqual(moved.image_path('2'), second)
+
+    def test_shared_recording_respects_blocks_and_preserves_manual_ownership(self):
+        lib = library()
+        lib.tracks_by_id['2'] = Track('2', 'Song', 'Artist', 'file:///generated/song.wav',
+                                     source_uuid='uuid-B')
+        cache = self.legacy.for_library(lib)
+        cache.store_ok('1', result('blue'))
+        self.assertEqual(cache.status_kind('2'), 'cover')
+        self.assertEqual(cache.status_kinds(['1', '2']), {'1': 'cover', '2': 'cover'})
+        self.assertIsNone(cache.canonical_image_path('2'))
+        self.assertEqual(cache.image_path('2'), cache.image_path('1'))
+        self.assertEqual(set(cache.split_selection(cache.selection_token(['2'], manual=True))), {'2'})
+        cache.block('2')
+        self.assertIsNone(cache.image_path('2'))
+        self.assertIsNotNone(cache.image_path('1'))
+        self.assertEqual(cache.status_kinds(['1', '2']), {'1': 'cover', '2': 'blocked'})
 
     def test_same_numeric_id_and_different_source_have_independent_covers_and_blocks(self):
         a = self.legacy.for_library(library())

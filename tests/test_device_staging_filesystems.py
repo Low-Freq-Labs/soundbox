@@ -150,6 +150,44 @@ class DeviceStagingFilesystems(unittest.TestCase):
         self.assertEqual(len(snapshot.tracks), len(fixture.snapshot.tracks) + 1)
         self.assertEqual(self.stages(target), {})
 
+    def test_fresh_dual_classic_with_linked_music_folder_on_fat32(self):
+        from tests.test_dual_ipod import DualIpodSyncTests
+        from tests.test_stock_first_export import ClassicFirstExport
+        from soundbox.dual_ipod import plan_dual_ipod_sync, commit_dual_ipod_sync
+        from soundbox.stock_first_export import initialize_connected_dual
+        from soundbox.stock_ipod_info import read_stock_ipod_snapshot
+
+        empty = ClassicFirstExport()
+        empty.setUp()
+        self.addCleanup(empty.doCleanups)
+        mount = next(image['mount'] for image in self.images if image['name'] == 'fat32')
+        root = mount / self._testMethodName
+        shutil.copytree(empty.root, root)
+        empty.root = root
+        empty.control = root / 'iPod_Control'
+        initialize_connected_dual(root, empty.facts, 'msdos', **empty.dual_layout())
+        f = DualIpodSyncTests()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        rows, preferred = f.symlink_collection()
+        options = dict(model_number='MC297', filesystem='msdos', usb_family='iPod Classic',
+                       firewire_guid=empty.guid, rockbox_media_cache=f.media_cache,
+                       rockbox_art_cache=f.rockbox_art_cache, art_cache=f.art_cache,
+                       stock_art_cache=f.stock_art_cache, stock_shadow_store=f.stock_shadow_store,
+                       identity_key='generated-classic-dual', display_rows=rows)
+        plan = plan_dual_ipod_sync(f.library, [f.playlist], root, **options)
+        result = commit_dual_ipod_sync(plan)
+        self.assertFalse(result.cleanup_failures)
+        snapshot = read_stock_ipod_snapshot(root, filesystem='msdos',
+            firewire_guid=empty.guid, usb_family='iPod Classic')
+        self.assertTrue(snapshot.stock_format.signature_verified)
+        self.assertEqual([track.title for track in snapshot.tracks], ['Safe'])
+        self.assertEqual(len(list((empty.control / 'Music').rglob('*.wav'))), 1)
+        self.assertEqual((root / plan.playlists[0].relative_path).read_text().count('/iPod_Control/Music/'), 3)
+        self.assertEqual([row['source_sha256'] for row in plan.stock.shadow_artwork.values()],
+                         [hashlib.sha256(preferred.read_bytes()).hexdigest()])
+        self.assertFalse(plan_dual_ipod_sync(f.library, [f.playlist], root, **options).requires_commit)
+
     def test_empty_classic_first_export_on_journaled_hfs(self):
         from tests import test_stock_ipod_catalog as catalogs
         from soundbox import stock_ipod

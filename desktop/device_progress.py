@@ -11,6 +11,10 @@ class PhaseProgress(NamedTuple):
 class IpodExportProgress:
     """One measured transaction; only completed refresh may publish 100%."""
 
+    PLAN_END = 100
+    SONG_START = 110
+    SONG_END = 940
+
     def __init__(self, *, dual=False):
         self.dual = dual
         self.value = 0
@@ -29,8 +33,13 @@ class IpodExportProgress:
         self.batch_weight = max(1, total)
 
     def _export_value(self, local):
-        fraction = max(0, min(830, local - 160)) / 830
-        return 160 + round(830 * (self.job_completed + self.job_weight * fraction) / self.batch_weight)
+        span = 990 - self.SONG_START
+        work = max(0, min(span, local - self.SONG_START))
+        return self.SONG_START + round((span * self.job_completed + self.job_weight * work) / self.batch_weight)
+
+    @classmethod
+    def song_value(cls, fraction):
+        return cls.SONG_START + round((cls.SONG_END - cls.SONG_START) * fraction)
 
     def observe(self, stage, done, total, label):
         if type(done) is not int or type(total) is not int or done < 0 or total < 0:
@@ -38,15 +47,18 @@ class IpodExportProgress:
         fraction = min(done, total) / total if total else 0
         value = self.value
         if stage == ('iPod planning' if self.dual else 'iTunes planning') and not self.exporting:
-            value = round(150 * (self.job_completed + self.job_weight * fraction) / self.batch_weight)
+            if done and total:
+                # Show the first completed check even for a multi-thousand-song selection.
+                share = (self.job_completed + self.job_weight * fraction) / self.batch_weight
+                value = max(10, int(self.PLAN_END * share))
         elif stage == 'iPod song' and 0 < done <= total:
             self.exporting = True
             self.song, self.total, self.name = done, total, label
-            value = self._export_value(160 + round(780 * (done - 1) / total))
+            value = self._export_value(self.song_value((done - 1) / total))
         elif stage == 'iPod song work' and self.total:
-            value = self._export_value(160 + round(780 * (self.song - 1 + fraction) / self.total))
+            value = self._export_value(self.song_value((self.song - 1 + fraction) / self.total))
         elif stage == 'iPod song verified' and total:
-            value = self._export_value(160 + round(780 * fraction))
+            value = self._export_value(self.song_value(fraction))
         elif self.exporting and stage in {'iTunes artwork', 'iTunes database', 'iTunes cleanup'}:
             self.finalizing = not self.name
             base, span = {'iTunes artwork': (940, 30), 'iTunes database': (970, 10),

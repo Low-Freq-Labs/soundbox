@@ -384,6 +384,15 @@ class IpodTarget(QWidget):
         return None
 
     def _set_device_progress(self, value):
+        session = self.native_session
+        if session is not None and session.kind in {'stock', 'dual'} and not session.finishing:
+            # One snapshot owns the visible fill, including synchronous redraws.
+            if session.initial is not None and not session.stopped:
+                from .device_progress import IpodExportProgress
+                display = self.progress.presentation
+                display.preparation = max(display.preparation, min(IpodExportProgress.PLAN_END, value))
+            session.render()
+            return
         if self.native_session is not None and self.native_session.cancelled_addition:
             value = min(value, 990)
         self.progress.setRange(0, 1000)

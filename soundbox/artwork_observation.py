@@ -89,6 +89,9 @@ def changed_playlists(manifest, library, playlists, art_cache):
                 if image is None:
                     continue  # Missing local art preserves existing device covers.
                 previous = rows.get((key, track.track_id), ())
+                if not previous and hasattr(art_cache, 'recording_ids'):
+                    previous = [row for tid in art_cache.recording_ids(track.track_id)
+                                for row in rows.get((key, tid), ())]
                 if track.track_id not in digests:
                     digests[track.track_id] = image_digest(image)
                 if not previous or any(row.get('source_sha256') != digests[track.track_id]

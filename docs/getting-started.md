@@ -47,7 +47,12 @@ Native-deck failure disables playback with a diagnostic while library work remai
 Regular playlists retain authored occurrence order; Collection and intelligent
 playlists default newest first. Header sorting changes only the view.
 
-Use iPod export for an iPod and a separate USB drive for CDJ export.
+Connect a [dual-boot Classic](DEVICES.md#automatic-setup-for-a-dual-boot-classic)
+once in Apple USB mode. SoundBox prepares a verified empty FAT32 library
+automatically. No iTunes sync is needed. On a [stock-only Classic](DEVICES.md#first-export-to-an-empty-stock-only-classic),
+the first playlist export creates the library.
+
+Use a separate USB drive for CDJ export.
 Configure creates missing CDJ setup after consent without
 formatting. [DEVICES](DEVICES.md) describes media/firmware and transaction limits.
 

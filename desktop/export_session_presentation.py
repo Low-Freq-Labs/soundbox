@@ -5,6 +5,7 @@ from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen
 
 from soundbox.export_session import SessionPhase
+from .device_progress import IpodExportProgress
 from .progress import ThemeProgressBar
 from . import theme
 
@@ -20,7 +21,8 @@ class SessionView:
 
 
 class ExportSessionPresentation:
-    def __init__(self):
+    def __init__(self, *, native_ipod=False):
+        self.native_ipod = native_ipod
         self.owner = None
         self.sequence = -1
         self.view = None
@@ -42,6 +44,19 @@ class ExportSessionPresentation:
             value = None
         elif snapshot.phase == SessionPhase.COMPLETE:
             value = 1000
+        elif self.native_ipod:
+            # Reused songs belong in the counter, but only actual transfers
+            # consume the copy portion of the meter.
+            if not snapshot.has_plan:
+                value = self.preparation
+            elif not snapshot.active_ordinal:
+                value = IpodExportProgress.PLAN_END
+                if not snapshot.known_total:
+                    ordinal = 0
+            else:
+                fraction = (snapshot.active_work_done / snapshot.active_work_total
+                            if snapshot.active_work_total else 0)
+                value = IpodExportProgress.song_value((snapshot.completed + fraction) / snapshot.known_total)
         elif not snapshot.known_total:
             # All-reused selections still need the catalog result.
             ordinal = 0
@@ -52,8 +67,7 @@ class ExportSessionPresentation:
             accounted = snapshot.completed + snapshot.retained_tracks + fraction
             value = min(990, round(1000 * accounted / total))
         # CDJ measures source staging and device checks before the first copy.
-        # These do not count as transferred tracks. Other sessions start at zero.
-        if self.preparation and value is not None and snapshot.phase != SessionPhase.COMPLETE:
+        if not self.native_ipod and self.preparation and value is not None and snapshot.phase != SessionPhase.COMPLETE:
             value = min(990, self.preparation + (1000 - self.preparation) * value // 1000)
         self.view = SessionView(f'{ordinal}/{total}', snapshot.current_filename,
             value, '' if value is None else f'{value // 10}%', recalculating, snapshot.errors)

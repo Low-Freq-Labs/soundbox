@@ -47,7 +47,7 @@ class NativeExportSession:
     def __init__(self, target, kind, capture):
         self.target = target
         from .export_session_presentation import ExportSessionPresentation
-        target.progress.presentation = ExportSessionPresentation()
+        target.progress.presentation = ExportSessionPresentation(native_ipod=True)
         self.kind = kind
         self.source = capture.source
         self.model = ExportSession(self.source, (target.path, target.identity.mount_epoch), 'ipod')

@@ -1,6 +1,6 @@
-# Installed SoundBox 251
+# Installed SoundBox 253
 
-Personal build 251 is installed at `/Applications/Soundbox.app`. Build 191 remains
+Personal build 253 is installed at `/Applications/Soundbox.app`. Build 191 remains
 the accepted ground-zero baseline. Guarded installation preserved canonical state,
 referenced records, preferences, permissions and the icon. Normal launch loaded
 3,284 tracks and 86 playlists. The executable and native deck mapped from
@@ -37,6 +37,9 @@ and saved results first when Likes are available. More offers online comparisons
 Matching checks uploader and editor credits, version labels and part numbers.
 Choose cover art displays liked matches first and wraps previews to fit the
 window. Existing artwork choices remain protected.
+Visible rekordbox entries that resolve to one recording share the displayed
+cover across Collection and export. Manual choices take priority. Each record
+keeps its own original artwork, cues and native path.
 The install check verified saved curation and startup. It did not perform a live
 cover replacement or test online search accuracy.
 
@@ -59,11 +62,15 @@ cover replacement or test online search accuracy.
   moving RGB or BLUE pose at the held sample. An immediate grab after a seek
   or reload ignores earlier frames. Keyboard and mouse holds share cue and
   jump controls without releasing the other input prematurely.
-- [iPods](DEVICES.md) use their firmware-specific route. On a confirmed blank stock
+- [iPods](DEVICES.md) use their firmware-specific route. On a confirmed blank stock-only
   Classic, the first music export creates the music database and the first
   cover creates the artwork database. Stock export supports HFS+ and FAT32.
-  Only generic USB drives
-  offer [CDJ export](cdj-usb-export.md). Existing CDJ files on iPods stay untouched.
+  On an empty FAT32 dual-boot Classic, one Apple USB connection saves the
+  hardware ID and initializes the signed music library without a prompt.
+  Rockbox connections verify the catalog against the saved ID.
+  Only generic USB drives offer [CDJ export](cdj-usb-export.md). Existing CDJ files on iPods stay untouched.
+- Stock and dual-boot iPods use the first 10% for planning. The first
+  transfer starts at 11%. Reused tracks still count toward the total.
 - Up to five devices can export concurrently. Adding playlists extends the
   active session. Completion requires readback and durable acknowledgement.
   Cancel can preserve a verified subset. iPods retain the full request for Sync.
@@ -71,23 +78,23 @@ cover replacement or test online search accuracy.
 
 ## Qualification and limits
 
-The complete render gate passed 8,890 cases including 163 Cocoa cases.
-All 13 fault checks detected their intended failures. First export passed on
-disposable HFS+ images and a physical stock iPod Classic with Journaled HFS+.
-After eject and reconnect, both database hashes matched the export. All 55
-exported files matched their recorded sizes, and every track linked to all
-three thumbnail formats. The iPod recorded playback and SoundBox reported
-the linked playlist up to date. All 38 omissions matched the stock WAV limits.
+The complete render gate passed 8,903 cases including 164 Cocoa cases.
+All 13 fault checks detected their intended failures.
+A disposable FAT32 image passed dual-boot setup and export with a linked
+folder and a direct path to one test recording. Readback verified the signed
+Apple catalog, shared audio and Rockbox playlist. A repeat sync had no changes.
+No physical iPod was mounted at launch. The original large export has yet to
+be retried on the installed build.
 
 Intermittent presentation gaps remain unresolved.
 Rapid edits on two-hour grids can queue previews for several seconds.
 Sustained metadata saves still produced event gaps up to 113 ms in stress tests.
 
 The personal package passed composition, signing, private path inventory
-and isolated native, process, SQL and AES checks. Build 251 was packaged
-from base revision `4fbf68c` with local changes. Its runtime source fingerprint
-is `676258d1dbcd62e1b59d8e8aee5cf454533e9e6703a9349d0fe9f7feae6d40cf`.
-The local installation receipt is in `build/source-review/install251`.
+and isolated native, process, SQL and AES checks. Build 253 was packaged
+from base revision `65896c0` with local changes. Its runtime source fingerprint
+is `0a0f58f4427fe14386faf9d539dd55212505683d3b93bce6a22ea87a7e67e5b0`.
+The local installation receipt is in `build/source-review/install253`.
 
 Preserve the older partial-cancel recovery evidence. A remount may change the
 filesystem device number. A matching directory number and old committed plan

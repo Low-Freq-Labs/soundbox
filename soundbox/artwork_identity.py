@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -48,6 +49,25 @@ def _bindings(library) -> dict[str, tuple[str, ...]]:
     return {str(tid): track_identity(track) for tid, track in library.tracks_by_id.items()}
 
 
+def _shared_recordings(library) -> dict[str, tuple[str, ...]]:
+    """Use the adapter's normalized location without following links on the GUI."""
+    if library.source_kind != 'rekordbox-db':
+        return {}
+    groups: dict[str, list[str]] = {}
+    for tid, track in library.tracks_by_id.items():
+        if track.source_uuid and track.location_uri.startswith('file:') and tid not in library.hidden_ids:
+            groups.setdefault(track.location_uri, []).append(tid)
+    shared = {}
+    for ids in groups.values():
+        if len(ids) < 2:
+            continue
+        if len({library.tracks_by_id[tid].source_uuid for tid in ids}) != len(ids):
+            continue  # Historical aliases of the same native identity remain independent.
+        members = tuple(sorted(ids))
+        shared.update(dict.fromkeys(members, members))
+    return shared
+
+
 class BoundArtCache(ArtCache):
     """A logical-ID view whose persistent rows/files belong to frozen songs.
 
@@ -58,6 +78,7 @@ class BoundArtCache(ArtCache):
     def __init__(self, root: Path, library, *, read_only=False):
         self.source_identity = source_identity(library)
         self._bindings = _bindings(library)
+        self._shared = _shared_recordings(library)
         self.source_key = _digest(self.source_identity)
         # Logical aliases own separate choices. Including their stable ID on
         # every key avoids rekeying an existing song when an alias appears.
@@ -81,12 +102,81 @@ class BoundArtCache(ArtCache):
         except KeyError:
             raise ValueError('Artwork song is outside the captured library') from None
 
+    def recording_ids(self, track_id: str) -> tuple[str, ...]:
+        return self._shared.get(track_id, (track_id,))
+
+    def _display_owner(self, tid, exclusions, *, status_only=False):
+        """Share a displayed picture only. Never transfer stored artwork ownership."""
+        from .art_sources import excluded_source
+        if tid not in self._shared:
+            return tid
+        candidates = []
+        for member in self._shared[tid]:
+            entry = self.index.get(member) or {}
+            if entry.get('status') == 'blocked' or excluded_source(
+                    url=entry.get('src', ''), excluded_accounts=exclusions):
+                return tid
+            if entry.get('status') != 'ok':
+                continue
+            # Status batches need only the winning kind and stay free of JPEG I/O.
+            modified = 0
+            if not status_only:
+                path = self._image_file(member, entry.get('ext', 'jpg'))
+                try:
+                    modified = path.stat().st_mtime_ns
+                except FileNotFoundError:
+                    continue
+            candidates.append((entry.get('origin') == 'manual', not self._is_avatar(entry),
+                               modified, member))
+        return max(candidates)[-1] if candidates else self._shared[tid][0]
+
+    @_art_read
+    def image_path(self, track_id: str) -> Path | None:
+        if track_id in self._shared:
+            track_id = self._display_owner(track_id, self.source_exclusions())
+        return super().image_path(track_id)
+
+    @_art_read
+    def status_kind(self, track_id: str) -> str:
+        if track_id in self._shared:
+            track_id = self._display_owner(track_id, self.source_exclusions(), status_only=True)
+        return super().status_kind(track_id)
+
+    @_art_read
+    def status_kinds(self, track_ids) -> dict[str, str]:
+        if not self._shared:
+            return super().status_kinds(track_ids)
+        ids = tuple(track_ids)
+        exclusions = self.source_exclusions()
+        owners = {tid: self._display_owner(tid, exclusions, status_only=True) for tid in ids}
+        kinds = super().status_kinds(owners.values())
+        return {tid: kinds[owner] for tid, owner in owners.items()}
+
+    @_art_read
+    def selection_token(self, track_ids, *, manual=False) -> ArtworkSelection:
+        if self._shared and not manual:
+            track_ids = (member for tid in track_ids for member in self.recording_ids(tid))
+        return super().selection_token(track_ids, manual=manual)
+
+    @_art_read
+    def split_selection(self, token: ArtworkSelection) -> dict[str, ArtworkSelection]:
+        singles = super().split_selection(token)
+        if token._manual or not self._shared:
+            return singles
+        # Each per-track export fence must also cover the other possible images.
+        grouped = dict(singles)
+        for tid in self._shared.keys() & singles.keys():
+            peers = [singles[member] for member in self._shared[tid]]
+            edge = next((peer for peer in peers if peer._edge_seed), singles[tid])
+            grouped[tid] = replace(edge, _rows=tuple(peer._rows[0] for peer in peers))
+        return grouped
+
     @_art_read
     def for_library(self, library):
         if (not self._retired and self._generation == self._area.generation
                 and self._revision == self._area.art_revision
                 and source_identity(library) == self.source_identity
-                and _bindings(library) == self._bindings):
+                and _bindings(library) == self._bindings and _shared_recordings(library) == self._shared):
             return self
         current = BoundArtCache(self.root, library, read_only=self.read_only)
         if (not self._retired and self._generation == self._area.generation
@@ -103,7 +193,7 @@ class BoundArtCache(ArtCache):
                 or source_identity(library) != self.source_identity):
             return False
         bindings = _bindings(library)
-        if not self._bindings.items() <= bindings.items():
+        if not self._bindings.items() <= bindings.items() or _shared_recordings(library) != self._shared:
             return False
         added = bindings.keys() - self._bindings.keys()
         if not added:
@@ -128,7 +218,7 @@ class BoundArtCache(ArtCache):
     @_art_read
     def observation_view(self, library=None):
         if library is not None and (source_identity(library) != self.source_identity
-                or _bindings(library) != self._bindings):
+                or _bindings(library) != self._bindings or _shared_recordings(library) != self._shared):
             raise ValueError('Artwork observation belongs to a different source or song binding')
         return super().observation_view(library)
 
@@ -140,6 +230,7 @@ class BoundArtCache(ArtCache):
                 or old.source_identity != self.source_identity
                 or not old.selection_current(previous)
                 or any(old._bindings.get(row[0]) != self._bindings.get(row[0])
+                       or old._shared.get(row[0]) != self._shared.get(row[0])
                        or row[0] not in self._bindings for row in previous._rows)):
             return None
         current = self.selection_token((row[0] for row in previous._rows), manual=previous._manual)

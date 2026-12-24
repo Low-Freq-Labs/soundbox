@@ -173,6 +173,84 @@ class NativeTargetIntegration(unittest.TestCase):
         self.assertEqual(self.window._stock_view_warming, set())
         self.assertTrue(self.window.eject_btn.isEnabled())
 
+    def test_dual_classic_apple_connection_prepares_rockbox_without_export(self):
+        self._connect_empty_dual(existing_identity=True)
+
+    def test_dual_classic_first_connection_enrolls_and_initializes_together(self):
+        self._connect_empty_dual(existing_identity=False)
+
+    def _connect_empty_dual(self, *, existing_identity):
+        import struct
+        from soundbox.device_profile import inspect_device
+        from soundbox.stock_ipod_signing_identity import resolve_stock_signing_identity
+
+        path = self.paths[0]
+        root = Path(path)
+        control = root / 'iPod_Control'
+        control.rename(self.fixture.base / 'unused-control')
+        for folder in ('Device', 'iTunes', 'Tones', 'Music/F00', 'Music/F49'):
+            (control / folder).mkdir(parents=True)
+        (root / '.rockbox').mkdir()
+        protected = [root / '.rockbox/config.cfg', *(control / 'iTunes' / name
+                     for name in ('iTunesControl', 'iTunesPrefs', 'iTunesPrefs.plist'))]
+        for item in protected:
+            item.write_bytes(b'original')
+        guid = '0011223344556677'
+        self.facts[path] = replace(self.facts[path], model_number='', usb_mode='apple',
+            usb_family='iPod Classic', firmware_version='2.0.5', usb_serial=guid, firewire_guid=guid)
+        w = self.window
+        database = control / 'iTunes/iTunesDB'
+        identity = root / '.soundbox/ipod-identity.txt'
+        if existing_identity:
+            identity.parent.mkdir(exist_ok=True)
+            identity.write_text(json.dumps(dict(profile='soundbox-ipod-identity-v1', firewire_guid=guid)))
+            sidecar = identity.with_name('._ipod-identity.txt')
+            metadata = struct.pack('>II16sHIII', 0x51607, 0x20000, b'Mac OS X', 1, 9, 38, 1) + b'x'
+            for companion in (sidecar, control / '._Music', control / 'Music/._F00',
+                              control / 'iTunes/._iTunesPrefs'):
+                companion.write_bytes(metadata)
+                protected.append(companion)
+        else:
+            self.assertFalse(identity.exists())
+
+        preserved = {item: item.read_bytes() for item in protected}
+
+        def connect():
+            profile = inspect_device(root, 'msdos', firewire_guid=guid)
+            w._device_profiles[path] = profile
+            w._usb_device_rows[path] = (root.name, self.facts[path].free_bytes, None, profile)
+            completed = []
+            self.manager.read(path, profile, after_result=completed.append)
+            self.until(lambda: bool(completed))
+            self.assertEqual(completed, [None], self.messages)
+            return w._stock_view_cache[path][0]
+
+        with mock.patch('desktop.app.QMessageBox.question', side_effect=AssertionError('unexpected prompt')):
+            initial = connect()
+            self.assertEqual(json.loads(identity.read_bytes())['firewire_guid'], guid)
+            self.assertFalse(initial.tracks)
+            self.assertIsNone(initial.first_export)
+            self.assertTrue(initial.stock_format.writable)
+            self.assertFalse((root / '.soundbox/manifest.json').exists())
+            self.assertEqual({item: item.read_bytes() for item in protected}, preserved)
+            journal, = (root / '.soundbox/stock-ipod-recovery').glob('*/plan.json')
+            self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'committed')
+            before = database.read_bytes(), database.stat().st_ino
+            self.assertEqual(connect().identity_key, initial.identity_key)
+            candidate = resolve_stock_signing_identity(root, preferences_path=self.fixture.base / 'no-prefs')
+            self.assertEqual(candidate, guid)
+            self.facts[path] = replace(self.facts[path], usb_mode='rockbox', usb_serial='ROCKBOX',
+                                       firewire_guid=candidate)
+            w._stock_view_cache.pop(path)
+            self.assertTrue(connect().stock_format.writable)
+            self.assertEqual(before, (database.read_bytes(), database.stat().st_ino))
+        w._begin_dual_ipod_sync(path, [self.fixture.playlist], preconfirmed=True, confirmed=True)
+        target = self.manager.get(path)
+        self.until(lambda: target.request is None and not target.busy and target.result is not None)
+        self.assertNotIsInstance(target.result, Exception, self.messages)
+        self.assertTrue((root / '.soundbox/manifest.json').is_file())
+        self.assertEqual(len(w._stock_view_cache[path][0].tracks), 2)
+
     def test_empty_hfs_classic_first_export_and_followup_use_real_desktop_route(self):
         from soundbox.device_profile import inspect_device
         from soundbox.stock_ipod_capture import capture_stock_ipod_native

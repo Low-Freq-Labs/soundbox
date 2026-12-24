@@ -336,6 +336,9 @@ class TrackInfoMixin:
 
     def _refresh_info_artwork(self,track_ids):
         ids=set(track_ids)
+        recording_ids = getattr(getattr(self, 'art_cache', None), 'recording_ids', None)
+        if recording_ids is not None:
+            ids = {member for tid in ids for member in recording_ids(tid)}
         for dialog in self.findChildren(TrackInfoDialog):
             if (dialog._desktop_artwork and dialog.row.get('id') in ids and not dialog._owner.stopping
                     and (dialog._artwork_scope is self.art_cache.scope_owner

@@ -119,7 +119,7 @@ class StockProgressUI(unittest.TestCase):
                     worker, release = self.start(work, stock=stock)
                     try:
                         self.until(lambda:len(seen)==len(rows))
-                        self.assertEqual(seen,[0,0,160,355,550,745,940,940,955,970,980,990])
+                        self.assertEqual(seen,[0,0,110,318,525,732,940,940,955,970,980,990])
                         self.assertEqual(seen,sorted(seen))
                         self.assertNotIn(1000,seen)
                         self.assertEqual(worker.ipod_export_progress.name,'Actual title.wav')
@@ -193,7 +193,7 @@ class StockProgressUI(unittest.TestCase):
         footer.layout().activate()
         self.assertEqual(host.status_label.text(),'1/2 '+name)
         self.assertFalse(host._pulse_timer.isActive())
-        self.assertEqual(host.progress.value(),160)
+        self.assertEqual(host.progress.value(),110)
         self.assertTrue(host.status_count_label.isHidden());self.assertFalse(host.cancel_btn.isHidden())
         self.assertLess(host.status_label.width(),host.status_label.fontMetrics().horizontalAdvance(host.status_label.text()))
         self.assertEqual(footer.width(),640)
@@ -201,9 +201,9 @@ class StockProgressUI(unittest.TestCase):
         self.assertLessEqual(host.cancel_btn.geometry().right(),host.status_label.geometry().left())
         next_bytes.set();self.until(lambda:str(256*1024*1024) in host.status_label.toolTip())
         self.assertEqual(host.status_label.text(),'1/2 '+name)
-        self.assertEqual(host.progress.value(),160)
+        self.assertEqual(host.progress.value(),110)
         self.assertEqual((host.progress.geometry(),host.cancel_btn.geometry()),controls)
-        next_phase.set();self.until(lambda:host.progress.value()==355)
+        next_phase.set();self.until(lambda:host.progress.value()==318)
         self.assertEqual(host.status_label.text(),'1/2 '+name)
         release.set();self.until(lambda:host._stock_commit_worker is None);footer.hide()
 
@@ -239,7 +239,7 @@ class StockProgressUI(unittest.TestCase):
                     _worker,release=self.start(work,owner_name='_stock_plan_worker',intent=intent)
                     try:
                         self.until(lambda:len(seen)==6)
-                        expected=[0]*6 if intent=='plan-catalog-probe' else [38,75,112,150,150,150]
+                        expected=[0]*6 if intent=='plan-catalog-probe' else [25,50,75,100,100,100]
                         self.assertEqual([row[0] for row in seen],expected)
                         self.assertTrue(all(word=='Planning iPod' and hidden for _,word,hidden in seen))
                         self.assertNotIn('song.wav',host.status_label.text())
@@ -293,23 +293,36 @@ class StockProgressUI(unittest.TestCase):
             self.until(lambda:'Acquiring source' in seen,timeout=5)
             self.assertEqual(host._pulse_word,'Planning iPod')
             self.assertTrue(host.status_count_label.isHidden());self.assertEqual(host.progress.value(),0)
-            finish_capture.set();self.until(lambda:host.progress.value()==30)
+            finish_capture.set();self.until(lambda:host.progress.value()==20)
             release.set();self.until(lambda:host._stock_plan_worker is None)
         self.assertEqual(source.read_bytes(),payload)
         self.assertFalse(list((self.root/'staging').iterdir()));footer.hide()
+
+    def test_large_dual_plan_moves_on_first_check_then_waits_for_the_first_song(self):
+        from desktop.device_progress import IpodExportProgress
+        meter = IpodExportProgress(dual=True)
+        total = 2437 * 2 + 4
+        for done, expected in ((0, 0), (1, 10), (total // 2, 50), (total - 1, 99), (total, 100)):
+            self.assertEqual(meter.observe('iPod planning', done, total, ''), 'Planning iPod')
+            self.assertEqual(meter.value, expected)
+        meter.begin_export()
+        meter.observe('Checking iPod files', 1, 1, '')
+        self.assertEqual(meter.value, 100)
+        meter.observe('iPod song', 1, 2437, 'First.wav')
+        self.assertEqual(meter.value, 110)
 
     def test_queued_job_metadata_cannot_consume_the_remaining_jobs_progress(self):
         from desktop.device_progress import IpodExportProgress
         progress=IpodExportProgress(dual=True)
         progress.configure_job(0,5,10)
         self.assertEqual(progress.observe('iPod planning',1,2,'Hidden.wav'),'Planning iPod')
-        self.assertEqual(progress.value,38)
+        self.assertEqual(progress.value,25)
         progress.begin_export()
         progress.observe('iPod song',1,1,'First.wav')
         progress.observe('iPod song verified',1,1,'First.wav')
         progress.observe('iTunes cleanup',1,1,'')
         first=progress.value
-        self.assertEqual(first,575)
+        self.assertEqual(first,550)
         progress.configure_job(5,5,10)
         self.assertEqual(progress.observe('iPod planning',1,1,'Hidden second.wav'),'1/1 First.wav')
         self.assertEqual(progress.value,first)
@@ -346,7 +359,7 @@ class StockProgressUI(unittest.TestCase):
                 h._flash_status.assert_not_called()
                 self.assertEqual((progress.job_weight,progress.batch_weight),(5,10))
                 progress.observe('iTunes cleanup',1,1,'')
-                self.assertEqual(progress.value,575)
+                self.assertEqual(progress.value,550)
         footer.hide()
 
     def test_completed_status_and_ready_timer_cannot_replace_successor_or_attention(self):

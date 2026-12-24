@@ -114,6 +114,11 @@ artist name. Handle matching does not verify ownership or change artist tags.
 requires approval and keeps the original available for undo. SoundCloud access
 reads metadata and images only. It never changes the connected account.
 
+If two rekordbox entries point to the same audio file through a folder symlink
+and a direct path, Collection and export can [share one cover](DEVICES.md#shared-recordings-and-cover-art).
+A manual choice takes priority over automatic artwork. The original images
+remain attached to their individual entries.
+
 Connecting does not clear misses, blocks or manual artwork and does not force a
 library-wide fetch. Automatic artwork is an independent option, initially off.
 Per-track Fetch and Choose stay explicit. Source-policy exclusions apply across
