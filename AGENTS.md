@@ -95,3 +95,29 @@ behavior guides with code. Keep only the current baseline in HANDOFF and session
 scope in NEXT_SESSION; do not create timelines, archives or speculative task lists.
 AGENTS.md and CLAUDE.md must remain byte-identical. Private acquisition workflows
 stay outside the repository.
+
+## Pull-request workflow
+
+1. Fetch origin and start each task on a dedicated branch from the latest
+   `origin/main`. Preserve unrelated work. Never commit or push directly to
+   main, force-push main, delete main or bypass repository rules.
+2. Validate reported findings against current behavior, evidence and runtime
+   contracts before implementing any fix. Keep audit preparation separate
+   from authorized remediation. Group related changes by failure mode.
+3. Run applicable regression, recovery and release checks above. Record the
+   exact scope and limitations. Hosted PR checks cover a portable subset.
+4. With commit and push authorization, push only the task branch and open a
+   pull request targeting main. Include the reason, scope, validation and risks.
+   Keep sensitive findings and all audit evidence local and Git-ignored.
+5. Obtain an actual CodeRabbit review of the latest changes. If automatic
+   review is skipped, comment `@coderabbitai review` on the ready PR. A status,
+   walkthrough or rate-limit notice alone does not establish review.
+6. Verify review feedback, address legitimate issues, document disagreements
+   and resolve conversations. Repeat affected checks and required gates after
+   changes. Request another review when needed to cover the final revision.
+7. Obtain Sonny's explicit approval for the reviewed revision before merging.
+   Wrap-up authorizes the branch and PR only. New changes require fresh approval.
+8. After an approved merge, reconcile the private CodeAnt backlog against the
+   merged SHA and verify fixes by rescanning under the
+   [review procedure](CONTRIBUTING.md#review-and-verification). Keep
+   unverified items open. Never infer closure from missing scanner output.

@@ -1,0 +1,49 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+enable_free_tier: true
+reviews:
+  profile: assertive
+  auto_approvals:
+    enabled: false
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+  review_status: true
+  review_progress: true
+  commit_status: true
+  fail_commit_status: true
+  path_instructions:
+    - path: "**/*"
+      instructions: >-
+        Follow AGENTS.md and docs/runtime-contracts.md. Prioritize correctness,
+        security, data integrity, reliability, performance, concurrency, device
+        compatibility and test quality. Describe a concrete failure mode and
+        a regression check. Never quote credentials or private source data.
+    - path: "soundbox/**"
+      instructions: >-
+        Check source ownership, path containment, cancellation, rollback, durable
+        publication and readback. Preserve media originals and compatibility with
+        stock iPod, Rockbox, rekordbox and CDJ formats.
+    - path: "desktop/**"
+      instructions: >-
+        Check Qt thread affinity, reentrancy, queued results after teardown,
+        responsiveness, first-frame readiness and preservation of pending edits.
+    - path: "native/**"
+      instructions: >-
+        Check real-time deadlines, resource lifetime, bounds, buffer ownership,
+        CPU and Metal layout agreement and ABI compatibility.
+    - path: "tests/**"
+      instructions: >-
+        Check isolation from real libraries and devices, assertions on actual
+        behavior, deterministic synchronization and recovery coverage.
+    - path: ".github/workflows/**"
+      instructions: >-
+        Check least privilege, pinned actions, fork safety, status reporting and
+        isolation of protected offline inputs from untrusted changes.
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+      - "docs/runtime-contracts.md"

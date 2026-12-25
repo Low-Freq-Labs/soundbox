@@ -1,0 +1,54 @@
+name: SoundBox pull request
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soundbox-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    name: SoundBox portable regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Check repository boundaries and local audit isolation
+        run: |
+          set -euo pipefail
+          if [[ -n "$(git ls-files -- .audit)" ]]; then
+            echo "::error::Tracked audit evidence is prohibited."
+            exit 1
+          fi
+          git check-ignore -q --no-index .audit/codeant/REVIEW_HANDOFF.md
+          python -B -S scripts/check_layout.py
+      - name: Check Python and shell syntax
+        run: |
+          set -euo pipefail
+          python -B -S - <<'PY'
+          from pathlib import Path
+          import subprocess
+
+          for name in subprocess.check_output(
+              ["git", "ls-files", "-z", "*.py", "Soundbox.spec"]
+          ).decode().split("\0"):
+              if name:
+                  compile(Path(name).read_bytes(), name, "exec")
+          PY
+          git ls-files -z '*.sh' | xargs -0 -n 1 bash -n
+      - name: Exercise layout, device ownership, export sessions and state paths
+        run: >-
+          python -B -S -m unittest
+          tests.test_layout tests.test_device_operations
+          tests.test_export_session tests.test_state_path_overlap
