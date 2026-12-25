@@ -114,6 +114,9 @@ def device_failure_outcome(error,*,phase='unknown',committed=False,earlier_expor
     """Only transaction evidence establishes a commit or completed rollback."""
     if committed or getattr(error,'committed',False):
         return 'Device changes were committed; the operation did not finish.'
+    if getattr(error, 'device_write_interrupted', False):
+        return ('Keep the recovery files. Eject normally and check the device connection. '
+                'After reconnecting, use Sync to verify existing copies and finish the pending playlists.')
     recovery=getattr(error,'__dict__',{}).get('recovery_status')
     if earlier_exports_saved and (phase=='plan' or recovery=='not needed'):
         return 'This queued job made no device changes. Earlier exports remain saved.'
@@ -394,6 +397,9 @@ class ExportSelectionMixin:
                         or (self._device_mount_tokens.get(target['path'], 0), facts.volume_uuid)
                         != (target['token'], target['uuid'])):
                     self._flash_status('A selected iPod changed; choose the connected target again', 15)
+                    continue
+                from .ipod_playlist_preview import handle_pending_export
+                if handle_pending_export(self, target['path'], target['kind'], selected):
                     continue
                 if target['kind'] == 'stock_ipod':
                     self._begin_stock_ipod_sync(target['path'], selected)

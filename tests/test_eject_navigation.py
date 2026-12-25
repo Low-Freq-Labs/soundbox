@@ -43,6 +43,118 @@ class EjectNavigation(unittest.TestCase):
     def select(self,name,role=''):
         item=self.row(name,role);self.w.device_tree.setCurrentItem(item);self.w._on_device_click(item,0)
 
+    def test_selecting_preloaded_ipod_keeps_ready_until_export(self):
+        w = self.w
+        target = w._native_device_exports().get(self.paths['SONNY'])
+        w._set_status_text('Ready', force=True)
+        self.select('SONNY')
+        footer = w._device_export_footer
+        self.assertEqual(footer.stack.visible_panels, (footer.legacy,))
+        self.assertEqual(w.status_label.text(), 'Ready')
+        footer.begin(target.footer_key)
+        self.assertEqual(footer.stack.visible_panels, (target.footer_panel,))
+        self.select('FIRST')
+        self.assertEqual(footer.stack.visible_panels, (target.footer_panel,))
+        footer.finish(target.footer_key, completed=True)
+        footer._retire_completion(target.footer_key, footer.completions[target.footer_key])
+        self.select('SONNY')
+        self.assertEqual(footer.stack.visible_panels, (footer.legacy,))
+
+    def test_cancelled_export_returns_to_ready_and_stays_idle_on_reselection(self):
+        w = self.w
+        target = w._native_device_exports().get(self.paths['SONNY'])
+        self.select('SONNY')
+        footer = w._device_export_footer
+        key = target.footer_key
+        footer.begin(key)
+        target.status_label.setText('Export cancelled')
+        footer.finish(key)
+        self.assertEqual(footer.stack.visible_panels, (target.footer_panel,))
+        footer._retire_completion(key, footer.completions[key])
+        self.select('SONNY')
+        self.assertEqual(footer.stack.visible_panels, (footer.legacy,))
+
+    def test_click_during_connection_poll_waits_for_join(self):
+        self.check_poll_eject(replace_mount=False)
+
+    def test_connection_poll_cannot_eject_replacement(self):
+        self.check_poll_eject(replace_mount=True)
+
+    def test_connection_poll_cannot_eject_new_sibling_partition(self):
+        self.check_poll_eject(replace_mount=False, new_partition=True)
+
+    def test_first_eject_survives_failed_refresh_and_failing_discovery(self):
+        w = self.w
+        target = w._native_device_exports().get(self.paths['SONNY'])
+        footer = w._device_export_footer
+        footer.begin(target.footer_key)
+        target.status_label.setText('Final refresh failed')
+        footer.finish(target.footer_key, failed=True)
+        self.check_poll_eject(replace_mount=False, failed_read=True)
+
+    def check_poll_eject(self, *, replace_mount, new_partition=False, failed_read=False):
+        from threading import Event
+        from time import monotonic
+        from soundbox.device_operations import DeviceSessionIdentity
+
+        w = self.w
+        path = self.paths['SONNY']
+        w._mount_snapshot = tuple((target, n, 1, f'/dev/disk{n}s1')
+                                  for n, target in enumerate(self.paths.values(), 20))
+        connections = w._device_connections = DeviceConnections(w)
+        signatures = connections._kernel_rows()
+        connections._known_signatures.update(signatures)
+        self.enterContext(mock.patch.object(connections, 'schedule'))
+        current = w._mount_snapshot
+        if new_partition:
+            current += (('/synthetic/new', 12, 1, '/dev/disk21s2'),)
+        # The periodic main-window poll and the eject recheck observe the same fixture.
+        self.enterContext(mock.patch('desktop.app.mounted_volume_snapshot', return_value=current))
+        self.enterContext(mock.patch('desktop.device_browser.mounted_volume_snapshot', return_value=current))
+        warning = self.enterContext(mock.patch('desktop.device_browser.QMessageBox.warning'))
+        process = Process(w)
+        self.enterContext(mock.patch('desktop.device_browser.QProcess', return_value=process))
+        entered, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def poll(**kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('Probe was never released')
+            if failed_read:
+                raise OSError(5, 'Input/output error')
+            return []
+
+        self.enterContext(mock.patch('desktop.devices.list_devices', side_effect=poll))
+        self.enterContext(mock.patch('desktop.devices.discovery_needs_retry', return_value=False))
+        connections._start_probe(path, signatures[path])
+        worker = connections.discovery[path]
+        self.assertTrue(entered.wait(2))
+        self.select('SONNY')
+        self.assertTrue(w.eject_btn.isEnabled())
+        w.eject_btn.click()
+        warning.assert_not_called()
+        self.assertEqual(w._pulse_word, 'Waiting to eject')
+        self.assertEqual(w._device_coordinator.eject_pending, path)
+        self.assertFalse(w.eject_btn.isEnabled())
+        if replace_mount:
+            w._device_coordinator.disconnect(path)
+            w._device_coordinator.observe(DeviceSessionIdentity(path, Path(path).stat().st_dev))
+        release.set()
+        self.assertTrue(worker.wait(5000))
+        self.assertFalse(process.calls)
+        deadline = monotonic() + 3
+        while not process.calls and w._device_coordinator.eject_pending:
+            self.app.processEvents()
+            self.assertLess(monotonic(), deadline)
+        self.assertNotIn(path, w._device_coordinator.probe_claims)
+        if replace_mount or new_partition:
+            self.assertFalse(process.calls)
+            self.assertFalse(w._device_coordinator.eject_paths)
+        else:
+            self.assertEqual(process.calls, [('diskutil', ['eject', path])])
+            process.finished.emit(0, 0)
+
     def detach_while_ejecting(self, name, role=''):
         window = self.w
         path = self.paths[name]

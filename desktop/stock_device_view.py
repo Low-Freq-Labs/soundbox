@@ -720,7 +720,7 @@ class StockIpodPages(QWidget):
             QTreeWidgetItem(tree, [label, shown])
 
     def set_export_counts(self, counts, *, attachment):
-        """Patch only tagged pending dashboard rows under the captured mount owner."""
+        """Keep pending counts in the diagnostic tree, separate from the device overview."""
         previous = getattr(self, '_export_counts_attachment', None)
         if counts is None:
             if previous is not None and previous != attachment:
@@ -748,7 +748,6 @@ class StockIpodPages(QWidget):
                 item.setData(0, Qt.UserRole + 20, 'pending-export')
             elif item.text(1) != value:
                 item.setText(1, value)
-        self.overview.set_pending(rows)
         self._export_counts_attachment = attachment if counts is not None else None
         return True
 

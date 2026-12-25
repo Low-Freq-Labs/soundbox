@@ -158,10 +158,21 @@ class IpodPendingCounts:
         self._verified_new = {name:set() for name in self._new}
         self._verified_updates = {name:set() for name in self._new}
         self.unmeasured = frozenset(unmeasured)
+        self._recovery = {path: (kind, name) for kind, path, _, name in unmeasured}
         for kind, path, updated, _name in (*self.steps, *unmeasured):
             bucket = self._updates if updated else self._new
             bucket[kind].add(path)
             bucket['managed'].add((kind, path))
+
+    @classmethod
+    def for_display(cls, plan):
+        """Keep optional page counts independent of writer admission and verification."""
+        import logging
+        try:
+            return cls.from_plan(plan)
+        except Exception:
+            logging.getLogger('soundbox').exception('Could not display pending iPod counts')
+            return None
 
     @classmethod
     def from_plan(cls, plan):
@@ -179,12 +190,14 @@ class IpodPendingCounts:
                 for item in items:
                     if item.kind == 'rockbox-media':
                         steps.append(('rockbox', str(item.relative_path), updated, item.source.name))
+            after = json.loads(plan.manifest_payload)
             for item in plan.file_adoptions:
                 if item.kind == 'rockbox-media':
-                    unmeasured.append(('rockbox', str(item.relative_path), False, item.source.name))
+                    path = item.relative_path.as_posix()
+                    source = after['files']['/' + path].get('source', path)
+                    unmeasured.append(('rockbox', path, False, Path(source).name))
             artwork_names.update(Path(item.relative_path).name for item in plan.artwork_copies)
             before = json.loads(plan.manifest_payload_before) if plan.manifest_payload_before else None
-            after = json.loads(plan.manifest_payload)
             def counts(value):
                 if value is None:
                     return dict(managed=0, itunes=0, rockbox=0, playlists=0)
@@ -206,7 +219,17 @@ class IpodPendingCounts:
     def observe(self, stage, done, total, label):
         """Return whether a displayed count/activity changed; duplicates are harmless."""
         before = (self.activity, len(self._verified))
-        if stage == 'iPod song':
+        if stage in {'iPod recovery verified', 'iPod recovery copy'}:
+            if label not in self._recovery or type(done) is not int or not 1 <= done <= len(self.steps) + 1:
+                return False
+            kind, name = self._recovery.pop(label)
+            if stage == 'iPod recovery verified':
+                self._verified_new[kind].add(label)
+                self._verified_new['managed'].add((kind, label))
+                return True
+            step = ('rockbox', label, False, name)
+            self.steps = self.steps[:done - 1] + (step,) + self.steps[done - 1:]
+        elif stage == 'iPod song':
             if (type(done) is int and type(total) is int and total == len(self.steps)
                     and 0 < done <= total and label == self.steps[done - 1][3]):
                 self._started = done - 1

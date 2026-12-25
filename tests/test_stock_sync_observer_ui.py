@@ -179,7 +179,7 @@ class StockSyncObserverUi(unittest.TestCase):
               mock.patch('desktop.app.device_fs',return_value='fat32'),
               mock.patch.object(w,'_refresh_device_surfaces',side_effect=refreshed)):
             w._update_device_action_state()
-            self.assertEqual((w.device_sync_btn.text(),pages.sync_playlist_button.text()),('Export','Export'))
+            self.assertEqual((w.device_sync_btn.text(),pages.sync_playlist_button.text()),('Sync','Sync'))
             # A normal poll must also publish its changed drift action when
             # the native view's detailed scalar status was already identical.
             publish(clean)
@@ -198,7 +198,7 @@ class StockSyncObserverUi(unittest.TestCase):
             later=self.scan()
             self.assertGreater(later.results[0][3],0)
             publish(later)
-            self.assertEqual((w.device_sync_btn.text(),pages.sync_playlist_button.text()),('Export','Export'),
+            self.assertEqual((w.device_sync_btn.text(),pages.sync_playlist_button.text()),('Sync','Sync'),
                 (w._drift_cache,w._stock_view_cache[self.dev][0].sync_state,
                  later.stock_status[self.dev],w._stock_view_pending))
 

@@ -265,7 +265,14 @@ def _start_chip_drag(view, md, label: str, actions, *, default_action=Qt.IgnoreA
     pm = _chip_pixmap(label)
     drag.setPixmap(pm)
     drag.setHotSpot(QPoint(14, int(pm.height() / pm.devicePixelRatio() / 2)))
-    drag.exec(actions, default_action)
+    if not isinstance(view, PlaylistFolderTree):
+        drag.exec(actions, default_action)
+        return
+    view.playlist_drag_active.emit(True)
+    try:
+        drag.exec(actions, default_action)
+    finally:
+        view.playlist_drag_active.emit(False)
 
 
 class NoTypeAhead:
@@ -653,6 +660,8 @@ class _PlaylistDelegate(QStyledItemDelegate):
 
 class PlaylistFolderTree(NoTypeAhead, QTreeWidget):
     """Folders navigate without selecting a playlist; pressed folders still drag."""
+    playlist_drag_active = Signal(bool)
+
     def __init__(self):
         super().__init__()
         self.setExpandsOnDoubleClick(False)
@@ -1290,6 +1299,27 @@ class DeviceTree(NoTypeAhead, QTreeWidget):
         self.setRootIsDecorated(False)
         self.setIndentation(0)
         self._hover = QPersistentModelIndex()
+        self._playlist_drag_active = False
+
+    def set_playlist_drag(self, active):
+        if self._playlist_drag_active == active:
+            return
+        self._playlist_drag_active = active
+        if not active:
+            self._set_hover(None)
+        self.viewport().update()
+
+    def drawRow(self, painter, option, index):
+        if not self._playlist_drag_active:
+            super().drawRow(painter, option, index)
+            return
+        # The device list is flat and single-column. Paint the drop target
+        # without changing navigation or retaining a row across a rescan.
+        row = QStyleOptionViewItem(option)
+        row.state &= ~(QStyle.State_Selected | QStyle.State_HasFocus | QStyle.State_MouseOver)
+        if self._hover == index:
+            row.state |= QStyle.State_Selected
+        self.itemDelegateForIndex(index).paint(painter, row, index)
 
     def mousePressEvent(self, event):
         # Context menus have their own event; selection belongs to navigation.
@@ -1354,6 +1384,7 @@ class DeviceTree(NoTypeAhead, QTreeWidget):
         while item and item.parent():
             item = item.parent()
         dev = item.data(0, DEVPATH_ROLE) if item else None
+        self.set_playlist_drag(False)
         self._set_hover(None)
         items = []
         if e.mimeData().hasFormat(EXPORT_ROOTS_MIME):

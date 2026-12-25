@@ -163,7 +163,7 @@ def _baseline(base, library, full_selected):
 
 def extend_stock_export(base, library, playlists, *, titles=None, artists=None, art_cache=None,
                         stock_art_cache=None, display_rows=None, playlist_names=None,
-                        media_payloads=None, rockbox_media_cache=None, _playlist_order=None):
+                        media_payloads=None, rockbox_media_cache=None, _playlist_order=None, skipped=None):
     """Prepare only added source DTOs, rebuilding final union catalogs locally.
 
     Returns None for an identical addition. The returned StockIpodSyncPlan is
@@ -229,7 +229,7 @@ def extend_stock_export(base, library, playlists, *, titles=None, artists=None, 
         shadow_store=base.shadow_store, playlist_names=names,
         allow_dual_boot=base.dual_boot, defer_cleanup=base.defer_cleanup,
         media_payloads=media_payloads, rockbox_media_cache=rockbox_media_cache or base.rockbox_media_cache,
-        display_rows=display_rows, _planning_baseline=baseline)
+        display_rows=display_rows, _planning_baseline=baseline, skipped=skipped)
     rows = dict(plan.shadow_playlists)
     for playlist, name in zip(full_selected, names, strict=True):
         key = manifest.playlist_key(playlist)
@@ -294,7 +294,8 @@ def bind_stock_successor(plan, predecessor_result):
 
 
 def extend_dual_export(base, library, playlists, *, titles=None, artists=None, art_cache=None,
-                       stock_art_cache=None, rockbox_art_cache=None, display_rows=None):
+                       stock_art_cache=None, rockbox_art_cache=None, display_rows=None, cloud_reads=None,
+                       skipped=None):
     """Prepare a composite successor from B's admitted bytes and only new DTOs."""
     import json
     import math
@@ -326,6 +327,8 @@ def extend_dual_export(base, library, playlists, *, titles=None, artists=None, a
     delta = [replace(p, keys=[key for key in p.effective_keys if key not in known_ids], added_keys=[])
              for p in full]
     effective_delta, missing, unsupported = dual._filtered_playlists(library, delta, source_presence={})
+    if skipped is not None:
+        skipped.collect(library, missing, unsupported, display_rows)
     admitted = {key for p in effective_delta for key in p.keys}
     effective = [replace(p, keys=[key for key in p.effective_keys if key in known_ids or key in admitted], added_keys=[])
                  for p in full]
@@ -341,30 +344,48 @@ def extend_dual_export(base, library, playlists, *, titles=None, artists=None, a
     source_tracks = {}
     source_displays = {}
     proposed_paths = {}
+    from .cloud_export import prepare_cloud_reads
     for path, item in new_files.items():
         checkpoint()
         source = item.canonical_source.resolve(strict=True)
         if str(source) in by_source:
-            # A new logical identity for the same captured physical source may
-            # reuse B only when its effective presentation is exactly identical.
             old = by_source[str(source)][1]
             if (item.title, item.artist) != (old['title'], old['artist']):
                 raise dual.DualIpodError('An added source alias conflicts with admitted metadata')
         else:
-            new_media[source] = cache.plan_from_committed(source, title=item.title, artist=item.artist, committed=None)
             proposed_paths[source] = path
         source_tracks[source] = library.tracks_by_id[item.track_id]
         source_displays[source] = (item.title, item.artist)
+    rejected = set()
+    with prepare_cloud_reads(cloud_reads, proposed_paths, cache, source_displays) as ordered:
+        for source in ordered(proposed_paths):
+            checkpoint()
+            title, artist = source_displays[source]
+            try:
+                if skipped is not None and cloud_reads is not None and cloud_reads.unavailable(source):
+                    rejected.add(source)
+                else:
+                    new_media[source] = cache.plan_from_committed(source, title=title, artist=artist, committed=None)
+            except (dual.UnreadableAudio, FileNotFoundError) as exc:
+                if skipped is None or (isinstance(exc, FileNotFoundError) and exc.filename != str(source)):
+                    raise
+                rejected.add(source)
+    if skipped is not None and rejected:
+        effective_delta = skipped.filter(library, effective_delta, rejected, display)
+        effective = skipped.filter(library, effective, rejected, display)
+    new_media = {source: new_media[source] for source in proposed_paths if source not in rejected}
     for playlist in effective_delta:
         for track in library.resolve(playlist):
             known_sources[track.track_id] = str(track.path.resolve(strict=True))
     names = dual._device_playlist_names(list(effective))
     native_names = tuple(numbered_playlist_names(names))
-    stock = extend_stock_export(base.stock, library, full, titles=titles, artists=artists,
+    stock = extend_stock_export(base.stock, library, effective if skipped is not None else full, titles=titles, artists=artists,
         art_cache=art_cache, stock_art_cache=stock_art_cache, display_rows=display,
         playlist_names=native_names, media_payloads=new_media, rockbox_media_cache=cache,
         _playlist_order=tuple(manifest.playlist_key(playlist) for playlist in full))
     if stock is None:
+        if skipped is not None and (missing or unsupported or rejected):
+            return None
         raise dual.DualIpodError('Composite successor membership did not bind its stock plan')
     requested_keys = tuple(manifest.playlist_key(playlist) for playlist in playlists)
     stock = replace(stock, partial_requested_playlist_keys=requested_keys)
@@ -483,7 +504,35 @@ def bind_dual_successor(plan, predecessor_result):
     baseline = plan.stock.extension_context
     if not isinstance(baseline, StockPlanningBaseline):
         raise DualIpodError('The composite plan is not an unbound prepared successor')
+    refresh = getattr(predecessor_result, 'source_refresh', None)
+    if refresh is not None:
+        from .dual_ipod import _apply_verified_baselines
+        before, after = refresh
+        # Only the writer's own digest-proven timestamp refresh can replace
+        # the exact virtual predecessor. Bind both catalogs and the stock plan.
+        if (before.stock is not baseline.predecessor
+                or before.manifest_payload != plan.manifest_payload_before
+                or before.manifest_digest != plan.manifest_sha256_before
+                or after.stock is not predecessor_result.stock.committed_plan
+                or after.manifest_digest != predecessor_result.manifest_sha256
+                or before.generation != after.generation):
+            raise DualIpodError('The refreshed predecessor does not match this successor')
+        updates = {new.source: new for old, new in zip(before.media_plans, after.media_plans, strict=True)
+                   if new is not old}
+        plan = _apply_verified_baselines(plan, updates)
+        baseline = replace(baseline, predecessor=after.stock)
+        plan = replace(plan, manifest_payload_before=after.manifest_payload,
+                       manifest_sha256_before=after.manifest_digest,
+                       stock=replace(plan.stock, extension_context=baseline))
     if (getattr(predecessor_result, 'cancelled', False)
             or predecessor_result.manifest_sha256 != plan.manifest_sha256_before):
         raise DualIpodError('The complete composite predecessor did not publish')
-    return replace(plan, stock=bind_stock_successor(plan.stock, predecessor_result.stock))
+    stock = bind_stock_successor(plan.stock, predecessor_result.stock)
+    # After readback, inherited media has the same status as a normal
+    # manifest hit. Only newly planned files still require fresh copy proof.
+    import json
+    retained = {row['source'] for row in json.loads(plan.manifest_payload_before)['files'].values()
+                if row.get('kind') in {'shared-stock-media', 'rockbox-media'}}
+    media = tuple(replace(item, retained_from_manifest=True) if str(item.source) in retained else item
+                  for item in plan.media_plans)
+    return replace(plan, stock=stock, media_plans=media)

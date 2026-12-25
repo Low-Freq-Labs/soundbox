@@ -313,7 +313,7 @@ class DeviceSession:
                 checkpoint()
                 remaining = memoryview(block)
                 while remaining:
-                    written = output.write(remaining)
+                    written = publication.write(remaining)
                     if type(written) is not int or written <= 0 or written > len(remaining):
                         raise OSError('Device copy did not write its payload bytes')
                     digest.update(remaining[:written])

@@ -200,13 +200,15 @@ class ExportSession:
             self._events += 1
             return len(additions)
 
-    def take_delta(self):
+    def take_delta(self, *, keys=None):
         """Take only new/coalesced requests; a running copy remains independent."""
         with self._lock:
             if self._phase not in {SessionPhase.OPEN, SessionPhase.PUBLISHING} or self._ticket is not None:
                 return None
-            selected = tuple(self._intents[key] for key in self._pending_intents)
-            self._pending_intents.clear()
+            selected = tuple(self._intents[key] for key in self._pending_intents
+                             if keys is None or key in keys)
+            self._pending_intents = deque(key for key in self._pending_intents
+                                          if keys is not None and key not in keys)
             if not selected:
                 return None
             self._sequence += 1

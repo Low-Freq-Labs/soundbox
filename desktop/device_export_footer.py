@@ -358,11 +358,14 @@ class DeviceExportFooter(QObject):
                 token = object()
                 self.failures[key] = token
                 QTimer.singleShot(12000, self, lambda: self._retire_failure(key, token))
-            elif completed:
+            elif completed or (key == self.current_key and not self.live and not self.failures):
+                # A visible cancellation gets the same brief result window.
                 token = object()
                 self.completions[key] = token
                 QTimer.singleShot(500, self, lambda: self._hide_metrics(key, token))
                 QTimer.singleShot(1700, self, lambda: self._retire_completion(key, token))
+            else:
+                panel.retired = True
             self.refresh()
             if not self.live and (getattr(self.host, '_deferred_background_notice', None)
                                   or getattr(self.host, '_deferred_edit_status', '')):

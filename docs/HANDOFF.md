@@ -1,6 +1,6 @@
-# Installed SoundBox 255
+# Installed SoundBox 264
 
-Personal build 255 is installed at `/Applications/Soundbox.app`. Build 191 remains
+Personal build 264 is installed at `/Applications/Soundbox.app`. Build 191 remains
 the accepted ground-zero baseline. Guarded installation preserved canonical state,
 referenced records, preferences, permissions and the icon. Normal launch loaded
 3,284 tracks and 86 playlists. The executable and native deck mapped from
@@ -76,36 +76,65 @@ cover replacement or test online search accuracy.
   hardware ID and initializes the signed music library without a prompt.
   Rockbox connections verify the catalog against the saved ID.
   Only generic USB drives offer [CDJ export](cdj-usb-export.md). Existing CDJ files on iPods stay untouched.
+- The Device overview shows confirmed counts and notices. Selecting an idle
+  iPod leaves the footer at Ready. Eject can wait for a background probe to
+  finish and rechecks the attachment. Playlist dragging highlights the drop
+  target until release or cancellation, preserving the selected device.
+- New dual-boot playlists can export in batches while up to eight macOS
+  File Provider workers prepare and verify complete files concurrently.
+  Replacements and interrupted exports keep their full plan.
+- With an existing dual catalog, a new Rockbox payload write or flush I/O
+  failure stops the batch before catalog publication. Pending reads finish
+  with a reconnect message. Sync on a fresh mount must verify existing copies.
 - Stock and dual-boot iPods use the first 10% for planning. The first
   transfer starts at 11%. Reused tracks still count toward the total.
-  Final publication and cleanup show their current stage at 99%.
+  Recovery counts verified files once, including redirected copies shared
+  across queued playlists. Cloud batches keep measured progress visible.
+  Song counts can pause during artwork writes. Final publication and cleanup
+  show their current stage at 99%.
 - Select playlists by clicking their names. Expand using the disclosure arrow.
   iPod order changes require Save. USB order changes save automatically.
 - Up to five devices can export concurrently. Adding playlists extends the
   active session. Completion requires readback and durable acknowledgement.
   Cancel can preserve a verified subset. iPods retain the full request for Sync.
   On a generic USB, use Export to continue.
+- Pending playlists show Needs Sync. The header and Playlists buttons
+  use the same Sync or Export action. A matching reconnected iPod offers
+  Sync or Later once. A new export can include pending sync work or proceed
+  separately. Clean devices export directly. Changed source identities can
+  require fresh selection.
+- Playlist exports exclude Finder sidecars from transactional orphan cleanup.
+  Missing or unreadable source songs identified during planning appear in
+  a compact report with expandable paths. Device write errors remain fatal.
 
 ## Qualification and limits
 
-The complete render gate passed 8,934 cases including 168 Cocoa cases.
+The complete render gate passed 8,994 cases including 168 Cocoa cases.
 All 13 fault checks detected their intended failures.
-A disposable FAT32 image passed dual-boot setup and export with a linked
-folder and a direct path to one test recording. Readback verified the signed
-Apple catalog, shared audio and Rockbox playlist. A repeat sync had no changes.
-The last large dual-boot export completed in one commit. No physical iPod
-was mounted at launch, so the new progress display and cleanup timings
-have only been tested on disposable data.
+Disposable device tests covered concurrent reads, delayed downloads,
+ordered duplicate occurrences, cancellation, failure and queued Eject.
+A three-row macOS test checked highlight restoration at release and cancellation.
+A generated dual-boot retry reused a verified file and copied the remaining
+track. Tests also covered failed worker launches and cloud cleanup.
+A disposable FAT32 volume recovered from two injected flush failures
+during an 83-track export. Five subsequent repeats copied no audio.
+Eight authorized cloud files passed read-only preparation on the Mac.
+Provider throughput improvement remains unverified.
+The latest physical export stopped on a device write error before catalog
+publication. The number of surviving new files remains unverified.
+All ten pending requests matched after launch. The two saved playlist
+selections resolved against the cached library. Reconnect and retry were
+tested on disposable targets. Physical retry remains unverified.
 
 Intermittent presentation gaps remain unresolved.
 Rapid edits on two-hour grids can queue previews for several seconds.
 Sustained metadata saves still produced event gaps up to 113 ms in stress tests.
 
 The personal package passed composition, signing, private path inventory
-and isolated native, process, SQL and AES checks. Build 255 was packaged
-from base revision `7fe03f3` with local changes. Its runtime source fingerprint
-is `142f04160ea408a76941b5042900727942081ca7b2e8367c9b963f3ed0ca034e`.
-The local installation receipt is in `build/source-review/install255`.
+and isolated native, process, SQL and AES checks. Build 264 was packaged
+from base revision `819018c` with local changes. Its runtime source fingerprint
+is `50bb8ecc8560e2bb4365038b7beed495d3792455371a5b99bce54aea2409a6e1`.
+The local installation receipt is in `build/source-review/install264`.
 
 Preserve the older partial-cancel recovery evidence. A remount may change the
 filesystem device number. A matching directory number and old committed plan

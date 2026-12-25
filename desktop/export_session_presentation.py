@@ -23,6 +23,7 @@ class SessionView:
 class ExportSessionPresentation:
     def __init__(self, *, native_ipod=False):
         self.native_ipod = native_ipod
+        self.cloud_batch = False
         self.owner = None
         self.sequence = -1
         self._ordinal = 0
@@ -50,7 +51,7 @@ class ExportSessionPresentation:
         self.owner = snapshot.operation_id, snapshot.binding
         self.sequence = snapshot.event_sequence
         self._ordinal = ordinal
-        recalculating = snapshot.planning and snapshot.has_plan
+        recalculating = snapshot.planning and snapshot.has_plan and not self.cloud_batch
         if recalculating:
             value = None
         elif snapshot.phase == SessionPhase.COMPLETE:
@@ -65,9 +66,11 @@ class ExportSessionPresentation:
             else:
                 fraction = (snapshot.active_work_done / snapshot.active_work_total
                             if snapshot.active_work_total else 0)
+                remaining = snapshot.pending_tracks if self.cloud_batch else 0
+                transfers = snapshot.known_total + remaining
                 value = IpodExportProgress.song_value(
-                    (snapshot.completed + fraction) / snapshot.known_total,
-                    verified=snapshot.completed == snapshot.known_total)
+                    (snapshot.completed + fraction) / transfers,
+                    verified=snapshot.completed == transfers)
         elif not snapshot.known_total:
             value = 0
         else:

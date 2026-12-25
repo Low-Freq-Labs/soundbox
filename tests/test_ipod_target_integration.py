@@ -390,6 +390,7 @@ class NativeTargetIntegration(unittest.TestCase):
                 # worker still owns the unacknowledged saved intention.
                 self.app.processEvents()
                 self.assertTrue(target._pending_ack)
+                self.assertLess(target.progress.value(), 1000)
                 self.assertIsNotNone(target.request)
                 self.assertTrue(self.manager.owned(path))
                 self.assertIsNone(target._stock_commit_worker)
@@ -536,6 +537,7 @@ class NativeTargetIntegration(unittest.TestCase):
             operation_id = session.model.operation_id
             try:
                 self.assertTrue(target._pending_ack)
+                self.assertLess(target.progress.value(), 1000)
                 self.assertIsNotNone(target.request)
                 self.assertTrue(self.manager.owned(path))
                 self.assertIsNone(target._stock_commit_worker)

@@ -57,11 +57,15 @@ _LEGACY_NORMALIZED_MEDIA_PROFILES = frozenset({
 ART_PROFILE = "rockbox-paletted8-bmp-universal-v7"
 
 
-from .source_acquisition import SourceContract, acquire_source, SourceAcquisitionError
+from .source_acquisition import SourceContract, acquire_source, SourceAcquisitionError, SourceReadError
 from .cache_io import atomic_cache_bytes as _atomic_write
 
 class RockboxMediaError(RuntimeError):
     pass
+
+
+class UnreadableAudio(RockboxMediaError):
+    """The original song failed acquisition or input parsing."""
 
 
 def _sha256(path: Path) -> str:
@@ -899,6 +903,8 @@ class RockboxMediaCache:
                     source_inode=snapshot.observation.st_ino)
         except OperationCancelled:
             raise
+        except SourceReadError as exc:
+            raise UnreadableAudio(str(exc)) from exc
         except SourceAcquisitionError as exc:
             raise RockboxMediaError(str(exc)) from exc
         finally:
@@ -924,8 +930,13 @@ class RockboxMediaCache:
         original = Path(source).expanduser().resolve(strict=True)
         checkpoint()
         phase_progress("Preparing audio", 0, original.stat().st_size, original.name)
-        source_audio = _inspect_audio(original)
-        count = _picture_count(source_audio)
+        try:
+            source_audio = _inspect_audio(original)
+            count = _picture_count(source_audio)
+        except RockboxMediaError as exc:
+            if isinstance(exc.__cause__, (OSError, OperationCancelled)):
+                raise
+            raise UnreadableAudio(str(exc)) from exc
         checkpoint()
         normalize_tags = title is not None or artist is not None
         if normalize_tags and (title is None or artist is None):
@@ -1025,9 +1036,12 @@ class RockboxMediaCache:
         # in place instead of creating and renaming another empty working file.
         temp = original
         checkpoint()
-        before_technical = _technical_signature_from_audio(original, source_audio)
-        checkpoint()
-        before_essence = _audio_essence(original)
+        try:
+            before_technical = _technical_signature_from_audio(original, source_audio)
+            checkpoint()
+            before_essence = _audio_essence(original)
+        except RockboxMediaError as exc:
+            raise UnreadableAudio(str(exc)) from exc
         checkpoint()
         original_size = original.stat().st_size
         # The acquired snapshot was just counted and remains unchanged.
@@ -1127,14 +1141,17 @@ class RockboxMediaCache:
             *,
             title: str | None = None,
             artist: str | None = None,
+            require_capture: bool = False,
     ) -> PlannedRockboxMedia:
         """Verify one exact derivative and discard its staged bytes.
 
         The returned contract is sufficient to reproduce and verify the same
-        payload during commit while bounding Mac-side staging to one track.
+        payload during commit. Each call stages one track. Cloud workers
+        reserve space across calls and require actual acquisition even if
+        a receipt from an earlier export still matches a placeholder.
         """
         original = Path(source).expanduser().resolve(strict=True)
-        receipt = self._read_receipt(original, title, artist)
+        receipt = None if require_capture else self._read_receipt(original, title, artist)
         if receipt is not None:
             return receipt
         prepared = self.prepare(original, title=title, artist=artist, _retain_directory=True)

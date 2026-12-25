@@ -60,6 +60,20 @@ class IndependentDeviceConnections(unittest.TestCase):
         while not predicate():
             self.app.processEvents();self.assertLess(monotonic(),deadline);sleep(.001)
 
+    def test_write_failure_suspends_only_failed_attachment_probes_until_remount(self):
+        path = str(self.path)
+        self.host._ipod_write_failures = {path: self.identity}
+        with mock.patch.object(self.connections, '_start_probe') as start:
+            self.connections.refresh()
+            self.connections.refresh()
+            start.assert_not_called()
+            self.assertFalse(self.host._device_coordinator.owned(path))
+            self.host._device_coordinator.disconnect(path)
+            replacement = DeviceSessionIdentity(path, self.identity.mount_token)
+            self.host._device_coordinator.observe(replacement)
+            self.connections.refresh()
+            start.assert_called_once_with(path, self.host._mount_snapshot[0][1:])
+
     def test_connection_probe_claim_blocks_writer_until_real_join(self):
         entered=Event();release=Event();self.addCleanup(release.set)
         def probe(**_kwargs):

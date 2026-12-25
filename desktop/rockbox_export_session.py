@@ -142,8 +142,7 @@ class StandaloneExportSession:
                 validate_artwork=lambda identity: capture.validate_artwork(target.art_cache, identity))
         worker = OneShotTask(prepare)
         self.worker = worker
-        target.tasks.adopt(worker, lambda owned: self._prepared(owned, ticket))
-        worker.start()
+        target.tasks.start(worker, lambda owned: self._prepared(owned, ticket))
 
     def _prepared(self, worker, ticket_key):
         if self.worker is not worker:
@@ -237,10 +236,18 @@ class StandaloneExportSession:
         if self.pending or self.capturing or self.worker is not None:
             return
         if self.stream.has_work:
-            self.deferred = None
+            callback, self.deferred = self.deferred, None
             target._exporting = False
-            target._begin_rockbox_ipod_sync(target.path, list(self.capture.selected_playlists),
-                _export_capture=replace(self.capture, manifest_checked=False))
+            try:
+                target._begin_rockbox_ipod_sync(target.path, list(self.capture.selected_playlists),
+                    _export_capture=replace(self.capture, manifest_checked=False))
+            except Exception as error:
+                if not target._before_writer_launch():
+                    raise
+                self.cancel(CancellationReason.FAILURE)
+                self.model.stop(error='Added playlists need Sync — ' + str(error))
+                self.finishing = True
+                callback()
         else:
             self.finishing = True
             callback, self.deferred = self.deferred, None

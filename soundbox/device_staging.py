@@ -170,6 +170,10 @@ def _rename_new(parent: int, temporary: str, name: str) -> None:
     exclusive_rename(parent, temporary, parent, name)
 
 
+class DestinationWriteError(OSError):
+    """The mounted destination rejected a payload write or durability barrier."""
+
+
 class NewFilePublication:
     """One live descriptor for an unindexed, exclusively published new file.
 
@@ -203,11 +207,24 @@ class NewFilePublication:
                 raise PublicationOwnershipLost('Published media changed before verification; replacement retained')
         return os.fstat(self.handle)
 
+    def write(self, block: memoryview) -> int:
+        try:
+            return cast(int, self.output.write(block))
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            raise DestinationWriteError(errno.EIO, 'Device media write failed', self.destination) from error
+
     def publish(self) -> None:
         if not self.active or self.published:
             raise RuntimeError('New media publication cannot be repeated')
-        self.output.flush()
-        os.fsync(self.handle)
+        try:
+            self.output.flush()
+            os.fsync(self.handle)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            raise DestinationWriteError(errno.EIO, 'Device media flush failed', self.destination) from error
         self.revalidate()
         checkpoint()
         with self.parent_fd(self.destination) as (current, name):

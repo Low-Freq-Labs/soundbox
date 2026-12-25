@@ -59,7 +59,8 @@ from .ipod_policy import pace_classic_usb as _pace_classic_usb
 from .library import Library, Playlist, Track
 from .paths import is_within
 from contextlib import ExitStack
-from .source_acquisition import SourceContract, acquire_source
+from .source_acquisition import SourceContract, SourceReadError, acquire_source
+from .ipod_skips import SongSkips
 from .source_read_retry import is_cloud_storage_source, ProviderReadRetry
 from .transaction_outcome import (RecoveryPayloads, begin_recovery, record_outcome,
                                   resume_completed_payload_retirement)
@@ -2267,6 +2268,7 @@ def plan_stock_ipod_sync(
     _partial_requested_playlist_keys: tuple[str, ...] | None = None,
     _planning_baseline=None,
     first_export: FirstStockExport | None = None,
+    skipped: SongSkips | None = None,
 ) -> StockIpodSyncPlan:
     """Render and validate a complete stock-iPod sync without target writes."""
     timings = PlanTimings('stock')
@@ -2552,7 +2554,11 @@ def plan_stock_ipod_sync(
             extension_track_bindings[track.track_id] = (track.native_id, track.source_uuid, str(track.path), str(track.native_path))
             observed_source = observe_source(track.path, source_observations)
             if observed_source is None:
-                missing.append(track.path)
+                if skipped is None:
+                    missing.append(track.path)
+                else:
+                    skipped.add(track, 'File not found', display_rows)
+                    omissions.append(StockMediaOmission(track.track_id, track.name, track.path, 'File not found'))
             else:
                 source = observed_source
                 extension_track_sources[track.track_id] = str(source)
@@ -2574,8 +2580,17 @@ def plan_stock_ipod_sync(
                     raise StockIpodError('Different library songs share one audio file but have different '
                         'metadata or artwork. Export one matching song entry before retrying: ' + str(source))
                 alias_values[source] = (track.track_id, values, image_key)
-                omission = media_omission(source)
+                try:
+                    omission = media_omission(source)
+                except (SourceReadError, FileNotFoundError) as exc:
+                    if skipped is None or (isinstance(exc, FileNotFoundError) and exc.filename != str(source)):
+                        raise
+                    omission = 'Couldn’t read audio'
+                    compatibility[source] = omission
                 if omission:
+                    if skipped is not None:
+                        reason = 'Couldn’t read audio' if 'read' in omission.lower() else 'Unsupported audio format'
+                        skipped.add(track, reason, display_rows)
                     omissions.append(StockMediaOmission(
                         track.track_id, track.name, source, omission))
                 else:
@@ -2646,13 +2661,15 @@ def plan_stock_ipod_sync(
         occupied_paths.update(_planning_baseline.predecessor.extension_occupied_paths)
     if _planning_baseline is None and (not trust_managed_inventory or allow_interrupted_media_adoption) and music.is_dir():
         for path in music.glob("F*/*"):
+            relative_key = path.relative_to(root).as_posix().casefold()
+            # Already reserved above. An indexed song can never be an
+            # interrupted copy, so don't stat it again for candidate discovery.
+            if relative_key in indexed_paths:
+                continue
             if path.is_file():
-                relative_key = str(path.relative_to(root)).replace(
-                    os.sep, "/").casefold()
                 occupied_paths.add(relative_key)
                 if (
                     allow_interrupted_media_adoption
-                    and relative_key not in indexed_paths
                     and not path.is_symlink()
                 ):
                     interrupted_candidates.setdefault(
@@ -2985,6 +3002,8 @@ def plan_stock_ipod_sync(
         for track in library.resolve(playlist):
             # Reobserve after acquisition and reconciliation rather than reuse
             # the first phase's existence/canonical-path result.
+            if skipped is not None and track.track_id in skipped.songs:
+                continue
             playlist_source = observe_source(track.path, playlist_source_observations)
             if playlist_source is None or playlist_source != source_observations.get(track.path):
                 raise StockIpodError(
@@ -3859,6 +3878,7 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
             raise StockIpodError(
                 "Interrupted stock recovery file changed after dry-run: "
                 f"{adoption.relative_path}")
+        phase_progress('iPod recovery verified', 1, 1, adoption.relative_path.as_posix())
         preflight.advance(label=str(adoption.relative_path))
     for copy_item in plan.copies:
         if copy_item.media_plan is not None:

@@ -239,6 +239,30 @@ class NativeIntentionCustody(_NativeFixture, unittest.TestCase):
         self.host._state_committer.publish()
         self.assertEqual(self.host.settings[PENDING], {})
 
+    def test_retained_catalog_bindings_do_not_keep_or_ack_unrequested_playlists(self):
+        from desktop.ipod_exports import PENDING
+        target = self.target_owner
+        capture = self.capture()
+        capture.playlist_bindings += (('retained', 'retained-uuid'),)
+        target._admit_intention(capture, lambda: None)
+        self.host._state_committer.publish()
+        first = target._custody_id
+        self.manager.finished(target)
+        other = self.capture()
+        other.selection = other.selection.replace(b'playlist-native', b'retained')
+        other.playlist_bindings = capture.playlist_bindings
+        target._admit_intention(other, lambda: None)
+        self.host._state_committer.publish()
+        unrelated = target._custody_id
+        self.assertEqual(target._custody_record['supersedes'], [])
+        self.manager.finished(target)
+        target._admit_intention(capture, lambda: None)
+        self.host._state_committer.publish()
+        self.assertEqual([row['id'] for row in target._custody_record['supersedes']], [first])
+        target._ack_intention()
+        self.host._state_committer.publish()
+        self.assertEqual(set(self.host.settings[PENDING]), {unrelated})
+
     def test_custom_request_uses_durable_registry_id_across_source_rename(self):
         from desktop.ipod_exports import PENDING
         from desktop.browser_columns import KEY

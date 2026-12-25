@@ -112,7 +112,7 @@ QLineEdit, QComboBox {{
 QLineEdit:focus, QComboBox:focus {{ border: 1px solid {PURPLE_LIGHT}; }}
 QLineEdit#HexColorEditor {{ background: transparent; border: none; padding: 0; }}
 QTextEdit, QPlainTextEdit {{ selection-background-color: {PURPLE}; selection-color: @ON_ACCENT@; }}
-QLabel#DuplicateHeading {{ font-size: 16px; font-weight: 600; }}
+QLabel#DuplicateHeading, QLabel#SkippedHeading {{ font-size: 16px; font-weight: 600; }}
 QTextEdit#DuplicatePlaylist, QTextEdit#DuplicateTracks {{ font-size: 13px; border: none; padding: 0; }}
 QTextEdit#DuplicatePlaylist {{ font-weight: 600; }}
 

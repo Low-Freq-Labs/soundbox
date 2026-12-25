@@ -5,7 +5,8 @@ Flow:
     export is the fallback via the REKORDBOX header menu).
   • Browse rekordbox playlists (accordion), the built-in Collection view, or
     custom SoundBox playlists (drag tracks from the table into them).
-  • DRAG a playlist/folder onto an external device → it exports IMMEDIATELY.
+  • Drag a playlist or folder onto a device to export. A pending iPod sync
+    offers to include unfinished changes.
     Each target session accepts additions while exporting and owns its progress.
     iPods track managed-playlist drift; generic USBs export only
     explicitly selected playlists and never compute automatic sync status.
@@ -3633,6 +3634,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         pv.addWidget(self.tree)
 
         self.device_tree = DeviceTree()
+        self.tree.playlist_drag_active.connect(self.device_tree.set_playlist_drag)
         BrowserRows(self.device_tree)
         self.device_tree.setHeaderHidden(True)
         self.device_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
@@ -6562,10 +6564,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         from .stock_catalog_sync import has_sync_source
         return has_sync_source(self, dev)
 
-    def _physical_device_paths(self, dev):
+    def _physical_device_paths(self, dev, *, snapshot=None):
         """Use the cached kernel mount source to group physical partitions."""
         import re
-        rows = getattr(self, '_mount_snapshot', None) or ()
+        rows = snapshot if snapshot is not None else (getattr(self, '_mount_snapshot', None) or ())
         sources = {row[0]: re.match(r'/dev/(disk\d+)', row[3]) for row in rows}
         source = sources.get(dev)
         return {path for path, value in sources.items() if source and value and value[1] == source[1]} | {dev}
@@ -6574,27 +6576,24 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         return any(self._device_operation_owned(path, domain='device')
                    for path in MainWindow._physical_device_paths(self, dev))
 
-    def _device_primary_action(self):
-        from .stock_catalog_sync import needs_sync
-        dev = self._current_device_path
-        profile = MainWindow._current_device_profile(self)
-        kind = getattr(profile, 'kind', '')
-        if kind == 'generic_usb':
-            self._show_export_dialog(dev)
-            return
+    def _device_primary_is_sync(self, dev, kind):
+        if kind not in {'stock_ipod', 'dual_boot', 'rockbox'}:
+            return False
         native = vars(self).get('_ipod_exports')
         if native is not None and native.owned(dev):
-            self._show_export_dialog(dev)
-            return
+            return False
         from .ipod_order_intentions import pending as pending_order
-        if pending_order(self, dev) is not None:
-            self._sync_device(dev)
-            return
-        if kind in {'stock_ipod', 'dual_boot', 'rockbox'} and native is not None and native.needs_sync(dev):
-            self._sync_device(dev)
-            return
-        if ((kind == 'stock_ipod' and needs_sync(self, dev))
-                or (kind in {'rockbox', 'dual_boot'} and self._drift_cache.get(dev))):
+        if pending_order(self, dev) is not None or native is not None and native.needs_sync(dev):
+            return True
+        if kind == 'stock_ipod':
+            from .stock_catalog_sync import needs_sync
+            return needs_sync(self, dev)
+        return bool(getattr(self, '_drift_cache', {}).get(dev))
+
+    def _device_primary_action(self):
+        dev = self._current_device_path
+        kind = getattr(MainWindow._current_device_profile(self), 'kind', '')
+        if MainWindow._device_primary_is_sync(self, dev, kind):
             self._sync_device(dev)
         else:
             self._show_export_dialog(dev)
@@ -6655,7 +6654,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if button is not None:
             profile = MainWindow._current_device_profile(self)
             kind = getattr(profile, 'kind', '')
-            caption = 'Export'
+            caption = 'Sync' if MainWindow._device_primary_is_sync(
+                self, self._current_device_path, kind) else 'Export'
             if button.text() != caption:
                 button.setText(caption)
             if ready and kind in {'stock_ipod', 'dual_boot'}:
@@ -6718,16 +6718,18 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                            or _format_paths_owned(self) else '')
 
         active = self._device_coordinator.active
-        physical_paths = set()
+        physical_paths = MainWindow._physical_device_paths(self, self._current_device_path)
         export_owned = False
-        if active is not None and active.phase in {Phase.DISCOVERING, Phase.INSPECTING}:
-            physical_paths = MainWindow._physical_device_paths(self, self._current_device_path)
+        reading = active is not None and active.phase in {Phase.DISCOVERING, Phase.INSPECTING}
+        if self._current_device_path and self._device_coordinator.probe_claims:
+            reading = reading or bool(DeviceBrowserMixin._eject_connection_probes(self, physical_paths))
+        if reading:
             export_owned = any(controller is not None and any(controller.owned(path) for path in physical_paths)
                 for controller in (vars(self).get('_ipod_exports'), vars(self).get('_cdj_exports')))
         if (getattr(self, "eject_btn", None) is not None
                 and self._current_device_path
-                and active is not None
-                and active.phase in {Phase.DISCOVERING, Phase.INSPECTING}
+                and reading
+                and not getattr(self, "_usb_format_device", "")
                 and not any(state.phase not in {Phase.DISCOVERING, Phase.INSPECTING}
                     and state.command.target.path in physical_paths
                     for state in self._device_coordinator.operations.values())
@@ -7338,7 +7340,6 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self.dev_header.setText(f"Device:  {Path(dev).name}   ({dev})")
             self.dev_header.setText(Path(dev).name)
             self.dev_header.setToolTip(dev)
-            self.device_sync_btn.setText('Export')
             stock = bool(
                 profile is not None
                 and getattr(profile, "has_stock_ipod", False) and role == '')
@@ -7494,6 +7495,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._stock_view_callbacks.setdefault(dev, []).append(
                 _DeviceRefreshCompletion(self,dev,identity,owner,completion,
                     with_error=after_result is not None))
+        if (getattr(self, '_ipod_target_context', False)
+                and vars(self.host).get('_ipod_write_failures', {}).get(dev) == self.identity):
+            self._discard_stock_view_callbacks(dev, 'Reconnect the iPod after the write failure before refreshing.')
+            return
         if (getattr(self, "_state_maintenance", False) or self._shutting_down
                 or self._device_coordinator.eject_pending):
             self._discard_stock_view_callbacks(dev,'The device refresh was stopped before admission')
@@ -8486,7 +8491,12 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             from .stock_catalog_sync import stock_export_selection
             try:
                 selected,_stock_export_scope=stock_export_selection(self,dev,playlists)
-                playlists=list(selected)
+                request = getattr(self, 'request', None) if getattr(self, '_ipod_target_context', False) else None
+                if request and request.get('export_only'):
+                    if _stock_export_scope is not None:
+                        _stock_export_scope = replace(_stock_export_scope, removed_keys=())
+                else:
+                    playlists=list(selected)
                 if _stock_export_scope is not None and _stock_export_scope.removed_keys:reconcile=True
             except (ValueError,TypeError,KeyError) as exc:
                 self._export_target_result(dev,exc);self._flash_status(str(exc),15);return
@@ -8562,6 +8572,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         omission_cache_root=self._data_file.parent/'stock_source_observations'
         witness_store=self.stock_catalog_witness_store
         previous_witness = getattr(self, '_stock_catalog_witness_cache', {}).get(dev)
+        skipped = getattr(getattr(self, 'native_session', None), 'skipped', None)
         def plan():
             verify_ipod_export_capture(_export_capture,art_cache)
             inputs = captured.materialize()
@@ -8624,6 +8635,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 display_rows=inputs.display_rows,
                 catalog_witness=prior_witness,
                 extra_playlists=tuple(inputs.extra),
+                skipped=skipped,
             )
             if _stock_export_scope is not None:_stock_export_scope.require_plan(planned)
             verify_ipod_export_capture(_export_capture,art_cache)
@@ -8727,7 +8739,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 should_finalize_partial=user_cancelled),store,plan.identity_key)
         worker = OneShotTask(commit)
         from .device_progress import IpodPendingCounts
-        worker.ipod_pending_counts = IpodPendingCounts.from_plan(plan)
+        worker.ipod_pending_counts = IpodPendingCounts.for_display(plan)
         self._stock_commit_worker = worker
         self._exporting = True
         self._set_device_progress(max(IpodExportProgress.PLAN_END, self.progress.value()))
@@ -8963,6 +8975,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         witness_store=self.stock_catalog_witness_store
         previous_witness = getattr(self, '_stock_catalog_witness_cache', {}).get(dev)
 
+        cloud_reads = getattr(getattr(self, 'native_session', None), 'cloud_reads', None)
+        skipped = getattr(getattr(self, 'native_session', None), 'skipped', None)
+
         def plan(callback):
             verify_ipod_export_capture(_export_capture,art_cache)
             inputs = captured.materialize()
@@ -9000,7 +9015,12 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 display_rows=inputs.display_rows,
                 catalog_witness=prior_witness,
                 playlist_order_only=action == 'order',
+                preserve_conflicts=action != 'order',
+                skipped=skipped,
+                cloud_reads=cloud_reads if action == 'sync' else None,
             )
+            if cloud_reads is not None and cloud_reads.initial is not None:
+                cloud_reads.initial.require_media(planned, skipped.songs if skipped is not None else ())
             verify_ipod_export_capture(_export_capture,art_cache)
             if _export_capture is not None and isinstance(planned,DualIpodSyncPlan) and not planned.requires_commit:
                 return planned,captured_ipod_noop_result(planned,witness_store)
@@ -9343,7 +9363,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             log_label="Dual iPod commit",
         )
         from .device_progress import IpodPendingCounts
-        worker.ipod_pending_counts = IpodPendingCounts.from_plan(plan)
+        worker.ipod_pending_counts = IpodPendingCounts.for_display(plan)
         worker.playlist_order_drop = getattr(self,'_playlist_order_drop',None)
         self._dual_commit_worker = worker
         self._exporting = True
@@ -9486,7 +9506,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 int(getattr(plan, "generation", 0)),
                 playlist_paths or "none",
             )
-        if isinstance(result,Exception) and queued_operation:
+        interrupted = getattr(result, 'device_write_interrupted', False)
+        if isinstance(result, Exception) and (queued_operation or interrupted):
             self.progress.setVisible(False)
             self._set_status_count()
             self._dual_active_device=''
@@ -9497,6 +9518,14 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._dual_active_track_total=0
             self._dual_sync_queue.pop(dev,None)
             self._reset_dual_batch()
+            if interrupted:
+                # No catalog was published. A final read of an unresponsive
+                # device cannot establish success and can stall Eject.
+                self._set_status_text('iPod write failed — reconnect before Sync')
+                self._show_dual_ipod_failure(result, dev=dev, queued=queued_operation,
+                                             earlier_exports_saved=earlier_saved)
+                self._update_device_action_state()
+                return
             self._finalize_ipod_operation(dev,
                 lambda:self._show_dual_ipod_failure(result,dev=dev,queued=True,earlier_exports_saved=earlier_saved),
                 terminal_text='iPod export stopped',operation_failed=True)
@@ -12139,6 +12168,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             if profile is not None and profile.kind == 'dual_boot':
                 self._queue_dual_ipod_playlists(dev, pls)
             return
+        if isinstance(self, MainWindow) and profile is not None and not _from_export:
+            from .ipod_playlist_preview import handle_pending_export
+            if handle_pending_export(self, dev, profile.kind, pls):
+                return
         if profile is not None and profile.kind == "stock_ipod":
             self._begin_stock_ipod_sync(dev, pls)
             return
@@ -12299,12 +12332,22 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 lambda stage, done, total, label, w=worker:
                 self._on_device_phase_progress(w, stage, done, total, label))
         import weakref
+        # A native export can start from an asynchronous save or review.
+        # Its owner needs the same joined failure as a delayed launch.
+        native_export = (getattr(self, '_ipod_target_context', False)
+                         and (ipod_plan or ipod_commit or intent in {'export', 'sync'}))
+        def finish_unstarted():
+            if not native_export or coordinator.state_for(worker) is state:
+                worker.finished.emit()
+
         def launch(*, propagate_start_error=False):
+            if native_export and coordinator.state_for(worker) is not state:
+                return  # The queued copy lost its owner before admission.
             if self._shutting_down or not coordinator.current(command) or state.cancellation.is_set():
                 from soundbox.operation_control import OperationCancelled
                 worker.result = OperationCancelled('Device request stopped before the copy stream was admitted')
                 worker.result.recovery_status = 'not needed'
-                QTimer.singleShot(0, self, worker.finished.emit)
+                QTimer.singleShot(0, self, finish_unstarted)
                 return
             if waiting_copy and not physical_coordinator.copy_allowed(command, excluding=state):
                 continuation = launch_reference()
@@ -12319,13 +12362,17 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     worker.result = error
                     if propagate_start_error:
                         raise
-                    QTimer.singleShot(0, self, worker.finished.emit)
+                    if native_export:
+                        from .export_dialog import DeviceRequestNotStarted
+                        worker.result = DeviceRequestNotStarted(str(error))
+                        worker.result.__cause__ = error
+                    QTimer.singleShot(0, self, finish_unstarted)
         launch_reference = weakref.ref(launch)
         if waiting_copy:
             self._start_pulse('Waiting for device copy stream')
             QTimer.singleShot(0, self, launch)
         else:
-            launch(propagate_start_error=True)
+            launch(propagate_start_error=not native_export)
         if phase in {Phase.PLANNING, Phase.EXECUTING} and intent not in {'commit-usb-settings', 'commit-cdj-order'}:
             self.cancel_btn.setVisible(True)
         self._update_device_action_state()

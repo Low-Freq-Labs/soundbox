@@ -149,6 +149,22 @@ class DeviceBrowserMixin:
             from PySide6.QtCore import QTimer
             QTimer.singleShot(0, lambda d=dev: self._eject(d))
 
+    def _eject_connection_probes(self, paths):
+        """Only joined discovery callbacks can release a connection probe."""
+        connections = vars(self).get('_device_connections')
+        coordinator = self._device_coordinator
+        if connections is None or connections.closed or coordinator.stopping:
+            return ()
+        probes = []
+        for path in paths:
+            worker = coordinator.probe_claims.get(path)
+            if worker is None:
+                continue
+            if connections.discovery.get(path) is not worker:
+                return ()
+            probes.append(worker)
+        return tuple(probes)
+
     def _eject_current(self):
         path = getattr(self, "_current_device_path", "")
         if not path:
@@ -216,13 +232,14 @@ class DeviceBrowserMixin:
             if command is not None and command.target.path in physical_paths | {''}:
                 scan = candidate
                 break
+        probes = DeviceBrowserMixin._eject_connection_probes(self, physical_paths)
         other_blockers = tuple(
             name for name in self._EJECT_BLOCKING_WORKERS
             if name not in readers
         )
         if (any(getattr(self, name, None) is not None
                 and getattr(getattr(self, name), 'device_command', None) is None for name in other_blockers)
-                or any(path in self._device_coordinator.probe_claims for path in physical_paths)
+                or (not probes and physical_paths.intersection(self._device_coordinator.probe_claims))
                 or any(state.command.target.path in physical_paths | {''} and state.worker is not scan
                        for state in self._device_coordinator.operations.values())):
             QMessageBox.warning(
@@ -239,7 +256,11 @@ class DeviceBrowserMixin:
         self._eject_owns_status = not getattr(self, '_exporting', False)
         self._device_coordinator.eject_pending = dev
         self._device_coordinator.eject_paths = set(physical_paths)
-        if scan is not None:
+        if scan is not None or probes:
+            readers_pending = probes if scan is None else (*probes, scan)
+            remaining = len(readers_pending)
+            mount_rows = {row for row in getattr(self, '_mount_snapshot', ()) or ()
+                          if row[0] in physical_paths}
             # A recurring read-only health poll is not a user operation. Queue
             # Eject behind its actual QThread.finished boundary and suppress a
             # replacement poll; never punish a click with a busy modal.
@@ -252,13 +273,19 @@ class DeviceBrowserMixin:
                 self._exporting = True
                 self._start_pulse("Waiting to eject")
 
-            resumed = False
             def resume():
-                nonlocal resumed
-                if resumed:return
-                resumed = True
+                nonlocal remaining
+                remaining -= 1
+                if remaining != 0:
+                    return
                 if self._eject_owner is not owner or self._eject_session != identity:return
-                if (getattr(self, '_shutting_down', False)
+                changed = False
+                if probes:
+                    current = mounted_volume_snapshot()
+                    changed = (current is None or not any(row[0] == dev for row in mount_rows)
+                               or MainWindow._physical_device_paths(self, dev, snapshot=current) != physical_paths
+                               or mount_rows != {row for row in current if row[0] in physical_paths})
+                if (changed or getattr(self, '_shutting_down', False)
                         or self._device_coordinator.mounts.get(dev) != identity):
                     if self._finish_eject_attempt(dev, identity=identity, owner=owner):
                         self._stop_pulse(force=True)
@@ -267,11 +294,12 @@ class DeviceBrowserMixin:
                     return
                 self._begin_macos_eject(dev)
 
-            callbacks = getattr(scan, '_eject_resume_callbacks', None)
-            if callbacks is None:
-                callbacks = []
-                scan._eject_resume_callbacks = callbacks
-            callbacks.append(resume)
+            for reader in readers_pending:
+                callbacks = getattr(reader, '_eject_resume_callbacks', None)
+                if callbacks is None:
+                    callbacks = []
+                    reader._eject_resume_callbacks = callbacks
+                callbacks.append(resume)
             return
         if self._eject_owns_status:self._exporting = True
         # macOS eject flushes the filesystem. Library integrity is independent
@@ -363,6 +391,12 @@ class DeviceBrowserMixin:
                 and getattr(self, '_eject_proc', None) is not None):
             self._eject_detached = identity
         coordinator.disconnect(path)
+        manager = vars(self).get('_ipod_exports')
+        if identity is not None and manager is not None:
+            target = manager.targets.get((path, identity.mount_epoch))
+            if target is not None and target.sync_prompt is not None:
+                target.sync_prompt.reject()
+        vars(self).get('_ipod_write_failures', {}).pop(path, None)
         if identity is not None and footer is not None:
             footer.retire_attachment(identity)
 

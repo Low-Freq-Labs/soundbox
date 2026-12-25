@@ -1,4 +1,4 @@
-"""Session-local iPod playlist projection, never device write authority."""
+"""Active and pending iPod playlist projection, never device write authority."""
 from copy import deepcopy
 
 from PySide6.QtCore import Qt
@@ -25,6 +25,121 @@ def include(target, playlists):
     preview.present()
 
 
+_PENDING = Qt.UserRole + 11
+
+
+def _clear_pending(tree):
+    for index in reversed(range(tree.topLevelItemCount())):
+        row = tree.topLevelItem(index)
+        original = row.data(0, _PENDING)
+        if original is None:
+            continue
+        if original:
+            row.setText(2, original[0])
+            row.setData(0, _PENDING, None)
+        else:
+            tree.takeTopLevelItem(index)
+
+
+def present_pending(host, path):
+    """Pending-only rows have no device, deletion or ordering identity."""
+    manager = vars(host).get('_ipod_exports')
+    pages = vars(host).get('stock_ipod_pages')
+    cached = host._stock_view_cache.get(path)
+    if (manager is None or pages is None or host._current_device_path != path
+            or host._current_device_role or not cached or pages._export_preview is not None
+            or pages._presented_snapshot is None or pages._presented_snapshot.target != cached[0].target
+            or intentions._identity(pages._presented_snapshot) != intentions._identity(cached[0])):
+        return
+    tree = pages.playlist_tree
+    _clear_pending(tree)
+    try:
+        pending = manager.resume_selection(path)
+    except ValueError:
+        return
+    if not pending:
+        return
+    existing = {item.data(0, _ORDER_KEY): item for item in
+                (tree.topLevelItem(i) for i in range(tree.topLevelItemCount()))
+                if item.data(0, _ORDER_KEY)}
+    if cached[1] is None:
+        # Stock rows use native IDs. Match only a verified source association,
+        # never a similarly named playlist belonging to another library.
+        witness = vars(host).get('_stock_catalog_witness_cache', {}).get(path)
+        if (witness and witness.device_key == cached[0].identity_key
+                and witness.source == tuple(intentions._source(host) or ())):
+            existing = {binding.key: existing[str(binding.device_playlist_id)]
+                        for binding in witness.bindings if str(binding.device_playlist_id) in existing}
+        else:
+            existing = {}
+    for playlist in pending:
+        row = existing.get(playlist_key(playlist))
+        if row is None:
+            row = QTreeWidgetItem([playlist.name, str(len(playlist.effective_keys)), 'Needs Sync'])
+            row.setData(0, _PENDING, [])
+            row.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            tree.addTopLevelItem(row)
+        else:
+            row.setData(0, _PENDING, [row.text(2)])
+            row.setText(2, 'Needs Sync')
+
+
+def offer_sync(target):
+    """Ask once after a fresh attachment read. Recheck ownership on acceptance."""
+    from pathlib import Path
+    from PySide6.QtWidgets import QMessageBox
+    from .devices import device_export_readiness, device_facts
+
+    host, path = target.host, target.path
+
+    def selection():
+        cached = host._stock_view_cache.get(path)
+        if (not target.current() or target.requests or target.request or target.busy or not cached
+                or host._state_maintenance or host._device_coordinator.eject_pending
+                or intentions.pending(host, path) is not None):
+            return ()
+        if not device_export_readiness(host._device_profiles.get(path),
+                device_facts(path, cached_only=True), target.identity.mount_token,
+                stock_snapshot=cached[0]).ready:
+            return ()
+        try:
+            return tuple((playlist_key(p), p.name) for p in target.manager.resume_selection(path))
+        except ValueError:
+            return ()
+
+    playlists = selection()
+    if not playlists:
+        return
+    requests = tuple(row['id'] for row in target.manager.pending(path))
+    box = QMessageBox(host)
+    target.sync_prompt = box
+    box.setWindowTitle('Sync playlists')
+    box.setTextFormat(Qt.PlainText)
+    box.setText(f'Sync unfinished playlists to {Path(path).name}?')
+    names = [name for _, name in playlists]
+    if len(names) > 6:
+        names = names[:6] + [f'…and {len(names) - 6} more']
+    box.setInformativeText('\n'.join(names))
+    sync = box.addButton('Sync', QMessageBox.AcceptRole)
+    later = box.addButton('Later', QMessageBox.RejectRole)
+    box.setDefaultButton(later)
+    box.setEscapeButton(later)
+    box.setWindowModality(Qt.NonModal)
+    box.setAttribute(Qt.WA_DeleteOnClose)
+
+    def finished(_result):
+        target.sync_prompt = None
+        if box.clickedButton() != sync or not target.current():
+            return
+        if selection() != playlists or requests != tuple(row['id'] for row in target.manager.pending(path)):
+            host._flash_status('Review pending playlists on the device and choose Sync.', 12)
+            return
+        host._sync_device(path)
+
+    box.finished.connect(finished)
+    box.show()
+
+
 def restore(host, path):
     manager = vars(host).get('_ipod_exports')
     if manager is None:
@@ -35,6 +150,8 @@ def restore(host, path):
     target = manager.targets.get((path, attachment.mount_epoch))
     if target and target.request and (preview := target.request.get('playlist_preview')):
         preview.present()
+    else:
+        present_pending(host, path)
 
 
 class PlaylistPreview:
@@ -72,6 +189,7 @@ class PlaylistPreview:
         if identity != self.identity:
             return
         tree = pages.playlist_tree
+        _clear_pending(tree)
         pages._export_preview = self
         existing = {}
         stock = self.kind == 'stock_ipod'
@@ -194,3 +312,99 @@ class PlaylistPreview:
                 host._flash_status('Playlist order saved locally. Sync to retry. ' + str(error), 15)
 
         intentions.store_export_order(host, dev, order, cached, target.identity, ready)
+
+
+def _export_choice(host, path, names):
+    from pathlib import Path
+    from PySide6.QtWidgets import QMessageBox
+
+    box = QMessageBox(host)
+    box.setWindowTitle('Sync and export')
+    box.setTextFormat(Qt.PlainText)
+    box.setText(f'Sync pending changes to {Path(path).name} with this export?')
+    if names:
+        shown = names[:6]
+        if len(names) > 6:
+            shown.append(f'…and {len(names) - 6} more')
+        box.setInformativeText('Unfinished playlists\n' + '\n'.join(shown))
+    else:
+        box.setInformativeText('Export Only leaves other playlist changes for later.')
+    both = box.addButton('Sync && Export', QMessageBox.AcceptRole)
+    only = box.addButton('Export Only', QMessageBox.ActionRole)
+    cancel = box.addButton('Cancel', QMessageBox.RejectRole)
+    box.setDefaultButton(only)
+    box.setEscapeButton(cancel)
+    try:
+        box.exec()
+        if box.clickedButton() == both:
+            return 'both'
+        if box.clickedButton() == only:
+            return 'only'
+        return 'cancel'
+    finally:
+        box.deleteLater()
+
+
+def handle_pending_export(host, path, kind, selected):
+    """Handle explicit user exports only. Internal retries never prompt again."""
+    from .devices import device_facts
+
+    if not host._device_primary_is_sync(path, kind):
+        return False
+    manager = host._native_device_exports()
+    attachment = host._device_coordinator.mounts.get(path)
+    if attachment is None:
+        return True
+    target = manager.get(path)
+    if target.requests or target.request:
+        return False
+    records = manager.pending(path)
+    drift = host._drift_cache.get(path)
+    cached = host._stock_view_cache.get(path)
+    # Publishing a saved request alone contributes one to the sidebar badge.
+    managed = bool(drift) and (not records or drift > 1 or
+        bool(cached and cached[0].sync_local_changes))
+    if not records and intentions.pending(host, path) and not (cached and cached[0].sync_local_changes):
+        # A saved order has a separate native writer; it is not playlist content.
+        return False
+
+    def binding():
+        return (intentions._source(host), device_facts(path, cached_only=True).volume_uuid,
+                tuple(row['id'] for row in manager.pending(path)),
+                getattr(host._device_profiles.get(path), 'kind', None))
+
+    before = binding()
+    library = host.lib
+    incoming = {playlist_key(p) for p in selected}
+    names = {}
+    from soundbox.library import Playlist
+    for record in records:
+        for raw in record['selection']:
+            row = Playlist(**raw)
+            if playlist_key(row) not in incoming:
+                names[playlist_key(row)] = row.name
+    if records and not names and not managed:
+        return False
+    if target.sync_prompt is not None:
+        target.sync_prompt.reject()
+    choice = _export_choice(host, path, list(names.values()))
+    if choice == 'cancel':
+        return True
+    if (not target.current() or target.request or target.requests or host._state_maintenance
+            or host.lib is not library or host._device_coordinator.eject_pending
+            or before != binding() or before[-1] != kind):
+        host._flash_status('The iPod or pending selection changed. Start the export again.', 12)
+        return True
+    try:
+        if choice == 'both' and records:
+            selected = host._merge_device_playlists(list(manager.resume_selection(path)), selected)
+        if kind == 'stock_ipod' and choice == 'both':
+            host._begin_stock_ipod_sync(path, selected)
+        else:
+            method = {'stock_ipod': '_begin_stock_ipod_sync', 'dual_boot': '_start_confirmed_dual_jobs',
+                      'rockbox': '_begin_rockbox_ipod_sync'}[kind]
+            manager.dispatch(method, path, selected, _export_only=choice == 'only',
+                             _sync_first=choice == 'both' and managed)
+    except ValueError as error:
+        host._flash_status(str(error), 15)
+    return True

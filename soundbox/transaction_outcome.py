@@ -490,7 +490,10 @@ def resume_completed_payload_retirement(session: Any, family: str) -> tuple[str,
 
 
 def record_outcome(session: Any, recovery: Path, state: str, *,
-                   error: str = "", local_root: Path | None = None) -> None:
+                   error: str = "", local_root: Path | None = None,
+                   local_only: bool = False) -> None:
+    if local_only and (state != "recovery required" or local_root is None):
+        raise ValueError('Only an interrupted write can retain a local-only failure record')
     if state not in {"executing", "committed", "rolled back", "recovery required"}:
         raise ValueError(state)
     row = {"target": str(session.target), "mount_identity": session.mount_identity,
@@ -512,6 +515,8 @@ def record_outcome(session: Any, recovery: Path, state: str, *,
                 Path(name).unlink(missing_ok=True)
         except OSError as exc:
             LOG.warning("Could not persist local transaction outcome: %s", exc)
+    if local_only:
+        return
     try:
         session.revalidate()
         journal = session.guard(recovery / "plan.json")

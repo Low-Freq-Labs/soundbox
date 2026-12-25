@@ -68,6 +68,13 @@ _WORKERS = (
 )
 
 
+def _selected_native_bindings(record):
+    # Capture also fences retained device playlists. Only explicitly requested
+    # identities can supersede an earlier request after verified publication.
+    selected = {row.get('pid') for row in record['selection'] if row.get('pid')}
+    return {(pid, uuid) for pid, uuid in record['playlist_bindings'] if pid in selected}
+
+
 def _source(host):
     lib = host.lib
     return (str(lib.source), lib.source_kind, lib.source_library_id) if lib else None
@@ -238,6 +245,8 @@ class IpodTarget(QWidget):
         self._device_coordinator = IpodCoordinator(self.host._device_coordinator, identity)
         self._closed = False
         self._invalidated = False
+        self._checked_pending = False
+        self.sync_prompt = None
         from .task_owner import TaskOwner
         self.tasks = TaskOwner(self)
         self._joined_deliveries = {}
@@ -251,6 +260,7 @@ class IpodTarget(QWidget):
         self._custody_record = None
         self._intention_records = {}
         self.native_session = None
+        self.skipped_songs = {}
         self._early_additions = []
         for name in _WORKERS:
             setattr(self, name, None)
@@ -303,6 +313,8 @@ class IpodTarget(QWidget):
         self._pulse = QTimer(self)
         self.footer_key = (self.path, 'ipod', self.identity.mount_epoch)
         self.footer_panel = ExportPanel(self.host)
+        # Dashboard preload registers this panel. Only begin() should reveal it.
+        self.footer_panel.retired = True
         self._status_footer_layout = self.footer_panel.layout()
         self.progress = self.footer_panel.progress
         self.cancel_btn = self.footer_panel.cancel
@@ -393,7 +405,7 @@ class IpodTarget(QWidget):
                 display.preparation = max(display.preparation, min(IpodExportProgress.PLAN_END, value))
             session.render()
             return
-        if self.native_session is not None and self.native_session.cancelled_addition:
+        if session is not None and session.model.snapshot().phase != SessionPhase.COMPLETE:
             value = min(value, 990)
         self.progress.setRange(0, 1000)
         self.progress.setValue(max(0, min(1000, int(value))))
@@ -465,13 +477,64 @@ class IpodTarget(QWidget):
                 self._invalidated = True
                 self.cancel(reason=CancellationReason.STALE)
 
+    def _before_writer_launch(self):
+        """Never retire an admitted writer, including one waiting for its copy turn."""
+        if self._device_finalization_token is not None:
+            return False
+        for field in ('_stock_commit_worker', '_dual_commit_worker', 'export_worker',
+                      '_stock_plan_worker', '_dual_plan_worker', '_resync_worker'):
+            writer = getattr(self, field)
+            if writer is None:
+                continue
+            if (self._device_coordinator.state_for(writer) is not None
+                    or writer.isRunning() or writer.isFinished()):
+                return False
+            setattr(self, field, None)
+        return True
+
+    def _fail_native_start(self, error):
+        if self.native_session is not None:
+            reason = CancellationReason.USER_CANCEL if isinstance(error, OperationCancelled) else CancellationReason.FAILURE
+            self.native_session.cancel(reason)
+            self.native_session.finishing = True
+        self._exporting = False
+        self._cancelling = False
+        self._stop_pulse()
+        self.cancel_btn.hide()
+        self._dual_sync_queue.clear()
+        self._dual_active_device = ''
+        self._dual_active_playlist_keys.clear()
+        self._reset_dual_batch()
+        self._export_target_result(self.path, error)
+        self._flash_status('iPod export could not start — ' + str(error), 20)
+        self._maybe_finish_export_target()
+
     def _finish_device_result_worker(self, attr, worker, callback):
         from .app import MainWindow
         def delivered(result):
             command = getattr(worker, 'device_command', None)
             if command is not None and (command.intent.startswith('commit') or command.intent in {'sync', 'export'}):
                 self.result = result
-            callback(result)
+            # Standalone Rockbox returns reports only after run() starts.
+            # A refused launch or a cancelled wait has no report to unpack.
+            if attr in {'export_worker', '_resync_worker'} and isinstance(result, Exception):
+                self._fail_native_start(result)
+                return
+            if attr not in {'_stock_plan_worker', '_dual_plan_worker'} or isinstance(result, Exception):
+                callback(result)
+                return
+            try:
+                callback(result)
+            except Exception as error:
+                # A successful planner can still fail while constructing the
+                # session or launching its writer. Use the normal failure path
+                # while the reviewing worker still owns this handoff.
+                if not self._before_writer_launch():
+                    raise
+                if attr == '_dual_plan_worker':
+                    self._on_dual_ipod_plan(self.path, error)
+                else:
+                    self._on_stock_ipod_plan(self.path, error)
         self._after_join(worker, lambda: MainWindow._finish_device_result_worker(self, attr, worker, delivered))
 
     def _finish_stock_device_view_worker(self, worker):
@@ -510,6 +573,11 @@ class IpodTarget(QWidget):
         publish = getattr(self.host, '_publish_ipod_lane_snapshot', None)
         if publish is not None:
             publish(dev)
+        if not self._checked_pending and not isinstance(result, Exception) and dev in self.host._stock_view_cache:
+            self._checked_pending = True
+            if self.request is None and self.manager.needs_sync(dev):
+                from .ipod_playlist_preview import offer_sync
+                QTimer.singleShot(0, self, lambda: offer_sync(self))
 
     def _refresh_devices(self, **_kwargs):
         # A lane never launches an all-device scan as a side effect of its
@@ -545,6 +613,9 @@ class IpodTarget(QWidget):
         if dev != self.path:
             raise RuntimeError('Native result belongs to another target')
         self.result = result
+        if (isinstance(result, Exception) and self.native_session is not None
+                and not self.native_session.stopped):
+            self.native_session.cancel(CancellationReason.FAILURE)
         if self.native_session is not None and not isinstance(result, Exception):
             from soundbox.stock_ipod import StockIpodCommitResult
             plan = getattr(self.native_session, 'plan', None)
@@ -576,6 +647,13 @@ class IpodTarget(QWidget):
 
     def _on_dual_ipod_commit(self, dev, result, *args, **kwargs):
         from .app import MainWindow
+        if getattr(result, 'device_write_interrupted', False) and self.current():
+            # Remember the exact attachment. Eject and unrelated devices stay
+            # available, and a fresh mount must acquire its own identity.
+            self.host.__dict__.setdefault('_ipod_write_failures', {})[dev] = self.identity
+            self._stock_view_pending.pop(dev, None)
+            self._discard_stock_view_callbacks(dev, 'Reconnect the iPod after the write failure before refreshing.')
+            self.requests.clear()
         self._retain_native_result(result)
         callback = lambda: MainWindow._on_dual_ipod_commit(self, dev, result, *args, **kwargs)
         if self.native_session is None or not self.native_session.committed(result, callback):
@@ -623,7 +701,16 @@ class IpodTarget(QWidget):
                     self._early_additions.clear()
             return getattr(MainWindow, method)(self, dev, *args, **kwargs)
         if capture is not None and self._custody_id is None and kwargs.get('action', 'sync') == 'sync':
-            self._admit_intention(capture, begin)
+            def begin_saved():
+                try:
+                    begin()
+                except Exception as error:
+                    # Admission completes asynchronously, outside the original
+                    # capture callback. The full saved request must survive.
+                    if not self._before_writer_launch():
+                        raise
+                    self._fail_native_start(error)
+            self._admit_intention(capture, begin_saved)
             return
         return begin()
 
@@ -843,7 +930,7 @@ class IpodTarget(QWidget):
         return replacements
 
     def _bind_superseded_intentions(self, record):
-        native = set(map(tuple, record['playlist_bindings']))
+        native = _selected_native_bindings(record)
         local = {(row[1], row[2]) for row in record.get('local_playlist_bindings', ())}
         views = {row[1] for row in record.get('view_bindings', ())}
         source_ids = {row[1] for row in record.get('source_playlist_bindings', ())}
@@ -851,7 +938,7 @@ class IpodTarget(QWidget):
         for previous in self.manager.pending(self.path):
             if previous.get('id') == record['id']:
                 continue
-            old_native = set(map(tuple, previous.get('playlist_bindings', ())))
+            old_native = _selected_native_bindings(previous)
             old_local = {(row[1], row[2]) for row in previous.get('local_playlist_bindings', ())}
             old_views = {row[1] for row in previous.get('view_bindings', ())}
             old_source_ids = {row[1] for row in previous.get('source_playlist_bindings', ())}
@@ -868,6 +955,9 @@ class IpodTarget(QWidget):
             return
         if self.request is None or self.busy:
             return
+        if (self.native_session is not None and self.native_session.kind == 'dual'
+                and self.native_session.retire_reads()):
+            return
         if self._device_finalization_error is not None and not isinstance(self.result, Exception):
             self.result = self._device_finalization_error
         state_result = self._device_coordinator.last_result
@@ -876,6 +966,10 @@ class IpodTarget(QWidget):
                         and not self._device_finalization_error and not isinstance(result, Exception)
                         and not getattr(result, 'cancelled', False))
         if complete and self._custody_id is not None:
+            if (getattr(self.native_session, 'incomplete_ids', None)
+                    and not self.native_session.committed_ids):
+                self.manager.finished(self)
+                return
             self._ack_intention()
             return
         self.manager.finished(self)
@@ -930,6 +1024,8 @@ class IpodTarget(QWidget):
 
     def cancel(self, *, reason=CancellationReason.USER_CANCEL):
         from .export_wait import cancel_source_syncs
+        if self.sync_prompt is not None:
+            self.sync_prompt.reject()
         self.cancel_btn.hide()
         self.requests.clear()
         self._early_additions.clear()
@@ -980,6 +1076,9 @@ class IpodTarget(QWidget):
 
     def drain(self):
         self.tasks.drain()
+        reads = getattr(self.native_session, 'cloud_reads', None)
+        if reads is not None:
+            reads.close()
 
 
 # A finite field list makes source ownership reviewable. No unknown attribute
@@ -1047,6 +1146,11 @@ class IpodExports(QObject):
                           '_start_confirmed_dual_jobs'}:
             raise ValueError('Unknown native operation entry point')
         target = self.get(path)
+        if vars(self.host).get('_ipod_write_failures', {}).get(path) == target.identity:
+            self.host._flash_status('iPod write failed. Eject and reconnect before using Sync.', 15)
+            return False
+        if target.sync_prompt is not None:
+            target.sync_prompt.reject()
         queued_order = kwargs.pop('_queued_order', False)
         if kwargs.get('action') == 'order' and not queued_order:
             target._playlist_order_drop = getattr(self.host, '_playlist_order_drop', None)
@@ -1058,9 +1162,23 @@ class IpodExports(QObject):
         if any(other != path and device_facts(other, cached_only=True).volume_uuid == facts.volume_uuid
                for other in self.host._device_coordinator.mounts):
             raise ValueError('Connected devices share an ambiguous volume identity; native export is unavailable')
+        sync_first = kwargs.pop('_sync_first', False)
+        export_only = kwargs.pop('_export_only', False)
         request = dict(method=method, args=deepcopy(args), kwargs=dict(kwargs), source=source,
-                       volume_uuid=facts.volume_uuid, queued_order=queued_order)
-        if target.busy or target.request is not None:
+                       volume_uuid=facts.volume_uuid, queued_order=queued_order, export_only=export_only)
+        if sync_first:
+            # Reconcile only the prior catalog. New playlists must use the
+            # additive writer after its joined readback, never a deletion plan.
+            if method == '_start_confirmed_dual_jobs':
+                sync_method = '_begin_dual_ipod_sync'
+                options = dict(reconcile=True, confirmed=True)
+            else:
+                sync_method = '_begin_rockbox_ipod_sync'
+                options = dict(resync=True)
+            target.requests.append(dict(request, method=sync_method, args=(None,), kwargs=options,
+                                        before_export=True))
+            target.requests.append(request)
+        elif target.busy or target.request is not None:
             ordinary = (kwargs.get('action', 'sync') == 'sync' and kwargs.get('expected_manifest') is None
                         and kwargs.get('expected_playlist_rows') is None and not kwargs.get('respect_selected_order'))
             active = target.request
@@ -1133,7 +1251,6 @@ class IpodExports(QObject):
             target.result = None
             target._custody_id = None
             target._custody_record = None
-            target._intention_records.clear()
             target.native_session = None
             target._deferred_completion = None
             target._device_coordinator.session_operation_id = None
@@ -1158,6 +1275,8 @@ class IpodExports(QObject):
         # if it fails before construction of its native export session.
         target._early_additions.clear()
         if target.native_session is not None:
+            if isinstance(target.result, Exception) and not target.native_session.stopped:
+                target.native_session.cancel(CancellationReason.FAILURE)
             target.native_session.finish()
         preview = target.request.get('playlist_preview') if target.request else None
         session = target.native_session
@@ -1177,12 +1296,19 @@ class IpodExports(QObject):
             target._playlist_order_drop = None
             if getattr(self.host, '_playlist_order_drop', None) == drop:
                 self.host._playlist_order_drop = None
+        if target.request and target.request.get('before_export') and (
+                target.result is None or isinstance(target.result, str)
+                or session is not None and (session.stopped or session.model.snapshot().errors)):
+            target.requests.clear()
         target.request = None
         failed = isinstance(target.result, Exception) and not isinstance(target.result, OperationCancelled)
         if target.native_session is not None:
             failed |= bool(target.native_session.model.snapshot().errors)
         target._custody_id = None
         target._custody_record = None
+        # The durable settings retain unfinished requests. This session's
+        # in-memory records must never be acknowledged by a later session.
+        target._intention_records.clear()
         if (completion is not None and target.native_session is not None
                 and target.native_session.model.snapshot().phase == SessionPhase.COMPLETE
                 and not isinstance(target.result, Exception) and not getattr(target.result, 'cancelled', False)):
@@ -1199,11 +1325,24 @@ class IpodExports(QObject):
         get_device_export_footer(self.host).finish(target.footer_key, failed=failed, completed=completed)
         if isinstance(target.result, Exception) or getattr(target.result, 'cancelled', False):
             target.requests.clear()
+        if session is not None and hasattr(session, 'skipped') and not session.stopped:
+            target.skipped_songs.update(session.skipped.songs)
         self.changed(target)
         publish = getattr(self.host, '_publish_ipod_lane_snapshot', None)
         if publish is not None:
             publish(target.path)
         self.host._update_device_action_state()
+
+        if target.current() and not self.closed:
+            from .ipod_playlist_preview import present_pending
+            present_pending(self.host, target.path)
+
+        if not target.requests and target.skipped_songs:
+            songs = list(target.skipped_songs.values())
+            target.skipped_songs.clear()
+            if not self.closed and target.current():
+                from .skipped_songs import SkippedSongsDialog
+                SkippedSongsDialog(self.host, f'{Path(target.path).name} · iPod', songs).show()
 
     def owned(self, path=None):
         return any((path is None or target.path == path) and (target.busy or target.request is not None)

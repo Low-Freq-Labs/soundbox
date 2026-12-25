@@ -557,7 +557,11 @@ class ActualDualOrderSave(unittest.TestCase):
         self.assertIn('playlist selection changed', str(self.target.result))
         record = pending(self.host, self.device)
         self.assertIsNotNone(record)
-        self.assertEqual(read_state(self.host._data_file)['settings'][KEY][record['id']]['order'], list(self.order))
+        # Device retirement and canonical state publication have separate
+        # owners. Read one complete on-disk generation under the writer lock.
+        with self.host._state_repository.area.lock:
+            saved = read_state(self.host._data_file)['settings'][KEY][record['id']]
+        self.assertEqual(saved['order'], list(self.order))
         self.assertEqual(native.read_bytes(), before)
         self.assertEqual(self.pages._draft_playlist_order, self.order)
         self.assertTrue(self.pages.save_playlist_button.isEnabled())
@@ -571,7 +575,8 @@ class ActualDualOrderSave(unittest.TestCase):
         self.assertFalse(plan.stock.copies)
         self.assertFalse(plan.media_copies)
         self.assertEqual(tuple(load_composite(self.device)['playlist_order']), self.order)
-        self.assertEqual(read_state(self.host._data_file)['settings'].get(KEY, {}), {})
+        with self.host._state_repository.area.lock:
+            self.assertEqual(read_state(self.host._data_file)['settings'].get(KEY, {}), {})
 
     def test_changed_native_capture_before_commit_cannot_ack_a_newer_order(self):
         from pathlib import Path

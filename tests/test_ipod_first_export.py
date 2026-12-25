@@ -85,13 +85,30 @@ class IpodFirstExport(unittest.TestCase):
         w._drift_cache[self.case.device] = 2
         with mock.patch('desktop.stock_catalog_sync.request_device_sync') as sync:
             w._update_device_action_state()
-            self.assertEqual(w.device_sync_btn.text(), 'Export')
-            self.assertEqual(w.stock_ipod_pages.sync_playlist_button.text(), 'Export')
+            self.assertEqual(w.device_sync_btn.text(), 'Sync')
+            self.assertEqual(w.stock_ipod_pages.sync_playlist_button.text(), 'Sync')
             self.assertTrue(w.device_sync_btn.isEnabled())
             w.device_sync_btn.click()
             w.stock_ipod_pages.sync_playlist_button.click()
         self.assertEqual(sync.call_args_list, [mock.call(w, self.case.device)] * 2)
         self.chooser.assert_not_called()
+
+    def test_pending_stock_playlist_reuses_verified_device_row(self):
+        from desktop.ipod_playlist_preview import present_pending
+        w, path = self.w, self.case.device
+        w._stock_catalog_witness_cache[path] = self.witness()
+        w.stock_ipod_pages.set_snapshot(self.case.snapshot)
+        tree = w.stock_ipod_pages.playlist_tree
+        count = tree.topLevelItemCount()
+        row = next(tree.topLevelItem(i) for i in range(count) if tree.topLevelItem(i).text(0) == 'Favorites')
+        original = row.text(2)
+        manager = w._native_device_exports()
+        with mock.patch.object(manager, 'resume_selection', return_value=(w.lib.playlists[0],)):
+            present_pending(w, path)
+            self.assertEqual(tree.topLevelItemCount(), count)
+            self.assertEqual(row.text(2), 'Needs Sync')
+        present_pending(w, path)
+        self.assertEqual(row.text(2), original)
 
     def test_clean_bound_playlist_offers_same_export_in_both_positions(self):
         w = self.w

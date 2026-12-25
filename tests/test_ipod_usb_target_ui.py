@@ -119,7 +119,9 @@ class IpodUsbTargets(unittest.TestCase):
             w._on_device_drop(self.usb,[('rb','Favorites')])
             cdj.assert_called_once();self.assertEqual(cdj.call_args.kwargs,{'from_drop':True,'target_role':'generic_usb'})
             stock.assert_not_called();cdj.reset_mock()
-            w._on_device_drop(self.dev,[('rb','Favorites')])
+            with mock.patch('desktop.ipod_playlist_preview._export_choice', return_value='both') as ask:
+                w._on_device_drop(self.dev,[('rb','Favorites')])
+                ask.assert_called_once_with(w, self.dev, [])
             stock.assert_called_once();cdj.assert_not_called()
         with mock.patch.object(w,'_on_device_drop') as drop:
             mime=QMimeData();mime.setText('rb\tFavorites')

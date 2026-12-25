@@ -164,6 +164,10 @@ class DeviceConnections(QObject):
                 continue
             if path in self.discovery or self._busy(path):
                 continue
+            failed = vars(host).get('_ipod_write_failures', {}).get(path)
+            if failed is not None and coordinator.mounts.get(path) == failed:
+                self._completed[path] = signature
+                continue
             if self._completed.get(path) == signature:
                 continue
             if now < self._probe_retry_at.get(path, 0):
@@ -216,6 +220,15 @@ class DeviceConnections(QObject):
         self.host._provide_device_scan_playlists(worker)
 
     def _probe_retired(self, path, signature, worker):
+        try:
+            self._finish_probe(path, signature, worker)
+        finally:
+            callbacks = getattr(worker, '_eject_resume_callbacks', ())
+            worker._eject_resume_callbacks = []
+            for callback in callbacks:
+                QTimer.singleShot(0, self, callback)
+
+    def _finish_probe(self, path, signature, worker):
         host = self.host
         coordinator = host._device_coordinator
         owned = (self.discovery.get(path) is worker

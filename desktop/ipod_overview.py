@@ -240,7 +240,6 @@ class IpodOverview(QScrollArea):
         layout.addLayout(self.groups)
         self.audio = FactGroup('Supported audio', ('iTunes', 'Rockbox'), icons=('itunes', 'rockbox'))
         layout.addWidget(self.audio)
-        self.message = ""
         self.notice = _label(color=theme.TEXT)
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
@@ -305,11 +304,5 @@ class IpodOverview(QScrollArea):
         if dual:
             formats['Rockbox'] = 'MP3, WAV, AIFF, FLAC, M4A'
         self.audio.present(formats)
-        self.message = message
-        self.set_pending({})
-
-    def set_pending(self, rows):
-        lines = [self.message] if self.message else []
-        lines.extend(f'{caption}  {value}' for caption, value in rows.items())
-        self.notice.setText('\n'.join(lines))
-        self.notice.setVisible(bool(lines))
+        self.notice.setText(message or '')
+        self.notice.setVisible(bool(message))

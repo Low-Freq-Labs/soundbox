@@ -204,6 +204,64 @@ class DeviceNavigationPublication(unittest.TestCase):
         self.assertEqual(w.tree.selectedItems(),source_selected)
         self.assertEqual(flips.count(),0)
 
+    def test_drag_paints_only_hover_and_restores_selection_on_release_or_cancel(self):
+        from PySide6.QtGui import QDragMoveEvent, QDragLeaveEvent
+        from desktop import theme
+        w = self.window
+        source = self.sidebar_playlist()
+        current, pages, tree = self.select_device('generic_usb')
+        devices = w.device_tree
+        for label in ('Next', 'Last'):
+            item = QTreeWidgetItem([label])
+            item.setData(0, DEVPATH_ROLE, '/synthetic/' + label)
+            devices.addTopLevelItem(item)
+        devices.setStyleSheet(theme.QSS)
+        w.resize(1100, 900)
+        w.show()
+        self.app.processEvents()
+        other = devices.topLevelItem(1)
+        before = self.seat(pages, tree)
+        selection = QSignalSpy(devices.itemSelectionChanged)
+
+        def backgrounds():
+            image = devices.viewport().grab().toImage()
+            ratio = image.devicePixelRatio()
+            return [image.pixelColor(int((devices.viewport().width() - 24) * ratio),
+                                     int(devices.visualItemRect(devices.topLevelItem(i)).center().y() * ratio)).name()
+                    for i in range(3)]
+
+        initial = backgrounds()
+        highlight, plain, unused = initial
+        self.assertEqual(plain, unused)
+        self.assertNotEqual(highlight, plain)
+        received = []
+        devices.dropped.disconnect()
+        devices.dropped.connect(lambda dev, items: received.append((dev, items, backgrounds())))
+        point = devices.visualItemRect(other).center()
+        def transport(*args):
+            self.assertEqual(backgrounds(), [plain] * 3)
+            mime = drag.return_value.setMimeData.call_args.args[0]
+            devices.dragMoveEvent(QDragMoveEvent(point, Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier))
+            self.assertEqual(backgrounds(), [plain, highlight, plain])
+            self.assertEqual(self.seat(pages, tree), before)
+            if outcome == 'escape':
+                return
+            if outcome == 'leave':
+                devices.dragLeaveEvent(QDragLeaveEvent())
+                self.assertEqual(backgrounds(), [plain] * 3)
+            else:
+                devices.dropEvent(QDropEvent(QPointF(point), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier))
+        for outcome in ('leave', 'escape', 'drop'):
+            with mock.patch('desktop.trees.QDrag') as drag, mock.patch.object(
+                    w.tree, '_playlist_drag_items', return_value=[source]):
+                drag.return_value.exec.side_effect = transport
+                w.tree.startDrag(Qt.CopyAction)
+                drag.return_value.exec.assert_called_once()
+            self.assertEqual(backgrounds(), initial)
+            self.assertEqual(self.seat(pages, tree), before)
+        self.assertEqual(received, [('/synthetic/Next', [('cust', 'Generated drag set')], initial)])
+        self.assertEqual(selection.count(), 0)
+
     def test_sidebar_playlist_click_and_keyboard_still_navigate(self):
         w = self.window
         source = self.sidebar_playlist()

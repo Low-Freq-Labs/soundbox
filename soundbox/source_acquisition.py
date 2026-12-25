@@ -28,6 +28,10 @@ class SourceAcquisitionError(RuntimeError):
     pass
 
 
+class SourceReadError(SourceAcquisitionError):
+    """The input itself could not be read after provider retries."""
+
+
 class SourceAcquisitionCancelled(SourceAcquisitionError, OperationCancelled):
     pass
 
@@ -95,6 +99,7 @@ def acquire_source(
             size = 0
             reported = time.monotonic()
             phase_progress("Acquiring source", 0, expected_size, canonical.name)
+            reading_source = False
             try:
                 with open(canonical, "rb", opener=_open_readonly) as source, local.open("wb") as destination:
                     opened = os.fstat(source.fileno())
@@ -104,7 +109,9 @@ def acquire_source(
                         if should_cancel is not None and should_cancel():
                             raise SourceAcquisitionCancelled("Source acquisition cancelled")
                         checkpoint()
+                        reading_source = True
                         block = source.read(1024 * 1024)
+                        reading_source = False
                         if not block:
                             break
                         destination.write(block)
@@ -128,6 +135,8 @@ def acquire_source(
                 if readiness.wait_after(exc, canonical, should_cancel=should_cancel):
                     # The next attempt recreates both snapshot and digest.
                     continue
+                if reading_source or exc.filename == str(canonical):
+                    raise SourceReadError(source_read_error(canonical, exc)) from exc
                 raise SourceAcquisitionError(source_read_error(canonical, exc)) from exc
             value = digest.hexdigest()
             if contract.sha256 is not None:

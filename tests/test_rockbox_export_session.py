@@ -121,6 +121,23 @@ class StandaloneRockboxSessions(unittest.TestCase):
             self.assertEqual(Path(path).read_bytes(), before)
         return manifest
 
+    def test_sync_with_drop_refreshes_existing_rockbox_playlist(self):
+        self.start()
+        self.until(lambda: self.target.request is None and not self.target.busy)
+        self.base.keys.append('old')
+        self.window._sync_playlists_cache = None
+        self.assertTrue(self.window._save_state(invalidate_views=False))
+        self.window._drift_cache[self.path] = 1
+        with mock.patch('desktop.ipod_playlist_preview._export_choice', return_value='both') as ask, \
+                mock.patch.object(self.window, '_resolve_jobs', return_value=[self.addition]):
+            self.window._on_device_drop(self.path, [('rbid', self.addition.pid)])
+            self.until(lambda: self.target.request is None and not self.target.requests and not self.target.busy)
+            ask.assert_called_once()
+        self.assertFalse(self.case.messages, self.case.messages)
+        data = json.loads((self.target_path / '.soundbox/manifest.json').read_bytes())
+        for row in (self.base, self.addition):
+            self.assertEqual(data['playlists'][playlist_key(row)]['tracks'], list(row.effective_keys))
+
     def test_remount_during_write_releases_old_request_and_retries_durable_selection(self):
         from soundbox.operation_control import OperationCancelled
         entered, release = self.hold_phase(ordinal=1)
@@ -142,6 +159,53 @@ class StandaloneRockboxSessions(unittest.TestCase):
         self.until(lambda: self.finished() and self.target.result is not None)
         self.assert_content({self.base.pid: self.base.keys})
         self.assertFalse(self.durable_pending())
+
+    def test_rockbox_launch_failure_has_no_reports_and_keeps_request(self):
+        from desktop.workers import ExportWorker
+        with mock.patch.object(ExportWorker, 'start', side_effect=RuntimeError('export launch failed')):
+            self.start()
+            self.until(lambda: self.finished() and self.target.result is not None)
+        self.assertIn('export launch failed', str(self.target.result))
+        self.assertIn('export launch failed', self.target.status_label.text())
+        self.assertFalse(self.manager.owned(self.path))
+        pending, = self.durable_pending().values()
+        self.assertEqual(pending['selection'][0]['keys'], self.base.keys)
+        self.assertFalse((self.target_path/'.soundbox/manifest.json').exists())
+        self.assertNotIn(1000, self.progress_values)
+
+    def test_refused_rockbox_setup_after_admission_keeps_request_and_releases_device(self):
+        with mock.patch.object(self.target, '_validate_export_target', side_effect=ValueError('changed after save')):
+            self.start()
+            self.until(lambda: self.finished() and self.target.result is not None)
+        self.assertIn('changed after save', str(self.target.result))
+        self.assertFalse(self.manager.owned(self.path))
+        pending, = self.durable_pending().values()
+        self.assertEqual(pending['selection'][0]['keys'], self.base.keys)
+        self.assertFalse((self.target_path/'.soundbox/manifest.json').exists())
+        self.assertNotIn(1000, self.progress_values)
+
+    def test_added_worker_launch_failure_releases_base_stream(self):
+        from desktop.workers import OneShotTask
+        entered, release = self.hold_phase()
+        self.start()
+        self.until(entered.is_set)
+        session = self.target.native_session
+        start = OneShotTask.start
+        def launch(task, *args, **kwargs):
+            if task is session.worker:
+                raise RuntimeError('addition launch failed')
+            return start(task, *args, **kwargs)
+        with mock.patch.object(OneShotTask, 'start', launch):
+            self.add([self.addition])
+            self.until(lambda: bool(session.model.snapshot().errors))
+            release.set()
+            self.until(self.finished)
+        self.assertIn('addition launch failed', str(session.model.snapshot().errors))
+        self.assertFalse(self.manager.owned(self.path))
+        self.assert_content({self.base.pid: self.base.keys})
+        pending, = self.durable_pending().values()
+        self.assertEqual(pending['selection'][0]['keys'], self.addition.keys)
+        self.assertNotIn(1000, self.progress_values)
 
     def test_overlap_and_collection_extend_one_copy_session_without_preparing_old_songs(self):
         entered, release = self.hold_phase()
@@ -287,6 +351,31 @@ class StandaloneRockboxSessions(unittest.TestCase):
         self.assertTrue(self.manager.needs_sync(self.path))
         self.assertEqual(len(self.manager.pending(self.path)), 2)
         self.assertEqual(len(self.durable_pending()), 2)
+
+    def test_refused_successor_after_readback_keeps_only_addition_pending(self):
+        from soundbox import sync
+        published, release = Event(), Event()
+        self.case.releases.append(release)
+        actual = sync._verify_playlist_readback
+        def hold(*args):
+            published.set()
+            if not release.wait(6):
+                raise AssertionError('Base readback was not released')
+            return actual(*args)
+        with mock.patch.object(sync, '_verify_playlist_readback', side_effect=hold):
+            self.start()
+            self.until(published.is_set)
+            session = self.target.native_session
+            self.add([self.addition])
+            self.until(lambda:session.worker is None and not session.capturing and not session.pending)
+            with mock.patch.object(self.target, '_begin_rockbox_ipod_sync', side_effect=ValueError('refused successor')):
+                release.set()
+                self.until(self.finished)
+        self.assertIn('refused successor', str(session.model.snapshot().errors))
+        self.assert_content({self.base.pid: self.base.keys})
+        pending, = self.durable_pending().values()
+        self.assertEqual(pending['selection'][0]['keys'], self.addition.keys)
+        self.assertNotIn(1000, self.progress_values)
 
     def test_addition_during_catalog_readback_continues_same_operation_without_old_preparation(self):
         from soundbox import sync

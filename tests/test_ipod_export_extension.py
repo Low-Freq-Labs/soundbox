@@ -158,6 +158,28 @@ class DualExportExtension(unittest.TestCase):
         self.assertEqual(len(lines), 4)
         self.assertEqual(lines[-2], lines[-1])
 
+    def test_verified_timestamp_refresh_binds_only_the_exact_prepared_successor(self):
+        import os
+        from dataclasses import replace
+        successor = self.extend()
+        source = self.f.safe
+        stat = source.stat()
+        os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        result = dual_ipod.commit_dual_ipod_sync(self.base)
+        self.assertNotEqual(result.manifest_sha256, successor.manifest_sha256_before)
+        for wrong in (replace(result, cancelled=True), replace(result, manifest_sha256='0' * 64),
+                      replace(result, source_refresh=None),
+                      replace(result, stock=replace(result.stock, committed_plan=self.base.stock))):
+            with self.assertRaises(dual_ipod.DualIpodError):
+                bind_dual_successor(successor, wrong)
+        bound = bind_dual_successor(successor, result)
+        self.assertEqual(bound.manifest_sha256_before, result.manifest_sha256)
+        self.assertEqual(bound.manifest_payload_before, (self.f.ipod / '.soundbox/manifest.json').read_bytes())
+        dual_ipod.commit_dual_ipod_sync(bound)
+        rows = json.loads((self.f.ipod / '.soundbox/manifest.json').read_bytes())['files']
+        row = next(row for row in rows.values() if row['source'] == str(source.resolve()))
+        self.assertEqual(row['source_mtime_ns'], source.stat().st_mtime_ns)
+
     def test_composite_predecessor_receipt_cannot_bind_a_partial_or_foreign_generation(self):
         from dataclasses import replace
         successor = self.extend()

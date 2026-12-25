@@ -15,6 +15,9 @@ and detecting a mount grants no permission to rewrite it.
 Each device appears once in the sidebar and export chooser. Use a separate
 generic USB drive for CDJ export. SoundBox leaves existing CDJ files on an iPod
 alone. Up to five physical devices can export in parallel.
+During a sidebar playlist or folder drag, only the device under the pointer
+is highlighted. Release or cancel restores the selection highlight without
+changing the active page or scroll position.
 
 The mounted layout determines the route. A `.rockbox` directory selects Rockbox
 or, with `iPod_Control/iTunes`, the coordinated dual-boot route. Even an incomplete
@@ -34,6 +37,10 @@ different audio filename and matching analysis location before rendering. This
 checks candidate paths only. Existing catalog bindings and interrupted copies
 retain their ownership and byte checks.
 
+Selecting an idle iPod keeps the normal Ready footer. Its device name appears
+with export progress and brief results. Eject waits for a background status
+check to finish and rechecks the attachment and its partitions before proceeding.
+Active exports and saves keep their existing eject protection.
 Eject starts no final catalog scan. If the mount disappears first, device access
 ends immediately. The sidebar row stays disabled until the eject result updates
 the footer and removes the row. Success requires a normal command exit and a
@@ -70,7 +77,15 @@ or Sync records the additional fields. A saved numbered iPod name matches only
 the same playlist key and its unchanged source name.
 
 Every export rejects overlap with the full captured source library, audio and
-analysis path set. Playback and export preserve originals. Legacy conversion
+analysis path set. Playback and export preserve originals.
+For new cloud-only recordings in a dual-boot export, SoundBox queues eligible
+macOS File Provider placeholders and prepares up to eight concurrently.
+Workers read complete files, validate audio and save receipts under the
+same source checks as ordinary planning. The planner checks those receipts
+against current file identity and display metadata. A failed read stays
+ineligible for transfer. A bounded set of read-only handles can reduce
+repeat downloads. The provider controls caching and bandwidth. Each
+transfer still requires fresh source checks and exact audio verification. Background discovery never starts these requests. Legacy conversion
 recovery and confirmed Collection disposal are separate operations.
 
 ## CDJ USB
@@ -250,10 +265,50 @@ must prove which current entries are managed; a missing mapping asks for explici
 selection instead of inferring deletion. Composite ownership cannot be handled by
 the standalone Rockbox route.
 
-Dual boot uses one composite plan and transaction. Rockbox files, the inner stock
+New playlists with multiple cloud recordings can grow in verified batches.
+SoundBox keeps authored order and duplicates, prepares resident songs while
+downloads run, and can take a separately added playlist between batches.
+Each selected playlist needs a usable first entry. Replacements and repairs
+keep their full planning boundary. Cancellation or failure can leave earlier
+batches on the player with the full request pending under Needs Sync.
+Only a matching committed predecessor can release the next writer.
+If setup fails before a writer starts, the device is released after pending
+workers and final reads finish. The unfinished selection stays under Needs
+Sync. Recovered Rockbox files use their device paths for pending counts
+and do not generate copy events. Optional counts cannot authorize writes.
+A source timestamp refresh binds through the writer’s verified audio and exact receipt.
+
+Each dual-boot batch uses one composite plan and transaction. Rockbox files, the inner stock
 commit, playlists and the composite manifest publish in coordinated order. A later
 failure retains the inner rollback material until the outer transaction finishes.
 Two independent exporters must not race over the same device.
+
+With an existing composite catalog, a device I/O error during a new Rockbox
+file write or flush stops the batch before replacements or catalog publication.
+SoundBox retains the executing journal and unindexed copies, records the
+failure locally, and suspends exports and background probes on that attachment.
+Eject remains available after the worker finishes. After the device is checked
+and remounted, Sync verifies the baseline and hashes candidate copies before
+reuse. A failed batch alone is never proof that any file survived.
+For a new Rockbox song, desktop export leaves an occupied, unindexed file
+alone unless the current recovery journal and a fresh byte check permit reuse.
+If the size or content differs, SoundBox writes a verified copy in a free
+folder and points all affected playlists and artwork there. An intervening
+catalog save can invalidate the recovery journal and require fresh copies.
+Queued additions wait for the resolved paths before planning against that
+catalog. Existing managed files, unsafe paths and device read errors retain
+their normal checks. The original conflicting file stays outside the catalog.
+Temporary cleanup skips changed or missing clutter. Managed files and device I/O errors still block unsafe changes.
+Finder sidecars alone do not trigger a repeat playlist export. Explicit
+reconciliation still cleans them up and interrupted partial files remain visible.
+
+When planning a stock or dual-boot playlist export, SoundBox skips missing,
+unreadable or unsupported songs from local and cloud sources. The original
+playlists remain unchanged. After the queue finishes, one compact **Skipped
+songs** window lists each affected song once. Expand a song to see its full
+source path or use **Copy Path**. Longer reports scroll with all paths initially
+collapsed. Cancellation, unsafe source changes, staging failures and device
+errors retain their transaction safeguards.
 
 During a stock or dual-boot export, the Playlists tab shows every playlist
 in selected folders and any playlists added separately. New rows show the requested count
@@ -261,7 +316,26 @@ and **Exporting**. These rows have no playback or deletion authority. Dragging
 stages the iPod order. Click Save to queue that arrangement for the end of
 the export. Later additions append to it. Further moves require another Save.
 Switching views preserves the arrangement. Cancellation, disconnection
-or failure discards the preview and leaves the verified device view authoritative.
+or failure discards the temporary arrangement. The verified catalog supplies
+saved counts. Matching unfinished requests appear as **Needs Sync** on the
+Playlists tab, with one row per playlist. A pending-only row shows the requested
+count and cannot be played, reordered or deleted from the device.
+
+The header and Playlists buttons both show **Sync** when they will resume
+pending work or synchronize detected changes. Otherwise they show **Export**.
+After reading a reconnected stock or dual-boot iPod, SoundBox offers **Sync**
+or **Later** once for matching unfinished exports. Refreshing the view does
+not repeat the prompt. Later keeps the requests available through Sync.
+Verified completion clears only requests covered by the selected playlists.
+
+An up-to-date iPod exports immediately without a Sync prompt.
+Dropping playlists or folders on an idle iPod with other pending playlist
+changes, or choosing it in Export, offers **Sync & Export**, **Export Only**
+and **Cancel**. Sync & Export includes unfinished selections once. When the
+dual-boot or Rockbox catalog also needs reconciliation, it runs before the
+new export. Export Only leaves unrelated requests pending. Cancel dismisses
+the request for that device. Active exports accept additions without prompting.
+Saved playlist order uses its own retry action.
 
 After successful readback, SoundBox checks the device identity, catalog and
 exact playlist membership before saving the queued order locally. On stock
@@ -331,6 +405,10 @@ CDJ uses Export again. Source playlists remain complete. Incomplete files never 
 or shutdown retain their own rollback/recovery behavior. Partial cancellation
 reports saved/intended songs after readback and refresh, never Export Completed.
 
+Dual iPod playlist exports exclude Finder sidecars from orphan cleanup, even
+when a sidecar ends in `.sbpart`. Only actual partial writes count as interrupted
+writes. Empty-library reconciliation can still clear directory sidecars.
+
 On FAT volumes, cleanup preserves a validated AppleDouble companion beside a
 sealed partial receipt, including after acknowledgement. A stray or malformed
 companion still blocks cleanup. If all playlists in a verified receipt have
@@ -338,9 +416,9 @@ been deleted, the writer preserves the receipt and any remaining rollback files
 without acknowledging the unfinished export. Surviving intentions still require
 completed payload cleanup before acknowledgement.
 
-Dashboard committed counts retain their last readback. Separate pending rows use
-existing worker verification events for new/updated songs and artwork activity;
-they require no extra device scans or per-song journal writes. Device Info uses the exact presented
+The Device page keeps the last confirmed catalog counts and device notices.
+Export activity stays in the footer. Internal verification counters require
+no extra device scans or per-song journal writes. Device Info uses the exact presented
 snapshot and locally prepared artwork without opening device/source files on the
 Info gesture. Unknown duration is distinct from zero, and long Time cells retain
 full HH:MM:SS with measured minimum widths.
@@ -368,6 +446,12 @@ The footer shows the selected track count at 0% through initial confirmation.
 Stock and dual-boot iPods use the first 10% for planning. The first completed
 check shows at least 1%, and the first song starts at 11%. Copying and
 verification advance the bar while the counter includes reused tracks.
+An interrupted audio file advances the counter only after verification.
+If recovery requires a fresh copy, that same slot follows the replacement
+through verification without changing the selection total.
+Known cloud batches keep the measured fill visible while downloads continue.
+If a combined sync updates songs from other playlists, the footer also
+counts those copies and rewrites in transfer order.
 The counter identifies the active track, so it can reach the total during the
 last copy. The bar stays below 99% until the final transfer is verified, then
 shows 99% during artwork, catalog publication and final readback. The footer

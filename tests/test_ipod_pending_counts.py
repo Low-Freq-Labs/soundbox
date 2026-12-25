@@ -66,6 +66,43 @@ class PendingCountEvents(unittest.TestCase):
             self.assertEqual(counts.committed['itunes'], 1)
             self.assertTrue(all('not yet saved' in value for key,value in counts.rows() if key.startswith('Pending ') and key != 'Pending playlist catalog'))
 
+    def test_recovered_rockbox_file_has_only_a_device_path_and_no_copy_event(self):
+        from soundbox.dual_ipod import DualFileAdoption
+        plan = dual()
+        plan.media_copies = ()
+        plan.file_adoptions = (DualFileAdoption(Path('Music/new.flac'), 123, 'a' * 64, 'rockbox-media'),)
+        counts = IpodPendingCounts.from_plan(plan)
+        self.assertEqual(counts.unmeasured, {('rockbox', 'Music/new.flac', False, 'new.flac')})
+        self.assertEqual(len(counts.steps), 1)
+        self.verify(counts, 1, 'native.wav', 1)
+        rows = dict(counts.rows())
+        self.assertIn('1/1 new verified', rows['Pending iTunes tracks'])
+        self.assertIn('0/1 new verified', rows['Pending Rockbox-only tracks'])
+        self.assertEqual(counts.committed['rockbox'], 0)
+
+    def test_redirect_inserts_once_before_stock_and_verification_is_not_a_copy(self):
+        from soundbox.dual_ipod import DualFileAdoption
+        plan = dual()
+        plan.media_copies = ()
+        plan.file_adoptions = (DualFileAdoption(Path('Music/new.flac'), 123, 'a' * 64, 'rockbox-media'),)
+        counts = IpodPendingCounts.from_plan(plan)
+        for _ in range(2):
+            counts.observe('iPod recovery copy', 1, 1, 'Music/new.flac')
+        self.verify(counts, 1, 'new.flac', 2)
+        self.verify(counts, 2, 'native.wav', 2)
+        self.assertIn('2/2 new verified', dict(counts.rows())['Pending managed tracks'])
+        counts = IpodPendingCounts.from_plan(plan)
+        self.assertTrue(counts.observe('iPod recovery verified', 1, 1, 'Music/new.flac'))
+        self.assertFalse(counts.observe('iPod recovery verified', 1, 1, 'Music/new.flac'))
+        self.verify(counts, 1, 'native.wav', 1)
+        self.assertIn('2/2 new verified', dict(counts.rows())['Pending managed tracks'])
+
+    def test_optional_count_failure_is_logged_and_disables_only_the_display(self):
+        with mock.patch.object(IpodPendingCounts, 'from_plan', side_effect=AttributeError('missing field')):
+            with self.assertLogs('soundbox', level='ERROR') as log:
+                self.assertIsNone(IpodPendingCounts.for_display(dual()))
+        self.assertIn('missing field', log.output[0])
+
     def test_aliases_repeated_occurrences_and_replayed_events_cannot_double_count(self):
         plan = stock(copies=(media('alias-a.wav', 'Music/one.wav'), media('alias-b.wav', 'Music/one.wav')),
                      rewrites=(media('update.wav', 'Music/existing.wav'),),
@@ -128,6 +165,16 @@ class PendingCountPresentation(unittest.TestCase):
         self.assertEqual(self.pages.music_table.currentIndex(), model.index(0, 0))
         self.assertTrue(root.isSelected())
         self.assertEqual(self.pages._draft_playlist_order, ('set',))
+
+    def test_overview_keeps_only_device_notices_during_export_and_on_clear(self):
+        notice = self.pages.overview.notice
+        for message in ('', 'Recovery needs review'):
+            notice.setText(message)
+            notice.setVisible(bool(message))
+            for counts in (self.counts, None):
+                self.assertTrue(self.pages.set_export_counts(counts, attachment=self.attachment))
+                self.assertEqual(notice.text(), message)
+                self.assertEqual(notice.isHidden(), not message)
 
     def test_wrong_mount_and_stale_attachment_cannot_update_or_clear_counts(self):
         self.assertFalse(self.pages.set_export_counts(self.counts,
