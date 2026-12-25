@@ -61,3 +61,37 @@ Update the relevant behavior guide and short folder README. Keep private library
 account, device, permission and fixture contents out of changes and reports.
 Building, testing and code review do not authorize operating somebody's real
 library or device. Commits, publication and installation have their own scope.
+
+## Review and verification
+
+Fetch the latest main and branch from it. Use a dedicated pull request to
+main for every change. Never commit or push directly to main. Include the
+failure mode, regression evidence, user impact and remaining limits. Check
+the [workflow scope](.github/workflows/README.md) and [agent rules](AGENTS.md).
+
+CodeRabbit owns conversational review. Mark the PR ready and verify an actual
+review covers the final changes. If automatic review is unavailable, comment
+`@coderabbitai review`. Recheck legitimate findings, repeat validation for
+changed inputs and resolve each discussion with evidence. Wait for Sonny's
+explicit approval of the final revision before merging, even when GitHub
+allows a solo maintainer to merge.
+
+CodeAnt owns repository analysis and complementary PR security checks.
+Keep all reports in an ignored, access-restricted `.audit/codeant/` directory.
+Verify ignore status before writing. Never publish raw findings, credentials,
+private fixtures or scanner exports in reviews, commits, CI output or artifacts.
+
+1. Record the full baseline SHA, branch, scanner versions, filters, categories,
+   run identity and errors. Preserve original exports and hashes. Track evidence
+   by file and scanner, including unsupported, skipped and unknown paths.
+2. Validate a candidate locally before scheduling a fix. Map the private record
+   to the authorized task, regression evidence and PR. Keep public descriptions
+   free of sensitive details. Preserve rejected findings with their rationale.
+3. After an approved merge, check for an existing completed run on the merged
+   SHA before triggering any scan. Confirm scope, trial or plan entitlement,
+   incremental cost and retention of prior results. Obtain explicit approval
+   before any charge. Keep supplemental requests on hold until verified.
+4. Archive results separately by SHA and run. Compare equivalent scanner scopes
+   and reconcile findings by rule, location and context. Confirm the regression
+   check passes and the relevant scanner covered the changed file before
+   marking a fix verified. Track missing coverage or failed scans as open.

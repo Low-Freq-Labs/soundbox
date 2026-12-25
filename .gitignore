@@ -19,3 +19,5 @@ dist/
 /soundbox-ipod-ref/
 # private immutable waveform release fixtures (manifest is tracked)
 /soundbox-waveform-ref/
+# Local audit evidence and private review notes
+/.audit/
