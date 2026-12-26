@@ -159,7 +159,8 @@ class GraveyardPresentation(QObject):
             self.active=False
             if self.requested is request:self.requested=None
             self.error='';self._prepared=None
-            if not self.closing and not w._shutting_down and not w._state_maintenance:
+            if ((key is not None or inputs is not None)
+                    and not self.closing and not w._shutting_down and not w._state_maintenance):
                 browser=OneShotTask(lambda:service.write_browser(inputs,rows,key=key),
                                     log_label='Prepared browser row checkpoint')
                 self._watch(browser)

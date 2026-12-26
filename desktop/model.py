@@ -221,16 +221,31 @@ class TrackModel(QAbstractTableModel):
                 return projection.filtered_positions.get(key)
         return None
 
-    def visible_track_rows(self, track_id):
+    def _authored_offsets(self, track_id):
+        """None means no current index. An empty tuple means no match."""
         projection = self._projection
         if projection is None or projection.rows is not self._all_rows:
             return None
         first = projection.positions.get(track_id)
         if first is None:
             return ()
-        offsets = projection.duplicate_positions.get(track_id, (first,))
-        if self._rows is projection.rows:
+        return projection.duplicate_positions.get(track_id, (first,))
+
+    def _track_occurrences(self, track_id):
+        offsets = self._authored_offsets(track_id)
+        if offsets is None:
+            return (row for row in self._all_rows if row.get('id') == track_id)
+        return (self._all_rows[index] for index in offsets)
+
+    def first_track_row(self, track_id):
+        """Return the first authored occurrence, even when filtered out."""
+        return next(self._track_occurrences(track_id), None)
+
+    def visible_track_rows(self, track_id):
+        offsets = self._authored_offsets(track_id)
+        if not offsets or self._rows is self._all_rows:
             return offsets
+        projection = self._projection
         from soundbox.browser_views import ProjectedRows
         if isinstance(self._rows, ProjectedRows) and self._rows.baseline is projection.rows:
             return tuple(position for offset in offsets
@@ -483,15 +498,14 @@ class TrackModel(QAbstractTableModel):
             self._projection.revision += 1
             self._projection.filtered.clear()
         changed: set[str] = set()
-        for row in self._all_rows:
-            if row.get('id') == track_id:
-                fields = {k for k, v in values.items() if row.get(k) != v}
-                if not fields:
-                    continue
-                row.update(values)
-                if fields & {'bpm', 'key'}:
-                    row.pop('_hay', None)
-                changed.update(fields)
+        for row in self._track_occurrences(track_id):
+            fields = {k for k, v in values.items() if row.get(k) != v}
+            if not fields:
+                continue
+            row.update(values)
+            if fields & {'bpm', 'key'}:
+                row.pop('_hay', None)
+            changed.update(fields)
         if not changed:
             return False
         if (self._filter and changed & {'bpm', 'key'}
@@ -501,10 +515,12 @@ class TrackModel(QAbstractTableModel):
             if self._rows is not previous:return True
         columns = [i for i, (key, _label, _hidden) in enumerate(COLUMNS)
                    if key in changed or key == 'bpm' and 'bpm_estimated' in changed]
-        for index, row in enumerate(self._rows):
-            if row.get('id') == track_id:
-                self.dataChanged.emit(self.index(index, min(columns)), self.index(index, max(columns)),
-                                      [Qt.DisplayRole, Qt.ToolTipRole])
+        visible = self.visible_track_rows(track_id)
+        if visible is None:
+            visible = (index for index, row in enumerate(self._rows) if row.get('id') == track_id)
+        for index in visible:
+            self.dataChanged.emit(self.index(index, min(columns)), self.index(index, max(columns)),
+                                  [Qt.DisplayRole, Qt.ToolTipRole])
         return False
 
     def rowCount(self, parent=None) -> int:

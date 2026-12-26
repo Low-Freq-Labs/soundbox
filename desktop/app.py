@@ -1437,7 +1437,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if prepared is not None and (prepared.get('bpm'), bool(prepared.get('bpm_estimated'))) != (
                 after.get('bpm'), after['bpm_estimated']):
             self._schedule_artists_refresh([track.track_id])
-        displayed = next((row for row in self.model._all_rows if row.get('id') == track.track_id), None)
+        displayed = self.model.first_track_row(track.track_id)
         if displayed is not None and (displayed.get('bpm'), bool(displayed.get('bpm_estimated'))) != (
                 after.get('bpm'), after['bpm_estimated']):
             self._refresh_analysis_row(track.track_id)
@@ -4396,7 +4396,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 if getattr(self,'_display_input_generation',None)==self._cache_gen
                 and getattr(self,'_browser_cache_inputs',None) is getattr(self,'_display_inputs',None)
                 else None)
-        rows = {tid: dict(row) for tid, row in self._row_cache.items()}
+        # Without a key or current fingerprint inputs the helper can only
+        # publish the library. Avoid copying and transmitting unusable rows.
+        rows = {}
+        if key is not None or inputs is not None:
+            rows = {tid: dict(row) for tid, row in self._row_cache.items()}
         if presentation is not None and presentation.handles(lib):
             presentation.request(lib,inputs,rows,key=key)
             return
