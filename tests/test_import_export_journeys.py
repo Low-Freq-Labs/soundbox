@@ -118,7 +118,9 @@ class NativeSongLifecycle(unittest.TestCase):
         case.setUp()
         self.enterContext(patch.object(music, "assert_rekordbox_closed", return_value=None))
         self.enterContext(patch.object(music, "_installed_version", return_value=tags.NATIVE_VERSION))
+        from tests.support.native_fixture_reader import fixture_database
         self.database = case.source / "master.db"
+        self.enterContext(fixture_database(case.root, self.database))
         schema, self.unknown = complete_native_schema(self.database)
         self.auth = (str(self.database), "123", schema, "0" * 64, True)
         self.app = case.root / "appdata"

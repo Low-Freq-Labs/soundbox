@@ -13,6 +13,7 @@ from sqlalchemy.exc import DatabaseError
 from soundbox import native_cipher
 from soundbox.native_snapshot import native_snapshot
 from soundbox.rekordbox_write import _connect
+from tests.support.native_fixture_reader import fixture_database
 from tests.test_native_reader_process import fixture
 
 
@@ -20,6 +21,7 @@ class NativeSnapshot(unittest.TestCase):
     def setUp(self):
         self.root=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.source=self.root/'master.db';fixture(self.source)
+        self.enterContext(fixture_database(self.root, self.source))
         native_cipher._derive.cache_clear();self.addCleanup(native_cipher._derive.cache_clear)
 
     def test_fresh_snapshot_connections_reuse_only_key_derivation_and_retire_owned_engine(self):

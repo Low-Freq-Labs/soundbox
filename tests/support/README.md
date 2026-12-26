@@ -6,6 +6,7 @@ Pure reusable builders and source readers, separate from discovered test modules
 - `real_media.py`: disposable codec derivatives and independent FFmpeg facts from the pinned real recording.
 - `library.py`: deterministic XML builders for library/export fixtures.
 - `native_library.py`: synthetic encrypted DB fixtures; never source authority.
+- `native_fixture_reader.py`: confines generated metadata reads and worker discovery to the fixture.
 - `native_source.py`: canonical native/shader source loading used by independent oracles.
 - `ipod.py`: generated Play Counts and independent external-export catalog inputs.
 - `waveform_v4.py`: frozen historical container/conversion oracles, excluded from runtime.

@@ -218,19 +218,33 @@ class NativePrepJourneys(unittest.TestCase):
         from soundbox.library import LibraryTag
 
         writes = []
+        memberships = {}
+
+        def apply_tags(request):
+            writes.append(request)
+            for target in request.tracks:
+                assigned = memberships.setdefault((target.track_id, target.source_uuid), set())
+                if request.present:
+                    assigned.add(request.tag_id)
+                else:
+                    assigned.discard(request.tag_id)
+
+        def project_tags(library):
+            for track in library.tracks_by_id.values():
+                track.source_tag_ids = sorted(memberships.get((track.native_id, track.source_uuid), ()))
+
         def configure_tags(window, library):
             # Only tag storage is synthetic. Use the normal controller, worker,
             # canonical queue and ACK alongside the encrypted prep fixture.
-            track = library.tracks_by_id['logical-2']
-            track.source_tag_ids = ['11'] if writes else []
+            project_tags(library)
             library.source_tags = [LibraryTag('11', 'Test', source_uuid='tag-uuid')]
             controller = window.tag_controller
             controller._requires_authority = False
             controller._ready = True
-            controller._store_factory = lambda _: mock.Mock(apply=writes.append)
+            controller._store_factory = lambda _: mock.Mock(apply=apply_tags)
             def readback(_):
                 result = deepcopy(window.lib)
-                result.tracks_by_id['logical-2'].source_tag_ids = ['11'] if writes else []
+                project_tags(result)
                 return result
             controller._loader = readback
 
@@ -276,7 +290,13 @@ class NativePrepJourneys(unittest.TestCase):
                       and not w.prep_controller.admission_pending and not w.tag_controller.pending
                       and not w.tag_controller.tag_ack_pending)
         self.assertEqual(applications, ['double'])
-        self.assertEqual([request.operation_id for request in writes], [operation_id])
+        request, = writes
+        self.assertEqual(request.operation_id, operation_id)
+        self.assertEqual(request.library_id, 'synthetic-library')
+        self.assertEqual((request.tag_id, request.tag_uuid), ('11', 'tag-uuid'))
+        self.assertIs(request.present, True)
+        self.assertEqual(request.tracks, (tags.SelectedTagTrack('2', self.uid, False),))
+        self.assertEqual(memberships, {('2', self.uid): {'11'}})
         self.close_window()
         self.repository = StateRepository(self.root/'app/library.json')
         self.open_window(configure_tags)
