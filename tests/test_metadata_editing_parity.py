@@ -30,7 +30,7 @@ from tests.test_metadata_batch import generated_source
 
 
 class FixtureReaderIsolation(unittest.TestCase):
-    def test_discovery_and_foreign_paths_are_refused_in_both_readers(self):
+    def test_parent_refuses_discovery_and_both_readers_refuse_foreign_paths(self):
         from pyrekordbox import config
         from soundbox import rekordbox_db
 
