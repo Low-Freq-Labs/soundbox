@@ -1351,16 +1351,20 @@ def fetch_by_url(url: str) -> ArtResult | None:
     cover; an ARTIST PROFILE page's og:image is the avatar — so pasting a
     profile URL deliberately assigns the artist's face (the clean escape hatch
     when an uploader's exclusive carries junk cover art). Falls back to the
-    full yt-dlp extract for URLs whose page has no og:image."""
+    full yt-dlp extract if the page image is missing or unavailable."""
     if not _web_url(url) or _excluded({"url": url}):
         return None
     img = _page_og_image(url)
     if img:
-        got = _download(img)
-        if got:
-            return ArtResult(data=got[0], mime=got[1], confidence=1.0,
-                             source_url=url, matched_title="")
-        LOG.warning("art: og:image found but image download failed")
+        try:
+            got = _download(img)
+        except OSError as exc:
+            LOG.warning("art: page image download failed (%s)", type(exc).__name__)
+        else:
+            if got:
+                return ArtResult(data=got[0], mime=got[1], confidence=1.0,
+                                 source_url=url, matched_title="")
+            LOG.warning("art: page image unavailable")
     LOG.info("art: falling back to full extract")
     return _fetch_from_entry(url, 1.0)
 

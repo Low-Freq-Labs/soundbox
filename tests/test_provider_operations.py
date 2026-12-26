@@ -62,6 +62,36 @@ class ProviderOperations(unittest.TestCase):
             opened.assert_not_called()
             extract.assert_not_called()
 
+    def test_failed_page_image_tries_extraction_without_logging_remote_details(self):
+        page = "https://example.invalid/page"
+        image = "https://example.invalid/private-image"
+        alternate = "https://example.invalid/alternate"
+        missing = urllib.error.HTTPError(image, 404, "private-error", {}, io.BytesIO())
+        self.addCleanup(missing.close)
+        for error in (TimeoutError("private-timeout"), missing):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(discovery, "_page_og_image", return_value=image), \
+                    patch.object(discovery, "_full", return_value={"thumbnail": alternate}) as extract, \
+                    patch.object(discovery, "_download", side_effect=[error, (b"cover", "image/png")]) as download, \
+                    self.assertLogs(discovery.LOG, level="WARNING") as logs:
+                result = discovery.fetch_by_url(page)
+                self.assertEqual(result.data, b"cover")
+                self.assertEqual(result.source_url, page)
+                extract.assert_called_once_with(page)
+                self.assertEqual([call.args[0] for call in download.call_args_list], [image, alternate])
+                self.assertNotIn("private-", " ".join(logs.output))
+
+    def test_page_image_operation_stop_never_starts_extraction(self):
+        page = "https://example.invalid/page"
+        for error in (operations.ProviderCancelled, operations.ProviderDeadline):
+            with self.subTest(error=error.__name__), \
+                    patch.object(discovery, "_page_og_image", return_value=page + "/cover"), \
+                    patch.object(discovery, "_download", side_effect=error("stop")), \
+                    patch.object(discovery, "_full") as extract:
+                with self.assertRaises(error):
+                    discovery.fetch_by_url(page)
+                extract.assert_not_called()
+
     def test_artwork_diagnostics_omit_urls_and_remote_errors(self):
         url = "https://example.invalid/private-page?key=private-value"
         with self.assertLogs(discovery.LOG, level="INFO") as logs, \
