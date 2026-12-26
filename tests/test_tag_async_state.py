@@ -131,6 +131,21 @@ class TagAsyncState(unittest.TestCase):
         try:self.request()
         finally:self.tags.prep_priority=previous;self.tags._tag_timer.stop()
 
+    def test_assignment_alone_reserves_the_lane_against_ordinary_grid_and_prep(self):
+        self.request_durable_only()
+        self.assertFalse(self.tags.prep_priority)
+        self.assertTrue(self.tags.assignment_reserved)
+        self.assertFalse(self.tags.busy or self.tags.checking or self.tags.state_commit_owned)
+        self.assertFalse(self.tags.tag_ack_pending or self.tags.source_ack_pending)
+        work = mock.Mock()
+        self.assertFalse(self.tags.run_grid_job(work, lambda _: None))
+        self.assertFalse(self.tags.run_prep_job(work, lambda _: None))
+        work.assert_not_called()
+        self.tags._pump_tag_intent()
+        self.settled()
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(len(self.saved), 1)
+
     def test_ready_assignment_yields_to_prepared_work_in_either_arrival_order(self):
         for prepared_first in (True, False):
             with self.subTest(prepared_first=prepared_first):
