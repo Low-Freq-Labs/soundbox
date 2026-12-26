@@ -89,3 +89,81 @@ class OwnedLaunch(unittest.TestCase):
         owner.start(second, lambda task: delivered.append(task.result))
         owner.join()
         self.assertEqual(delivered[1], 'actual completed result')
+
+
+class QuitDuringDrain(unittest.TestCase):
+    def probe(self, code):
+        import subprocess
+        import sys
+        result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_reentrant_drain_waits_for_sibling_and_keeps_callback_owned(self):
+        self.probe("""
+from PySide6.QtCore import QCoreApplication, QThread
+from desktop.task_owner import TaskOwner
+
+app = QCoreApplication([])
+owner = TaskOwner(app)
+events = []
+
+class Refused(QThread):
+    def start(self):
+        raise RuntimeError('refused')
+
+def first(worker):
+    events.append('first')
+    owner.start(Refused(), lambda _: events.append('second'))
+    owner.drain()
+    events.append(('inner', owner.pending))
+
+owner.drained.connect(lambda: events.append('drained'))
+owner.start(Refused(), first)
+owner.join()
+assert events == ['first', 'second', ('inner', 1), 'drained'], events
+assert not owner.pending
+""")
+
+    def test_repeated_quit_waits_for_real_completion_and_final_acknowledgement(self):
+        self.probe("""
+import threading
+from PySide6.QtCore import QCoreApplication, QThread, QTimer
+from desktop.task_owner import TaskOwner
+
+app = QCoreApplication([])
+owner = TaskOwner(app)
+release = threading.Event()
+events = []
+gui = threading.get_ident()
+
+class Job(QThread):
+    def run(self):
+        if release.wait(3):
+            events.append('write')
+
+def retired(worker):
+    assert threading.get_ident() == gui and worker.wait(0)
+    events.append('ack')
+
+def interrupt():
+    events.append('quit again')
+    app.quit()
+
+def shutdown():
+    if owner.stopping:
+        return
+    QTimer.singleShot(0, interrupt)
+    QTimer.singleShot(40, release.set)
+    owner.drain()
+    events.append(('returned', owner.pending))
+
+worker = Job()
+app.aboutToQuit.connect(shutdown)
+owner.start(worker, retired)
+QTimer.singleShot(0, app.quit)
+app.exec()
+if owner.pending:
+    release.set()
+    worker.wait()
+assert events == ['quit again', 'write', 'ack', ('returned', 0)], events
+""")
