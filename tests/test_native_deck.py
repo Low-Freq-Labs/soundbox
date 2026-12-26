@@ -764,6 +764,8 @@ class NativeDeckContract(unittest.TestCase):
         self.assertEqual(events, [])
 
     def test_full_library_cue_retriggers_do_not_scan_and_return_within_response_budget(self):
+        from PySide6.QtCore import QRect
+        from PySide6.QtGui import QCursor
         from desktop.app import MainWindow
         from soundbox.library import Library, Track
         with tempfile.TemporaryDirectory(prefix='sb-cue-window-') as area:
@@ -777,6 +779,22 @@ class NativeDeckContract(unittest.TestCase):
             pb._deck_volume = 0
             win.show()
             try:
+                # Cocoa can enter a nested zoom menu on hover during qWait.
+                # Move only the fixture, before warming or timing the deck.
+                frame = win.frameGeometry()
+                available = win.screen().availableGeometry()
+                pointer = QCursor.pos()
+                if QRect(frame.left(), frame.top(), 100, 44).contains(pointer):
+                    candidate = QRect(frame)
+                    for move, corner in ((candidate.moveTopLeft, available.topLeft()),
+                                         (candidate.moveTopRight, available.topRight()),
+                                         (candidate.moveBottomLeft, available.bottomLeft()),
+                                         (candidate.moveBottomRight, available.bottomRight())):
+                        move(corner)
+                        if available.contains(candidate) and not QRect(
+                                candidate.left(), candidate.top(), 100, 44).contains(pointer):
+                            win.move(candidate.topLeft())
+                            break
                 win._apply_loaded_library()
                 self.assertEqual(win.model.rowCount(), 3740)
                 pb.play_track('1', self.audio, autoplay=True)

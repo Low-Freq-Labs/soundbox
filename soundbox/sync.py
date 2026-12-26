@@ -42,8 +42,10 @@ from .operation_control import (OperationCancelled, cancellation_disabled,
     cancellation_enabled, checkpoint, phase_progress, record_metric, user_cancelled)
 from .rockbox_media import RockboxMediaError
 from .source_acquisition import SourceContract, SourceAcquisitionError, acquire_source
-from .device_staging import (destination_io, destination_write_failed, copy_stream, open_parent, staged_output, new_file_output,
-                             NewFilePublication, PublicationOwnershipLost)
+from .device_staging import (
+    NewFilePublication, PublicationOwnershipLost, copy_stream, destination_io,
+    destination_write_failed, device_output, new_file_output, open_parent, staged_output,
+)
 from .export_snapshot import source_paths
 from .ipod_export_metadata import freeze_display_rows, frozen_pair
 
@@ -417,9 +419,9 @@ class DeviceSession:
             payload = input_file.read()
         if len(payload) != size or hashlib.sha256(payload).hexdigest() != sha256:
             raise RuntimeError(f"Range source changed before write: {source}")
-        with self.parent_fd(target) as (parent, name):
+        with destination_io(target, 'range'), self.parent_fd(target) as (parent, name):
             fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=parent)
-            with os.fdopen(fd, 'r+b') as handle:
+            with device_output(fd, target, 'r+b', closefd=True) as handle:
                 info = os.fstat(handle.fileno())
                 if (not stat_mod.S_ISREG(info.st_mode) or info.st_nlink != 1
                         or info.st_dev != self.mount_identity[0]):

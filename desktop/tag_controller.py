@@ -1064,7 +1064,11 @@ class TagEditController(TagAssignmentIntents, QObject):
                        and self._source_ack_tokens=={source_ack_token})
         if kind=='removal' and source_ack_token is not None and not removal_turn:
             return False
-        if self.assignment_reserved:
+        if self.tag_ack_pending:
+            return False
+        # The assignment pump itself yields to prepared prep. Its queue
+        # reservation cannot also deny the turn that releases that wait.
+        if self.assignment_reserved and not (kind == 'prep' and self.prep_priority):
             return False
         if self.source_ack_pending and not (metadata_turn or removal_turn):
             return False

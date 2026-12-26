@@ -429,7 +429,15 @@ class DualIpodSyncTests(unittest.TestCase):
                 opened.append(path)
             return original_open(path, *args, **kwargs)
 
-        with mock.patch.object(Path, "open", opening):
+        original_fdopen = os.fdopen
+        baseline = playlist_path.stat()
+
+        def opening_descriptor(fd, *args, **kwargs):
+            if os.path.samestat(os.fstat(fd), baseline):
+                opened.append(playlist_path)
+            return original_fdopen(fd, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", opening), mock.patch.object(os, "fdopen", opening_descriptor):
             plan = self._plan(reconcile=True, audit_existing=False)
             self.assertFalse(plan.requires_commit)
             self.assertEqual(len(opened), 1)
@@ -498,26 +506,80 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertEqual(len(plan.media_plans), 2)
         self.assertEqual(len(plan.playlists), 20)
 
+    def test_historical_playlist_stat_fault_is_not_reported_as_missing(self):
+        import errno
+        commit_dual_ipod_sync(self._plan())
+        manifest = device_manifest.load_composite(self.ipod)
+        relative = next(path for path, row in manifest['files'].items() if row['kind'] == 'playlist')
+        playlist = (self.ipod / relative.lstrip('/')).resolve()
+        original_stat = os.stat
+        calls = []
+
+        def failed_stat(path, *args, **kwargs):
+            if path == playlist or (path == playlist.name and 'dir_fd' in kwargs):
+                calls.append(playlist)
+                raise OSError(errno.EIO, 'playlist metadata read failed')
+            return original_stat(path, *args, **kwargs)
+
+        with mock.patch.object(os, 'stat', failed_stat), self.assertRaises(OSError) as caught:
+            dual_ipod._read_historical_playlist_identities(self.ipod, manifest, self.library)
+        self.assertEqual(caught.exception.errno, errno.EIO)
+        self.assertEqual(calls, [playlist])
+        playlist.unlink()
+        with self.assertRaisesRegex(DualIpodError, 'playlist is missing'):
+            dual_ipod._read_historical_playlist_identities(self.ipod, manifest, self.library)
+
+    def test_playlist_replacement_before_open_cannot_supply_unrelated_bytes(self):
+        commit_dual_ipod_sync(self._plan())
+        manifest = device_manifest.load_composite(self.ipod)
+        relative = next(path for path, row in manifest['files'].items() if row['kind'] == 'playlist')
+        playlist = (self.ipod / relative.lstrip('/')).resolve()
+        other = self.base / 'unrelated'
+        other.write_bytes(b'unrelated')
+        original_stat = os.stat
+        swapped = []
+
+        def redirect(path, *args, **kwargs):
+            info = original_stat(path, *args, **kwargs)
+            if not swapped and (path == playlist or (path == playlist.name and 'dir_fd' in kwargs)):
+                swapped.append(path)
+                playlist.rename(playlist.with_suffix('.saved'))
+                playlist.symlink_to(other)
+            return info
+
+        with mock.patch.object(os, 'stat', redirect), mock.patch.object(
+                os, 'fdopen', side_effect=AssertionError('redirected playlist opened')):
+            with self.assertRaises(OSError) as caught:
+                dual_ipod._read_historical_playlist_identities(self.ipod, manifest, self.library)
+        self.assertEqual(len(swapped), 1)
+        import errno
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+        self.assertEqual(other.read_bytes(), b'unrelated')
+
     def test_growing_playlist_capture_is_bounded(self):
         commit_dual_ipod_sync(self._plan())
         manifest = device_manifest.load_composite(self.ipod)
         relative = next(path for path, row in manifest["files"].items()
                         if row["kind"] == "playlist")
         playlist_path = (self.ipod / relative.lstrip("/")).resolve()
-        original_open = Path.open
+        original_open = os.fdopen
         reads = []
 
-        class GrowingPlaylist(io.BytesIO):
-            def read(self, size=-1):
-                reads.append(size)
-                return super().read(size)
+        def opening(fd, *args, **kwargs):
+            stream = original_open(fd, *args, **kwargs)
+            if os.path.samestat(os.fstat(fd), playlist_path.stat()):
+                with playlist_path.open("ab") as growing:
+                    growing.write(b"x" * (dual_ipod._MAX_MANAGED_PLAYLIST_BYTES + 100))
+                original_read = stream.read
 
-        def opening(path, *args, **kwargs):
-            if path == playlist_path:
-                return GrowingPlaylist(b"x" * (dual_ipod._MAX_MANAGED_PLAYLIST_BYTES + 100))
-            return original_open(path, *args, **kwargs)
+                def read(size=-1):
+                    reads.append(size)
+                    return original_read(size)
 
-        with mock.patch.object(Path, "open", opening), self.assertRaisesRegex(
+                stream.read = read
+            return stream
+
+        with mock.patch.object(os, "fdopen", opening), self.assertRaisesRegex(
                 DualIpodError, "too large"):
             dual_ipod._read_historical_playlist_identities(self.ipod, manifest, self.library)
         self.assertEqual(reads, [dual_ipod._MAX_MANAGED_PLAYLIST_BYTES + 1])

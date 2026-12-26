@@ -781,10 +781,11 @@ def _changed_managed_playlist_keys(
     for identity, (device_path, row) in _managed_playlist_rows(manifest).items():
         live = session.guard(_relative_manifest_path(device_path))
         try:
-            if live.is_symlink() or not live.is_file():
+            observed = live.stat(follow_symlinks=False)
+            if not stat_mod.S_ISREG(observed.st_mode):
                 changed.add(identity)
                 continue
-            size = live.stat().st_size
+            size = observed.st_size
             expected = int(row.get("size") or -1)
         except (OSError, TypeError, ValueError):
             changed.add(identity)
@@ -830,6 +831,33 @@ def _read_managed_m3u8(payload: bytes, *, playlist_key: str) -> list[str]:
     return output
 
 
+def _read_managed_playlist(session: sync_mod.DeviceSession, device_path: str, identity: str) -> bytes:
+    relative = _relative_manifest_path(device_path)
+    limit = _MAX_MANAGED_PLAYLIST_BYTES
+    try:
+        with session.parent_fd(relative) as (parent, name):
+            # Path predicates hide I/O failures as missing files. Pin both the
+            # directory and the observed regular file before reading any bytes.
+            before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if not stat_mod.S_ISREG(before.st_mode) or before.st_dev != session.mount_identity[0]:
+                raise DualIpodError(f"Managed Rockbox playlist is not a regular file: {device_path}")
+            if before.st_size > limit:
+                raise DualIpodError(f"Rockbox playlist is too large to reconcile safely: {identity}")
+            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(descriptor, 'rb') as handle:
+                if not os.path.samestat(before, os.fstat(descriptor)):
+                    raise DualIpodError(f"Rockbox playlist changed before reading: {identity}")
+                payload = handle.read(limit + 1)
+            if len(payload) > limit:
+                raise DualIpodError(f"Rockbox playlist is too large to reconcile safely: {identity}")
+            after = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if stock_delete._epoch(before) != stock_delete._epoch(after) or len(payload) != before.st_size:
+                raise DualIpodError(f"Rockbox playlist changed while reading: {identity}")
+            return payload
+    except FileNotFoundError as error:
+        raise DualIpodError(f"Managed Rockbox playlist is missing: {device_path}") from error
+
+
 def _read_historical_playlist_identities(
     root: Path, manifest: dict[str, Any], library: Library,
 ) -> tuple[dict[str, bytes], dict[str, str]]:
@@ -845,15 +873,7 @@ def _read_historical_playlist_identities(
     }
     for identity, (device_path, row) in _managed_playlist_rows(manifest).items():
         checkpoint()
-        live = session.guard(_relative_manifest_path(device_path))
-        if live.is_symlink() or not live.is_file():
-            raise DualIpodError(f"Managed Rockbox playlist is missing: {device_path}")
-        if live.stat().st_size > _MAX_MANAGED_PLAYLIST_BYTES:
-            raise DualIpodError(f"Rockbox playlist is too large to reconcile safely: {identity}")
-        with live.open("rb") as handle:
-            payload = handle.read(_MAX_MANAGED_PLAYLIST_BYTES + 1)
-        if len(payload) > _MAX_MANAGED_PLAYLIST_BYTES:
-            raise DualIpodError(f"Rockbox playlist is too large to reconcile safely: {identity}")
+        payload = _read_managed_playlist(session, device_path, identity)
         live_playlists[identity] = payload
         try:
             size = int(row.get("size") or -1)
