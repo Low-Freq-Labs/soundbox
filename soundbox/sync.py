@@ -1,7 +1,8 @@
 """Copy tracks and write Rockbox playlists to a target folder.
 
 SAFETY CONTRACT (read every comment near a write):
-  * The ONLY place this program writes is under `target`.
+  * Device changes stay under `target`. An explicitly provided local media
+    cache can retain staging data and non-authoritative interruption evidence.
   * `dry_run=True` (the default for the `dry-run` command) performs NO writes
     at all: no mkdir, no copy, no playlist files. It only plans and reports.
   * Source files are only ever READ (copied via a temp file + atomic rename;
@@ -41,7 +42,7 @@ from .operation_control import (OperationCancelled, cancellation_disabled,
     cancellation_enabled, checkpoint, phase_progress, record_metric, user_cancelled)
 from .rockbox_media import RockboxMediaError
 from .source_acquisition import SourceContract, SourceAcquisitionError, acquire_source
-from .device_staging import (copy_stream, open_parent, staged_output, new_file_output,
+from .device_staging import (destination_io, destination_write_failed, copy_stream, open_parent, staged_output, new_file_output,
                              NewFilePublication, PublicationOwnershipLost)
 from .export_snapshot import source_paths
 from .ipod_export_metadata import freeze_display_rows, frozen_pair
@@ -258,11 +259,12 @@ class DeviceSession:
             self.revalidate()
             yield parent
 
-    def _staged_output(self, destination: Path):
-        return staged_output(destination, self.parent_fd, self.revalidate)
+    def _staged_output(self, destination: Path, *, replace: bool = True):
+        return staged_output(destination, self.parent_fd, self.revalidate, replace=replace)
 
-    def atomic_copy(self, source: Path, destination: Path, *, expected_sha256: str = '') -> None:
-        _safe_copy(source, self.guard(destination), session=self, expected_sha256=expected_sha256)
+    def atomic_copy(self, source: Path, destination: Path, *, expected_sha256: str = '',
+                    replace: bool = True) -> None:
+        _safe_copy(source, self.guard(destination), session=self, expected_sha256=expected_sha256, replace=replace)
 
     @contextmanager
     def atomic_copy_verified(self, source: Path, destination: Path, *,
@@ -348,11 +350,16 @@ class DeviceSession:
             verified_before = publication.require_current()
             phase_progress('Verifying device copy', 0, expected_size, destination.name)
             progress('verifying', 0, force=True)
-            output.seek(0)
+            with destination_io(destination, 'readback'):
+                output.seek(0)
             copied_hash = hashlib.sha256()
             verified_size = 0
-            for block in iter(lambda: output.read(1024 * 1024), b''):
+            while True:
                 checkpoint()
+                with destination_io(destination, 'readback'):
+                    block = output.read(1024 * 1024)
+                if not block:
+                    break
                 copied_hash.update(block)
                 verified_size += len(block)
                 if verified_size < expected_size:
@@ -370,6 +377,7 @@ class DeviceSession:
             input_file.close()
             record_metric('device_verify_elapsed_ns', time.monotonic_ns() - verify_started)
             record_metric('device_bytes_verified', verified_size)
+            record_metric('device_new_verified_bytes', verified_size)
             progress('verifying', verified_size, force=True)
             receipt = VerifiedCopyReceipt(self, destination, expected_size, expected_sha256,
                                            publication, _copy_epoch(verified_after))
@@ -380,8 +388,8 @@ class DeviceSession:
             finally:
                 receipt.active = False
 
-    def atomic_write(self, destination: Path, data: bytes) -> None:
-        with self._staged_output(destination) as output:
+    def atomic_write(self, destination: Path, data: bytes, *, replace: bool = True) -> None:
+        with self._staged_output(destination, replace=replace) as output:
             output.write(data)
 
     def atomic_concat(self, sources: list[Path], destination: Path) -> None:
@@ -730,7 +738,7 @@ def verify_managed(target: Path, *, deep: bool = False) -> list[str]:
 
 def _safe_copy(
     src: Path, dst: Path, *, revalidate: Callable[[], None] | None = None,
-    session: DeviceSession | None = None, expected_sha256: str = '',
+    session: DeviceSession | None = None, expected_sha256: str = '', replace: bool = True,
 ) -> None:
     """Copy file DATA to a temp file in the destination folder, then ATOMICALLY
     rename it into place.
@@ -755,9 +763,9 @@ def _safe_copy(
             with open_parent(dst.parent, identity, path.relative_to(dst.parent)) as parent:
                 yield parent
 
-        staging = staged_output(dst, parent_fd, revalidate or (lambda: None))
+        staging = staged_output(dst, parent_fd, revalidate or (lambda: None), replace=replace)
     else:
-        staging = session._staged_output(dst)
+        staging = session._staged_output(dst, replace=replace)
     with staging as output:
         canonical = src.resolve(strict=True)
         before = canonical.lstat()
@@ -779,23 +787,31 @@ def _safe_copy(
                     or _copy_epoch(canonical.lstat()) != source_epoch
                     or src.resolve(strict=True) != canonical):
                 raise OSError(f'Source payload changed before copy: {src}')
-            copy_stream(source, output)
+            # A native two-FD copy cannot distinguish source and target EIO.
+            if replace:
+                copy_stream(source, output)
+            else:
+                copy_stream(source, output, allow_native=False)
             if (_copy_epoch(os.fstat(source.fileno())) != source_epoch
                     or _copy_epoch(canonical.lstat()) != source_epoch
                     or src.resolve(strict=True) != canonical):
                 raise OSError(f'Source payload changed during copy: {src}')
-        output.flush()
+        with destination_io(dst, 'flush'):
+            output.flush()
         record_metric("device_bytes_written", size)
+        record_metric("device_staged_copy_bytes", size)
         phase_progress("Verifying device copy", size, size, dst.name)
-        output.seek(0)
-        copied_hash = hashlib.sha256()
-        for chunk in iter(lambda: output.read(1024 * 1024), b''):
-            checkpoint()
-            copied_hash.update(chunk)
-        if os.fstat(output.fileno()).st_size != size or copied_hash.hexdigest() != source_hash:
-            message = ('Source payload changed or temporary copy failed verification'
-                       if expected_sha256 else 'Temporary copy failed verification')
-            raise OSError(f'{message}: {dst}')
+        with destination_io(dst, 'readback'):
+            output.seek(0)
+            copied_hash = hashlib.sha256()
+            for chunk in iter(lambda: output.read(1024 * 1024), b''):
+                checkpoint()
+                copied_hash.update(chunk)
+            if os.fstat(output.fileno()).st_size != size or copied_hash.hexdigest() != source_hash:
+                message = ('Source payload changed or temporary copy failed verification'
+                           if expected_sha256 else 'Temporary copy failed verification')
+                raise OSError(f'{message}: {dst}')
+            record_metric('device_staged_verified_bytes', size)
         if revalidate is not None:
             revalidate()
         try:
@@ -803,6 +819,7 @@ def _safe_copy(
             os.utime(output.fileno(), ns=(before.st_atime_ns, before.st_mtime_ns))
         except (OSError, RuntimeError):
             pass                             # FAT can't store full metadata
+    record_metric('device_staged_copy_published_bytes', size)
 
 
 def assert_target_safe(target: Path, sources: list[Path]) -> None:
@@ -1382,6 +1399,7 @@ def run(
     if on_progress:
         on_progress(0, total, "")
     cancelled = False
+    destination_failed = False
     def interruptible_copy_work():
         nonlocal cancelled
         try:
@@ -1427,6 +1445,9 @@ def run(
                         break
                     except (OSError, RockboxMediaError) as exc:
                         global_errors.append(f"ERROR writing artwork for {pf.source}: {exc}")
+                        if destination_write_failed(exc):
+                            destination_failed = True
+                            break
                 if on_progress:
                     on_progress(done, total, pf.source.name)
                 if _extension_stream is not None and not global_errors:
@@ -1478,17 +1499,12 @@ def run(
                 f"{source_size}:{source_mtime_ns}"
                 f":{pf.payload_profile or 'original'}")
             previous = managed_files.get(device_path) or {}
-            expected_hash = (
-                str(previous.get("sha256") or "")
-                if (previous.get("source_identity") == source_identity
-                    and int(previous.get("size") or -1) == pf.size)
-                else "")
             # Captured bytes outrank a previous stat-only manifest hint.
             expected_hash = captured_hash or _sha256(pf.source)
             was_present = tgt.exists()
             if was_present:
-                actual_hash = (
-                    _sha256(tgt) if tgt.stat().st_size == pf.size else "")
+                with destination_io(tgt, 'readback'):
+                    actual_hash = _sha256(tgt) if tgt.stat().st_size == pf.size else ""
                 if actual_hash == expected_hash:
                     already.add(device_path)
                 elif (device_path in managed_files and previous.get("owned", False)
@@ -1508,7 +1524,7 @@ def run(
             else:
                 # WRITE: session revalidates the pinned mount and atomic path.
                 assert session is not None
-                session.atomic_copy(pf.source, tgt, expected_sha256=expected_hash)
+                session.atomic_copy(pf.source, tgt, expected_sha256=expected_hash, replace=False)
                 bytes_copied += pf.size  # count only AFTER a successful copy
                 copied_paths.add(device_path)
                 written_dirs.update(_dirs_up_to(tgt.parent, music_root))
@@ -1516,7 +1532,9 @@ def run(
                 # _safe_copy proved the captured digest on its open temporary
                 # before publication. Do not reread the whole device file here;
                 # cancellation must still record ownership of that completed copy.
-                if tgt.stat().st_size != pf.size:
+                with destination_io(tgt, 'readback'):
+                    actual_size = tgt.stat().st_size
+                if actual_size != pf.size:
                     copied_paths.discard(device_path)
                     raise OSError(f"Copied payload failed verification: {tgt}")
             if device_path in already or device_path in copied_paths:
@@ -1538,6 +1556,7 @@ def run(
             cancelled = True
             break
         except (OSError, RockboxMediaError, SourceAcquisitionError) as exc:
+            destination_failed = destination_write_failed(exc)
             global_errors.append(f"ERROR copying {pf.canonical_source} -> {tgt}: {exc}")
             cancelled = bool(should_cancel and should_cancel())
             # Preserve completed files, but stop work and suppress cleanup.
@@ -1559,6 +1578,9 @@ def run(
                 break
             except (OSError, RockboxMediaError) as exc:
                 global_errors.append(f"ERROR writing artwork for {pf.source}: {exc}")
+                if destination_write_failed(exc):
+                    destination_failed = True
+                    break
         if on_progress:
             on_progress(done, total, pf.source.name)
         if (_extension_stream is not None and not global_errors
@@ -1588,6 +1610,25 @@ def run(
 
     partial_allowed = user_cancelled() or bool(
         not cancellation_enabled() and should_cancel is not None and should_cancel())
+
+    def interrupted_report(error: BaseException | None = None) -> SyncReport:
+        if error is not None:
+            global_errors.append(f"ERROR publishing Rockbox catalog: {error}")
+        # Keep verified copies in the report. A fresh export must hash any
+        # unindexed file again and cannot infer ownership from matching bytes.
+        report.device_write_interrupted = True
+        if rockbox_media_cache is not None and session is not None:
+            from .transaction_outcome import record_outcome
+            verified = tuple((path, size, digest) for path, size, digest, _ in report.completed_media
+                             if path in copied_paths)
+            record_outcome(session, Path(f'rockbox-interrupted-{time.time_ns()}'), 'recovery required',
+                           error=global_errors[-1], local_root=rockbox_media_cache.root,
+                           local_only=True, verified_files=verified)
+        global_errors.append('Device I/O failed. Eject normally and reconnect before retrying.')
+        return stopped_report()
+
+    if destination_failed:
+        return interrupted_report()
     if global_errors or cancelled and not partial_allowed:
         # A copy failure or revoked owner cannot replace playlists with a new
         # partial selection. Keep exact completed custody in the result. A
@@ -1603,9 +1644,12 @@ def run(
                     recovery_files[path] = dict(row, playlists=list(
                         recovery_files.get(path, {}).get('playlists', ())))
             try:
-                manifest.record_export(target, [], managed_files=recovery_files,
-                                       completed=False, session=session, **manifest_precondition)
+                with destination_io(target, 'manifest'):
+                    manifest.record_export(target, [], managed_files=recovery_files,
+                                           completed=False, session=session, **manifest_precondition)
             except (OSError, RuntimeError) as exc:
+                if destination_write_failed(exc):
+                    return interrupted_report(exc)
                 global_errors.append(f'ERROR saving completed media recovery: {exc}')
         return stopped_report()
 
@@ -1645,7 +1689,10 @@ def run(
     incomplete: set[str] = set()
     published_selected = []
     playlist_payloads = {}
-    used_playlist_paths: dict[str, str] = {}
+    used_playlist_paths = {
+        _destination_key(path): row.get('source')
+        for path, row in managed_files.items() if row.get('kind') == 'playlist'
+    }
 
     def publication_stopped():
         nonlocal cancelled
@@ -1696,13 +1743,16 @@ def run(
         resolved_paths: list[Path] = []
         playlist_identity = manifest.playlist_key(plist)
         for op in out_paths:
-            key = _destination_key("/" + str(op.relative_to(target)))
-            owner = used_playlist_paths.get(key)
-            if owner is not None and owner != playlist_identity:
-                suffix = hashlib.sha1(
-                    playlist_identity.encode("utf-8")).hexdigest()[:6]
-                op = op.with_name(f"{op.stem}_{suffix}{op.suffix}")
-                key = _destination_key("/" + str(op.relative_to(target)))
+            key = _destination_key(str(op.relative_to(target)))
+            if key in used_playlist_paths and used_playlist_paths[key] != playlist_identity:
+                base = op
+                suffix = hashlib.sha1(playlist_identity.encode("utf-8")).hexdigest()[:6]
+                counter = 1
+                while key in used_playlist_paths and used_playlist_paths[key] != playlist_identity:
+                    token = suffix if counter == 1 else f"{suffix}-{counter}"
+                    op = base.with_name(f"{base.stem}_{token}{base.suffix}")
+                    key = _destination_key(str(op.relative_to(target)))
+                    counter += 1
             used_playlist_paths[key] = playlist_identity
             resolved_paths.append(op)
 
@@ -1718,13 +1768,17 @@ def run(
                     from .playlist_retirement import PENDING_RETIREMENT
                     if PENDING_RETIREMENT in previous_playlist:
                         raise OSError(f'pending old playlist retirement at {op}; its file was preserved')
+                    if previous_playlist and (previous_playlist.get('kind') != 'playlist'
+                            or previous_playlist.get('owned') is not True
+                            or previous_playlist.get('source') != playlist_identity):
+                        raise OSError(f"playlist ownership conflict at {op}")
                     if op.exists() and not previous_playlist:
                         raise OSError(
                             f"unowned playlist conflict at {op}")
                     assert session is not None
                     encoded = text.encode("utf-8")
-                    with cancellation_disabled():
-                        session.atomic_write(op, encoded)
+                    with cancellation_disabled(), destination_io(op, 'playlist'):
+                        session.atomic_write(op, encoded, replace=bool(previous_playlist))
                     playlist_payloads[op] = encoded
                     managed_files[device_playlist_path] = {
                         "kind": "playlist",
@@ -1738,6 +1792,8 @@ def run(
                     written_dirs.update(
                         _dirs_up_to(op.parent, playlists_root))
                 except OSError as exc:
+                    if destination_write_failed(exc):
+                        return interrupted_report(exc)
                     incomplete.add(playlist_identity)
                     pr.errors.append(
                         f"ERROR writing playlist {op}: {exc}")
@@ -1774,7 +1830,7 @@ def run(
         try:
             assert session is not None
             session.revalidate()
-            with cancellation_disabled():
+            with cancellation_disabled(), destination_io(target, 'manifest'):
                 published_manifest = manifest.record_export(target, published_selected, incomplete,
                                        hidden=getattr(lib, "hidden_ids", frozenset()),
                                        removals=getattr(lib, "removed_by_playlist", None),
@@ -1784,6 +1840,8 @@ def run(
                                        session=session, **manifest_precondition)
             session.revalidate()
         except (OSError, manifest.ManifestPublicationConflict) as exc:
+            if destination_write_failed(exc):
+                return interrupted_report(exc)
             if report.playlists:
                 report.playlists[0].errors.append(
                     f"ERROR writing SoundBox manifest: {exc}")
@@ -1803,11 +1861,13 @@ def run(
                     if published.get('kind') != 'playlist' or published.get('source') != key:
                         continue
                     try:
-                        with cancellation_disabled():
+                        with cancellation_disabled(), destination_io(target, 'retirement'):
                             retire_playlist(session, relative, old_row)
                         managed_files.pop('/' + relative.as_posix(), None)
                         retired = True
                     except (OSError, RuntimeError) as exc:
+                        if destination_write_failed(exc):
+                            return interrupted_report(exc)
                         incomplete.add(key)
                         by_key[key].errors.append(f'Old playlist name retained: {exc}')
                 if retired or incomplete:
@@ -1815,22 +1875,26 @@ def run(
                         cleanup_precondition: _ManifestPrecondition = (dict(expected_payload=json.dumps(published_manifest,
                             ensure_ascii=False, indent=2, sort_keys=True).encode('utf-8'))
                             if _extension_stream is not None else {})
-                        published_manifest = manifest.record_export(target, published_selected, incomplete,
-                            hidden=getattr(lib, 'hidden_ids', frozenset()),
-                            removals=getattr(lib, 'removed_by_playlist', None), managed_files=managed_files,
-                            playlist_entries=playlist_entries,
-                            completed=not incomplete, session=session, **cleanup_precondition)
+                        with destination_io(target, 'manifest'):
+                            published_manifest = manifest.record_export(target, published_selected, incomplete,
+                                hidden=getattr(lib, 'hidden_ids', frozenset()),
+                                removals=getattr(lib, 'removed_by_playlist', None), managed_files=managed_files,
+                                playlist_entries=playlist_entries,
+                                completed=not incomplete, session=session, **cleanup_precondition)
                     except (OSError, RuntimeError) as exc:
+                        if destination_write_failed(exc):
+                            return interrupted_report(exc)
                         report.playlists[0].errors.append(f'ERROR saving playlist-name cleanup: {exc}')
             if not report.cancelled and not incomplete and not global_errors:
                 try:
-                    with cancellation_disabled():
+                    with cancellation_disabled(), destination_io(target, 'readback'):
                         actual_payload = manifest.read_device_manifest(target, session=session)
                         if actual_payload is None or manifest.parse(actual_payload) != published_manifest:
                             raise OSError('Rockbox manifest readback did not match the published generation')
                         for playlist_path, expected in playlist_payloads.items():
                             _verify_playlist_readback(session, playlist_path, expected)
                     report.publication_complete = True
+                    record_metric('rockbox_committed_copy_bytes', bytes_copied)
                     if _extension_stream is not None:
                         from .rockbox_export_stream import RockboxResume
                         from dataclasses import replace
@@ -1840,6 +1904,8 @@ def run(
                             tuple(input_validators), published_manifest, actual_payload,
                             frozenset(copied_paths | already)), consumed_tickets)
                 except (OSError, RuntimeError, ValueError) as exc:
+                    if destination_write_failed(exc):
+                        return interrupted_report(exc)
                     if report.playlists:
                         report.playlists[0].errors.append(f'ERROR verifying Rockbox publication: {exc}')
     return report

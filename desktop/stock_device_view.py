@@ -951,6 +951,8 @@ class StockIpodPages(QWidget):
             ("DAC / codec", dac_label),
             ("Serial number", serial_label),
             ("Connection", connection_label),
+            ("USB mode", {"apple": "Apple", "rockbox": "Rockbox"}.get(snapshot.usb_mode, "Unknown")),
+            ("Music database", snapshot.catalog_status),
             ("Library persistent ID", "Pending first export" if snapshot.first_export else f"{snapshot.library_persistent_id:016X}"),
             ("Volume UUID", snapshot.volume_uuid),
         )

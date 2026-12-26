@@ -57,6 +57,13 @@ Discovery and status workers claim idle targets before probing and skip active
 devices. Healthy targets refresh independently of blocked ones. Cached kernel
 attachment changes revoke disconnected or replaced owners without opening
 their filesystems.
+For known idle iPods, routine scans can reuse a parsed device manifest up
+to 16 MiB for less than 20 seconds. Each pass still checks the attachment,
+directory and file metadata and compares current library inputs. A change
+hidden by coarse filesystem timestamps is detected on the next full capture.
+Mount, source and operation changes invalidate reuse. Planning, recovery
+and publication always obtain their own evidence.
+
 Captured volume identity, mount path, attachment epoch and filesystem capabilities
 must still match before mutation. A remembered serial/model is a hint, never write
 authority. Disconnect, mount replacement, source departure and cancellation retain
@@ -180,6 +187,15 @@ fails after initialization, a verified empty library can remain for retry.
 Unexpected files are preserved. First export does not format the volume or
 replace the Apple control files.
 
+### USB mode and catalog status
+
+The iPod overview reports Apple, Rockbox or Unknown from the current USB
+observation. An Apple connection alone cannot distinguish firmware USB
+from Disk Mode. The music database row reports signature status separately.
+A missing identity can require connection through Apple USB. A failed
+signature check blocks export. A destination I/O error during export
+requires checking the connection and preserving any recovery files.
+
 ### Hardware identity
 
 Connection inspection in Apple USB mode saves a small, portable
@@ -235,6 +251,10 @@ fields before publication. Media conversion for a destination produces separate
 outputs; it does not rewrite the desktop original. Existing device-owned playback
 history and unknown native fields remain intact.
 
+A destination I/O failure while staging new, unindexed stock tracks stops
+publication and retains the executing recovery plan. A verified empty setup
+can remain. After replacements begin, rollback and reconciliation still apply.
+
 Managed media/artwork is staged and checked before `iTunesDB` publishes. Native
 artwork links, bounded format records and opaque bytes belong to that device;
 SoundBox does not clone another device's identity or artwork metadata.
@@ -265,6 +285,20 @@ must prove which current entries are managed; a missing mapping asks for explici
 selection instead of inferring deletion. Composite ownership cannot be handled by
 the standalone Rockbox route.
 
+Standalone Rockbox publishes new tracks exclusively. A file arriving during
+copy remains untouched. On media I/O failure, the writer leaves the
+prior playlist and manifest in place and records completed copies locally
+when the Mac staging cache is available. A new session checks actual bytes.
+An equal unindexed file does not confer deletion rights. Source failures on
+a healthy destination can still record partial ownership on the device.
+
+Distinct playlist names can produce the same FAT filename. The writer
+checks alternate names against existing and newly assigned playlist owners.
+If playlist or manifest publication fails with a device I/O error, earlier
+renames may already be visible. SoundBox stops further writes and leaves the
+request pending. Reconnect and check the device before resuming. An unowned
+playlist remains a conflict even when its bytes match.
+
 New playlists with multiple cloud recordings can grow in verified batches.
 SoundBox keeps authored order and duplicates, prepares resident songs while
 downloads run, and can take a separately added playlist between batches.
@@ -283,8 +317,10 @@ commit, playlists and the composite manifest publish in coordinated order. A lat
 failure retains the inner rollback material until the outer transaction finishes.
 Two independent exporters must not race over the same device.
 
-With an existing composite catalog, a device I/O error during a new Rockbox
-file write or flush stops the batch before replacements or catalog publication.
+A destination I/O error while staging new dual-boot files stops the batch
+before replacements or catalog publication, including on the first export.
+The same rule covers new stock tracks when the outer transaction has made
+no replacements. Changed media or catalogs still require reconciliation.
 SoundBox retains the executing journal and unindexed copies, records the
 failure locally, and suspends exports and background probes on that attachment.
 Eject remains available after the worker finishes. After the device is checked
@@ -385,6 +421,21 @@ capture, minimal backup, readback and guarded rollback belong to the coordinated
 transaction. A changed configuration requires a fresh plan. Explicit tag-based
 display formats remain unchanged; stock-only and catalog-only operations do not
 change Rockbox preferences. See the [Rockbox 4.0 setting definition](https://github.com/Rockbox/rockbox/blob/v4.0-final/apps/settings_list.c).
+
+## Local I/O measurements
+
+Worker logs count logical work during each operation. Submitted bytes may
+still fail a file flush, readback, close or catalog commit. A completed copy
+counter never authorizes adoption. The stock and dual counters separate
+new media flushes and verification from the final catalog decision.
+Latency buckets include unsuccessful attempts. Provider queue depth and
+wait time describe preparation on the Mac. The eight-worker limit does
+not describe simultaneous device writes.
+
+Recovery always checks the current attachment. The verifier counts repeated
+opens and unique paths without logging those paths. Read-only verification
+does not insert a write settle delay. New media writes still use the original
+hardware pacing policy.
 
 ## Recovery and status
 

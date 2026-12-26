@@ -32,6 +32,82 @@ class _ManifestValidator:
 
 
 class RockboxStreamWriterTests(unittest.TestCase):
+    def test_playlist_arrival_during_flush_survives_and_blocks_success(self):
+        import os
+        destination = self.target / 'Playlists' / 'First.m3u8'
+        flush = os.fsync
+        arrivals = []
+        def during_flush(fd):
+            flush(fd)
+            if list(destination.parent.glob('*.sbpart')) and not arrivals:
+                with destination.open('xb') as arrival:
+                    arrival.write(b'foreign')
+                arrivals.append(destination)
+        with mock.patch.object(os, 'fsync', during_flush):
+            report = self.run_writer(RockboxExportStream())
+        self.assertEqual(arrivals, [destination])
+        self.assertEqual(destination.read_bytes(), b'foreign')
+        self.assertFalse(report.publication_complete)
+        self.assertTrue(report.playlists[0].errors)
+        current = manifest.load(self.target)
+        self.assertNotIn('/Playlists/First.m3u8', current['files'])
+        self.assertEqual(current['playlists']['first']['sig'], 'partial')
+
+    def test_unowned_alternate_playlist_is_preserved_and_conflict_remains_pending(self):
+        import hashlib
+        suffix = hashlib.sha1(self.second.pid.encode()).hexdigest()[:6]
+        foreign = self.target / 'Playlists' / f'First_{suffix}.m3u8'
+        foreign.parent.mkdir()
+        foreign.write_bytes(b'unowned')
+        selected = [self.first, replace(self.second, name='First?')]
+        report = self.run_writer(RockboxExportStream(), selected=selected)
+        self.assertFalse(report.publication_complete)
+        self.assertFalse(report.device_write_interrupted)
+        self.assertTrue(report.playlists[1].errors)
+        self.assertEqual(foreign.read_bytes(), b'unowned')
+        self.assertEqual(manifest.load(self.target)['playlists']['second']['sig'], 'partial')
+
+    def test_sanitized_name_alternate_cannot_replace_another_playlist(self):
+        import hashlib
+        suffix = hashlib.sha1(self.second.pid.encode()).hexdigest()[:6]
+        named = Playlist(f'First_{suffix}', [], ['2'], pid='third')
+        selected = [self.first, named, replace(self.second, name='First?')]
+        expected = {'First': 1, named.name: 1, f'First_{suffix}-2': 3}
+        for order in (selected, list(reversed(selected))):
+            result = self.run_writer(RockboxExportStream(), selected=order)
+            self.assertTrue(result.publication_complete)
+            self.assertEqual({item.stem for item in self.target.rglob('*.m3u8')}, set(expected))
+            for name, count in expected.items():
+                self.assert_playlist(name, count)
+            self.assertIn('Song 2.wav', self.assert_playlist(named.name, 1)[0])
+
+    def test_playlist_and_manifest_destination_failures_stop_publication(self):
+        import errno
+        selected = [self.first, self.second]
+        self.run_writer(RockboxExportStream(), selected=selected)
+        original = sync.DeviceSession.atomic_write
+        for failed in (1, 2, 3):
+            with self.subTest(failed=failed):
+                baseline = manifest.read_device_manifest(self.target)
+                attempts = []
+                def write(session, path, data, **kwargs):
+                    attempts.append(path)
+                    if len(attempts) >= failed:
+                        raise OSError(errno.EIO, 'offline')
+                    return original(session, path, data, **kwargs)
+                with mock.patch.object(sync.DeviceSession, 'atomic_write', write):
+                    report = self.run_writer(RockboxExportStream(), selected=selected)
+                self.assertEqual(len(attempts), failed)
+                self.assertTrue(report.device_write_interrupted)
+                self.assertFalse(report.publication_complete)
+                self.assertEqual(baseline, manifest.read_device_manifest(self.target))
+                self.assertTrue(self.run_writer(RockboxExportStream(), selected=selected).publication_complete)
+        with mock.patch.object(sync, '_verify_playlist_readback', side_effect=OSError(errno.EIO, 'offline')):
+            report = self.run_writer(RockboxExportStream(), selected=selected)
+        self.assertTrue(report.device_write_interrupted)
+        self.assertFalse(report.publication_complete)
+        self.assertTrue(self.run_writer(RockboxExportStream(), selected=selected).publication_complete)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -125,11 +201,11 @@ class RockboxStreamWriterTests(unittest.TestCase):
         held, release = Event(), Event()
         first_result = []
         write = sync.DeviceSession.atomic_write
-        def writing(session, path, payload):
+        def writing(session, path, payload, **kwargs):
             if Path(path).suffix == '.m3u8' and not held.is_set():
                 held.set()
                 self.assertTrue(release.wait(5))
-            return write(session, path, payload)
+            return write(session, path, payload, **kwargs)
         observed = []
         prepare = self.cache.prepare
         def prepared(source, **kwargs):
@@ -297,6 +373,109 @@ class RockboxStreamWriterTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertTrue(reports[0].publication_complete)
         self.assertEqual(seen, [('initial', '0'), ('delta', '1')])
+
+    def test_new_song_cannot_replace_a_late_arrival(self):
+        self.run_writer(RockboxExportStream())
+        playlist = self.target / 'Playlists/First.m3u8'
+        before = playlist.read_bytes()
+        copy = sync.copy_stream
+        destinations = []
+        original = sync.DeviceSession.atomic_copy
+        def copy_track(session, source, destination, **kwargs):
+            destinations.append(destination)
+            return original(session, source, destination, **kwargs)
+        def stream(*args, **kwargs):
+            copy(*args, **kwargs)
+            with destinations[0].open('xb') as handle:
+                handle.write(b'foreign')
+        with mock.patch.object(sync.DeviceSession, 'atomic_copy', copy_track), \
+                mock.patch.object(sync, 'copy_stream', stream):
+            report = self.run_writer(RockboxExportStream(), selected=[replace(self.first, keys=['1'])])
+        self.assertFalse(report.publication_complete)
+        arrival, = destinations
+        self.assertEqual(arrival.read_bytes(), b'foreign')
+        self.assertEqual(playlist.read_bytes(), before)
+        self.assertFalse(report.completed_media)
+        self.assertFalse(list(arrival.parent.glob('*.sbpart')))
+        self.assertNotIn('/' + arrival.relative_to(self.target.resolve()).as_posix(), manifest.load(self.target)['files'])
+
+    def test_media_eio_stops_device_writes_and_retry_rechecks_completed_audio(self):
+        import errno
+        import os
+        self.run_writer(RockboxExportStream())
+        playlist = self.target / 'Playlists/First.m3u8'
+        before = playlist.read_bytes(), manifest.read_device_manifest(self.target)
+        selected = [replace(self.first, keys=['1', '2'])]
+        original = sync.DeviceSession.atomic_copy
+        writes = []
+        def interrupt(session, source, destination, **kwargs):
+            writes.append(destination.name)
+            if destination.name == 'Song 2.wav':
+                with mock.patch.object(os, 'fsync', side_effect=OSError(errno.EIO, 'device offline')):
+                    return original(session, source, destination, **kwargs)
+            return original(session, source, destination, **kwargs)
+        with mock.patch.object(sync.DeviceSession, 'atomic_copy', interrupt), \
+                mock.patch.object(manifest, 'record_export', wraps=manifest.record_export) as publish:
+            report = self.run_writer(RockboxExportStream(), selected=selected)
+        self.assertEqual(writes, ['Song 1.wav', 'Song 2.wav'])
+        self.assertFalse(report.publication_complete)
+        self.assertTrue(report.playlists[0].errors)
+        self.assertEqual(len(report.completed_media), 1)
+        publish.assert_not_called()
+        self.assertTrue(report.device_write_interrupted)
+        import json
+        receipt, = (self.cache.root / 'transaction-outcomes-v1').glob('*.json')
+        self.assertEqual(json.loads(receipt.read_bytes())['verified_before_failure'],
+                         [list(report.completed_media[0][:3])])
+        self.assertEqual(before, (playlist.read_bytes(), manifest.read_device_manifest(self.target)))
+        completed = self.target / report.completed_media[0][0].lstrip('/')
+        original_bytes = completed.read_bytes()
+        with mock.patch.object(sync, '_sha256', wraps=sync._sha256) as digest:
+            retry = self.run_writer(RockboxExportStream(), selected=selected)
+        self.assertTrue(retry.publication_complete)
+        self.assertIn(completed.resolve(), [call.args[0].resolve() for call in digest.call_args_list])
+        self.assertEqual(completed.read_bytes(), original_bytes)
+        self.assertEqual(retry.playlists[0].copied, 1)
+        self.assertFalse(manifest.load(self.target)['files'][report.completed_media[0][0]]['owned'])
+        self.assert_playlist('First', 2)
+
+    def test_write_and_close_errors_block_manifest_even_when_target_stays_offline(self):
+        import errno
+        import os
+        self.run_writer(RockboxExportStream())
+        playlist = self.target / 'Playlists/First.m3u8'
+        baseline = playlist.read_bytes(), manifest.read_device_manifest(self.target)
+        for stage, key in (('write', '1'), ('close', '2')):
+            with self.subTest(stage=stage):
+                fdopen = os.fdopen
+                close = os.close
+                targets = set()
+                attempts = []
+                def fail(*args):
+                    attempts.append(stage)
+                    raise OSError(errno.EIO, 'device offline')
+                def opened(fd, mode, *args, **kwargs):
+                    out = fdopen(fd, mode, *args, **kwargs)
+                    if mode == 'w+b':
+                        targets.add(fd)
+                        if stage == 'write':
+                            out.write = fail
+                    return out
+                def retire(fd):
+                    close(fd)
+                    if fd in targets:
+                        targets.remove(fd)
+                        if stage == 'close':
+                            fail()
+                with mock.patch.object(os, 'fdopen', opened), mock.patch.object(os, 'close', retire), \
+                        mock.patch.object(sync.DeviceSession, 'atomic_write',
+                                          side_effect=AssertionError('write after failed copy')):
+                    report = self.run_writer(RockboxExportStream(), selected=[replace(self.first, keys=[key])])
+                self.assertEqual(attempts, [stage])
+                self.assertTrue(report.device_write_interrupted)
+                self.assertFalse(report.publication_complete)
+                self.assertFalse(report.completed_media)
+                self.assertEqual(baseline, (playlist.read_bytes(), manifest.read_device_manifest(self.target)))
 
     def test_copy_failure_keeps_existing_playlist_and_records_completed_media_only(self):
         self.run_writer(RockboxExportStream())

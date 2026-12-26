@@ -114,6 +114,19 @@ restores only transaction-owned affected objects. Unknown or mismatched journals
 preserve evidence. A later coherent native export supersedes an older interrupted
 catalog generation; recovery must not roll it back over the newer native library.
 
+Local metrics separate baseline and candidate reads, publication, catalog
+readback, flushes and recovery. Approval, preflight and the last check before
+moving an original can observe different generations. Each still checks
+actual bytes. Read-only recovery preview uses its bounded catalog capture
+once, and a subsequent repair independently checks the current files.
+
+If the USB reports an I/O error while writing or flushing staged files,
+moving an original or reading back a published catalog, SoundBox leaves
+the journal and local receipt for fresh verification. Eject normally and
+check the connection before reconnecting. Recovery checks the actual journal
+decision and affected bytes before restoring originals or finishing cleanup.
+A local candidate failure still runs normal recovery on a healthy target.
+
 `CommittedCleanupPending` means output was committed but affected-object retirement
 is unfinished. It is not a failed export to roll back. Completed retirement
 reclaims affected recovery space; unfinished recovery survives shutdown. Device

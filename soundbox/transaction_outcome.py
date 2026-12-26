@@ -7,12 +7,12 @@ import logging
 import os
 import stat
 import struct
-import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from . import stock_delete
+from .state_io import atomic_bytes
 
 LOG = logging.getLogger("soundbox")
 _RETIREMENT = 'soundbox-device-payload-retirement-v1'
@@ -491,28 +491,24 @@ def resume_completed_payload_retirement(session: Any, family: str) -> tuple[str,
 
 def record_outcome(session: Any, recovery: Path, state: str, *,
                    error: str = "", local_root: Path | None = None,
-                   local_only: bool = False) -> None:
+                   local_only: bool = False,
+                   verified_files: tuple[tuple[str, int, str], ...] = ()) -> None:
+    if verified_files and not local_only:
+        raise ValueError('Interrupted file observations must stay local')
     if local_only and (state != "recovery required" or local_root is None):
         raise ValueError('Only an interrupted write can retain a local-only failure record')
     if state not in {"executing", "committed", "rolled back", "recovery required"}:
         raise ValueError(state)
     row = {"target": str(session.target), "mount_identity": session.mount_identity,
            "recovery": str(recovery), "transaction_state": state, "error": error}
+    if verified_files:
+        row["verified_before_failure"] = verified_files
     # A local record survives an unplug and never authorizes automatic writes.
     if local_root is not None:
         try:
             root = local_root / "transaction-outcomes-v1"
-            root.mkdir(parents=True, exist_ok=True)
             key = hashlib.sha256((str(session.target) + str(recovery)).encode()).hexdigest()
-            fd, name = tempfile.mkstemp(dir=root, prefix=".outcome-")
-            try:
-                with os.fdopen(fd, "w") as handle:
-                    json.dump(row, handle, sort_keys=True)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(name, root / f"{key}.json")
-            finally:
-                Path(name).unlink(missing_ok=True)
+            atomic_bytes(root / f"{key}.json", json.dumps(row, sort_keys=True).encode())
         except OSError as exc:
             LOG.warning("Could not persist local transaction outcome: %s", exc)
     if local_only:

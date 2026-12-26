@@ -74,6 +74,7 @@ class DeviceOperationCoordinator:
         self.probe_claims: dict[str, object] = {}
         self.last_results: dict[tuple[str, str], DeviceOperationResult] = {}
         self._independent: set[str] = set()
+        self._last_operation: dict[str, str] = {}
         self.serialize_copies = serialize_copies
         self.physical_devices: dict[str, str] = {}
         self.queued: deque[DeviceCommand] = deque()
@@ -143,6 +144,10 @@ class DeviceOperationCoordinator:
     def release_probes(self, worker) -> None:
         self.probe_claims = {path: owner for path, owner in self.probe_claims.items() if owner is not worker}
 
+    def observation_epoch(self, path: str) -> tuple[str, str]:
+        """Invalidate display inputs on admission, including an unscoped owner."""
+        return self._last_operation.get(path, ''), self._last_operation.get('', '')
+
     @property
     def polling_allowed(self) -> bool:
         return not (self.busy or self.stopping or self.eject_pending)
@@ -161,6 +166,7 @@ class DeviceOperationCoordinator:
 
     def disconnect(self, path: str) -> None:
         self.mounts.pop(path, None)
+        self._last_operation.pop(path, None)
         self.queued = deque(c for c in self.queued if c.target.path != path)
         for state in self.operations.values():
             if state.command.target.path == path:
@@ -184,6 +190,7 @@ class DeviceOperationCoordinator:
         if phase in {Phase.EXECUTING, Phase.ROLLING_BACK, Phase.FINALIZING, Phase.EJECTING} and not self.copy_allowed(command):
             raise RuntimeError('The physical device copy stream is already owned')
         state = DeviceOperationState(command, phase, worker)
+        self._last_operation[command.target.path] = command.operation_id
         self.operations[command.operation_id] = state
         if not independent:
             self._primary = command.operation_id

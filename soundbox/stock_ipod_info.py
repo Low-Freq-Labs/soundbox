@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import struct
@@ -124,6 +125,23 @@ class StockIpodSnapshot:
     identity_conflict: bool = False
     play_counts_sha256: str = ""
     first_export: FirstStockExport | None = None
+    usb_mode: str = "unknown"
+
+    @property
+    def catalog_status(self) -> str:
+        """Describe the inspected catalog without granting writer admission."""
+        if self.first_export is not None:
+            return 'Created on first export'
+        profile = self.stock_format
+        if profile is None or not profile.database_profile:
+            return 'Unsupported catalog'
+        if profile.requires_fwid and not self.firewire_guid:
+            return 'Apple USB identity required'
+        if profile.requires_fwid and not profile.signature_verified:
+            return 'Signature verification failed'
+        if not profile.writable:
+            return 'Unsupported layout'
+        return 'Signature verified' if profile.requires_fwid else 'Unsigned catalog'
 
 
 def playback_refresh_compatible(before: StockIpodSnapshot, after: StockIpodSnapshot) -> bool:
@@ -390,7 +408,8 @@ def read_stock_ipod_snapshot(
     except OSError:
         recovery_count = 0
 
-    return StockIpodSnapshot(
+    snapshot = StockIpodSnapshot(
+        usb_mode=usb_mode if usb_mode in ('apple', 'rockbox') else 'unknown',
         target=target,
         volume_name=target.name,
         volume_uuid=str(volume_uuid or ""),
@@ -432,3 +451,6 @@ def read_stock_ipod_snapshot(
         identity_conflict=identity_conflict,
         play_counts_sha256=captured.play_counts_sha256,
     )
+    logging.getLogger('soundbox').info('iPod inspection usb_mode=%s catalog=%s',
+                                      snapshot.usb_mode, snapshot.catalog_status)
+    return snapshot

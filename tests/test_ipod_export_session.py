@@ -542,6 +542,29 @@ class NativeSessionIntegration(unittest.TestCase):
             ask.assert_called_once()
             dispatch.assert_not_called()
 
+    def test_stock_destination_eio_blocks_same_attachment_and_keeps_selection(self):
+        import errno
+        from soundbox import device_staging
+        f = self.fixture
+        path = f.paths[0]
+        target = f.manager.get(path)
+        self.enterContext(mock.patch('desktop.stock_catalog_sync.device_fs', return_value='msdos'))
+        self.enterContext(mock.patch('desktop.stock_catalog_sync.device_facts', return_value=f.facts[path]))
+        reads = []
+        f.manager.read(path, f.window._device_profiles[path], after_result=reads.append)
+        f.until(lambda: bool(reads))
+        self.assertEqual(reads, [None])
+        failure = device_staging.DestinationWriteError(errno.EIO, 'device offline')
+        with mock.patch.object(device_staging.NewFilePublication, 'publish', side_effect=failure) as publish:
+            f.window._begin_stock_ipod_sync(path, [f.fixture.playlist])
+            f.until(lambda: target.request is None and not target.busy)
+        self.assertEqual(publish.call_count, 1, (target.result, f.messages))
+        self.assertEqual(f.window._ipod_write_failures[path], target.identity)
+        self.assertTrue(f.manager.needs_sync(path))
+        self.assertFalse(f.manager.dispatch('_begin_stock_ipod_sync', path, [f.fixture.playlist]))
+        self.assertFalse(f.manager.owned(path))
+        self.assertLess(target.progress.value(), 1000)
+
     def test_stock_export_only_leaves_other_playlist_edits_pending(self):
         f = self.fixture
         path, w = f.paths[0], f.window

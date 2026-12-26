@@ -15,7 +15,7 @@ import stat
 import time
 from threading import BoundedSemaphore, Condition, Event, Lock
 
-from .operation_control import OperationCancelled, checkpoint, operation_scope
+from .operation_control import OperationCancelled, checkpoint, measure_io, operation_scope, record_metric
 from .source_read_retry import is_cloud_storage_source
 
 _WIDTH = 8
@@ -238,6 +238,9 @@ class CloudExportReads:
                 self._pool = ThreadPoolExecutor(max_workers=_WIDTH, thread_name_prefix='ipod-cloud')
             self._jobs[path] = self._pool.submit(self._fetch, path, cache, display[path])
         if len(self._jobs) > before:
+            record_metric('provider_queued', len(self._jobs) - before)
+            record_metric('provider_worker_limit', _WIDTH, peak=True)
+            record_metric('provider_peak_outstanding', sum(not job.done() for job in self._jobs.values()), peak=True)
             _LOG.info('iPod cloud queue: %d new sources, up to %d concurrent reads',
                       len(self._jobs) - before, _WIDTH)
 
@@ -259,7 +262,8 @@ class CloudExportReads:
             if ready:
                 # Coalesce nearby completions without waiting on a slow sibling.
                 if len(ready) < min(limit, len(paths)):
-                    wait(outstanding, timeout=0.1)
+                    with measure_io('provider_coalesce'):
+                        wait(outstanding, timeout=0.1)
                 return set([p for p in paths if self.ready(p)][:limit])
             pending = {job for job in outstanding if not job.done()}
             if not pending:
@@ -268,7 +272,8 @@ class CloudExportReads:
                 for job in outstanding:
                     job.result()
                 continue
-            wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+            with measure_io('provider_wait'):
+                wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
 
     @property
     def active(self):

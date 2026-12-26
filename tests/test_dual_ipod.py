@@ -2748,6 +2748,25 @@ class DualIpodSyncTests(unittest.TestCase):
             self.assertEqual(getattr(failure.exception, 'device_write_interrupted', False), code == errno.EIO)
             self.assertFalse(target.exists())
 
+    def test_first_dual_payload_eio_retains_executing_journal_and_unchanged_catalog(self):
+        import errno
+        from soundbox import device_staging
+        database = self.ipod / 'iPod_Control/iTunes/iTunesDB'
+        before = database.read_bytes()
+        plan = self._plan()
+        self.assertIsNone(plan.manifest_sha256_before)
+        failure = device_staging.DestinationWriteError(errno.EIO, 'offline')
+        with mock.patch.object(device_staging.NewFilePublication, 'publish', side_effect=failure):
+            with self.assertRaises(DualIpodError) as caught:
+                commit_dual_ipod_sync(plan)
+        self.assertTrue(caught.exception.device_write_interrupted)
+        self.assertEqual(database.read_bytes(), before)
+        self.assertFalse(device_manifest.manifest_path(self.ipod).exists())
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+        self.assertEqual(len(list((self.media_cache.root/'transaction-outcomes-v1').glob('*.json'))), 1)
+        self.assertFalse(self._plan().file_adoptions)
+
     def test_two_destination_flush_failures_resume_only_freshly_proven_copies(self):
         import errno
         from soundbox import device_staging
@@ -2870,12 +2889,14 @@ class DualIpodSyncTests(unittest.TestCase):
             len(retry.stock.copies) + 1,
         )
 
+        self.dual_usb_pace.reset_mock()
         progress = []
         result = commit_dual_ipod_sync(
             retry,
             on_progress=lambda done, total, label: progress.append(
                 (done, total, label)),
         )
+        self.dual_usb_pace.assert_not_called()
         self.assertEqual(result.copied_media, 0)
         self.assertEqual(result.recovered_media, 1)
         self.assertIn(
@@ -3022,6 +3043,34 @@ class DualIpodSyncTests(unittest.TestCase):
             commit_dual_ipod_sync(retry)
         self.assertEqual(manifest_path.read_bytes(), manifest_before)
         self.assertEqual(landed.read_bytes(), b"x" * media.size)
+
+    def test_inner_stock_failure_keeps_both_existing_catalogs(self):
+        import errno
+        from soundbox import device_staging
+        commit_dual_ipod_sync(self._plan())
+        source = self.sources / 'new-stock.wav'
+        _wave(source, 1323, 300)
+        self.library.tracks_by_id['new'] = Track('new', 'New', 'Fixture', source.as_uri())
+        selected = [Playlist('Second', [], ['new'], pid='second')]
+        plan = self._plan(selected)
+        database = self.ipod / 'iPod_Control/iTunes/iTunesDB'
+        manifest = device_manifest.manifest_path(self.ipod)
+        baseline = database.read_bytes(), manifest.read_bytes()
+        original = device_staging.NewFilePublication.publish
+        failed = self.ipod.resolve() / plan.stock.copies[0].relative_path
+        def publish(output):
+            if output.destination == failed:
+                raise device_staging.DestinationWriteError(errno.EIO, 'stock offline')
+            original(output)
+        with mock.patch.object(device_staging.NewFilePublication, 'publish', publish):
+            with self.assertRaises(dual_ipod.InterruptedMediaWrite) as caught:
+                commit_dual_ipod_sync(plan)
+        self.assertTrue(caught.exception.device_write_interrupted)
+        self.assertEqual((database.read_bytes(), manifest.read_bytes()), baseline)
+        self.assertFalse(failed.exists())
+        commit_dual_ipod_sync(self._plan(selected))
+        self.assertNotEqual(database.read_bytes(), baseline[0])
+        self.assertNotEqual(manifest.read_bytes(), baseline[1])
 
     def test_interrupted_stock_media_is_verified_and_adopted_on_retry(self):
         commit_dual_ipod_sync(self._plan())

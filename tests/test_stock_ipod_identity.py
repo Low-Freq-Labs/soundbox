@@ -228,6 +228,25 @@ class StockIdentitySnapshots(unittest.TestCase):
         invalid = remember_identity(invalid, records)
         self.assertEqual((invalid.model, invalid.serial_number, invalid.firmware_version), ('', '', ''))
 
+    def test_transport_observation_is_independent_of_catalog_and_layout(self):
+        guid = self.portable_classic()
+        (self.root / '.rockbox').mkdir(exist_ok=True)
+        for mode, expected in (('apple', 'apple'), ('rockbox', 'rockbox'), ('', 'unknown'),
+                               ('unrecognized', 'unknown')):
+            with self.subTest(mode=mode), self.assertLogs('soundbox', level='INFO') as logs:
+                snapshot = read_stock_ipod_snapshot(self.root, usb_mode=mode,
+                    firewire_guid=guid, usb_family='iPod Classic')
+                self.assertEqual(snapshot.usb_mode, expected)
+                self.assertEqual(snapshot.catalog_status, 'Signature verified')
+            self.assertIn('usb_mode=' + expected, logs.output[-1])
+            self.assertNotIn(guid, logs.output[-1])
+        missing = read_stock_ipod_snapshot(self.root, usb_mode='rockbox', usb_family='iPod Classic')
+        self.assertEqual(missing.catalog_status, 'Apple USB identity required')
+        mismatch = read_stock_ipod_snapshot(self.root, usb_mode='rockbox',
+            firewire_guid='8899AABBCCDDEEFF', usb_family='iPod Classic')
+        self.assertEqual(mismatch.catalog_status, 'Signature verification failed')
+        self.assertFalse(mismatch.stock_format.writable)
+
     def test_direct_conflicting_facts_suppress_saved_details_and_current_firmware_wins(self):
         guid = self.portable_classic()
         for changes in (dict(observed_model_number='MB029'), dict(serial_number='OTHER9ZU'),

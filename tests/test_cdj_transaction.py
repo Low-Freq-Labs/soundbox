@@ -16,6 +16,22 @@ class SimulatedCrash(BaseException):
 
 
 class CdjTransactionTests(unittest.TestCase):
+    def test_initial_journal_directory_flush_failure_preserves_executing_decision(self):
+        import errno
+        plan = self.plan()
+        with mock.patch.object(tx.CdjSession, '_flush_directory',
+                               side_effect=OSError(errno.EIO, 'lost first journal flush')), \
+                mock.patch.object(tx, 'recover', side_effect=AssertionError('no immediate repair')):
+            with self.assertRaises(OSError) as caught:
+                tx.commit(plan)
+        self.assertEqual(getattr(caught.exception, 'recovery_status', None), 'recovery required')
+        for path, raw in self.original.items():
+            self.assertEqual((self.target/path).read_bytes(), raw)
+        fresh = tx.CdjSession(self.target, [], token=self.token, volume_uuid=self.volume)
+        self.assertEqual(tx.recover(fresh, self.root/'receipts', dry_run=True)['state'], 'executing')
+        tx.recover(fresh, self.root/'receipts')
+        self.assert_old_generation()
+
     def setUp(self):
         self.area = tempfile.TemporaryDirectory()
         self.addCleanup(self.area.cleanup)
@@ -121,6 +137,87 @@ class CdjTransactionTests(unittest.TestCase):
         tx.recover(self.session, self.root/'receipts')
         self.assertFalse((self.target/tx.JOURNAL).exists())
         self.assertEqual({path: (self.target/path).read_bytes() for path in DATABASE_FILES}, expected)
+
+    def test_destination_flush_failure_leaves_recovery_to_a_fresh_session(self):
+        import errno
+        import os
+        import stat
+        for index, directory in ((1, False), (3, False), (3, True)):
+            with self.subTest(index=index, directory=directory):
+                plan = self.plan()
+                original = tx.CdjSession.atomic_copy
+                sync = os.fsync
+                copies = []
+                failed = []
+                def copy(session, source, destination, **kwargs):
+                    copies.append(destination)
+                    if len(copies) != index:
+                        return original(session, source, destination, **kwargs)
+                    def interrupt(fd):
+                        if stat.S_ISDIR(os.fstat(fd).st_mode) == directory:
+                            failed.append(destination)
+                            raise OSError(errno.EIO, 'USB flush failed')
+                        return sync(fd)
+                    with mock.patch.object(os, 'fsync', interrupt):
+                        return original(session, source, destination, **kwargs)
+                with mock.patch.object(tx.CdjSession, 'atomic_copy', copy), \
+                        mock.patch.object(tx, 'recover', wraps=tx.recover) as recovery:
+                    with self.assertRaises(OSError) as caught:
+                        tx.commit(plan)
+                self.assertEqual(len(failed), 1)
+                self.assertEqual(caught.exception.errno, errno.EIO)
+                recovery.assert_not_called()
+                self.assertEqual(getattr(caught.exception, 'recovery_status', None), 'recovery required')
+                self.assertTrue((self.target/tx.JOURNAL).exists())
+                fresh = tx.CdjSession(self.target, [], token=self.token, volume_uuid=self.volume)
+                self.assertEqual(tx.recover(fresh, self.root/'receipts', dry_run=True)['state'], 'executing')
+                tx.recover(fresh, self.root/'receipts')
+                self.assert_old_generation()
+
+    def test_candidate_read_eio_still_recovers_on_healthy_destination(self):
+        import errno
+        plan = self.plan()
+        original = tx.CdjSession.atomic_copy
+        def copy(session, source, destination, **kwargs):
+            if destination.name == Path(DATABASE_FILES[0]).name:
+                raise OSError(errno.EIO, 'candidate unavailable')
+            return original(session, source, destination, **kwargs)
+        with mock.patch.object(tx.CdjSession, 'atomic_copy', copy):
+            with self.assertRaisesRegex(OSError, 'candidate unavailable'):
+                tx.commit(plan)
+        self.assert_old_generation(reusable=True)
+
+    def test_catalog_readback_eio_preserves_pending_generation(self):
+        import errno
+        plan = self.plan()
+        with mock.patch.object(tx, '_verify_published', side_effect=OSError(errno.EIO, 'unreadable')):
+            with self.assertRaises(OSError) as caught:
+                tx.commit(plan)
+        self.assertEqual(getattr(caught.exception, 'recovery_status', None), 'recovery required')
+        self.assertFalse((self.target/tx.MANIFEST).exists())
+        self.assertTrue((self.target/tx.JOURNAL).exists())
+        tx.recover(self.session, self.root/'receipts')
+        self.assert_old_generation()
+
+    def test_lost_commit_directory_flush_reconciles_actual_journal_decision(self):
+        import errno
+        plan = self.plan()
+        flush = tx.CdjSession._flush_directory
+        def interrupt(fd):
+            journal = self.target/tx.JOURNAL
+            if journal.exists() and b'"committed"' in journal.read_bytes():
+                raise OSError(errno.EIO, 'lost directory flush')
+            flush(fd)
+        with mock.patch.object(tx.CdjSession, '_flush_directory', staticmethod(interrupt)):
+            with self.assertRaises(OSError) as caught:
+                tx.commit(plan)
+        self.assertEqual(getattr(caught.exception, 'recovery_status', None), 'recovery required')
+        fresh = tx.CdjSession(self.target, [], token=self.token, volume_uuid=self.volume)
+        self.assertEqual(tx.recover(fresh, self.root/'receipts', dry_run=True)['state'], 'committed')
+        tx.recover(fresh, self.root/'receipts')
+        self.assertFalse((self.target/tx.JOURNAL).exists())
+        for path in DATABASE_FILES:
+            self.assertEqual((self.target/path).read_bytes(), (self.candidate/path).read_bytes())
 
     def test_mid_copy_failure_restores_entire_original_set(self):
         plan = self.plan()

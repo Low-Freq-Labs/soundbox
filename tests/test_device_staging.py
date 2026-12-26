@@ -65,6 +65,84 @@ class DeviceStaging(unittest.TestCase):
                     mock.patch.object(device_staging,'_exclusive_rename_call',side_effect=AssertionError('Unsafe syscall')):
                 with self.assertRaises(ValueError):device_staging.exclusive_rename(3,source,4,target)
 
+    def test_destination_open_readback_and_close_faults_revoke_success(self):
+        for verified in (True, False):
+            for stage in ('open', 'readback', 'close'):
+                with self.subTest(verified=verified, stage=stage), tempfile.TemporaryDirectory() as area:
+                    root = Path(area).resolve()
+                    source = root / 'sources' / 'input'
+                    source.parent.mkdir()
+                    data = b'local copy'
+                    source.write_bytes(data)
+                    session = DeviceSession(root / 'device', [source])
+                    destination = session.target / 'payload'
+                    original_open = os.open
+                    def open_stage(path, flags, *args, **kwargs):
+                        if stage == "open" and str(path).endswith(".sbpart") and flags & os.O_EXCL:
+                            fail()
+                        return original_open(path, flags, *args, **kwargs)
+                    fdopen = os.fdopen
+                    close = os.close
+                    handles = set()
+                    def fail(*args):
+                        raise OSError(errno.EIO, stage)
+                    def opened(fd, mode, *args, **kwargs):
+                        stream = fdopen(fd, mode, *args, **kwargs)
+                        if mode == 'w+b':
+                            handles.add(fd)
+                            if stage == 'readback':
+                                stream.read = fail
+                        return stream
+                    def retire(fd):
+                        close(fd)
+                        if fd in handles and stage == 'close':
+                            fail()
+                    digest = hashlib.sha256(data).hexdigest()
+                    with mock.patch.object(os, "open", open_stage), \
+                            mock.patch.object(os, "fdopen", opened), mock.patch.object(os, "close", retire):
+                        with self.assertRaises(Exception) as caught:
+                            if verified:
+                                with session.atomic_copy_verified(source, destination,
+                                        expected_size=len(data), expected_sha256=digest):
+                                    pass
+                            else:
+                                session.atomic_copy(source, destination, expected_sha256=digest)
+                    self.assertTrue(device_staging.destination_write_failed(caught.exception))
+                    self.assertEqual(source.read_bytes(), data)
+
+    def test_operation_metrics_distinguish_submitted_flushed_and_verified_bytes(self):
+        from soundbox.operation_control import operation_scope
+        from ast import literal_eval
+        with tempfile.TemporaryDirectory() as area:
+            root = Path(area).resolve()
+            source = root / 'sources' / 'private-name'
+            source.parent.mkdir()
+            payload = b'private-content'
+            source.write_bytes(payload)
+            session = DeviceSession(root / 'device', [source])
+            destination = session.target / 'private-target'
+            digest = hashlib.sha256(payload).hexdigest()
+            def copy():
+                with session.atomic_copy_verified(source, destination, expected_size=len(payload),
+                                                  expected_sha256=digest):
+                    pass
+            with self.assertLogs('soundbox', level='INFO') as logs, operation_scope(None):
+                with mock.patch.object(os, 'fsync', side_effect=OSError(errno.EIO, 'offline')):
+                    with self.assertRaises(device_staging.DestinationWriteError):
+                        copy()
+            row = literal_eval(logs.output[-1].split('Device operation metrics: ')[1])
+            self.assertEqual(row['device_new_submitted_bytes'], len(payload))
+            self.assertNotIn('device_new_flushed_bytes', row)
+            self.assertNotIn('device_new_verified_bytes', row)
+            self.assertEqual(row['device_eio_flush'], 1)
+            with self.assertLogs('soundbox', level='INFO') as logs, operation_scope(None):
+                copy()
+            self.assertNotIn('private', logs.output[-1])
+            row = literal_eval(logs.output[-1].split('Device operation metrics: ')[1])
+            for stage in ('submitted', 'flushed', 'verified'):
+                self.assertEqual(row['device_new_' + stage + '_bytes'], len(payload))
+            self.assertFalse(any('committed' in key for key in row))
+
     def test_known_copy_digest_needs_one_source_read_and_independent_destination_proof(self):
         with tempfile.TemporaryDirectory() as area:
             root=Path(area).resolve();sources=root/'sources';sources.mkdir();target=root/'target';target.mkdir()

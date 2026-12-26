@@ -456,6 +456,9 @@ class DeviceScanWorker(QThread):
         self._playlists_ready = threading.Event()
         self._playlist_capture_error = None
         self.drift_captures = {}
+        self.drift_attachment = None
+        self.previous_drift = None
+        self.observed_drift = None
         self._drift_capture_errors = set()
         self.display_rows = None
         self.stock_catalog_witnesses = dict(stock_catalog_witnesses or {})
@@ -639,7 +642,15 @@ class DeviceScanWorker(QThread):
                     self.results=None;return
                 try:
                     with operation_scope(self.cancellation):
-                        self.drift_captures[path]=engine.capture_device_drift_manifest(path)
+                        if self.drift_attachment is None or path in self.new_paths:
+                            self.drift_captures[path] = engine.capture_device_drift_manifest(path)
+                        else:
+                            from soundbox.device_manifest_capture import observe_drift
+                            self.observed_drift = observe_drift(
+                                Path(path), self.drift_attachment, self.previous_drift,
+                                engine.capture_device_drift_manifest)
+                            self.drift_captures[path] = (
+                                self.observed_drift.capture if self.observed_drift else None)
                 except OperationCancelled:
                     self.results=None;return
                 except Exception:self._drift_capture_errors.add(path)

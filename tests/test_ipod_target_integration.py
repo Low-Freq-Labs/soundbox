@@ -179,6 +179,54 @@ class NativeTargetIntegration(unittest.TestCase):
     def test_dual_classic_first_connection_enrolls_and_initializes_together(self):
         self._connect_empty_dual(existing_identity=False)
 
+    def test_signed_reconnect_keeps_shared_history_and_rockbox_only_occurrences(self):
+        import struct
+        from soundbox.library import Track
+        self._connect_empty_dual(existing_identity=False)
+        path = self.paths[0]
+        root = Path(path)
+        w = self.window
+        old = w._stock_view_cache[path][0]
+        history = root / 'iPod_Control/iTunes/Play Counts'
+        header = b'mhdp' + struct.pack('<III', 96, 28, 2) + bytes(80)
+        history.write_bytes(header + struct.pack('<IIIIIII', 2, 0, 0, 0, 0, 0, 0) + bytes(28))
+        source = self.fixture.sources / 'rockbox-only.wav'
+        fixture_support._wave24(source, 1856)
+        original = source.read_bytes()
+        w.lib.tracks_by_id['extra'] = Track('extra', 'Extra', 'Fixture', source.as_uri())
+        self.fixture.playlist.keys = ['old', 'extra', 'new', 'extra']
+        w._apply_loaded_library()
+        self.assertTrue(w._save_state(invalidate_views=False))
+        w._disconnect_attachment(path)
+        w._device_coordinator.observe(DeviceSessionIdentity(path, root.stat().st_dev))
+        w._device_mount_tokens[path] = root.stat().st_dev
+        w._stock_view_cache.pop(path, None)
+        reads = []
+        self.manager.read(path, w._device_profiles[path], after_result=reads.append)
+        self.until(lambda: bool(reads))
+        self.assertEqual(reads, [None], self.messages)
+        self.assertEqual(w._stock_view_cache[path][0].usb_mode, 'rockbox')
+        target = self.manager.get(path)
+        w._begin_dual_ipod_sync(path, [self.fixture.playlist], preconfirmed=True, confirmed=True)
+        self.until(lambda: target.request is None and not target.busy and target.result is not None)
+        self.assertNotIsInstance(target.result, Exception, self.messages)
+        current = w._stock_view_cache[path][0]
+        self.assertTrue(current.stock_format.signature_verified)
+        self.assertEqual(len(current.tracks), 2)
+        self.assertEqual(sum(t.play_count for t in current.tracks), sum(t.play_count for t in old.tracks) + 2)
+        self.assertTrue(any([entry.title for entry in row.entries] == ['Existing', 'New']
+                            for row in current.playlists))
+        manifest = json.loads((root / '.soundbox/manifest.json').read_bytes())
+        self.assertEqual(manifest['playlists']['stock-test']['tracks'], self.fixture.playlist.keys)
+        kinds = [row['kind'] for row in manifest['files'].values()]
+        self.assertEqual(kinds.count('shared-stock-media'), 2)
+        self.assertEqual(kinds.count('rockbox-media'), 1)
+        playlist, = (root / 'Playlists').glob('*.m3u8')
+        entries = [line for line in playlist.read_text().splitlines() if line and not line.startswith('#')]
+        self.assertEqual(len(entries), 4)
+        self.assertEqual(entries[1], entries[3])
+        self.assertEqual(source.read_bytes(), original)
+
     def _connect_empty_dual(self, *, existing_identity):
         import struct
         from soundbox.device_profile import inspect_device
@@ -228,6 +276,7 @@ class NativeTargetIntegration(unittest.TestCase):
         with mock.patch('desktop.app.QMessageBox.question', side_effect=AssertionError('unexpected prompt')):
             initial = connect()
             self.assertEqual(json.loads(identity.read_bytes())['firewire_guid'], guid)
+            self.assertEqual(initial.usb_mode, "apple")
             self.assertFalse(initial.tracks)
             self.assertIsNone(initial.first_export)
             self.assertTrue(initial.stock_format.writable)
@@ -242,7 +291,10 @@ class NativeTargetIntegration(unittest.TestCase):
             self.facts[path] = replace(self.facts[path], usb_mode='rockbox', usb_serial='ROCKBOX',
                                        firewire_guid=candidate)
             w._stock_view_cache.pop(path)
-            self.assertTrue(connect().stock_format.writable)
+            connected = connect()
+            self.assertEqual(connected.usb_mode, 'rockbox')
+            self.assertTrue(connected.stock_format.signature_verified)
+            self.assertTrue(connected.stock_format.writable)
             self.assertEqual(before, (database.read_bytes(), database.stat().st_ino))
         w._begin_dual_ipod_sync(path, [self.fixture.playlist], preconfirmed=True, confirmed=True)
         target = self.manager.get(path)
