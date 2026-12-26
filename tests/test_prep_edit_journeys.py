@@ -103,7 +103,7 @@ class NativePrepJourneys(unittest.TestCase):
         self.addCleanup(self.close_window)
         self.open_window()
 
-    def open_window(self):
+    def open_window(self, configure_tags=None):
         window = MainWindow(providers=Providers('public'),isolated_dir=self.root/'app',repository=self.repository)
         self.window = window
         snapshot = cue_store.PilotCueStore(self.cue_authority,self.root/'readback').snapshot()
@@ -112,6 +112,8 @@ class NativePrepJourneys(unittest.TestCase):
             info={'nativeFileType':11,'nativeAnalysisFlags':105},**rekordbox_db.cue_snapshot_fields(snapshot))
         library = Library({track.track_id:track},[],self.source,source_kind='rekordbox-db',source_library_id='synthetic-library')
         window.lib = library
+        if configure_tags:
+            configure_tags(window, library)
         window.tag_controller.configure(library,True)
         window.grid_controller.configure()
         self.assertTrue(window.grid_controller._requires_authority)
@@ -184,7 +186,7 @@ class NativePrepJourneys(unittest.TestCase):
         self.assertEqual([section.raw for section in after if section.kind != b'PQT2'],
                          [section.raw for section in before if section.kind != b'PQT2'])
 
-    def test_restored_tempo_error_then_hot_cue_keyboard_nudge_and_bar_start(self):
+    def _restore_double(self):
         # Simulate an older build stopping after it persisted the exact
         # Double request. No native write has happened at this point.
         from dataclasses import asdict
@@ -207,6 +209,88 @@ class NativePrepJourneys(unittest.TestCase):
         data['settings'][prep_edits.KEY] = [job]
         self.repository.save(data)
         self.open_window()
+        return job
+
+    def test_cold_prepared_double_and_ready_assignment_drain_with_new_cues(self):
+        from copy import deepcopy
+        from threading import Event
+        from desktop.tag_assignment_intents import KEY
+        from soundbox.library import LibraryTag
+
+        writes = []
+        def configure_tags(window, library):
+            # Only tag storage is synthetic. Use the normal controller, worker,
+            # canonical queue and ACK alongside the encrypted prep fixture.
+            track = library.tracks_by_id['logical-2']
+            track.source_tag_ids = ['11'] if writes else []
+            library.source_tags = [LibraryTag('11', 'Test', source_uuid='tag-uuid')]
+            controller = window.tag_controller
+            controller._requires_authority = False
+            controller._ready = True
+            controller._store_factory = lambda _: mock.Mock(apply=writes.append)
+            def readback(_):
+                result = deepcopy(window.lib)
+                result.tracks_by_id['logical-2'].source_tag_ids = ['11'] if writes else []
+                return result
+            controller._loader = readback
+
+        self._restore_double()
+        w = self.window
+        configure_tags(w, w.lib)
+        self.assertTrue(w.prep_controller.retry())
+        self.wait(lambda: not w.prep_controller.busy and not w.prep_controller.admission_pending)
+        self.assertTrue(w.tag_controller.request(['logical-2'], '11', True))
+        self.wait(lambda: w.tag_controller.assignment_reserved)
+        settings = read_state(self.repository.path)['settings']
+        self.assertFalse(settings[prep_edits.KEY][0]['error'])
+        self.assertTrue(settings[prep_edits.KEY][0]['prepared'])
+        operation_id = settings[KEY][0]['request']['operation_id']
+        self.close_window()
+        self.repository = StateRepository(self.root/'app/library.json')
+        self.open_window(configure_tags)
+        w = self.window
+        self.assertTrue(w.tag_controller.assignment_reserved)
+        entered, release = Event(), Event()
+        original = grid_store.PilotGridStore.apply
+        applications = []
+        def hold(store, request, **kwargs):
+            applications.append(request.operation)
+            entered.set()
+            if not release.wait(12):
+                raise RuntimeError('Fixture did not release prepared grid')
+            return original(store, request, **kwargs)
+        with mock.patch.object(grid_store.PilotGridStore, 'apply', hold):
+            try:
+                w.prep_controller._native_owner_not_before = 0
+                w.prep_controller.schedule()
+                self.wait(entered.is_set)
+                self.assertEqual(writes, [])
+                panel = w.player_bar.cue_panel
+                QTest.mouseClick(panel.hot_slots[0], Qt.LeftButton)
+                panel.toggle_page()
+                QTest.mouseClick(panel.memory_slots[0], Qt.LeftButton)
+                self.assertTrue(w.prep_controller.admission_pending)
+            finally:
+                release.set()
+            self.wait(lambda: not w.prep_controller.pending and not w.prep_controller.busy
+                      and not w.prep_controller.admission_pending and not w.tag_controller.pending
+                      and not w.tag_controller.tag_ack_pending)
+        self.assertEqual(applications, ['double'])
+        self.assertEqual([request.operation_id for request in writes], [operation_id])
+        self.close_window()
+        self.repository = StateRepository(self.root/'app/library.json')
+        self.open_window(configure_tags)
+        settings = read_state(self.repository.path)['settings']
+        self.assertEqual(settings[KEY], [])
+        self.assertEqual(settings[prep_edits.KEY], [])
+        self.assertEqual(self.window.bpm_value.text(), '180.00')
+        self.assertEqual(self.window.tag_controller.selected_tags(['logical-2']), [{'11'}])
+        for page in ('hot', 'memory'):
+            cues = self.window.player_bar.cue_panel._cues[page]
+            self.assertEqual(cues[0]['position_ms'], 0)
+
+    def test_restored_tempo_error_then_hot_cue_keyboard_nudge_and_bar_start(self):
+        job = self._restore_double()
         w = self.window
         if w.player_bar.quantize_enabled:
             QTest.mouseClick(w.quantize_btn, Qt.LeftButton)
