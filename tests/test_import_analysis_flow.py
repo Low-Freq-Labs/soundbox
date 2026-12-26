@@ -104,6 +104,29 @@ class ImportAnalysisFlow(unittest.TestCase):
             size=track.path.stat().st_size, epoch=analysis.identity(track.path.stat()))
         return worker, value
 
+    def test_unchanged_tempo_result_does_not_traverse_prepared_playlist(self):
+        from soundbox.browser_views import ViewProjection
+
+        class Rows(list):
+            visits = 0
+
+            def __iter__(self):
+                for row in super().__iter__():
+                    self.visits += 1
+                    yield row
+
+        track = self.track('prepared')
+        worker, value = self.waveform_projection(track, bpm=None)
+        for included in (True, False):
+            with self.subTest(included=included):
+                rows = Rows([{'id': 'other'}])
+                if included:
+                    rows.append(self.win._row_for(track))
+                self.win.model.set_projection(ViewProjection(rows))
+                rows.visits = 0
+                self.win._on_waveform_bpm_ready(worker, value)
+                self.assertEqual(rows.visits, 0)
+
     def test_background_waveform_estimate_fills_key_only_row_without_loading_or_saving(self):
         track = self.track('inconclusive')
         record = {**self.result(track), 'bpm': None, 'beats': [], 'confidence': .18}
