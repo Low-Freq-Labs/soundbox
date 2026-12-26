@@ -22,7 +22,7 @@ from desktop.metadata_controller import MetadataController,KEY,ACKS
 from soundbox.providers import Providers
 from soundbox import rekordbox_db,rekordbox_metadata_field_store as native,rekordbox_cue_store as cues,metadata_cleanup_policy
 from soundbox.rekordbox_write import _connect
-from soundbox.native_reader_process import NativeReaderProcess
+from tests.support.native_fixture_reader import fixture_readers
 from soundbox.state_repository import read_state
 from tests.test_metadata_batch import generated_source
 root=Path(sys.argv[1]).resolve();mode=sys.argv[2]
@@ -40,9 +40,12 @@ with closing(_connect(source)) as connection:
     connection.execute("UPDATE djmdContent SET Lyricist='Opening lyricist',Commnt='Opening note',ReleaseYear=0,Rating=0,HotCueAutoLoad='',Analysed=0,TrackInfoUpdated='1' WHERE ID='1'")
 audio_hashes={str(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in audio}
 app=QApplication([])
-with mock.patch.object(cues,'_closed'),mock.patch.object(cues,'_installed_version',return_value=native.APPLICATION_VERSION),mock.patch('desktop.metadata_controller.assert_rekordbox_closed'):
+with (
+    fixture_readers(root, source),
+    mock.patch('soundbox.mac_process.rekordbox_running', return_value=False),
+    mock.patch.object(cues, '_installed_version', return_value=native.APPLICATION_VERSION),
+):
     window=MainWindow(providers=Providers('public'),isolated_dir=root/'data')
-    reader=NativeReaderProcess(root/'reader');reader.start()
     cold=None
     try:
         window.metadata_controller.stop()
@@ -52,9 +55,11 @@ with mock.patch.object(cues,'_closed'),mock.patch.object(cues,'_installed_versio
         window._rekordbox_source_verified=True
         def factory(library,field):
             # Explicit fixture-only exact-source field grant; real store/CAS/journal/SQL/ACK below.
+            if Path(library.source).resolve(strict=True) != source:
+                raise AssertionError('Refusing a non-fixture metadata target')
             authority=native.FieldAuthority(str(library.source),library.source_library_id,schema,field,native.profile_for(field),True)
             return native.SourceMetadataFieldStore(authority,root/'data')
-        controller=MetadataController(window,field_store_factory=factory,loader=lambda _source:reader.read_metadata(window.lib))
+        controller=MetadataController(window,field_store_factory=factory,loader=lambda _source:window.native_reader.read_metadata(window.lib))
         window.metadata_controller=controller
         window._apply_loaded_library()
         window.tag_controller.lib=window.lib;window.tag_controller.verified=True
@@ -199,7 +204,7 @@ with mock.patch.object(cues,'_closed'),mock.patch.object(cues,'_installed_versio
         assert {str(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in audio}==audio_hashes,'Source audio changed'
     finally:
         if cold is not None:cold.shutdown();cold.close()
-        window.shutdown();window.close();reader.close()
+        window.shutdown();window.close()
 print('JOURNEY OK',mode)
 '''
 

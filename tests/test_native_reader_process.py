@@ -17,6 +17,7 @@ from pyrekordbox.db6 import tables
 from soundbox import rekordbox_db, library_codec
 from soundbox.library import Library, Playlist, Track
 from soundbox.native_reader_process import NativeReaderProcess
+from tests.support.native_fixture_reader import fixture_readers
 from soundbox.rekordbox_write import _connect
 from soundbox.worker_protocol import ProtocolError
 from soundbox.worker_protocol import FRAME_BYTES
@@ -67,7 +68,8 @@ class NativeReaderProcessTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.source = self.root / 'master.db'
         fixture(self.source)
-        self.reader = NativeReaderProcess(self.root)
+        create_reader = self.enterContext(fixture_readers(self.root, self.source))
+        self.reader = create_reader(self.root)
         self.addCleanup(self.reader.close)
 
     def test_first_launch_preview_reads_real_encrypted_source_without_media_resolution(self):
@@ -237,7 +239,9 @@ class RawMetadataObservations(unittest.TestCase):
             connection.execute('UPDATE djmdContent SET '+','.join('"'+name+'ID"=?' for name in identities)
                                +' WHERE ID=?',(*identities.values(),'1'))
         finally:connection.close()
-        reader=NativeReaderProcess(root/'reader');self.addCleanup(reader.close)
+        create_reader = self.enterContext(fixture_readers(root, source))
+        reader = create_reader(root / 'reader')
+        self.addCleanup(reader.close)
         before=sha256(source.read_bytes()).hexdigest()
         first=reader.read_preview(source);first_snapshot=deepcopy(asdict(first))
         raw=first.tracks_by_id['1'].source_metadata_raw
@@ -287,7 +291,9 @@ class RawMetadataObservations(unittest.TestCase):
                     +','.join('?' for _ in row)+')',tuple(row.values()))
             connection.execute("UPDATE djmdContent SET KeyID='700',ColorID='7' WHERE ID='1'")
         finally:connection.close()
-        reader=NativeReaderProcess(root/'reader');self.addCleanup(reader.close)
+        create_reader = self.enterContext(fixture_readers(root, source))
+        reader = create_reader(root / 'reader')
+        self.addCleanup(reader.close)
         before=sha256(source.read_bytes()).hexdigest()
         first=reader.read_preview(source)
         self.assertEqual(first.tracks_by_id['1'].key,'8A')
@@ -331,7 +337,9 @@ class RawMetadataObservations(unittest.TestCase):
                 + " FROM djmdContent WHERE ID='1'").fetchone(), strict=True))
         finally:
             connection.close()
-        reader=NativeReaderProcess(root/'reader');self.addCleanup(reader.close)
+        create_reader = self.enterContext(fixture_readers(root, source))
+        reader = create_reader(root / 'reader')
+        self.addCleanup(reader.close)
         before=sha256(source.read_bytes()).hexdigest()
         first=reader.read_preview(source)
         track=first.tracks_by_id['1']

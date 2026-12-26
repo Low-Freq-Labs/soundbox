@@ -12,7 +12,7 @@ from desktop.metadata_controller import ACKS, KEY, MetadataController
 from desktop.state_commit import StateCommitter
 from desktop.tag_controller import TagEditController
 from soundbox import metadata_cleanup_policy, rekordbox_cue_store, rekordbox_db, rekordbox_metadata_store as native, rekordbox_tags, source_truth
-from soundbox.native_reader_process import NativeReaderProcess
+from tests.support.native_fixture_reader import fixture_readers
 from soundbox.rekordbox_write import _connect
 from soundbox.state_repository import StateRepository, read_state
 from tests.test_metadata_controller import Window
@@ -57,9 +57,9 @@ class MetadataBatch(unittest.TestCase):
     def setUp(self):
         self.root=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.schema=generated_source(self.root/'source',self.track_count)
-        self.enterContext(mock.patch.object(rekordbox_cue_store,'_closed'))
+        create_reader = self.enterContext(fixture_readers(self.root, self.root / 'source/master.db'))
+        self.enterContext(mock.patch('soundbox.mac_process.rekordbox_running', return_value=False))
         self.enterContext(mock.patch.object(rekordbox_cue_store,'_installed_version',return_value=rekordbox_tags.NATIVE_VERSION))
-        self.enterContext(mock.patch('desktop.metadata_controller.assert_rekordbox_closed'))
         self.w=Window(self.root/'data');self.addCleanup(self.w.deleteLater)
         self.w.lib=rekordbox_db.load_live(self.root/'source/master.db',resolve_media_paths=False)
         self.tags=TagEditController(self.root/'data',self.w)
@@ -68,7 +68,7 @@ class MetadataBatch(unittest.TestCase):
         self.w.tag_controller=self.tags
         self.writer=native.SourceMetadataStore(native.MetadataAuthority(str(self.w.lib.source),self.w.lib.source_library_id,self.schema,
             True,native.ALBUM_PROFILE),self.root/'data')
-        self.reader=NativeReaderProcess(self.root/'reader');self.reader.start();self.addCleanup(self.reader.close)
+        self.reader=create_reader(self.root/'reader');self.reader.start();self.addCleanup(self.reader.close)
         self.reads=0;self.applies=0;self.published=[]
         def read(_source):
             self.reads+=1;return self.reader.read_metadata(self.w.lib)
