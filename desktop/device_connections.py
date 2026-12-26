@@ -28,6 +28,7 @@ class DeviceConnections(QObject):
         self._probe_signatures = {}
         self._known_signatures = {}
         self._observations = {}
+        self._drift_inputs = {}
         self._completed = {}
         self._nonexternal = {}
         self._probe_retry_at = {}
@@ -142,7 +143,7 @@ class DeviceConnections(QObject):
             DeviceBrowserMixin._disconnect_attachment(host, path)
             from .devices import forget_device_mount
             forget_device_mount(path)
-            for values in (self._known_signatures, self._observations, self._completed,
+            for values in (self._known_signatures, self._drift_inputs, self._observations, self._completed,
                            self._nonexternal, self._probe_retry_at, self._probe_failures):
                 values.pop(path, None)
         for path, worker in tuple(self.discovery.items()):
@@ -165,6 +166,8 @@ class DeviceConnections(QObject):
             if path in self.discovery or self._busy(path):
                 continue
             failed = vars(host).get('_ipod_write_failures', {}).get(path)
+            if failed is None:
+                failed = vars(host).get('_cdj_write_failures', {}).get(path)
             if failed is not None and coordinator.mounts.get(path) == failed:
                 self._completed[path] = signature
                 continue
@@ -201,6 +204,13 @@ class DeviceConnections(QObject):
         if coordinator.reserve_probes((path,), worker) != frozenset((path,)):
             worker.deleteLater()
             return
+        identity = coordinator.mounts.get(path)
+        previous = self._drift_inputs.pop(path, None)
+        if known and identity is not None and profile is not None and profile.kind != 'generic_usb':
+            lib = getattr(host, 'lib', None)
+            source = (str(lib.source), lib.source_kind, lib.source_library_id) if lib is not None else None
+            worker.drift_attachment = (identity, signature, profile.kind, source, coordinator.observation_epoch(path))
+            worker.previous_drift = previous
         self.discovery[path] = worker
         self._known_signatures[path] = signature
         self._probe_signatures[path] = signature
@@ -269,6 +279,10 @@ class DeviceConnections(QObject):
             for name, observed_path, free, drift, profile in rows:
                 if observed_path != path:
                     continue  # A bounded path request cannot publish another volume.
+                observed = getattr(worker, 'observed_drift', None)
+                if (comparison and drift is not None and observed is not None
+                        and len(observed.capture[1]) <= 16 * 1024 * 1024):
+                    self._drift_inputs[path] = observed
                 row = (name, path, free, drift if comparison else None, profile)
                 self._observations[path] = signature, row, worker.mount_tokens.get(path, 0)
                 self._known_signatures[path] = signature
@@ -364,6 +378,9 @@ class DeviceConnections(QObject):
         coordinator = host._device_coordinator
         identity = coordinator.mounts.get(path)
         if identity is None:
+            return
+        if vars(host).get('_cdj_write_failures', {}).get(path) == identity:
+            host._usb_view_requests.discard(path)
             return
         from .devices import device_facts
         profile = host._device_profiles.get(path)

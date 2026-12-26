@@ -43,7 +43,7 @@ from .ipod_policy import pace_classic_usb as _pace_classic_usb
 from .library import Library, Playlist
 from .transaction_outcome import (RecoveryPayloads, begin_recovery, record_outcome,
                                   resume_completed_payload_retirement, _RETIREMENT)
-from .device_staging import DestinationWriteError
+from .device_staging import destination_write_failed
 from . import stock_delete
 from .operation_control import (
     checkpoint, cancellation_disabled, CommittedOperationError, OperationCancelled, phase_progress, record_metric,
@@ -67,6 +67,7 @@ from .stock_artwork import StockArtworkCache
 from .stock_ipod_shadow import StockIpodShadowStore
 from .device_manifest_capture import read_device_manifest
 from .stock_ipod import (
+    InterruptedStockCopy,
     StockIpodCommitResult,
     StockIpodSyncPlan,
     commit_stock_ipod_sync,
@@ -483,20 +484,6 @@ class InterruptedMediaWrite(DualIpodError):
         super().__init__('The iPod reported a write error. This batch stopped before the catalogs were updated.')
 
 
-def _destination_write_failed(error: BaseException) -> bool:
-    # A failed cleanup or close can mask the original destination fsync.
-    seen: set[int] = set()
-    while id(error) not in seen:
-        if isinstance(error, DestinationWriteError):
-            return True
-        seen.add(id(error))
-        previous = error.__cause__ or error.__context__
-        if previous is None:
-            break
-        error = previous
-    return False
-
-
 def _matching_interrupted_recovery(
     root: Path,
     manifest: dict[str, Any] | None,
@@ -794,10 +781,11 @@ def _changed_managed_playlist_keys(
     for identity, (device_path, row) in _managed_playlist_rows(manifest).items():
         live = session.guard(_relative_manifest_path(device_path))
         try:
-            if live.is_symlink() or not live.is_file():
+            observed = live.stat(follow_symlinks=False)
+            if not stat_mod.S_ISREG(observed.st_mode):
                 changed.add(identity)
                 continue
-            size = live.stat().st_size
+            size = observed.st_size
             expected = int(row.get("size") or -1)
         except (OSError, TypeError, ValueError):
             changed.add(identity)
@@ -843,6 +831,33 @@ def _read_managed_m3u8(payload: bytes, *, playlist_key: str) -> list[str]:
     return output
 
 
+def _read_managed_playlist(session: sync_mod.DeviceSession, device_path: str, identity: str) -> bytes:
+    relative = _relative_manifest_path(device_path)
+    limit = _MAX_MANAGED_PLAYLIST_BYTES
+    try:
+        with session.parent_fd(relative) as (parent, name):
+            # Path predicates hide I/O failures as missing files. Pin both the
+            # directory and the observed regular file before reading any bytes.
+            before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if not stat_mod.S_ISREG(before.st_mode) or before.st_dev != session.mount_identity[0]:
+                raise DualIpodError(f"Managed Rockbox playlist is not a regular file: {device_path}")
+            if before.st_size > limit:
+                raise DualIpodError(f"Rockbox playlist is too large to reconcile safely: {identity}")
+            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(descriptor, 'rb') as handle:
+                if not os.path.samestat(before, os.fstat(descriptor)):
+                    raise DualIpodError(f"Rockbox playlist changed before reading: {identity}")
+                payload = handle.read(limit + 1)
+            if len(payload) > limit:
+                raise DualIpodError(f"Rockbox playlist is too large to reconcile safely: {identity}")
+            after = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if stock_delete._epoch(before) != stock_delete._epoch(after) or len(payload) != before.st_size:
+                raise DualIpodError(f"Rockbox playlist changed while reading: {identity}")
+            return payload
+    except FileNotFoundError as error:
+        raise DualIpodError(f"Managed Rockbox playlist is missing: {device_path}") from error
+
+
 def _read_historical_playlist_identities(
     root: Path, manifest: dict[str, Any], library: Library,
 ) -> tuple[dict[str, bytes], dict[str, str]]:
@@ -858,15 +873,7 @@ def _read_historical_playlist_identities(
     }
     for identity, (device_path, row) in _managed_playlist_rows(manifest).items():
         checkpoint()
-        live = session.guard(_relative_manifest_path(device_path))
-        if live.is_symlink() or not live.is_file():
-            raise DualIpodError(f"Managed Rockbox playlist is missing: {device_path}")
-        if live.stat().st_size > _MAX_MANAGED_PLAYLIST_BYTES:
-            raise DualIpodError(f"Rockbox playlist is too large to reconcile safely: {identity}")
-        with live.open("rb") as handle:
-            payload = handle.read(_MAX_MANAGED_PLAYLIST_BYTES + 1)
-        if len(payload) > _MAX_MANAGED_PLAYLIST_BYTES:
-            raise DualIpodError(f"Rockbox playlist is too large to reconcile safely: {identity}")
+        payload = _read_managed_playlist(session, device_path, identity)
         live_playlists[identity] = payload
         try:
             size = int(row.get("size") or -1)
@@ -2740,7 +2747,8 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
             phase_progress('iPod recovery verified', 1, 1, adopted.relative_path.as_posix())
             progress_done += 1
             emit_progress(str(adopted.relative_path))
-            _pace_classic_usb()
+            # Verification made no write that needs a hardware settle interval.
+            checkpoint()
     if conflicts:
         from .dual_recovery import redirect_copies
         plan = redirect_copies(plan, session, conflicts)
@@ -3197,13 +3205,19 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
         session.revalidate()
     except Exception as original_exc:
         with cancellation_disabled():
-            if (staging_new_files and plan.manifest_sha256_before is not None
-                    and _destination_write_failed(original_exc)):
+            stock_interrupted = isinstance(original_exc, InterruptedStockCopy)
+            if ((staging_new_files and destination_write_failed(original_exc))
+                    or (stock_interrupted and not rewritten and not stock_committed)):
                 # Only new, unindexed files have landed. The executing journal
                 # is already durable. Do not issue a rollback storm to a failed
                 # device. Fresh plans must still verify every candidate byte.
-                record_outcome(session, recovery, 'recovery required', error=str(original_exc),
-                               local_root=plan.rockbox_media_cache.root, local_only=True)
+                if plan.rockbox_media_cache is not None:
+                    verified = tuple((str(item.relative_path), item.size, item.sha256)
+                                     for item in plan.media_copies + plan.artwork_copies
+                                     if item.relative_path in verified_media_paths)
+                    record_outcome(session, recovery, 'recovery required', error=str(original_exc),
+                                   local_root=plan.rockbox_media_cache.root, local_only=True,
+                                   verified_files=verified)
                 raise InterruptedMediaWrite(recovery_abs) from original_exc
             failures: list[str] = []
             if getattr(original_exc, 'recovery_status', '') == 'recovery required':
@@ -3365,6 +3379,9 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                 database_sha256=plan.stock.database_sha256_before,
                 committed_plan=plan.stock,
             )
+        record_metric('dual_committed_copy_bytes',
+                      sum(item.size for item in plan.media_copies + plan.file_rewrites)
+                      + sum(item.size for item in plan.stock.copies + plan.stock.rewrites))
         written_paths = {
             *(item.relative_path for item in plan.media_copies),
             *(item.relative_path for item in plan.artwork_copies),

@@ -230,7 +230,8 @@ class IpodOverview(QScrollArea):
         layout.addWidget(storage)
         self.groups = QGridLayout()
         self.groups.setSpacing(20)
-        self.device = FactGroup('Device', ('Model', 'iPod firmware', 'DAC / codec', 'Serial number'))
+        self.device = FactGroup('Device', ('Model', 'iPod firmware', 'DAC / codec', 'Serial number',
+                                           'USB mode', 'Music database'))
         self.library = FactGroup('Library', ('Managed tracks', 'iTunes tracks', 'Rockbox-only tracks',
                                              'Managed playlists', 'User playlists', 'Smart playlists'))
         self.groups.addWidget(self.device, 0, 0)

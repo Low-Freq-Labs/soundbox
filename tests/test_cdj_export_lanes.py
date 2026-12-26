@@ -94,6 +94,23 @@ class CdjExportLaneLifecycle(unittest.TestCase):
         self.assertTrue(plan.closed)
         self.assertNotEqual(lane.value,1000)
 
+    def test_failing_mount_stays_suspended_after_join(self):
+        import errno
+        from soundbox.device_staging import DestinationWriteError
+        lane = self.lane()
+        identity = lane.request.identity
+        failure = DestinationWriteError(errno.EIO, 'flush failed')
+        self.controller._start(lane, lambda *_: failure, Phase.EXECUTING,
+            lambda result: self.controller._finish(lane, result))
+        self.until(lambda: self.controller.tasks.pending == 0)
+        self.assertEqual(self.host._cdj_write_failures, {lane.path: identity})
+        self.assertIn('reconnect', lane.caption)
+        self.assertFalse(self.host._device_coordinator.owned(lane.path))
+        self.host._flash_status = mock.Mock()
+        with mock.patch('desktop.cdj_exports.device_facts', side_effect=AssertionError('probe')):
+            self.assertFalse(self.controller.enqueue(lane.path))
+        self.host._flash_status.assert_called_once()
+
     def test_one_lane_failure_does_not_cancel_other_real_worker(self):
         from threading import Event
         first=self.lane('First');second=self.lane('Second');entered=Event();release=Event()

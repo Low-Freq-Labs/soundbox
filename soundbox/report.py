@@ -48,6 +48,7 @@ class SyncReport:
     # playlist. Pure immutable facts; possession grants no later write authority.
     completed_media: tuple[tuple[str, int, str, str], ...] = ()
     publication_complete: bool = False
+    device_write_interrupted: bool = False
 
     def print(self) -> None:
         mode = "DRY-RUN (nothing written)" if self.dry_run else "SYNC"

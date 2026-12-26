@@ -160,6 +160,20 @@ class StandaloneRockboxSessions(unittest.TestCase):
         self.assert_content({self.base.pid: self.base.keys})
         self.assertFalse(self.durable_pending())
 
+    def test_standalone_destination_eio_blocks_same_attachment_and_keeps_selection(self):
+        import errno
+        from soundbox.device_staging import DestinationWriteError
+        from soundbox.sync import DeviceSession
+        failure = DestinationWriteError(errno.EIO, 'offline')
+        with mock.patch.object(DeviceSession, 'atomic_copy', side_effect=failure):
+            self.start()
+            self.until(self.finished)
+        self.assertEqual(self.window._ipod_write_failures[self.path], self.target.identity)
+        self.assertFalse(self.manager.dispatch('_begin_rockbox_ipod_sync', self.path, [self.base]))
+        pending, = self.durable_pending().values()
+        self.assertEqual(pending['selection'][0]['keys'], self.base.keys)
+        self.assertNotIn(1000, self.progress_values)
+
     def test_rockbox_launch_failure_has_no_reports_and_keeps_request(self):
         from desktop.workers import ExportWorker
         with mock.patch.object(ExportWorker, 'start', side_effect=RuntimeError('export launch failed')):

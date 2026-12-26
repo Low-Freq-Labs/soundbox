@@ -6,7 +6,9 @@ or permission to publish. Commit still compares its exact expected baseline.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
+import time
 from pathlib import Path
 import stat
 from typing import TYPE_CHECKING
@@ -110,3 +112,50 @@ def read_device_manifest(
             os.close(state_descriptor)
     finally:
         os.close(root_descriptor)
+
+
+@dataclass(frozen=True)
+class DriftObservation:
+    """Read-only poll input. Never passed to a planner, writer or recovery."""
+    attachment: object
+    epoch: tuple[tuple[int, ...], ...]
+    observed_at: float
+    capture: tuple[dict, bytes]
+
+
+def _display_epoch(root: Path) -> tuple[tuple[int, ...], ...]:
+    state = root / '.soundbox'
+    entries: list[tuple[int, ...]] = []
+    for path, check_type in ((root, stat.S_ISDIR), (state, stat.S_ISDIR),
+                             (state / 'manifest.json', stat.S_ISREG)):
+        info = path.lstat()
+        if not check_type(info.st_mode):
+            raise ManifestCaptureError('Unsafe device manifest path')
+        if entries and info.st_dev != entries[0][0]:
+            raise ManifestCaptureError('Device manifest crosses a mount')
+        entries.append(_epoch(info))
+    return tuple(entries)
+
+
+def observe_drift(root: Path, attachment: object, previous: DriftObservation | None,
+                  capture) -> DriftObservation | None:
+    """Reuse only parsed device input. Recompute source and recovery drift every poll."""
+    checkpoint()
+    now = time.monotonic()
+    try:
+        before = _display_epoch(root)
+    except FileNotFoundError:
+        before = ()
+    # FAT can conceal an in-place edit within one timestamp tick. Bound
+    # staleness even when every observed stat field remains identical.
+    if (previous is not None and before and previous.attachment == attachment
+            and previous.epoch == before and 0 <= now - previous.observed_at < 20):
+        record_metric('device_manifest_display_hits')
+        return previous
+    result = capture(str(root))
+    if result is None:
+        return None
+    after = _display_epoch(root)
+    if before != after:
+        raise ManifestCaptureError('Device manifest changed during status check')
+    return DriftObservation(attachment, after, now, result)

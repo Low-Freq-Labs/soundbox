@@ -19,6 +19,7 @@ from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QMessageBox
 
 from soundbox.device_operations import DeviceCommand, Phase, adapter_result
+from soundbox.device_staging import destination_write_failed
 from soundbox.export_snapshot import capture_export
 from soundbox.operation_control import CancellationReason, OperationCancelled, request_cancel
 from soundbox.export_session import ExportSession, ExportIntent, ExportAsset
@@ -151,6 +152,9 @@ class CdjExports(QObject):
             return False
         coordinator = host._device_coordinator
         identity = coordinator.mounts.get(path)
+        if identity is not None and vars(host).get('_cdj_write_failures', {}).get(path) == identity:
+            host._flash_status('USB I/O failed. Eject normally and reconnect before exporting.', 15)
+            return False
         facts = device_facts(path, cached_only=True)
         from .devices import physical_device_key
         coordinator.bind_physical(path, physical_device_key(path, getattr(host, '_mount_snapshot', ())))
@@ -809,6 +813,9 @@ class CdjExports(QObject):
         return key is not None or previous != (lane.preparation, lane.finalizing, lane.caption)
 
     def _finish(self,lane,result,*,unchanged=False):
+        if (isinstance(result, Exception) and destination_write_failed(result)
+                and self.current(lane.request)):
+            vars(self.host).setdefault('_cdj_write_failures', {})[lane.path] = lane.request.identity
         if lane.session is None:
             self._finish_now(lane,result,unchanged=unchanged)
             return
@@ -874,7 +881,10 @@ class CdjExports(QObject):
                         lane.session.verify_asset(key)
         if lane.session is not None and isinstance(result,Exception):
             lane.session.stop(cancelled=cancelled,error='' if cancelled else str(result))
-        if cancelled and committed:
+        interrupted = vars(self.host).get('_cdj_write_failures', {}).get(lane.path) == finished_request.identity
+        if interrupted:
+            lane.caption = 'USB I/O failed. Eject and reconnect for recovery.'
+        elif cancelled and committed:
             saved,total=(self._saved_counts(lane,result.manifest) if lane.session is not None
                          else (result.saved,result.total))
             lane.caption = f'Cancelled — {saved} of {total} songs saved'
@@ -895,7 +905,7 @@ class CdjExports(QObject):
         lane.ready_plans.clear()
         if isinstance(result, Exception):lane.queued.clear()
         lane.request = None
-        if committed and not unchanged and self.current(finished_request):
+        if committed and not interrupted and not unchanged and self.current(finished_request):
             from .usb_device_view import UsbSnapshot
             previous = self.host._usb_view_cache.get(lane.path)
             snapshot = lane.refreshed

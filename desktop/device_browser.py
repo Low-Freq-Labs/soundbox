@@ -397,6 +397,7 @@ class DeviceBrowserMixin:
             if target is not None and target.sync_prompt is not None:
                 target.sync_prompt.reject()
         vars(self).get('_ipod_write_failures', {}).pop(path, None)
+        vars(self).get('_cdj_write_failures', {}).pop(path, None)
         if identity is not None and footer is not None:
             footer.retire_attachment(identity)
 

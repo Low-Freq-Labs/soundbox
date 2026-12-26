@@ -1,7 +1,7 @@
 """Descriptor-pinned temporary publication; callers retain device authority."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 import errno
 from functools import lru_cache
@@ -10,9 +10,9 @@ from pathlib import Path
 import secrets
 import stat
 import sys
-from typing import BinaryIO, Callable, ContextManager, Iterator, cast
+from typing import BinaryIO, Callable, ContextManager, Iterator, Literal, cast
 
-from .operation_control import cancellation_enabled, checkpoint
+from .operation_control import cancellation_enabled, checkpoint, measure_io, record_metric
 
 
 @contextmanager
@@ -36,13 +36,16 @@ def open_parent(
             child = os.open(
                 component, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY,
                 dir_fd=fd)
-            os.close(fd)
-            fd = child
+            # A failed close can still release the number for another thread.
+            previous, fd = fd, child
+            with destination_io(root, 'close'):
+                os.close(previous)
             if os.fstat(fd).st_dev != identity[0]:
                 raise RuntimeError('Device publication crosses the mount boundary')
         yield fd, relative.name
     finally:
-        os.close(fd)
+        with destination_io(root, 'close'):
+            os.close(fd)
 
 
 ParentContext = Callable[..., ContextManager[tuple[int, str]]]
@@ -67,6 +70,71 @@ def _owned(fd: int, name: str, handle: int) -> bool:
 
 
 @contextmanager
+def _publication_parent(destination: Path, parent_fd: ParentContext, *, require_absent: bool = False,
+                        ) -> Iterator[tuple[int, str, tuple[int, int]]]:
+    # The caller may read a source while holding this directory. Attribute
+    # only the directory operations to the destination.
+    with ExitStack() as stack:
+        with destination_io(destination, 'open'):
+            parent, name = stack.enter_context(parent_fd(destination, create=True))
+            info = os.fstat(parent)
+            if require_absent:
+                try:
+                    os.stat(name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise FileExistsError(errno.EEXIST, 'New media destination is occupied', name)
+        yield parent, name, (info.st_dev, info.st_ino)
+
+
+def _require_stage(destination: Path, parent_fd: ParentContext, identity: tuple[int, int],
+                   parent: int, name: str, temporary: str, handle: int) -> None:
+    with destination_io(destination, 'identity'):
+        with parent_fd(destination) as (current, leaf):
+            info = os.fstat(current)
+            if (info.st_dev, info.st_ino) != identity or leaf != name:
+                raise RuntimeError('Device parent changed before publication')
+        if not _owned(parent, temporary, handle):
+            raise RuntimeError('Device temporary file changed before publication')
+
+
+def _open_stage(parent: int, destination: Path, mode: int) -> tuple[str, int]:
+    temporary = '.soundbox-' + secrets.token_hex(16) + '.sbpart'
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with destination_io(destination, 'open'):
+        return temporary, os.open(temporary, flags, mode, dir_fd=parent)
+
+
+class _DeviceOutput:
+    """Keep full-write semantics without a buffer that retries EIO on close."""
+
+    def __init__(self, raw: BinaryIO, destination: Path):
+        self.raw = raw
+        self.destination = destination
+
+    def __getattr__(self, name: str):
+        return getattr(self.raw, name)
+
+    def write(self, data: bytes | memoryview) -> int:
+        remaining = memoryview(data).cast('B')
+        size = len(remaining)
+        with destination_io(self.destination, 'write'):
+            while remaining:
+                count = self.raw.write(remaining)
+                if type(count) is not int or not 0 < count <= len(remaining):
+                    raise OSError(errno.EIO, 'Invalid device write count')
+                remaining = remaining[count:]
+        return size
+
+
+@contextmanager
+def device_output(handle: int, destination: Path, mode: Literal['w+b', 'r+b'], *, closefd: bool) -> Iterator[BinaryIO]:
+    with os.fdopen(handle, mode, buffering=0, closefd=closefd) as raw:
+        yield cast(BinaryIO, _DeviceOutput(raw, destination))
+
+
+@contextmanager
 def staged_output(
     destination: Path, parent_fd: ParentContext, revalidate: Callable[[], None],
     *, after_publish: Callable[[int], None] | None = None, mode: int = 0o666,
@@ -78,40 +146,38 @@ def staged_output(
     Recheck both the parent and temporary inode before publishing; cleanup uses
     the original directory descriptor even if a mount/path has been replaced.
     """
-    with parent_fd(destination, create=True) as (fd, name):
-        parent = os.fstat(fd)
-        temporary = '.soundbox-' + secrets.token_hex(16) + '.sbpart'
-        handle = os.open(
-            temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            mode, dir_fd=fd)
+    with _publication_parent(destination, parent_fd) as (fd, name, identity):
+        temporary, handle = _open_stage(fd, destination, mode)
         try:
             # Keep the raw descriptor through cleanup too, including exceptions
-            # raised while writing or flushing the buffered wrapper.
-            with os.fdopen(handle, 'w+b', closefd=False) as output:
+            # raised while writing or flushing the file.
+            with device_output(handle, destination, 'w+b', closefd=False) as output:
                 yield output
-                output.flush()
-                os.fsync(output.fileno())
+                with destination_io(destination, 'flush'), measure_io('device_file_flush'):
+                    output.flush()
+                    os.fsync(output.fileno())
                 revalidate()
                 checkpoint()
-                with parent_fd(destination) as (current_fd, _):
-                    current = os.fstat(current_fd)
-                    if (current.st_dev, current.st_ino) != (parent.st_dev, parent.st_ino):
-                        raise RuntimeError('Device parent changed before publication')
-                if not _owned(fd, temporary, handle):
-                    raise RuntimeError('Device temporary file changed before publication')
-                if replace:
-                    os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
-                else:
-                    _rename_new(fd, temporary, name)
+                _require_stage(destination, parent_fd, identity, fd, name, temporary, handle)
+                with destination_io(destination, 'rename'):
+                    if replace:
+                        os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+                    else:
+                        _rename_new(fd, temporary, name)
+                    record_metric('device_publication_renames')
                 if after_publish is not None:
-                    after_publish(fd)
+                    with destination_io(destination, 'directory_flush'):
+                        after_publish(fd)
+        except BaseException as error:
+            if not destination_write_failed(error):
+                try:
+                    if _owned(fd, temporary, handle):
+                        os.unlink(temporary, dir_fd=fd)
+                except OSError:
+                    pass  # An inaccessible mount retains only our own stage.
+            raise
         finally:
-            try:
-                if _owned(fd, temporary, handle):
-                    os.unlink(temporary, dir_fd=fd)
-            except OSError:
-                pass  # An inaccessible original mount retains only our own stage.
-            finally:
+            with destination_io(destination, 'close'):
                 os.close(handle)
 
 
@@ -174,6 +240,36 @@ class DestinationWriteError(OSError):
     """The mounted destination rejected a payload write or durability barrier."""
 
 
+def destination_write_failed(error: BaseException) -> bool:
+    # A failed cleanup or close can mask the original destination fsync.
+    seen: set[int] = set()
+    while id(error) not in seen:
+        if isinstance(error, DestinationWriteError):
+            return True
+        seen.add(id(error))
+        previous = error.__cause__ or error.__context__
+        if previous is None:
+            break
+        error = previous
+    return False
+
+
+@contextmanager
+def destination_io(path: Path | None, stage: str = 'publication') -> Iterator[None]:
+    """Limit EIO attribution to operations on the destination descriptor."""
+    try:
+        yield
+    except DestinationWriteError:
+        raise
+    except OSError as error:
+        if error.errno != errno.EIO:
+            raise
+        if not destination_write_failed(error):
+            record_metric('device_eio_' + stage)
+        failure = DestinationWriteError(errno.EIO, f'Device {stage} failed ({error.strerror})', path)
+        raise failure from error
+
+
 class NewFilePublication:
     """One live descriptor for an unindexed, exclusively published new file.
 
@@ -181,7 +277,7 @@ class NewFilePublication:
     publication precedes the caller's actual FD readback; the caller must not
     publish an index or accept this output until that readback succeeds.
     """
-    def __init__(self, destination, parent_fd, revalidate, parent, name, temporary, handle, output):
+    def __init__(self, destination, parent_fd, revalidate, parent, name, temporary, handle, output, identity):
         self.destination = destination
         self.parent_fd = parent_fd
         self.revalidate = revalidate
@@ -190,51 +286,48 @@ class NewFilePublication:
         self.temporary = temporary
         self.handle = handle
         self.output = output
-        info = os.fstat(parent)
-        self.parent_identity = info.st_dev, info.st_ino
+        self.parent_identity = identity
         self.published = False
         self.accepted = False
+        self.submitted_bytes = 0
         self.active = True
 
     def require_current(self) -> os.stat_result:
         if not self.active or not self.published:
             raise PublicationOwnershipLost('New media publication no longer owns its descriptor')
         self.revalidate()
-        with self.parent_fd(self.destination) as (current, name):
-            info = os.fstat(current)
-            if ((info.st_dev, info.st_ino) != self.parent_identity or name != self.name
-                    or not _owned(current, name, self.handle)):
-                raise PublicationOwnershipLost('Published media changed before verification; replacement retained')
-        return os.fstat(self.handle)
+        with destination_io(self.destination, 'identity'):
+            with self.parent_fd(self.destination) as (current, name):
+                info = os.fstat(current)
+                if ((info.st_dev, info.st_ino) != self.parent_identity or name != self.name
+                        or not _owned(current, name, self.handle)):
+                    raise PublicationOwnershipLost('Published media changed before verification; replacement retained')
+            return os.fstat(self.handle)
 
     def write(self, block: memoryview) -> int:
-        try:
-            return cast(int, self.output.write(block))
-        except OSError as error:
-            if error.errno != errno.EIO:
-                raise
-            raise DestinationWriteError(errno.EIO, 'Device media write failed', self.destination) from error
+        with destination_io(self.destination, 'write'):
+            written = cast(int, self.output.write(block))
+            if type(written) is int and 0 < written <= len(block):
+                self.submitted_bytes += written
+                record_metric('device_new_submitted_bytes', written)
+            return written
 
     def publish(self) -> None:
         if not self.active or self.published:
             raise RuntimeError('New media publication cannot be repeated')
-        try:
+        with destination_io(self.destination, 'flush'), measure_io('device_file_flush'):
             self.output.flush()
             os.fsync(self.handle)
-        except OSError as error:
-            if error.errno != errno.EIO:
-                raise
-            raise DestinationWriteError(errno.EIO, 'Device media flush failed', self.destination) from error
+            record_metric('device_new_flushed_bytes', self.submitted_bytes)
         self.revalidate()
         checkpoint()
-        with self.parent_fd(self.destination) as (current, name):
-            info = os.fstat(current)
-            if (info.st_dev, info.st_ino) != self.parent_identity or name != self.name:
-                raise RuntimeError('Device parent changed before new media publication')
-        if not _owned(self.parent, self.temporary, self.handle):
-            raise RuntimeError('Device temporary file changed before new media publication')
+        _require_stage(self.destination, self.parent_fd, self.parent_identity,
+                       self.parent, self.name, self.temporary, self.handle)
         try:
-            _rename_new(self.parent, self.temporary, self.name)
+            with destination_io(self.destination, 'rename'):
+                _rename_new(self.parent, self.temporary, self.name)
+        except DestinationWriteError:
+            raise  # The journal and fresh attachment must resolve an uncertain rename.
         except Exception:
             # A filesystem/error boundary may report failure after moving the
             # entry. Reconcile against our still-open entity before cleanup.
@@ -293,24 +386,22 @@ def new_file_output(destination: Path, parent_fd: ParentContext,
     evidence with an explicit recovery-required outcome. Default staged_output
     replacement and its prepublication verification semantics are unchanged.
     """
-    with parent_fd(destination, create=True) as (parent, name):
-        try:
-            os.stat(name, dir_fd=parent, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            raise FileExistsError(errno.EEXIST, 'New media destination is occupied', name)
-        temporary = '.soundbox-' + secrets.token_hex(16) + '.sbpart'
-        handle = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                         0o666, dir_fd=parent)
+    with _publication_parent(destination, parent_fd, require_absent=True) as (parent, name, identity):
+        temporary, handle = _open_stage(parent, destination, 0o666)
         publication = None
         try:
-            with os.fdopen(handle, 'w+b', closefd=False) as output:
+            with device_output(handle, destination, 'w+b', closefd=False) as output:
                 publication = NewFilePublication(destination, parent_fd, revalidate, parent,
-                                                 name, temporary, handle, output)
+                                                 name, temporary, handle, output, identity)
                 try:
                     yield publication
-                finally:
+                except BaseException as error:
+                    # A rejected payload normally needs retirement. After EIO
+                    # keep the executing journal and avoid another rename/unlink.
+                    if not destination_write_failed(error):
+                        publication.cleanup()
+                    raise
+                else:
                     publication.cleanup()
         except Exception as exc:
             if publication is not None and publication.accepted:
@@ -323,7 +414,8 @@ def new_file_output(destination: Path, parent_fd: ParentContext,
             elif _owned(parent, temporary, handle):
                 os.unlink(temporary, dir_fd=parent)
             try:
-                os.close(handle)
+                with destination_io(destination, 'close'):
+                    os.close(handle)
             except OSError as exc:
                 if publication is not None and publication.published:
                     raise PublicationOwnershipLost(
@@ -354,4 +446,5 @@ def copy_stream(source: BinaryIO, output: BinaryIO, *, allow_native: bool = True
         if not block:
             return
         checkpoint()
-        output.write(block)
+        with destination_io(None, 'write'):
+            output.write(block)

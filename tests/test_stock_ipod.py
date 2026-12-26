@@ -452,6 +452,45 @@ class StockIpodSync(unittest.TestCase):
         self.assertNotEqual(snapshot.database_sha256, _hash(database))
         self.assertNotEqual(snapshot.library_persistent_id, 0xABCDEF)
 
+    def test_stock_new_copy_eio_stops_before_catalog_and_keeps_local_facts(self):
+        import errno
+        from soundbox import device_staging
+        from soundbox.rockbox_media import RockboxMediaCache
+        extra = self.sources / 'extra.wav'
+        _wave(extra, 1764, 400)
+        self.library.tracks_by_id['extra'] = Track('extra', 'Extra', 'Fixture Artist', extra.as_uri())
+        self.playlist.keys.append('extra')
+        cache = RockboxMediaCache(self.base / 'staging')
+        self.addCleanup(cache.clear)
+        plan = plan_stock_ipod_sync(self.library, [self.playlist], self.ipod,
+            model_number='MA446', filesystem='msdos', usb_family='iPod Video',
+            rockbox_media_cache=cache)
+        self.assertGreaterEqual(len(plan.copies), 2)
+        database = self.ipod / plan.database_relative_path
+        counts = database.parent / 'Play Counts'
+        baseline = database.read_bytes(), counts.read_bytes()
+        publish = device_staging.NewFilePublication.publish
+        writes = []
+        def fail_second(output):
+            writes.append(output.destination)
+            if len(writes) == 2:
+                raise device_staging.DestinationWriteError(errno.EIO, 'simulated destination failure')
+            return publish(output)
+        with mock.patch.object(device_staging.NewFilePublication, 'publish', fail_second):
+            with self.assertRaises(StockIpodError) as caught:
+                commit_stock_ipod_sync(plan)
+        self.assertTrue(caught.exception.device_write_interrupted)
+        self.assertEqual(len(writes), 2)
+        self.assertTrue(writes[0].is_file())
+        self.assertFalse(writes[1].exists())
+        self.assertEqual(baseline, (database.read_bytes(), counts.read_bytes()))
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+        receipt, = (cache.root / 'transaction-outcomes-v1').glob('*.json')
+        item = plan.copies[0]
+        self.assertEqual(json.loads(receipt.read_bytes())['verified_before_failure'],
+                         [[str(item.relative_path), item.size, item.sha256]])
+
     def test_stock_noop_reuses_exact_committed_source_proofs_without_audio_reads(self):
         store = StockIpodShadowStore(self.base / "stock-state")
         options = dict(model_number="MA446", filesystem="msdos",

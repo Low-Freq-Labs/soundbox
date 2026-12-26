@@ -117,7 +117,7 @@ from .stock_ipod_signing import verified_stock_signing_context, sign_stock_datab
 from .stock_ipod_native_preserve import preserve_native_catalog
 from .stock_ithmb_transaction import hash_existing_segment, require_file_baseline, publish_new_segments
 from .sync import DeviceSession, VerifiedCopyReceipt, assert_target_safe
-from .device_staging import PublicationOwnershipLost, new_file_output
+from .device_staging import PublicationOwnershipLost, destination_write_failed, new_file_output
 from .device_plan_selection import StockContentIndex
 
 
@@ -150,6 +150,15 @@ class _StockProgress:
 class StockIpodError(RuntimeError):
     recovery_status = "not needed"
     """A stock-iPod plan or guarded commit could not be completed safely."""
+
+
+class InterruptedStockCopy(StockIpodError):
+    device_write_interrupted = True
+    recovery_status = 'recovery required'
+
+    def __init__(self, directory: Path):
+        self.recovery_directory = directory
+        super().__init__('The iPod stopped accepting new files before playlist publication.')
 
 
 @dataclass(frozen=True)
@@ -4088,6 +4097,7 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
     verified_media_paths: set[Path] = set()
     committed = False
     artwork_committed = False
+    staging_new_files = False
     try:
         if plan.first_export is not None:
             plan.first_export.publish(session, recovery)
@@ -4095,6 +4105,7 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
             checkpoint()
         partial_receipt = None
         try:
+            staging_new_files = True
             for copy_item in plan.copies:
                 checkpoint()
                 songs.start(copy_item.source)
@@ -4145,6 +4156,7 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                     on_track_committed(copy_item.relative_path)
                 if plan.dual_boot:
                     _pace_classic_usb()
+            staging_new_files = False
             for rewrite_item in plan.rewrites:
                 checkpoint()
                 songs.start(rewrite_item.source)
@@ -4193,6 +4205,7 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                     _pace_classic_usb()
             checkpoint()
         except OperationCancelled:
+            staging_new_files = False
             if not (should_finalize_partial and should_finalize_partial()):
                 raise
             from .ipod_partial_export import partial_stock_plan
@@ -4329,6 +4342,16 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
         record_metric('ipod_database_elapsed_ns', time.monotonic_ns() - database_started)
     except Exception as original_exc:
         with cancellation_disabled():
+            if staging_new_files and destination_write_failed(original_exc):
+                # No replacement or playlist publication has started. Keep
+                # unindexed files and the executing journal for reconciliation.
+                root = (plan.rockbox_media_cache.root if plan.rockbox_media_cache
+                        else Path(tempfile.gettempdir()) / 'soundbox-source-staging')
+                verified = tuple((str(item.relative_path), item.size, item.sha256)
+                                 for item in plan.copies if item.relative_path in verified_media_paths)
+                record_outcome(session, recovery, 'recovery required', error=str(original_exc),
+                               local_root=root, local_only=True, verified_files=verified)
+                raise InterruptedStockCopy(recovery_abs) from original_exc
             rollback_failures: list[str] = []
             if getattr(original_exc, 'recovery_status', '') == 'recovery required':
                 rollback_failures.append('Uncertain new media ownership: ' + str(original_exc))
@@ -4452,6 +4475,9 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
     try:
         record_outcome(session, recovery, "committed", local_root=(plan.rockbox_media_cache.root
                        if plan.rockbox_media_cache else Path(tempfile.gettempdir()) / "soundbox-source-staging"))
+        if not plan.dual_boot:
+            record_metric('stock_committed_copy_bytes',
+                          sum(item.size for item in plan.copies + plan.rewrites))
         cleanup_progress = _StockProgress('iTunes cleanup',
             (0 if plan.defer_cleanup else len(plan.media_deletes) + len(plan.artwork_delete_paths)) + 2,
             'Finishing the iPod export')

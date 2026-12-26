@@ -223,10 +223,10 @@ class RockboxPlaylistNameMigration(unittest.TestCase):
     def test_failed_new_publication_retains_old_proof_before_source_metadata_is_updated(self):
         self.playlist.name = 'BASS'; self.playlist.folder_path = ['NEW GENRES']
         real = sync.DeviceSession.atomic_write
-        def refuse_playlist(session, destination, payload):
+        def refuse_playlist(session, destination, payload, **kwargs):
             if destination.suffix == '.m3u8':
                 raise OSError('Playlist publication unavailable')
-            return real(session, destination, payload)
+            return real(session, destination, payload, **kwargs)
         with mock.patch.object(sync.DeviceSession, 'atomic_write', new=refuse_playlist):
             report = sync.resync(self.lib, self.target)
         self.assertTrue(report.playlists[0].errors)

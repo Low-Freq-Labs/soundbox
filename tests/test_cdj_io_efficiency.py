@@ -127,6 +127,27 @@ class RecoveryContentTests(unittest.TestCase):
         case = self.fixture
         return case.root/'receipts'/case.volume/(plan.manifest['generation']+'.json')
 
+    def test_read_only_recovery_preview_reuses_catalog_capture_but_repair_reopens(self):
+        case = self.fixture
+        self.interrupted()
+        catalogs = {case.target / name for name in tx.DATABASE_FILES}
+        with patch.object(tx, '_hash_file', wraps=tx._hash_file) as hashes:
+            preview = tx.recover(case.session, case.root / 'receipts', dry_run=True)
+            self.assertEqual(preview['state'], 'executing')
+            self.assertFalse(catalogs.intersection(call.args[0] for call in hashes.call_args_list))
+        changed = case.target / tx.DATABASE_FILES[0]
+        before = changed.stat()
+        data = changed.read_bytes()
+        changed.write_bytes(b'x' * len(data))
+        import os
+        os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with patch.object(cdj_usb, 'read_library', return_value=None) as inspect:
+            with self.assertRaisesRegex(ValueError, 'native export'):
+                tx.recover(case.session, case.root / 'receipts')
+            inspect.assert_called_once()
+        self.assertEqual(changed.read_bytes(), b'x' * len(data))
+        self.assertTrue((case.target / tx.JOURNAL).exists())
+
     def test_commit_writes_one_intent_receipt_without_per_asset_acceleration_records(self):
         case = self.fixture
         for index in range(24):
