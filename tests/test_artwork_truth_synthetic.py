@@ -178,7 +178,7 @@ class SyntheticArtworkTruth(unittest.TestCase):
             for name in ('_extract', '_full', '_page_og_image'):
                 patches.enter_context(mock.patch.object(discovery, name,
                     side_effect=AssertionError('Unstubbed extraction/profile boundary')))
-            patches.enter_context(mock.patch.object(discovery.urllib.request, 'urlopen',
+            patches.enter_context(mock.patch.object(discovery.urllib.request.OpenerDirector, 'open',
                 side_effect=AssertionError('Network access is forbidden by the synthetic corpus')))
             result = discovery.fetch_best(row['artist'], row['title'])
             expected = row['expected']

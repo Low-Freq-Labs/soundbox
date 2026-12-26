@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import difflib
 import importlib
+import io
 import logging
 import re
 import unicodedata
+import urllib.error
+import urllib.parse
 import urllib.request
 from functools import lru_cache
 from typing import cast
@@ -753,9 +756,55 @@ def _best_thumb(info: dict) -> str | None:
     return str(t).replace("-large", "-t500x500") if t else None
 
 
+def _web_url(url: str) -> bool:
+    """Only absolute HTTP(S) links belong in the online artwork path."""
+    if not isinstance(url, str) or not url or any(c in url for c in "\r\n\t"):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        return (parsed.scheme in ("http", "https") and bool(parsed.hostname)
+                and parsed.username is None and parsed.port != 0
+                and not any(c.isspace() for c in parsed.netloc))
+    except ValueError:
+        return False
+
+
+class _ArtworkRedirect(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # urllib otherwise buffers the entire redirect body before the next
+        # request. Discard it even if parsing Location fails. Keep urllib's
+        # relative URL resolution, method handling and redirect loop checks.
+        fp.close()
+        req.timeout = request_timeout(req.timeout)
+        with io.BytesIO() as empty:
+            try:
+                return super().http_error_302(req, empty, code, msg, headers)
+            except ValueError as exc:
+                raise OSError("Invalid artwork redirect") from exc
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _web_url(newurl):
+            raise urllib.error.HTTPError(req.full_url, code, "Invalid artwork redirect", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_artwork(url: str, timeout: int):
+    request = urllib.request.Request(url, headers=_HEADERS)
+    opener = urllib.request.build_opener(_ArtworkRedirect)
+    try:
+        return opener.open(request, timeout=request_timeout(timeout))
+    except urllib.error.HTTPError as exc:
+        # An error raised before the caller enters its with block owns a body too.
+        exc.close()
+        raise
+
+
 def _download(url: str) -> tuple[bytes, str] | None:
-    req = urllib.request.Request(url, headers=_HEADERS)
-    with urllib.request.urlopen(req, timeout=request_timeout(20)) as r:
+    if not _web_url(url):
+        return None
+    with _open_artwork(url, 20) as r:
         data = read_response(r,_MAX_IMG + 1,timeout=20)
         if len(data) > _MAX_IMG:
             return None
@@ -767,20 +816,19 @@ def _page_og_image(url: str) -> str | None:
     """The <meta og:image> of a public SoundCloud page. For an artist page this
     is the profile picture (avatar); for a track page it's the cover art. Plain
     HTML — avoids yt-dlp's deeper API calls, which SoundCloud often 403s."""
-    if _excluded({"url": url}):
+    if not _web_url(url) or _excluded({"url": url}):
         return None
-    req = urllib.request.Request(url, headers=_HEADERS)
     try:
-        with urllib.request.urlopen(req, timeout=request_timeout(15)) as r:
+        with _open_artwork(url, 15) as r:
             if _excluded({"url": getattr(r, "geturl", lambda: url)()}):
                 return None
             html = read_response(r,400_000,timeout=15).decode("utf-8", "replace")
     except OSError as exc:
-        LOG.warning("art: page fetch failed (%s): %s", exc, url)
+        LOG.warning("art: page fetch failed (%s)", type(exc).__name__)
         return None
     m = re.search(r'<meta property="og:image" content="([^"]+)"', html)
     if not m:
-        LOG.warning("art: page has no og:image (blocked/challenge or not public?): %s", url)
+        LOG.warning("art: page has no og:image")
     return m.group(1) if m else None
 
 
@@ -1304,7 +1352,7 @@ def fetch_by_url(url: str) -> ArtResult | None:
     profile URL deliberately assigns the artist's face (the clean escape hatch
     when an uploader's exclusive carries junk cover art). Falls back to the
     full yt-dlp extract for URLs whose page has no og:image."""
-    if _excluded({"url": url}):
+    if not _web_url(url) or _excluded({"url": url}):
         return None
     img = _page_og_image(url)
     if img:
@@ -1312,13 +1360,13 @@ def fetch_by_url(url: str) -> ArtResult | None:
         if got:
             return ArtResult(data=got[0], mime=got[1], confidence=1.0,
                              source_url=url, matched_title="")
-        LOG.warning("art: og:image found but image download failed: %s", img)
-    LOG.info("art: falling back to full extract for %s", url)
+        LOG.warning("art: og:image found but image download failed")
+    LOG.info("art: falling back to full extract")
     return _fetch_from_entry(url, 1.0)
 
 
 def _fetch_from_entry(url: str | None, conf: float) -> ArtResult | None:
-    if not url or _excluded({"url": url}):
+    if not url or not _web_url(url) or _excluded({"url": url}):
         return None
     info = _full(url)
     if _excluded(info) or _excluded({"url": url}):

@@ -5,6 +5,9 @@ import json
 from array import array
 from types import SimpleNamespace
 import unittest
+import urllib.error
+import urllib.response
+from email.message import Message
 from unittest.mock import patch
 
 from soundbox.providers import provider_operation
@@ -46,9 +49,90 @@ class ProviderOperations(unittest.TestCase):
                 return b'one trickle chunk'
         return Stream()
 
+    def test_artwork_rejects_non_web_sources_before_open_or_extraction(self):
+        with patch.object(discovery.urllib.request.OpenerDirector, 'open',
+                          side_effect=AssertionError('unexpected open')) as opened, \
+                patch.object(discovery, '_full') as extract:
+            for url in ('file:///unused', 'data:text/plain,unused', 'ftp://example.invalid/a',
+                        'https:///missing-host', 'https://example.invalid:bad/image'):
+                with self.subTest(url=url):
+                    self.assertIsNone(discovery.fetch_thumb(url))
+                    self.assertIsNone(discovery.fetch_by_url(url))
+                    self.assertIsNone(discovery._page_og_image(url))
+            opened.assert_not_called()
+            extract.assert_not_called()
+
+    def test_artwork_diagnostics_omit_urls_and_remote_errors(self):
+        url = "https://example.invalid/private-page?key=private-value"
+        with self.assertLogs(discovery.LOG, level="INFO") as logs, \
+                patch.object(discovery, "_full", return_value={}), \
+                patch.object(discovery.urllib.request.OpenerDirector, "open",
+                             side_effect=OSError("private-server-message")):
+            self.assertIsNone(discovery.fetch_by_url(url))
+        self.assertNotIn("private-", " ".join(logs.output))
+
+    def test_malformed_artwork_redirect_closes_before_page_fallback(self):
+        url = "https://example.invalid/cover"
+        headers = Message()
+        headers["Location"] = "https://[invalid"
+        redirect = urllib.response.addinfourl(io.BytesIO(), headers, url, 302)
+        redirect.msg = "Found"
+        self.addCleanup(redirect.close)
+        with patch.object(discovery.urllib.request.OpenerDirector, "_open",
+                          return_value=redirect) as transport:
+            self.assertIsNone(discovery._page_og_image(url))
+        transport.assert_called_once()
+        self.assertTrue(redirect.closed)
+
+    def test_artwork_redirects_only_follow_web_links_and_close_responses(self):
+        class RedirectBody(io.BytesIO):
+            def read(self, *args):
+                raise AssertionError("Redirect bodies must be discarded without buffering")
+
+        url = "https://example.invalid/cover"
+        for target in ("ftp://example.invalid/cover", "/new-cover"):
+            with self.subTest(target=target):
+                headers = Message()
+                headers["Location"] = target
+                redirect = urllib.response.addinfourl(RedirectBody(), headers, url, 302)
+                self.addCleanup(redirect.close)
+                redirect.msg = "Found"
+                image_headers = Message()
+                image_headers["Content-Type"] = "image/png"
+                image = urllib.response.addinfourl(
+                    io.BytesIO(b"preview"), image_headers, "https://example.invalid/new-cover", 200)
+                image.msg = "OK"
+                with patch.object(discovery.urllib.request, "getproxies", return_value={}), \
+                        patch.object(discovery.urllib.request.OpenerDirector, "_open",
+                                     side_effect=[redirect, image]) as transport, image:
+                    if target.startswith("ftp:"):
+                        with self.assertRaises(urllib.error.HTTPError):
+                            discovery._download(url)
+                        self.assertEqual(transport.call_count, 1)
+                    else:
+                        self.assertEqual(discovery._download(url), (b"preview", "image/png"))
+                        self.assertEqual(transport.call_args.args[0].full_url, image.geturl())
+                        self.assertTrue(image.closed)
+                    self.assertTrue(redirect.closed)
+
+    def test_artwork_http_errors_release_body_before_fallback_or_propagation(self):
+        url = 'https://example.invalid/art'
+        for page in (True, False):
+            with self.subTest(page=page):
+                body = io.BytesIO(b"unused")
+                error = urllib.error.HTTPError(url, 404, "Missing", {}, body)
+                with patch.object(discovery.urllib.request.OpenerDirector, 'open', side_effect=error):
+                    if page:
+                        self.assertIsNone(discovery._page_og_image(url))
+                    else:
+                        with self.assertRaises(urllib.error.HTTPError) as raised:
+                            discovery._download(url)
+                        self.assertIs(raised.exception, error)
+                self.assertTrue(body.closed)
+
     def test_trickle_stream_rechecks_budget_and_socket_timeout_without_hidden_large_read(self):
         stream=self.stream(tick=2)
-        with patch.object(discovery.urllib.request,'urlopen',return_value=stream) as opened:
+        with patch.object(discovery.urllib.request.OpenerDirector,'open',return_value=stream) as opened:
             with self.assertRaises(operations.ProviderDeadline), operations.operation_scope(timeout=5):
                 discovery._download('https://example.invalid/image')
         self.assertTrue(stream.closed)
@@ -59,7 +143,7 @@ class ProviderOperations(unittest.TestCase):
 
     def test_cancellation_during_chunk_closes_stream_and_stops_next_request(self):
         stopped=[];stream=self.stream(cancel=stopped)
-        with patch.object(discovery.urllib.request,'urlopen',return_value=stream) as opened:
+        with patch.object(discovery.urllib.request.OpenerDirector,'open',return_value=stream) as opened:
             with self.assertRaises(operations.ProviderCancelled), operations.operation_scope(lambda:bool(stopped)):
                 discovery.fetch_thumb('https://example.invalid/image')
         self.assertTrue(stream.closed)

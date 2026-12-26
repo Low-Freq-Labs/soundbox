@@ -125,8 +125,12 @@ class Keychain:
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None  # expose HTTPError; never forward credentials automatically
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Return ownership before urllib parses Location. Only the explicit
+        # profile resolver below may initiate another authenticated request.
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def _json_request(url: str, *, token: str = "", form: dict | None = None,
@@ -171,7 +175,10 @@ def _json_request(url: str, *, token: str = "", form: dict | None = None,
         if resolve_user and exc.code == 302 and parsed.netloc == "api.soundcloud.com" and parsed.path == "/resolve":
             location = exc.headers.get("Location", "")
             exc.close()
-            target = urllib.parse.urlsplit(location)
+            try:
+                target = urllib.parse.urlsplit(location)
+            except ValueError:
+                raise ConnectionError("SoundCloud returned an invalid API address.") from None
             parts = target.path.split("/")
             if (target.scheme == "https" and target.netloc == "api.soundcloud.com"
                     and len(parts) == 3 and parts[1] == "users" and parts[2]
