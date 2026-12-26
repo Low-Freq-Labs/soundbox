@@ -57,10 +57,31 @@ Native macOS library/prep/player app bridging rekordbox to USB, stock iPod and R
 - Follow [release responsibilities](docs/release-workstreams.md). When release
   work is parallelized, a coordinator reserves exact files and separates
   implementation from independent validation. Do not launch unsolicited audits.
-- Commit and publish only when requested. For a change task, “wrap up” authorizes
-  final validation, committing the intended changes on the dedicated task branch,
-  pushing that branch and opening or updating its PR. Respect narrower limits.
-  Merge, installation and paid operations each require explicit authorization.
+- Before editing, check the shared Git-ignored ledger at
+  `.audit/issues/coordination.md` in the primary checkout and reserve files
+  and subsystems there. Record agent identity, task IDs, branches, PRs,
+  validation schedules, dependencies, conflicts and handoffs. Use separate
+  worktrees and dependency environments. Schedule exclusive macOS validation,
+  coordinate overlapping redesigns and release reservations when done.
+
+## Remediation authority
+
+Sonny grants standing authorization for assigned SoundBox remediation work,
+including the CodeAnt campaign. Implement, validate, commit, publish, review
+and merge qualified remediation PRs through the workflow below without
+individual merge approval. Document engineering decisions and keep independent
+work moving during reviews and scans.
+
+- Fix verified root causes and remove unnecessary complexity. Preserve security,
+  correctness, performance and data integrity. Require regression evidence for
+  each fix. Keep deferred findings open through verification.
+- Consult Sonny for product decisions, significant behavior changes or genuinely
+  irreversible risks. Additional charges, destructive operations and installation
+  require explicit authorization. Existing live access restrictions still apply.
+- Outside assigned remediation, commit, publish and merge only as authorized. For a
+  change task, “wrap up” authorizes final validation, committing the intended
+  changes on the dedicated task branch, pushing that branch and opening or
+  updating its PR. It does not by itself authorize a merge. Respect narrower limits.
 
 ## Checks and delivery
 
@@ -108,6 +129,22 @@ scope in NEXT_SESSION; do not create timelines, archives or speculative task lis
 AGENTS.md and CLAUDE.md must remain byte-identical. Private acquisition workflows
 stay outside the repository.
 
+## Risk-based review
+
+Classify every PR by its effects and record the rationale in the PR. The highest
+applicable risk governs the whole change. Use higher risk whenever uncertain.
+Both paths require the same applicable technical gates and branch protections.
+
+- Lower risk includes documentation, formatting, removing unused or redundant
+  code, straightforward fixes, narrow measured performance improvements and
+  routine dependency maintenance without higher-risk effects. Independent
+  agent review is required. CodeRabbit is optional and must not delay merge.
+- Higher risk includes concurrency, scheduling, shared ownership, database
+  transactions, durable state, device writes, synchronization, recovery,
+  security-sensitive changes, authentication, certificate validation and
+  significant architectural changes. Require both independent agent review
+  and actual CodeRabbit review of the final changes.
+
 ## Pull-request workflow
 
 1. Fetch origin and start each new change on a dedicated branch from the
@@ -122,21 +159,31 @@ stay outside the repository.
 4. With commit and push authorization, push only the task branch and open a
    pull request targeting main. Include the reason, scope, validation and risks.
    Keep sensitive findings and all audit evidence local and Git-ignored.
-5. Obtain an actual CodeRabbit review of the latest changes. If automatic
-   review is skipped, comment `@coderabbitai review` on the ready PR. A status,
-   walkthrough or rate-limit notice alone does not establish review.
-6. Verify review feedback, address legitimate issues, document disagreements
-   and resolve conversations. Repeat affected checks and required gates after
-   changes. Request another review when needed to cover the final revision.
-   Check included usage before triggering external services. If blocked by
-   limits, record the pending review and wait for availability or authorization.
+5. Have another engineering agent who did not implement the change inspect
+   the actual diff and surrounding code. Verify the risk classification, root
+   cause, regression evidence and whether the complexity is justified. Record
+   the reviewing agent, full reviewed commit SHA, findings and disposition in
+   the PR. Self-review cannot satisfy this requirement.
+6. Follow the [review procedure](CONTRIBUTING.md#review-and-verification).
+   Reserve included CodeRabbit capacity for higher risk. Check usage before
+   triggering services and avoid charges. If required review is unavailable,
+   record the blocker and continue unrelated work. Address legitimate findings,
+   document disagreements and resolve discussions. On revision changes, reassess
+   risk, revalidate affected behavior, repeat required gates and obtain renewed
+   independent review and any required CodeRabbit coverage on the final head.
 7. Confirm required checks and resolved discussions on the final revision.
    When validation changes, inspect the workflow diff, permissions, pinned
    actions, test selection and run logs. A passing job name alone cannot
    establish coverage. Keep untrusted PRs off privileged runners.
-   Obtain Sonny's explicit approval for the reviewed revision before merging.
-   New changes require fresh approval.
-8. After an approved merge, reconcile the private CodeAnt backlog against the
+   Merge only the exact reviewed head against up-to-date main after all
+   applicable local gates, required hosted checks and review requirements pass.
+   Enforce the expected head SHA at merge. Requalify changed inputs and confirm
+   review coverage again if the revision changes.
+8. After a merge, reconcile the private CodeAnt backlog against the
    merged SHA and verify fixes by rescanning under the
    [review procedure](CONTRIBUTING.md#review-and-verification). Keep
    unverified items open. Never infer closure from missing scanner output.
+9. After each major cycle, reassess the consolidated codebase for regressions,
+   outstanding findings, coverage gaps and unnecessary complexity. Reuse valid
+   evidence. Repeat justified improvements and verification until remaining
+   findings have defensible dispositions and no further change is warranted.
