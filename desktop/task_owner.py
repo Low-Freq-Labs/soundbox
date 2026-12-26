@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QObject, QThread, QEventLoop, QTimer, Signal, Slot, Qt
+from PySide6.QtCore import QCoreApplication, QObject, QThread, QEventLoop, QTimer, Signal, Slot, Qt
 
 
 class DeferredCall(QObject):
@@ -138,8 +138,23 @@ class TaskOwner(QObject):
         if not self._workers:
             return
         loop = QEventLoop()
-        self.drained.connect(loop.quit)
+        reached_boundary = False
+
+        def completed():
+            nonlocal reached_boundary
+            reached_boundary = True
+            loop.quit()
+
+        self.drained.connect(completed)
         try:
-            loop.exec(QEventLoop.ExcludeUserInputEvents)
+            if not self._retiring:
+                loop.exec(QEventLoop.ExcludeUserInputEvents)
+            # A second application quit exits nested loops before drained and
+            # can prevent exec from re-entering. Block on Qt events instead.
+            # A callback re-entering join already owns its joined worker and
+            # cannot finish retiring it until this call returns.
+            while not reached_boundary and len(self._workers) > len(self._retiring):
+                QCoreApplication.processEvents(
+                    QEventLoop.ExcludeUserInputEvents | QEventLoop.WaitForMoreEvents)
         finally:
-            self.drained.disconnect(loop.quit)
+            self.drained.disconnect(completed)
