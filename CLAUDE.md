@@ -63,6 +63,14 @@ Native macOS library/prep/player app bridging rekordbox to USB, stock iPod and R
   validation schedules, dependencies, conflicts and handoffs. Use separate
   worktrees and dependency environments. Schedule exclusive macOS validation,
   coordinate overlapping redesigns and release reservations when done.
+- Serialize ledger updates with an exclusive file lock (`fcntl.flock` with
+  `LOCK_EX`). Under that lock, reread current ownership, check for conflicts,
+  append in place and flush before unlocking. Hold the lock only for the update.
+  Recheck ownership on resume. Only the current owner may release or transfer
+  an active reservation. Pause conflicting work until handoff. Name a coordinator
+  in the ledger before parallel work. That coordinator resolves disputes and
+  may reassign abandoned work only after confirming the previous owner and
+  any associated processes have stopped work on that scope.
 
 ## Remediation authority
 
@@ -75,9 +83,11 @@ work moving during reviews and scans.
 - Fix verified root causes and remove unnecessary complexity. Preserve security,
   correctness, performance and data integrity. Require regression evidence for
   each fix. Keep deferred findings open through verification.
-- Consult Sonny for product decisions, significant behavior changes or genuinely
-  irreversible risks. Additional charges, destructive operations and installation
-  require explicit authorization. Existing live access restrictions still apply.
+- Obtain Sonny's explicit authorization before acting on product decisions,
+  significant behavior changes or genuinely irreversible risks, incurring
+  additional charges, performing destructive operations or installing the app.
+  A request without approval grants no permission. Existing live access
+  restrictions still apply.
 - Outside assigned remediation, commit, publish and merge only as authorized. For a
   change task, “wrap up” authorizes final validation, committing the intended
   changes on the dedicated task branch, pushing that branch and opening or
