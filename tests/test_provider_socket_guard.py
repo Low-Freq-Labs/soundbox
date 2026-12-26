@@ -3,6 +3,8 @@ import gzip
 import http.client
 import io
 import socket
+import ssl
+import zlib
 from array import array
 from types import SimpleNamespace
 import unittest
@@ -41,6 +43,54 @@ def http_response(payload, *, encoded=False, content_length=None, **options):
 
 
 class SocketGuard(unittest.TestCase):
+    def test_provider_tls_requires_verification_without_retired_roots(self):
+        from yt_dlp.networking._helper import make_ssl_context
+
+        context = make_ssl_context()
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        names = {
+            value
+            for certificate in context.get_ca_certs()
+            for group in certificate["subject"]
+            for key, value in group
+            if key == "commonName"
+        }
+        self.assertTrue(names)
+        retired = {
+            "emSign Root CA - G1", "emSign Root CA - C1",
+            "emSign ECC Root CA - G3", "emSign ECC Root CA - C3",
+        }
+        self.assertFalse(names & retired)
+
+    def test_requests_adapter_reads_chunked_deflate_across_partial_reads(self):
+        import urllib3
+        from yt_dlp.networking._requests import RequestsResponseAdapter
+
+        data = b"generated metadata " * 2048
+        compressed = zlib.compress(data)
+        chunks = [compressed[:8], compressed[8:]]
+        wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: deflate\r\n\r\n"
+        for chunk in chunks:
+            wire += b"%x\r\n%s\r\n" % (len(chunk), chunk)
+        fake = FakeSocket(wire + b"0\r\n\r\n", chunk=16)
+        message = http.client.HTTPResponse(fake)
+        message.begin()
+        headers = dict(message.getheaders())
+        raw = urllib3.response.HTTPResponse(
+            body=message, headers=headers, preload_content=False,
+            decode_content=False, original_response=message)
+        response = SimpleNamespace(raw=raw, headers=headers, url="https://example.invalid/",
+                                   status_code=200, reason="OK")
+        with operations.operation_scope():
+            stream = operations.ScopedResponse(RequestsResponseAdapter(response))
+            self.assertIsNotNone(stream._socket_guard)
+            self.assertEqual(stream.read(29), data[:29])
+            self.assertEqual(stream.read(), data[29:])
+        self.assertEqual(fake.decrefs, 1)
+        self.assertIsNone(fake.raw._sock)
+        self.assertEqual(fake.gettimeout(), 7.0)
+
     def test_http_response_bytes_close_refs_and_timeout_equal_without_buffered_byte_overhead(self):
         from yt_dlp.networking._urllib import UrllibResponseAdapter
         data=b'generated JSON response '*16000
