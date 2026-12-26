@@ -180,6 +180,9 @@ class ExportWorker(QThread):
                     if expected_manifest_absent:options['expected_manifest_absent']=True
                     if self.extension_stream is not None:
                         options['_extension_stream'] = self.extension_stream
+                    volume = device_facts(device, cached_only=True).volume_uuid
+                    if volume:
+                        options['volume_uuid'] = volume
                     rep = engine.export_playlists(
                         inputs.library, playlists, device, dry_run=False, derive_artists=True,
                         on_progress=cb, should_cancel=self._should_cancel, clean=False,
@@ -326,6 +329,9 @@ class ResyncWorker(QThread):
             if command is not None and command.target.mount_token:
                 if Path(self.device).stat().st_dev != command.target.mount_token:
                     raise RuntimeError("Sync target was remounted; confirmation expired")
+            volume = device_facts(self.device, cached_only=True).volume_uuid
+            if volume:
+                options['volume_uuid'] = volume
             rep = engine.resync_device(
                 inputs.library, self.device, on_progress=cb,
                 should_cancel=self._should_cancel,

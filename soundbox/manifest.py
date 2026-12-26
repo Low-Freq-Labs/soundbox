@@ -16,7 +16,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from .sync import DeviceSession
@@ -340,7 +340,8 @@ def composite_playlist_entries(
     return status.entries
 
 
-def save(device_root, manifest: dict, *, session: DeviceSession | None = None) -> None:
+def save(device_root, manifest: dict, *, session: DeviceSession | None = None,
+         before_publish: Callable[[], None] | None = None) -> None:
     p, session = _guarded_manifest_path(device_root, create=True, session=session)
     output = manifest
     if isinstance(manifest.get("files"), dict):
@@ -353,7 +354,10 @@ def save(device_root, manifest: dict, *, session: DeviceSession | None = None) -
         }
     encoded = json.dumps(
         output, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
-    session.atomic_write(p, encoded)
+    if before_publish is None:
+        session.atomic_write(p, encoded)
+    else:
+        session.atomic_write(p, encoded, before_publish=before_publish)
 
 
 def playlist_key(playlist) -> str:
@@ -428,6 +432,7 @@ def record_export(device_root, playlists, incomplete=(), hidden=frozenset(),
                   completed: bool = True,
                   playlist_entries: dict | None = None,
                   expected_payload=_UNCAPTURED,
+                  before_publish: Callable[[], None] | None = None,
                   session: DeviceSession | None = None) -> dict:
     """After an export, upsert the exported playlists into the device's manifest
     (accumulates — never clobbers entries for other playlists).
@@ -467,7 +472,7 @@ def record_export(device_root, playlists, incomplete=(), hidden=frozenset(),
     if completed and not inc:
         m["completed_generation"] = generation
     m["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    save(device_root, m, session=session)
+    save(device_root, m, session=session, before_publish=before_publish)
     return m
 
 

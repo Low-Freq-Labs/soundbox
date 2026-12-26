@@ -19,11 +19,10 @@ from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QMessageBox
 
 from soundbox.device_operations import DeviceCommand, Phase, adapter_result
-from soundbox.device_staging import destination_write_failed
 from soundbox.export_snapshot import capture_export
 from soundbox.operation_control import CancellationReason, OperationCancelled, request_cancel
 from soundbox.export_session import ExportSession, ExportIntent, ExportAsset
-from .cdj import CdjWorker, _source_edits_error, _source_edits_pending
+from .cdj import CdjWorker, cdj_suspended, suspend_cdj_failure, _source_edits_error, _source_edits_pending
 from .devices import device_facts, device_target_profile
 from .task_owner import TaskOwner
 from .export_session_presentation import ExportSessionPresentation
@@ -152,7 +151,7 @@ class CdjExports(QObject):
             return False
         coordinator = host._device_coordinator
         identity = coordinator.mounts.get(path)
-        if identity is not None and vars(host).get('_cdj_write_failures', {}).get(path) == identity:
+        if cdj_suspended(host, path):
             host._flash_status('USB I/O failed. Eject normally and reconnect before exporting.', 15)
             return False
         facts = device_facts(path, cached_only=True)
@@ -813,9 +812,7 @@ class CdjExports(QObject):
         return key is not None or previous != (lane.preparation, lane.finalizing, lane.caption)
 
     def _finish(self,lane,result,*,unchanged=False):
-        if (isinstance(result, Exception) and destination_write_failed(result)
-                and self.current(lane.request)):
-            vars(self.host).setdefault('_cdj_write_failures', {})[lane.path] = lane.request.identity
+        suspend_cdj_failure(self.host, lane.request.identity, result)
         if lane.session is None:
             self._finish_now(lane,result,unchanged=unchanged)
             return

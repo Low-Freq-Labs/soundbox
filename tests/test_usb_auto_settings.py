@@ -61,6 +61,7 @@ class UsbAutoSettings(unittest.TestCase):
                 self.entered.set()
                 if not self.release.wait(4):raise RuntimeError('Held owned fixture timed out')
                 if cancel() or not guard():raise RuntimeError('Captured session changed')
+                if isinstance(self.failure, Exception):raise self.failure
                 if self.failure:raise OSError(self.failure)
                 current=w._usb_view_cache[job['device']]
                 self.written.append(deepcopy(job['changes']))
@@ -110,6 +111,32 @@ class UsbAutoSettings(unittest.TestCase):
         with mock.patch.object(self.window._state_repository,'commit_patch',side_effect=commit):
             try:yield entered,release
             finally:release.set();self.wait(self.settled)
+
+    def test_settings_io_failure_suspends_only_its_original_mount(self):
+        import errno
+        from soundbox.device_staging import DestinationWriteError
+        dev = str(self.binding[0].target)
+        controller = self.controller
+        self.failure = DestinationWriteError(errno.EIO, 'offline')
+        self.assertTrue(controller.enqueue(self.binding, {'device_name': 'Chosen'}))
+        self.wait(lambda: bool(controller.pending and controller.pending[0]['error']) and self.settled())
+        self.assertEqual(self.window._cdj_write_failures[dev], self.window._device_coordinator.mounts[dev])
+        self.assertFalse(controller.retry(self.binding))
+        self.assertEqual(len(self.started), 1)
+        self.assertFalse(self.written)
+
+    def test_failed_attachment_cannot_start_settings_recovery(self):
+        w = self.window
+        dev = str(self.binding[0].target)
+        w._cdj_write_failures = {dev: w._device_coordinator.mounts[dev]}
+        self.assertFalse(self.controller.enqueue(self.binding, {'device_name': 'Refused'}))
+        self.assertFalse(self.started)
+        self.assertFalse(self.controller.pending)
+        other = self.attach('USB-B', 'uuid-B', 8)
+        self.assertTrue(self.controller.enqueue(other, {'device_name': 'Other'}))
+        self.release.set()
+        self.wait(lambda: bool(self.written))
+        self.assertEqual(self.written, [{'device_name': 'Other'}])
 
     def test_admission_precedes_usb_work_and_ack_follows_join_without_footer(self):
         w=self.window;c=self.controller;self.release.clear()

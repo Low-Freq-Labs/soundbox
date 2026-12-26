@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QMessageBox
 
 from soundbox.device_operations import DeviceCommand, Phase, adapter_result
 from soundbox.operation_control import OperationCancelled
-from .cdj import CdjWorker
+from .cdj import CdjWorker, cdj_suspended, suspend_cdj_failure
 from .devices import physical_device_key
 from .device_export_footer import ExportPanel, footer_message
 
@@ -149,6 +149,7 @@ class PlaylistDelete(QObject):
             self.coordinator.publish(self.state.worker, adapter_result(self.state.command, result))
             self.coordinator.finished(self.state.worker)
         host = self.host
+        suspend_cdj_failure(host, self.identity, result)
         attached = self.coordinator.mounts.get(self.dev) == self.identity
         cancelled = isinstance(result, OperationCancelled)
         failed = isinstance(result, Exception) and not cancelled
@@ -173,7 +174,7 @@ class PlaylistDelete(QObject):
             if (host._current_device_path == self.dev
                     and (host._current_device_role or 'generic_usb') == self.role):
                 host._present_usb_device(self.dev)
-        if attached and getattr(result, 'committed', False):
+        if attached and getattr(result, 'committed', False) and not cdj_suspended(host, self.dev):
             host._usb_view_requests.add(self.dev)
         host._update_device_action_state()
         host._sync_cue_editing()

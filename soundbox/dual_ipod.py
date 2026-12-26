@@ -18,6 +18,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 
 from dataclasses import dataclass, field, replace
+import errno
 import hashlib
 import json
 import logging
@@ -231,6 +232,7 @@ class DualFileAdoption:
     sha256: str
     kind: str
     artwork_source: Path | None = None
+    published_entity: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -484,6 +486,45 @@ class InterruptedMediaWrite(DualIpodError):
         super().__init__('The iPod reported a write error. This batch stopped before the catalogs were updated.')
 
 
+def _first_export_candidates(session: sync_mod.DeviceSession, local_root: Path,
+                             database_hash: str, identity_key: str) -> dict[tuple[str, int, str], tuple[int, ...]]:
+    """Pair executing first-generation plans with this Mac's completed copies."""
+    from .transaction_outcome import _read_plan, interrupted_observations
+    directory = Path('.soundbox/dual-recovery')
+    try:
+        with session.parent_fd(directory / 'plan.json') as (parent, _):
+            names = os.listdir(parent)
+    except FileNotFoundError:
+        return {}
+    candidates = {}
+    for name in sorted(names):
+        if not name.endswith('-' + database_hash[:12]):
+            continue
+        recovery = directory / name
+        row = interrupted_observations(local_root, session.target, recovery)
+        files = row.get('verified_before_failure')
+        entities = row.get('published_entities')
+        if (not isinstance(files, list) or not files or not isinstance(entities, dict)
+                or row.get('identity_key') != identity_key):
+            continue
+        try:
+            journal = _read_plan(session, recovery)
+        except (FileNotFoundError, ValueError, RecursionError):
+            continue
+        if (journal.get('profile') != DUAL_EXPORT_PROFILE or journal.get('generation') != 1
+                or journal.get('transaction_state') != 'executing'
+                or journal.get('baseline_manifest_sha256', '') is not None
+                or journal.get('baseline_database_sha256') != database_hash):
+            continue
+        for item in files:
+            if (isinstance(item, list) and len(item) == 3 and isinstance(item[0], str)
+                    and type(item[1]) is int and isinstance(item[2], str)):
+                entity = entities.get(item[0])
+                if isinstance(entity, list) and len(entity) == 4 and all(type(v) is int for v in entity):
+                    candidates[item[0], item[1], item[2]] = tuple(entity)
+    return candidates
+
+
 def _matching_interrupted_recovery(
     root: Path,
     manifest: dict[str, Any] | None,
@@ -550,6 +591,7 @@ def _plan_recoverable_file(
     size: int,
     sha256: str,
     kind: str,
+    published_entity: tuple[int, ...] | None = None,
 ) -> DualFileAdoption:
     """Identify a recovery candidate without streaming it during planning.
 
@@ -564,7 +606,7 @@ def _plan_recoverable_file(
         raise DualIpodError(
             f"Interrupted {kind} payload size does not match the fresh plan: "
             f"{live}")
-    return DualFileAdoption(relative_path, size, sha256, kind)
+    return DualFileAdoption(relative_path, size, sha256, kind, published_entity=published_entity)
 
 
 def _read_existing_manifest(
@@ -787,7 +829,9 @@ def _changed_managed_playlist_keys(
                 continue
             size = observed.st_size
             expected = int(row.get("size") or -1)
-        except (OSError, TypeError, ValueError):
+        except (OSError, TypeError, ValueError) as error:
+            if isinstance(error, OSError) and error.errno == errno.EIO:
+                raise
             changed.add(identity)
             continue
         if size != expected:
@@ -2059,6 +2103,12 @@ def plan_dual_ipod_sync(
             "rockbox_playlists": len(effective),
         },
     )
+    first_candidates = (_first_export_candidates(
+        planning_session, rockbox_media_cache.root, stock_plan.database_sha256_before, stock_plan.identity_key)
+        if existing_manifest is None and manifest_hash_before is None else {})
+    if first_candidates:
+        interrupted_verifier = InterruptedFileVerifier(
+            rockbox_media_cache.root, stock_plan.database_sha256_before)
     if stock_plan.adoptions and interrupted_recovery is None:
         raise DualIpodError(
             "Interrupted stock files matched by content, but their recovery "
@@ -2117,14 +2167,18 @@ def plan_dual_ipod_sync(
                     ))
         else:
             live = planning_session.guard(relative)
+            entity = first_candidates.get((str(relative), media_plan.payload_size, payload_hash))
+            recoverable = (interrupted_recovery is not None or
+                           (entity is not None and live.exists() and stock_delete._epoch(live.lstat())[1:5] == entity))
             if (preserve_conflicts and live.exists() and not live.is_symlink() and live.is_file()
-                    and (interrupted_recovery is None or live.stat().st_size != media_plan.payload_size)):
+                    and (not recoverable or live.stat().st_size != media_plan.payload_size)):
                 from .dual_recovery import fresh_media_path
                 relative = fresh_media_path(planning_session, relative, payload_hash, reserved)
                 final_path = '/' + relative.as_posix()
                 live = planning_session.guard(relative)
+                recoverable = False
             if live.exists():
-                if interrupted_recovery is None:
+                if not recoverable:
                     raise DualIpodError(
                         f"Unowned Rockbox media conflict: {live}")
                 file_adoptions.append(_plan_recoverable_file(
@@ -2133,6 +2187,7 @@ def plan_dual_ipod_sync(
                     size=media_plan.payload_size,
                     sha256=payload_hash,
                     kind="rockbox-media",
+                    published_entity=entity,
                 ))
             else:
                 media_copies.append(DualFileCopy(
@@ -2244,7 +2299,9 @@ def plan_dual_ipod_sync(
                             "rockbox-artwork",
                         ))
                 elif planning_session.guard(relative).exists():
-                    if interrupted_recovery is None:
+                    entity = first_candidates.get((str(relative), image.size, image.sha256))
+                    if (interrupted_recovery is None
+                            and (entity is None or stock_delete._epoch(live.lstat())[1:5] != entity)):
                         raise DualIpodError(
                             f"Unowned Rockbox artwork conflict: {live}")
                     adoption = _plan_recoverable_file(
@@ -2253,6 +2310,7 @@ def plan_dual_ipod_sync(
                         size=image.size,
                         sha256=image.sha256,
                         kind="rockbox-artwork",
+                        published_entity=entity,
                     )
                     if preserve_conflicts:
                         adoption = replace(adoption, artwork_source=image.payload)
@@ -2733,6 +2791,7 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                 relative_path=adopted.relative_path,
                 size=adopted.size,
                 sha256=adopted.sha256,
+                published_entity=adopted.published_entity,
             )
         ):
             if (plan.preserve_conflicts and plan.interrupted_verifier is not None
@@ -2907,6 +2966,7 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
         journal = {
             **plan.summary(),
             "baseline_manifest_sha256": plan.manifest_sha256_before,
+            "baseline_database_sha256": plan.stock.database_sha256_before,
             "intended_manifest_sha256": hashlib.sha256(
                 plan.manifest_payload).hexdigest(),
             "transaction_state": "executing",
@@ -3217,7 +3277,9 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                                      if item.relative_path in verified_media_paths)
                     record_outcome(session, recovery, 'recovery required', error=str(original_exc),
                                    local_root=plan.rockbox_media_cache.root, local_only=True,
-                                   verified_files=verified)
+                                   verified_files=verified, identity_key=plan.stock.identity_key,
+                                   verified_entities={str(item.relative_path): item.epoch[1:5]
+                                                      for item in copied_entities.values()})
                 raise InterruptedMediaWrite(recovery_abs) from original_exc
             failures: list[str] = []
             if getattr(original_exc, 'recovery_status', '') == 'recovery required':

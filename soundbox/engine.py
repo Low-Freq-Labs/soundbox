@@ -153,6 +153,7 @@ def export_playlists(
     validate_artwork: Callable[[str], None] | None = None,
     expected_manifest_payload: bytes | None = None,
     expected_manifest_absent: bool = False,
+    volume_uuid: str = "",
     _extension_stream=None,
 ):
     """Export already-resolved Playlist objects (rekordbox OR custom SoundBox).
@@ -175,6 +176,7 @@ def export_playlists(
         validate_inputs=validate_inputs,
         validate_artwork=validate_artwork,
         expected_manifest_payload=expected_manifest_payload,
+        volume_uuid=volume_uuid,
         expected_manifest_absent=expected_manifest_absent,
         **({'_extension_stream': _extension_stream} if _extension_stream is not None else {}),
     )
@@ -346,6 +348,7 @@ def resync_device(
     validate_artwork: Callable[[str], None] | None = None,
     expected_manifest_payload: bytes | None = None,
     expected_manifest_absent: bool = False,
+    volume_uuid: str = "",
 ):
     """Bring a device in line with rekordbox (see sync.resync). Writes only under target.
 
@@ -358,4 +361,5 @@ def resync_device(
         rockbox_art_cache=rockbox_art_cache, extra=extra, display_rows=display_rows,
         validate_inputs=validate_inputs, validate_artwork=validate_artwork,
         expected_manifest_payload=expected_manifest_payload,
+        volume_uuid=volume_uuid,
         expected_manifest_absent=expected_manifest_absent)

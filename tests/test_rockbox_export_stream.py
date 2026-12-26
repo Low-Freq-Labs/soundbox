@@ -81,6 +81,170 @@ class RockboxStreamWriterTests(unittest.TestCase):
                 self.assert_playlist(name, count)
             self.assertIn('Song 2.wav', self.assert_playlist(named.name, 1)[0])
 
+    def _interrupt_after_first_playlist(self, volume_uuid=""):
+        import errno
+        original = sync.DeviceSession.atomic_write
+        def write(session, path, data, **kwargs):
+            if path.name == 'Second.m3u8':
+                raise OSError(errno.EIO, 'offline')
+            return original(session, path, data, **kwargs)
+        with mock.patch.object(sync.DeviceSession, 'atomic_write', write):
+            report = self.run_writer(RockboxExportStream(), selected=[self.first, self.second], volume_uuid=volume_uuid)
+        self.assertTrue(report.device_write_interrupted)
+        self.assertIsNone(manifest.read_device_manifest(self.target))
+        first = self.target / 'Playlists/First.m3u8'
+        self.assertTrue(first.is_file())
+        return first
+
+    def test_retry_refuses_changed_predecessor_even_with_matching_playlist(self):
+        first = self._interrupt_after_first_playlist(volume_uuid='A')
+        original = first.stat()
+        manifest.save(self.target, manifest._empty())
+        result = self.run_writer(RockboxExportStream(), selected=[self.first, self.second], volume_uuid='A')
+        self.assertFalse(result.publication_complete)
+        self.assertEqual(first.stat().st_ino, original.st_ino)
+        self.assertNotIn('/Playlists/First.m3u8', manifest.load(self.target)['files'])
+
+    def test_retry_refuses_changed_playlist_even_with_equal_size_and_time(self):
+        import os
+        first = self._interrupt_after_first_playlist(volume_uuid='A')
+        original = first.stat()
+        changed = b'X' * original.st_size
+        first.write_bytes(changed)
+        os.utime(first, ns=(original.st_atime_ns, original.st_mtime_ns))
+        result = self.run_writer(RockboxExportStream(), selected=[self.first, self.second], volume_uuid='A')
+        self.assertFalse(result.publication_complete)
+        self.assertEqual(first.read_bytes(), changed)
+        self.assertNotIn('/Playlists/First.m3u8', manifest.load(self.target)['files'])
+
+    def test_retry_refuses_matching_file_on_another_volume_at_same_path(self):
+        first = self._interrupt_after_first_playlist(volume_uuid='A')
+        original = first.stat()
+        result = self.run_writer(RockboxExportStream(), selected=[self.first, self.second], volume_uuid='B')
+        self.assertFalse(result.publication_complete)
+        self.assertEqual(first.stat().st_ino, original.st_ino)
+        self.assertNotIn('/Playlists/First.m3u8', manifest.load(self.target)['files'])
+
+    def _replace_during_manifest_flush(self, first):
+        import os
+        flush = os.fsync
+        swapped = []
+        def replace_when_staged(fd):
+            flush(fd)
+            if not swapped and list((self.target / '.soundbox').glob('*.sbpart')):
+                copy = first.with_suffix('.foreign')
+                copy.write_bytes(first.read_bytes())
+                copy.replace(first)
+                swapped.append(first.stat().st_ino)
+        with mock.patch.object(os, 'fsync', replace_when_staged):
+            report = self.run_writer(RockboxExportStream(), selected=[self.first, self.second])
+        self.assertEqual(swapped, [first.stat().st_ino])
+        self.assertFalse(report.publication_complete)
+        self.assertIsNone(manifest.read_device_manifest(self.target))
+
+    def test_recovered_playlist_swap_during_manifest_flush_blocks_ownership(self):
+        self._replace_during_manifest_flush(self._interrupt_after_first_playlist())
+
+    def test_new_playlist_swap_during_manifest_flush_blocks_ownership(self):
+        self._replace_during_manifest_flush(self.target / 'Playlists/First.m3u8')
+
+    def test_terminal_readback_refuses_identical_foreign_playlist(self):
+        first = self._interrupt_after_first_playlist()
+        record = manifest.record_export
+        def publish(*args, **kwargs):
+            result = record(*args, **kwargs)
+            copy = first.with_suffix('.foreign')
+            copy.write_bytes(first.read_bytes())
+            copy.replace(first)
+            return result
+        with mock.patch.object(manifest, 'record_export', publish):
+            report = self.run_writer(RockboxExportStream(), selected=[self.first, self.second])
+        self.assertFalse(report.publication_complete)
+        self.assertTrue(any('replaced' in error for row in report.playlists for error in row.errors))
+
+    def test_playlist_stat_eio_after_manifest_flush_does_not_clean_stage(self):
+        import errno
+        import os
+        from soundbox import device_staging
+        first = self.target.resolve() / 'Playlists/First.m3u8'
+        stages = self.target / '.soundbox'
+        flush, lstat = os.fsync, Path.lstat
+        ready = False
+        failed = False
+        later = []
+        def arm(fd):
+            nonlocal ready
+            flush(fd)
+            ready = bool(list(stages.glob('*.sbpart')))
+        def observe(path):
+            nonlocal failed
+            if ready and path == first:
+                failed = True
+                raise OSError(errno.EIO, 'playlist unavailable')
+            return lstat(path)
+        def track(operation):
+            def call(*args, **kwargs):
+                if failed and (operation.__name__ == '_owned' or 'dir_fd' in kwargs
+                               or 'dst_dir_fd' in kwargs):
+                    later.append(operation.__name__)
+                return operation(*args, **kwargs)
+            return call
+        with mock.patch.object(os, 'fsync', arm), mock.patch.object(Path, 'lstat', observe), \
+                mock.patch.object(device_staging, '_owned', track(device_staging._owned)), \
+                mock.patch.object(os, 'unlink', track(os.unlink)), mock.patch.object(os, 'replace', track(os.replace)):
+            report = self.run_writer(RockboxExportStream())
+        self.assertTrue(failed)
+        self.assertTrue(report.device_write_interrupted)
+        self.assertFalse(report.publication_complete)
+        self.assertEqual(later, [])
+        retained, = stages.glob('.soundbox-*.sbpart')
+        self.assertIn('first', manifest.parse(retained.read_bytes())['playlists'])
+        # macOS may create an AppleDouble companion on a FAT volume.
+        for other in set(stages.glob('*.sbpart')) - {retained}:
+            self.assertEqual(other.name, '._' + retained.name)
+            self.assertEqual(other.read_bytes()[:8], bytes.fromhex('0005160700020000'))
+        self.assertIsNone(manifest.read_device_manifest(self.target))
+        self.assertTrue(list((self.cache.root / 'transaction-outcomes-v1').glob('*.json')))
+
+    def test_uncertain_playlist_publication_does_not_grant_custody(self):
+        import errno
+        from soundbox import device_staging
+        rename = device_staging._rename_new
+        def fail_after_rename(parent, temporary, name):
+            rename(parent, temporary, name)
+            if name == 'First.m3u8':
+                raise OSError(errno.EIO, 'lost rename acknowledgement')
+        with mock.patch.object(device_staging, '_rename_new', fail_after_rename):
+            report = self.run_writer(RockboxExportStream())
+        self.assertTrue(report.device_write_interrupted)
+        first = self.target / 'Playlists/First.m3u8'
+        original = first.stat()
+        retry = self.run_writer(RockboxExportStream())
+        self.assertFalse(retry.publication_complete)
+        self.assertEqual(first.stat().st_ino, original.st_ino)
+        self.assertNotIn('/Playlists/First.m3u8', manifest.load(self.target)['files'])
+
+    def test_retry_recovers_the_earlier_exclusive_playlist_publication(self):
+        first = self._interrupt_after_first_playlist()
+        original = first.stat()
+        result = self.run_writer(RockboxExportStream(), selected=[self.first, self.second])
+        self.assertTrue(result.publication_complete, result.playlists)
+        self.assertEqual(first.stat().st_ino, original.st_ino)
+        row = manifest.load(self.target)['files']['/Playlists/First.m3u8']
+        self.assertTrue(row['owned'])
+        self.assertEqual(row['source'], 'first')
+
+    def test_retry_refuses_identical_playlist_replacement(self):
+        first = self._interrupt_after_first_playlist()
+        replacement = first.with_suffix('.other')
+        replacement.write_bytes(first.read_bytes())
+        replacement.replace(first)
+        original = first.stat()
+        result = self.run_writer(RockboxExportStream(), selected=[self.first, self.second])
+        self.assertFalse(result.publication_complete)
+        self.assertEqual(first.stat().st_ino, original.st_ino)
+        self.assertNotIn('/Playlists/First.m3u8', manifest.load(self.target)['files'])
+
     def test_playlist_and_manifest_destination_failures_stop_publication(self):
         import errno
         selected = [self.first, self.second]
@@ -133,11 +297,11 @@ class RockboxStreamWriterTests(unittest.TestCase):
         self.addCleanup(self.cache.clear)
 
     def run_writer(self, stream, *, event=None, selected=None, library=None, progress=None,
-                   artwork=None, inputs=None):
+                   artwork=None, inputs=None, volume_uuid=""):
         with operation_scope(event):
             return sync.run(library or self.library, selected or [self.first], self.target,
                 layout='flat', concise_playlists=True, dry_run=False,
-                rockbox_media_cache=self.cache, _extension_stream=stream,
+                rockbox_media_cache=self.cache, _extension_stream=stream, volume_uuid=volume_uuid,
                 should_cancel=event.is_set if event is not None else None,
                 on_progress=progress, validate_artwork=artwork, validate_inputs=inputs)
 

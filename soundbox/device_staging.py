@@ -137,7 +137,8 @@ def device_output(handle: int, destination: Path, mode: Literal['w+b', 'r+b'], *
 @contextmanager
 def staged_output(
     destination: Path, parent_fd: ParentContext, revalidate: Callable[[], None],
-    *, after_publish: Callable[[int], None] | None = None, mode: int = 0o666,
+    *, before_publish: Callable[[], None] | None = None,
+    after_publish: Callable[[int], None] | None = None, mode: int = 0o666,
     replace: bool = True,
 ) -> Iterator[BinaryIO]:
     """Keep one exclusively created file open through publication and cleanup.
@@ -157,6 +158,8 @@ def staged_output(
                     output.flush()
                     os.fsync(output.fileno())
                 revalidate()
+                if before_publish is not None:
+                    before_publish()
                 checkpoint()
                 _require_stage(destination, parent_fd, identity, fd, name, temporary, handle)
                 with destination_io(destination, 'rename'):

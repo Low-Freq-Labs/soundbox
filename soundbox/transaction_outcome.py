@@ -489,11 +489,38 @@ def resume_completed_payload_retirement(session: Any, family: str) -> tuple[str,
     return tuple(failures)
 
 
+def _outcome_path(root: Path, target: Path, recovery: Path) -> Path:
+    key = hashlib.sha256((str(target) + str(recovery)).encode()).hexdigest()
+    return root / 'transaction-outcomes-v1' / f'{key}.json'
+
+
+def interrupted_observations(root: Path, target: Path, recovery: Path) -> dict:
+    """Bounded local hints only. The caller still needs device and fresh byte proofs."""
+    path = _outcome_path(root, target, recovery)
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, 'rb') as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 16 * 1024**2:
+                return {}
+            row = json.loads(handle.read(info.st_size + 1).decode('utf-8'))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if (isinstance(row, dict) and row.get('target') == str(target)
+            and row.get('recovery') == str(recovery)
+            and row.get('transaction_state') == 'recovery required'):
+        return row
+    return {}
+
+
 def record_outcome(session: Any, recovery: Path, state: str, *,
                    error: str = "", local_root: Path | None = None,
                    local_only: bool = False,
+                   published_playlists: dict | None = None,
+                   verified_entities: dict[str, tuple[int, ...]] | None = None,
+                   identity_key: str = "",
                    verified_files: tuple[tuple[str, int, str], ...] = ()) -> None:
-    if verified_files and not local_only:
+    if (verified_files or verified_entities or identity_key or published_playlists) and not local_only:
         raise ValueError('Interrupted file observations must stay local')
     if local_only and (state != "recovery required" or local_root is None):
         raise ValueError('Only an interrupted write can retain a local-only failure record')
@@ -503,12 +530,16 @@ def record_outcome(session: Any, recovery: Path, state: str, *,
            "recovery": str(recovery), "transaction_state": state, "error": error}
     if verified_files:
         row["verified_before_failure"] = verified_files
+    if published_playlists:
+        row["published_playlists"] = published_playlists
+    if verified_entities:
+        row["published_entities"] = verified_entities
+        row["identity_key"] = identity_key
     # A local record survives an unplug and never authorizes automatic writes.
     if local_root is not None:
         try:
-            root = local_root / "transaction-outcomes-v1"
-            key = hashlib.sha256((str(session.target) + str(recovery)).encode()).hexdigest()
-            atomic_bytes(root / f"{key}.json", json.dumps(row, sort_keys=True).encode())
+            path = _outcome_path(local_root, session.target, recovery)
+            atomic_bytes(path, json.dumps(row, sort_keys=True).encode())
         except OSError as exc:
             LOG.warning("Could not persist local transaction outcome: %s", exc)
     if local_only:

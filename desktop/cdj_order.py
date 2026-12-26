@@ -354,7 +354,8 @@ class OrderSave(QObject):
             if (host._current_device_path == dev
                     and (host._current_device_role or 'generic_usb') == self.request.role):
                 host._present_usb_device(dev)
-            if error:
+            from .cdj import cdj_suspended
+            if error and not cdj_suspended(host, dev):
                 host._usb_view_requests.add(dev)
                 host._refresh_devices()
         host._update_device_action_state()

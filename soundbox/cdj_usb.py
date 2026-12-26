@@ -7,6 +7,7 @@ Both library formats, shared payloads and display settings form one generation.
 from __future__ import annotations
 
 import binascii
+import errno
 from dataclasses import dataclass, field as dataclass_field
 import hashlib
 import json
@@ -493,7 +494,9 @@ def assert_no_database_journals(target, token):
                 session.read(DATABASE_FILES[2]+suffix,limit=0)
             except FileNotFoundError:
                 continue
-            except (OSError,ValueError):
+            except (OSError,ValueError) as error:
+                if isinstance(error, OSError) and error.errno == errno.EIO:
+                    raise
                 raise ValueError('USB database has active or unreconciled SQLite files; finish/close rekordbox before retrying') from None
             raise ValueError('USB database has active or unreconciled SQLite files; finish/close rekordbox before retrying')
     finally:

@@ -160,6 +160,14 @@ class StandaloneRockboxSessions(unittest.TestCase):
         self.assert_content({self.base.pid: self.base.keys})
         self.assertFalse(self.durable_pending())
 
+    def test_interrupted_resync_suspends_the_exact_attachment(self):
+        from soundbox.sync import SyncReport
+        report = SyncReport(False, device_write_interrupted=True)
+        with mock.patch.object(self.target, '_set_device_progress', side_effect=AssertionError('advanced interrupted sync')):
+            self.target._on_resync_done(self.path, report)
+        self.assertEqual(self.window._ipod_write_failures[self.path], self.target.identity)
+        self.assertFalse(self.manager.dispatch('_begin_rockbox_ipod_sync', self.path, [self.base]))
+
     def test_standalone_destination_eio_blocks_same_attachment_and_keeps_selection(self):
         import errno
         from soundbox.device_staging import DestinationWriteError

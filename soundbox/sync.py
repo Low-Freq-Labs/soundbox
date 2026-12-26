@@ -204,6 +204,7 @@ class DeviceSession:
         """Pinned filesystem/inode identity used across plan/confirm/commit."""
         return self._device, self._inode
 
+    @destination_io(None, 'identity')
     def revalidate(self) -> None:
         current = self.target.resolve(strict=True)
         stat = current.stat()
@@ -390,9 +391,21 @@ class DeviceSession:
             finally:
                 receipt.active = False
 
-    def atomic_write(self, destination: Path, data: bytes, *, replace: bool = True) -> None:
-        with self._staged_output(destination, replace=replace) as output:
+    def atomic_write(self, destination: Path, data: bytes, *, replace: bool = True,
+                     before_publish: Callable[[], None] | None = None) -> os.stat_result | None:
+        if replace and before_publish is None:
+            with self._staged_output(destination) as output:
+                output.write(data)
+            return None
+        # Capture the inode we actually published, never a later path occupant.
+        published = None
+        def capture(_parent):
+            nonlocal published
+            published = os.fstat(output.fileno())
+        with staged_output(destination, self.parent_fd, self.revalidate, replace=replace,
+                           before_publish=before_publish, after_publish=None if replace else capture) as output:
             output.write(data)
+        return published
 
     def atomic_concat(self, sources: list[Path], destination: Path) -> None:
         """Concatenate verified local payloads into one atomic device file."""
@@ -1173,6 +1186,7 @@ def run(
     expected_manifest_absent: bool = False,
     concise_playlists: bool | None = None,
     _extension_stream=None,
+    volume_uuid: str = "",
 ) -> SyncReport:
     """Execute (or simulate, if dry_run) the sync. All writes are under target.
 
@@ -1210,11 +1224,14 @@ def run(
     if _extension_stream is not None and expected_manifest_payload is None and not expected_manifest_absent:
         expected_manifest_payload = manifest.read_device_manifest(target, session=session) if session is not None else None
         expected_manifest_absent = expected_manifest_payload is None
-    previous_manifest = (_captured_export_manifest(target, session,
-        expected_payload=expected_manifest_payload, expected_absent=expected_manifest_absent)
-        if expected_manifest_payload is not None or expected_manifest_absent else
-        manifest.load(target, session=session) if session is not None else manifest._empty())
-    manifest_predecessor_payload = expected_manifest_payload
+    if expected_manifest_payload is not None or expected_manifest_absent:
+        manifest_predecessor_payload = expected_manifest_payload
+        previous_manifest = _captured_export_manifest(target, session,
+            expected_payload=expected_manifest_payload, expected_absent=expected_manifest_absent)
+    else:
+        manifest_predecessor_payload = (manifest.read_device_manifest(target, session=session)
+                                        if session is not None else None)
+        previous_manifest = manifest.parse(manifest_predecessor_payload)
     manifest_precondition: _ManifestPrecondition = (dict(expected_payload=manifest_predecessor_payload)
                              if _extension_stream is not None else {})
 
@@ -1613,6 +1630,24 @@ def run(
     partial_allowed = user_cancelled() or bool(
         not cancellation_enabled() and should_cancel is not None and should_cancel())
 
+    published_new: dict[str, list] = {}
+    playlist_proof: tuple[Path, dict] | None = None
+
+    def prior_publications() -> tuple[Path, dict]:
+        """One Mac record per target and exact predecessor, only on conflict or failure."""
+        nonlocal playlist_proof
+        if playlist_proof is None:
+            from .transaction_outcome import interrupted_observations
+            assert session is not None and rockbox_media_cache is not None
+            baseline = ('absent' if manifest_predecessor_payload is None
+                        else hashlib.sha256(manifest_predecessor_payload).hexdigest())
+            binding = json.dumps([volume_uuid or session.mount_identity, baseline]).encode()
+            recovery = Path('rockbox-playlists-' + hashlib.sha256(binding).hexdigest())
+            row = interrupted_observations(rockbox_media_cache.root, session.target, recovery)
+            prior = row.get('published_playlists')
+            playlist_proof = recovery, prior if isinstance(prior, dict) else {}
+        return playlist_proof
+
     def interrupted_report(error: BaseException | None = None) -> SyncReport:
         if error is not None:
             global_errors.append(f"ERROR publishing Rockbox catalog: {error}")
@@ -1626,6 +1661,11 @@ def run(
             record_outcome(session, Path(f'rockbox-interrupted-{time.time_ns()}'), 'recovery required',
                            error=global_errors[-1], local_root=rockbox_media_cache.root,
                            local_only=True, verified_files=verified)
+            if published_new:
+                recovery, prior = prior_publications()
+                record_outcome(session, recovery, 'recovery required',
+                               local_root=rockbox_media_cache.root, local_only=True,
+                               published_playlists={**prior, **published_new})
         global_errors.append('Device I/O failed. Eject normally and reconnect before retrying.')
         return stopped_report()
 
@@ -1691,6 +1731,19 @@ def run(
     incomplete: set[str] = set()
     published_selected = []
     playlist_payloads = {}
+    new_entities: dict[Path, tuple[int, ...]] = {}
+
+    def require_playlist_entity(path: Path, current: os.stat_result) -> None:
+        if path in new_entities and _copy_epoch(current) != new_entities[path]:
+            raise OSError(f'Rockbox playlist was replaced during publication: {path}')
+
+    def check_playlist_publications() -> None:
+        # The manifest stage is already flushed. Check just the still-unindexed
+        # files immediately before its rename, then compare terminal readback.
+        for path in new_entities:
+            with destination_io(path, 'readback'):
+                require_playlist_entity(path, path.lstat())
+
     used_playlist_paths = {
         _destination_key(path): row.get('source')
         for path, row in managed_files.items() if row.get('kind') == 'playlist'
@@ -1758,7 +1811,8 @@ def run(
             used_playlist_paths[key] = playlist_identity
             resolved_paths.append(op)
 
-        for op in resolved_paths:
+        # Root playlists share one destination in the tree and flat layouts.
+        for op in dict.fromkeys(resolved_paths):
             if not dry_run:
                 if publication_stopped():
                     return stopped_report()
@@ -1774,13 +1828,36 @@ def run(
                             or previous_playlist.get('owned') is not True
                             or previous_playlist.get('source') != playlist_identity):
                         raise OSError(f"playlist ownership conflict at {op}")
-                    if op.exists() and not previous_playlist:
-                        raise OSError(
-                            f"unowned playlist conflict at {op}")
                     assert session is not None
                     encoded = text.encode("utf-8")
-                    with cancellation_disabled(), destination_io(op, 'playlist'):
-                        session.atomic_write(op, encoded, replace=bool(previous_playlist))
+                    digest = hashlib.sha256(encoded).hexdigest()
+                    occupied = False
+                    if not previous_playlist:
+                        with destination_io(op, 'playlist'):
+                            try:
+                                op.lstat()
+                            except FileNotFoundError:
+                                pass
+                            else:
+                                occupied = True
+                    if occupied:
+                        proof = (prior_publications()[1].get(device_playlist_path)
+                                 if rockbox_media_cache is not None else None)
+                        if not isinstance(proof, list) or len(proof) != 4 or proof[0] != playlist_identity:
+                            raise OSError(f"unowned playlist conflict at {op}")
+                        with destination_io(op, 'readback'):
+                            current = _verify_playlist_readback(session, op, encoded)
+                        if proof != [playlist_identity, *_playlist_entity(current, digest)]:
+                            raise OSError(f"unowned playlist conflict at {op}")
+                        new_entities[op] = _copy_epoch(current)
+                        manifest_precondition['expected_payload'] = manifest_predecessor_payload
+                    else:
+                        with cancellation_disabled(), destination_io(op, 'playlist'):
+                            playlist_stat = session.atomic_write(op, encoded, replace=bool(previous_playlist))
+                        if playlist_stat is not None and not previous_playlist:
+                            new_entities[op] = _copy_epoch(playlist_stat)
+                            if rockbox_media_cache is not None:
+                                published_new[device_playlist_path] = [playlist_identity, *_playlist_entity(playlist_stat, digest)]
                     playlist_payloads[op] = encoded
                     managed_files[device_playlist_path] = {
                         "kind": "playlist",
@@ -1788,7 +1865,7 @@ def run(
                         "source": playlist_identity,
                         "source_identity": playlist_entries[playlist_identity]['sig'],
                         "size": len(encoded),
-                        "sha256": hashlib.sha256(encoded).hexdigest(),
+                        "sha256": digest,
                         "playlists": [playlist_identity],
                     }
                     written_dirs.update(
@@ -1839,6 +1916,7 @@ def run(
                                        managed_files=managed_files,
                                        playlist_entries=playlist_entries,
                                        completed=not cancelled and not global_errors,
+                                       before_publish=check_playlist_publications if new_entities else None,
                                        session=session, **manifest_precondition)
             session.revalidate()
         except (OSError, manifest.ManifestPublicationConflict) as exc:
@@ -1882,6 +1960,7 @@ def run(
                                 hidden=getattr(lib, 'hidden_ids', frozenset()),
                                 removals=getattr(lib, 'removed_by_playlist', None), managed_files=managed_files,
                                 playlist_entries=playlist_entries,
+                                before_publish=check_playlist_publications if new_entities else None,
                                 completed=not incomplete, session=session, **cleanup_precondition)
                     except (OSError, RuntimeError) as exc:
                         if destination_write_failed(exc):
@@ -1894,7 +1973,8 @@ def run(
                         if actual_payload is None or manifest.parse(actual_payload) != published_manifest:
                             raise OSError('Rockbox manifest readback did not match the published generation')
                         for playlist_path, expected in playlist_payloads.items():
-                            _verify_playlist_readback(session, playlist_path, expected)
+                            current = _verify_playlist_readback(session, playlist_path, expected)
+                            require_playlist_entity(playlist_path, current)
                     report.publication_complete = True
                     record_metric('rockbox_committed_copy_bytes', bytes_copied)
                     if _extension_stream is not None:
@@ -1913,7 +1993,14 @@ def run(
     return report
 
 
-def _verify_playlist_readback(session: DeviceSession, path: Path, expected: bytes) -> None:
+def _playlist_entity(info: os.stat_result, digest: str) -> tuple[str, int, str]:
+    # Mount numbers can change on reconnect. Require the published file ID,
+    # creation and modification times, plus an independent exact-byte read.
+    birth = getattr(info, 'st_birthtime_ns', info.st_ctime_ns)
+    return (f'{info.st_ino}:{birth}:{info.st_mtime_ns}', info.st_size, digest)
+
+
+def _verify_playlist_readback(session: DeviceSession, path: Path, expected: bytes) -> os.stat_result:
     """Bounded no-follow catalog readback; never opens source or device audio."""
     with session.parent_fd(path) as (parent, name):
         before = os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -1930,6 +2017,7 @@ def _verify_playlist_readback(session: DeviceSession, path: Path, expected: byte
         if _copy_epoch(opened) != _copy_epoch(after) or _copy_epoch(after) != _copy_epoch(current):
             raise OSError(f'Rockbox playlist changed during readback: {path}')
     session.revalidate()
+    return current
 
 
 def _prune_manifest_owned(
@@ -2014,6 +2102,7 @@ def resync(
     validate_artwork: Callable[[str], None] | None = None,
     expected_manifest_payload: bytes | None = None,
     expected_manifest_absent: bool = False,
+    volume_uuid: str = "",
 ) -> SyncReport:
     """Bring a device back in line with rekordbox using its manifest — DIFF-DRIVEN:
     only the playlists that actually drifted (renamed / moved / tracks changed) are
@@ -2112,7 +2201,7 @@ def resync(
                  validate_artwork=validate_artwork,
                  expected_manifest_payload=expected_manifest_payload,
                  expected_manifest_absent=expected_manifest_absent,
-                 _session=session) if to_export else SyncReport(
+                 volume_uuid=volume_uuid, _session=session) if to_export else SyncReport(
                      dry_run=False, mount_identity=session.mount_identity)
 
     # 2) Stale playlists are removed below through manifest ownership only.

@@ -10397,6 +10397,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.cancel_btn.setVisible(False)
         issues=[f'{playlist.name}: {error}' for playlist in getattr(rep,'playlists',())
                 for error in playlist.errors]
+        if getattr(rep, 'device_write_interrupted', False):
+            if getattr(self, '_ipod_target_context', False):
+                self._suspend_failed_attachment(dev)
+            if not issues:
+                issues.append('Device I/O failed. Eject normally and reconnect before retrying.')
         issues.extend(f'{playlist.name}: {playlist.missing} missing song(s), {playlist.conflicts} conflicting file(s)'
                       for playlist in getattr(rep,'playlists',()) if playlist.missing or playlist.conflicts)
         if issues:
@@ -12590,6 +12595,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                        and batch_context[0].get('active') is batch_context[1])
         if command is not None:
             current = current and self._device_coordinator.current(command)
+            if attr == '_cdj_worker':
+                from .cdj import suspend_cdj_failure
+                suspend_cdj_failure(self, command.target, result)
             outcome=adapter_result(command,result)
             self._device_coordinator.publish(worker,outcome)
             if current and batch_owned and outcome.failure:

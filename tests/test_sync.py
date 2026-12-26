@@ -130,6 +130,21 @@ class TestSyncEndToEnd(unittest.TestCase):
             self.assertFalse(self.target.exists())
             self.assertEqual(source.read_bytes(), original)
 
+    def test_both_layouts_publish_a_shared_root_playlist_once(self):
+        root = Playlist("Root", [], ["1"], pid="root")
+        nested = Playlist("Set", ["Night"], ["1"], pid="nested")
+        write = sync_mod.DeviceSession.atomic_write
+        published = []
+        def count(session, path, payload, **options):
+            if path.suffix == ".m3u8":
+                published.append(path.relative_to(self.target.resolve() / "Playlists").as_posix())
+            return write(session, path, payload, **options)
+        with mock.patch.object(sync_mod.DeviceSession, "atomic_write", count):
+            report = sync_mod.run(self.lib, [root, nested], self.target, layout="both", dry_run=False)
+        self.assertTrue(report.publication_complete)
+        self.assertCountEqual(published, ["Root.m3u8", "Night/Set.m3u8", "Night - Set.m3u8"])
+        self.assertEqual([len(row.playlist_files) for row in report.playlists], [1, 2])
+
     def test_same_source_compatible_logical_metadata_shares_payload_and_caches_display(self):
         source = self.lib.tracks_by_id["1"].path
         tracks = {

@@ -93,6 +93,7 @@ class CdjSession(DeviceSession):
             if observed:
                 raise ValueError('CDJ export requires a generic USB without iPod, Rockbox or hidden libraries')
 
+    @destination_io(None, 'identity')
     def revalidate(self):
         super().revalidate()
         self._validate_layout()
@@ -185,7 +186,8 @@ class CdjSession(DeviceSession):
             if exc.errno != errno.EINVAL:
                 raise
 
-    def _publish(self, stream, destination, should_cancel=lambda:False, expected_sha256=None, *, replace=True):
+    def _publish(self, stream, destination, should_cancel=lambda:False, expected_sha256=None, *,
+                 replace=True, before_publish=None):
         import hashlib
         copied=hashlib.sha256() if expected_sha256 else None
         size=os.fstat(stream.fileno()).st_size if copied is not None else 0
@@ -196,7 +198,8 @@ class CdjSession(DeviceSession):
         label=relative.as_posix()
         if copied is not None:phase_progress('CDJ copying',0,size,label)
         with staged_output(destination, self.parent_fd, self.revalidate,
-                           after_publish=self._flush_directory, mode=0o600, replace=replace) as output:
+                           before_publish=before_publish, after_publish=self._flush_directory,
+                           mode=0o600, replace=replace) as output:
             while True:
                 _check_cancel(should_cancel, 'CDJ publication cancelled')
                 block = stream.read(1024*1024)
@@ -215,16 +218,16 @@ class CdjSession(DeviceSession):
                 raise ValueError('Candidate changed while copying')
         if copied is not None:phase_progress('CDJ copying',done,size,label)
 
-    def atomic_write(self, destination, data, *, replace=True):
+    def atomic_write(self, destination, data, *, replace=True, before_publish=None):
         with cancellation_disabled(), destination_io(destination):
-            self._publish(io.BytesIO(data), destination, replace=replace)
+            self._publish(io.BytesIO(data), destination, replace=replace, before_publish=before_publish)
 
     def atomic_copy(self, source, destination, *, should_cancel=lambda:False, expected_sha256=None, replace=True):
         with Path(source).open('rb') as stream:
             self._publish(stream, destination, should_cancel, expected_sha256, replace=replace)
 
     def rename(self, source, destination):
-        with self.parent_fd(source) as (source_fd, source_name):
+        with destination_io(destination, 'rename'), self.parent_fd(source) as (source_fd, source_name):
             with self.parent_fd(destination, create=True) as (target_fd, target_name):
                 self.revalidate()
                 os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
@@ -232,7 +235,7 @@ class CdjSession(DeviceSession):
                 self._flush_directory(target_fd)
 
     def unlink(self, path, *, missing_ok=False):
-        with self.parent_fd(path) as (fd, name):
+        with destination_io(path, 'unlink'), self.parent_fd(path) as (fd, name):
             self.revalidate()
             try:
                 os.unlink(name, dir_fd=fd)
@@ -241,6 +244,7 @@ class CdjSession(DeviceSession):
                     raise
             self._flush_directory(fd)
 
+    @destination_io(None, 'readback')
     def read_optional(self, path, *, limit=64*1024*1024):
         self.guard(self.target/path)
         reader = CdjReadSession(self.target, self.mount_identity[0])
@@ -730,8 +734,9 @@ def _receipt_path(root, volume_uuid, generation):
 def _retire_removed(session, journal, *, should_cancel=lambda:False, on_progress=lambda *_:None):
     """Resume exact selected-member cleanup only after manifest-last commit."""
     _check_cancel(should_cancel, 'CDJ cleanup cancelled after saving the export')
-    if journal['state']!='committed' or session.read_optional(MANIFEST,limit=8*1024*1024)!=_json(journal['new_manifest']):
-        raise ValueError('Media retirement requires the committed manifest')
+    with destination_io(session.target, 'cleanup'):
+        if journal['state']!='committed' or session.read_optional(MANIFEST,limit=8*1024*1024)!=_json(journal['new_manifest']):
+            raise ValueError('Media retirement requires the committed manifest')
     paths=[]
     for change in journal['changes']:
         _check_cancel(should_cancel, 'CDJ cleanup cancelled after saving the export')
@@ -739,10 +744,19 @@ def _retire_removed(session, journal, *, should_cancel=lambda:False, on_progress
         relative=_relative(change['path'])
         if change['new'] is not None or relative in DATABASE_FILES or relative in ('PIONEER/'+n for n in PROFILE_FILES):
             raise ValueError('Invalid media retirement')
-        if (session.target/relative).exists():raise ValueError('Removed media reappeared; preserve recovery')
-        backup=session.guard(session.target/journal['transaction']/relative)
-        if backup.exists():
-            if not backup.is_file() or _hash_file(backup,should_cancel)!=change['old']:
+        with destination_io(session.target, 'cleanup'):
+            try:
+                (session.target / relative).lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError('Removed media reappeared; preserve recovery')
+            backup = session.guard(session.target / journal['transaction'] / relative)
+            try:
+                info = backup.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or _hash_file(backup,should_cancel)!=change['old']:
                 raise ValueError('Removed media recovery changed; preserve it')
             paths.append(backup)
     for index,backup in enumerate(paths):
@@ -757,8 +771,21 @@ def recover(session, recovery_root, *, dry_run=False, retain_new=False):
         return _recover(session,recovery_root,dry_run=dry_run,retain_new=retain_new)
 
 
+def _recovery_digest(path):
+    """Only confirmed absence can be treated as a missing transaction member."""
+    with destination_io(path, 'recovery'):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('Unexpected CDJ recovery file type; preserve all evidence')
+        return _hash_file(path, stage='cdj_recovery')
+
+
 def _recover(session, recovery_root, *, dry_run=False, retain_new=False):
-    assert_no_database_journals(session.target,session.mount_identity[0])
+    with destination_io(session.target, 'recovery'):
+        assert_no_database_journals(session.target,session.mount_identity[0])
     raw = session.read_optional(JOURNAL, limit=8*1024*1024)
     if raw is None:
         return
@@ -810,8 +837,9 @@ def _recover(session, recovery_root, *, dry_run=False, retain_new=False):
     # Validate the whole recovery set before changing any member.
     actions = []
     for change in value['changes']:
-        path = session.guard(session.target/_relative(change['path']))
-        backup = session.guard(session.target/transaction/change['path'])
+        with destination_io(session.target, 'recovery'):
+            path = session.guard(session.target/_relative(change['path']))
+            backup = session.guard(session.target/transaction/change['path'])
         # A prior copy and equal stat fields cannot prove current USB bytes.
         # Old completed maps/ledgers are ignored; the locally bound intent and
         # exact fresh live/backup hashes alone authorize recovery actions.
@@ -820,8 +848,8 @@ def _recover(session, recovery_root, *, dry_run=False, retain_new=False):
         if dry_run and change['path'] in observed_catalogs:
             live = observed_catalogs[change['path']]
         else:
-            live = _hash_file(path, stage='cdj_recovery') if path.is_file() else None
-        saved = _hash_file(backup, stage='cdj_recovery') if backup.is_file() else None
+            live = _recovery_digest(path)
+        saved = _recovery_digest(backup)
         if saved not in (None, change['old']) or live not in (None, change['old'], change['new']):
             raise ValueError('Ambiguous CDJ recovery bytes; preserve all evidence')
         if change['old'] and saved is None and live != change['old'] and not (value['state']=='committed' and change.get('retire') and change['new'] is None):

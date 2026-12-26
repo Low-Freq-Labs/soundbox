@@ -40,6 +40,16 @@ class CdjInitializeUI(unittest.TestCase):
         worker=host.started[-1][0];self.workers.append(worker);worker.run();worker.finished.emit()
         return worker
 
+    def test_suspended_attachment_cannot_initialize_or_start_recovery(self):
+        host, proof = self.host()
+        self.addCleanup(host.deleteLater)
+        host._cdj_write_failures = {host.dev: host._device_coordinator.mounts[host.dev]}
+        host._begin_cdj_initialize(host.dev, expected_setup=proof)
+        host._recover_cdj(host.dev)
+        self.assertFalse(host.started)
+        self.prepare.assert_not_called()
+        self.commit.assert_not_called()
+
     def test_generic_usb_configure_only_empty_native_assets_without_source_capture_or_format(self):
         for role in ('generic_usb','ipod_usb'):
             with self.subTest(role=role),mock.patch('soundbox.cdj_source.capture_metadata',side_effect=AssertionError('source capture')),\

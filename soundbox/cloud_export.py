@@ -168,6 +168,8 @@ class CloudExportReads:
         self._stopped = Event()
         self._pool: ThreadPoolExecutor | None = None
         self._jobs: dict[Path, Future] = {}
+        self._outstanding = 0
+        self._outstanding_lock = Lock()
         self._held: dict[Path, tuple[int, int]] = {}
 
     def _keep(self, path, planned):
@@ -226,6 +228,10 @@ class CloudExportReads:
         job = self._jobs.get(path)
         return job is not None and job.done() and job.result() is False
 
+    def _completed(self, _job):
+        with self._outstanding_lock:
+            self._outstanding -= 1
+
     def enqueue(self, paths, cache, display):
         before = len(self._jobs)
         for path in paths:
@@ -236,11 +242,16 @@ class CloudExportReads:
                 continue
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(max_workers=_WIDTH, thread_name_prefix='ipod-cloud')
-            self._jobs[path] = self._pool.submit(self._fetch, path, cache, display[path])
+            job = self._pool.submit(self._fetch, path, cache, display[path])
+            self._jobs[path] = job
+            with self._outstanding_lock:
+                self._outstanding += 1
+                record_metric('provider_peak_outstanding', self._outstanding, peak=True)
+            # An already finished future runs the callback synchronously.
+            job.add_done_callback(self._completed)
         if len(self._jobs) > before:
             record_metric('provider_queued', len(self._jobs) - before)
             record_metric('provider_worker_limit', _WIDTH, peak=True)
-            record_metric('provider_peak_outstanding', sum(not job.done() for job in self._jobs.values()), peak=True)
             _LOG.info('iPod cloud queue: %d new sources, up to %d concurrent reads',
                       len(self._jobs) - before, _WIDTH)
 
@@ -319,7 +330,8 @@ class CloudExportReads:
                     pending[job] = path
             while pending:
                 checkpoint()
-                done, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                with measure_io('provider_wait'):
+                    done, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
                 for job in done:
                     job.result()
                     yield pending.pop(job)

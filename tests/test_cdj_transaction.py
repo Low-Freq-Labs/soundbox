@@ -16,6 +16,49 @@ class SimulatedCrash(BaseException):
 
 
 class CdjTransactionTests(unittest.TestCase):
+    def test_explicit_no_replace_copy_preserves_late_occupant(self):
+        relative = 'Contents/Artist/track.wav'
+        target = self.target / relative
+        from soundbox import device_staging
+        rename = device_staging._rename_new
+        def arrive(parent, temporary, name):
+            target.write_bytes(b'foreign')
+            rename(parent, temporary, name)
+        with mock.patch.object(device_staging, '_rename_new', arrive), self.assertRaises(FileExistsError):
+            self.session.atomic_copy(self.candidate / relative, target, replace=False)
+        self.assertEqual(target.read_bytes(), b'foreign')
+
+    def test_cleanup_directory_error_is_committed_but_suspends_device(self):
+        import errno
+        plan = self.plan()
+        unlink = tx.CdjSession.unlink
+        def remove(session, path, **kwargs):
+            self.assertEqual(path, self.target/tx.JOURNAL)
+            with mock.patch.object(session, '_flush_directory', side_effect=OSError(errno.EIO, 'lost flush')):
+                unlink(session, path, **kwargs)
+        with mock.patch.object(tx.CdjSession, 'unlink', remove), self.assertRaises(tx.CommittedCleanupPending) as caught:
+            tx.commit(plan)
+        self.assertTrue(tx.destination_write_failed(caught.exception))
+        self.assertFalse((self.target/tx.JOURNAL).exists())
+        self.assertEqual((self.target/tx.MANIFEST).read_bytes(), tx._json(plan.manifest))
+
+    def test_journal_companion_io_fault_does_not_trigger_immediate_repair(self):
+        import errno
+        plan = self.plan()
+        read = CdjReadSession.read
+        def fail(session, path, **kwargs):
+            if path == DATABASE_FILES[2] + '-wal' and (self.target/tx.JOURNAL).exists():
+                raise OSError(errno.EIO, 'companion read')
+            return read(session, path, **kwargs)
+        with mock.patch.object(CdjReadSession, 'read', fail), mock.patch.object(tx, 'recover', wraps=tx.recover) as retry:
+            with self.assertRaises(OSError) as caught:
+                tx.commit(plan)
+        self.assertTrue(tx.destination_write_failed(caught.exception))
+        retry.assert_not_called()
+        self.assertTrue((self.target/tx.JOURNAL).is_file())
+        tx.recover(self.session, self.root/'receipts')
+        self.assert_old_generation()
+
     def test_initial_journal_directory_flush_failure_preserves_executing_decision(self):
         import errno
         plan = self.plan()
@@ -249,6 +292,44 @@ class CdjTransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'cancelled'):
             tx.commit(plan,should_cancel=lambda:bool(cancelled),on_progress=lambda *_:cancelled.append(True))
         self.assert_old_generation(reusable=True)
+
+    def test_recovery_stat_failure_cannot_be_treated_as_absent_media(self):
+        import errno
+        plan = self.plan()
+        with self.assertRaises(SimulatedCrash):
+            tx.commit(plan, on_progress=mock.Mock(side_effect=SimulatedCrash))
+        media = self.target / 'Contents/Artist/track.wav'
+        self.assertTrue(media.is_file())
+        journal = self.target / tx.JOURNAL
+        before = journal.read_bytes()
+        real_stat = Path.lstat
+        def stat(path, **kwargs):
+            nonlocal observations
+            if path == media:
+                observations += 1
+                if observations == fail_at:
+                    raise OSError(errno.EIO, 'media status unavailable')
+            return real_stat(path, **kwargs)
+        # Guard traversal and subsequent recovery digest admission.
+        for fail_at in (2, 1):
+            observations = 0
+            with mock.patch.object(Path, "lstat", stat), self.assertRaises(OSError) as fault:
+                tx.recover(self.session, self.root / 'receipts')
+            self.assertTrue(tx.destination_write_failed(fault.exception))
+            self.assertEqual(journal.read_bytes(), before)
+            self.assertEqual(media.read_bytes(), b'captured audio')
+        tx.recover(self.session, self.root / 'receipts')
+        self.assert_old_generation()
+
+    def test_local_receipt_io_failure_does_not_suspend_usb(self):
+        import errno
+        plan = self.plan()
+        with self.assertRaises(SimulatedCrash):
+            tx.commit(plan, on_progress=mock.Mock(side_effect=SimulatedCrash))
+        with mock.patch.object(Path, 'read_bytes', side_effect=OSError(errno.EIO, 'local receipt')), self.assertRaises(OSError) as fault:
+            tx.recover(self.session, self.root / 'receipts')
+        self.assertFalse(tx.destination_write_failed(fault.exception))
+        self.assertTrue((self.target / tx.JOURNAL).exists())
 
     def test_crash_recovery_uses_local_receipt_and_restores_previous_generation(self):
         plan = self.plan()

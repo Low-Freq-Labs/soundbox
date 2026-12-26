@@ -15,7 +15,7 @@ from soundbox.cdj_usb import DISPLAY_FIELDS
 from soundbox.device_operations import adapter_result
 from soundbox.export_snapshot import source_paths
 from soundbox.operation_control import OperationCancelled
-from .cdj import CdjWorker,_format_paths_owned
+from .cdj import CdjWorker, cdj_suspended, suspend_cdj_failure, _format_paths_owned
 from .devices import device_facts,device_target_profile
 from .source_intent_admission import SourceIntentAdmission,SourceQueueAcknowledgement
 from .usb_device_view import UsbDevicePages,UsbSnapshot
@@ -180,6 +180,8 @@ class UsbSettingsController(QObject):
         w=self.window
         try:
             mount=w._device_coordinator.mounts.get(job['device'])
+            if mount is None or cdj_suspended(w, job['device']):
+                return False
             profile=device_target_profile(w._device_profiles.get(job['device']),'' if job['role']=='generic_usb' else job['role'])
             facts=self.facts(job['device'])
             active=w._device_coordinator.state_for(getattr(w,'_usb_settings_worker',None))
@@ -325,6 +327,7 @@ class UsbSettingsController(QObject):
         if active is None or active[0] is not worker:return
         _worker,batch,captured,changes=active;w=self.window
         result=worker.result;command=getattr(worker,'device_command',None)
+        suspend_cdj_failure(w, captured['mount'], result)
         if command is not None:w._device_coordinator.publish(worker,adapter_result(command,result))
         # The canonical ACK and cache publication occur only after this join.
         w._finish_worker('_usb_settings_worker',worker)

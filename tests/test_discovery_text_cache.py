@@ -48,7 +48,7 @@ class DiscoveryTextCache(unittest.TestCase):
             ('Fixture Artist', 'Grind n Wind'),
         )
         with patch('soundbox_personal.connection.liked_entries', return_value=entries), \
-                patch('urllib.request.urlopen', side_effect=AssertionError('network forbidden')):
+                patch('urllib.request.OpenerDirector.open', side_effect=AssertionError('network forbidden')):
             for artist, title in queries:
                 for allow_excerpt in (False, True):
                     with self.subTest(artist=artist, allow_excerpt=allow_excerpt):

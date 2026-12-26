@@ -14,6 +14,39 @@ from soundbox.native_export_extension import extend_stock_export
 
 
 class NativeSessionProgress(unittest.TestCase):
+    def test_immediate_provider_completion_still_counts_outstanding_submission(self):
+        from concurrent.futures import Future
+        from soundbox import cloud_export, operation_control as control
+        reads = cloud_export.CloudExportReads()
+        self.addCleanup(reads.close)
+        def immediate(*args):
+            task = Future()
+            task.set_result(True)
+            return task
+        reads._pool = mock.Mock()
+        reads._pool.submit.side_effect = immediate
+        paths = [Path('cloud1'), Path('cloud2')]
+        with control.operation_scope(None), mock.patch.object(cloud_export, 'is_cloud_storage_source', return_value=True), \
+                mock.patch.object(cloud_export, '_placeholder', return_value=True):
+            reads.enqueue(paths, None, dict.fromkeys(paths))
+            self.assertEqual(control._metrics.get()['provider_peak_outstanding'], 1)
+
+    def test_ordered_preparation_includes_provider_wait(self):
+        from concurrent.futures import Future
+        from soundbox import cloud_export, operation_control as control
+        reads = cloud_export.CloudExportReads()
+        path = Path('existing')
+        task = reads._jobs[path] = Future()
+        original = cloud_export.wait
+        def finish(*args, **kwargs):
+            self.assertFalse(task.done())
+            task.set_result(True)
+            return original(*args, **kwargs)
+        with control.operation_scope(None), mock.patch.object(cloud_export, 'wait', finish):
+            with reads.preparing([path], None, {}) as ordered:
+                self.assertEqual(list(ordered([path])), [path])
+            self.assertIn('provider_wait_elapsed_ns', control._metrics.get())
+
     def test_cloud_read_queue_deduplicates_and_replenishes_while_first_file_waits(self):
         import os
         import tempfile

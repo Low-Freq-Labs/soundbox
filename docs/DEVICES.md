@@ -439,6 +439,20 @@ hardware pacing policy.
 
 ## Recovery and status
 
+After a destination I/O failure, eject normally and reconnect before retrying.
+The affected CDJ attachment stops accepting exports, settings changes, playlist
+management and journal recovery. A failure during cleanup can leave a committed
+catalog with cleanup still pending. Keep the journal and Mac recovery evidence.
+
+Before a first dual export has a manifest, a retry pairs the executing device
+plan with completed copies recorded on this Mac and the original stock database
+digest. It checks each candidate's file identity and verifies every byte before
+publication. Standalone Rockbox can reuse an earlier new playlist from the
+interrupted batch when the volume, prior manifest, playlist identity, file
+identity and fresh contents agree with its local record. Without a volume UUID,
+that record is scoped to the original mount identity. A missing proof leaves
+the occupant protected.
+
 Explicit Cancel stops new song admission and finalizes fully verified/reusable
 requested songs in authored occurrence order. A replacement publishes this usable
 new subset; an affected playlist with no usable requested songs retains its prior

@@ -153,6 +153,33 @@ class DeviceStaging(unittest.TestCase):
                 if source_error:
                     self.assertIn('source failure', str(caught.exception.__cause__.__context__))
 
+    def test_mount_revalidation_eio_after_flush_skips_stage_cleanup(self):
+        for stage in (device_staging.staged_output, device_staging.new_file_output):
+            with self.subTest(stage=stage.__name__), tempfile.TemporaryDirectory() as area:
+                root = Path(area).resolve()
+                session = DeviceSession(root, [])
+                path = root / 'destination'
+                resolve = Path.resolve
+                flushed = False
+                def flush(fd):
+                    nonlocal flushed
+                    flushed = True
+                def check(candidate, *args, **kwargs):
+                    if flushed and candidate == root:
+                        raise OSError(errno.EIO, 'mount unavailable')
+                    return resolve(candidate, *args, **kwargs)
+                with mock.patch.object(Path, 'resolve', check), mock.patch.object(os, 'fsync', flush), \
+                        mock.patch.object(device_staging, '_owned', wraps=device_staging._owned) as owned, \
+                        self.assertRaises(OSError) as caught:
+                    with stage(path, session.parent_fd, session.revalidate) as output:
+                        output.write(b'generated')
+                        if stage is device_staging.new_file_output:
+                            output.publish()
+                self.assertTrue(device_staging.destination_write_failed(caught.exception))
+                owned.assert_not_called()
+                self.assertEqual(len(list(root.glob('*.sbpart'))), 1)
+                self.assertFalse(path.exists())
+
     def test_destination_parent_and_identity_faults_stop_cleanup_but_source_fault_does_not(self):
         for stage in (device_staging.staged_output, device_staging.new_file_output):
             for fault in ('open', 'reopen', 'identity', 'source', 'rename'):

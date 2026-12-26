@@ -105,9 +105,13 @@ class InterruptedFileVerifier:
             relative_path: Path,
             size: int,
             sha256: str,
+            published_entity: tuple[int, ...] | None = None,
     ) -> bool:
         checkpoint()
         before = live.lstat()
+        if published_entity is not None and published_entity != (
+                before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns):
+            return False
         if not stat_mod.S_ISREG(before.st_mode) or before.st_size != size:
             return False
         digest = hashlib.sha256()
@@ -120,8 +124,8 @@ class InterruptedFileVerifier:
             record_metric('interrupted_unique_candidates')
         record_metric("interrupted_verification_reads")
         # Refuse a last-component symlink substituted between lstat and open.
-        descriptor = os.open(live, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(descriptor, "rb") as handle, measure_io('interrupted_read'):
+        with measure_io('interrupted_read'), os.fdopen(
+                os.open(live, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
             opened = os.fstat(handle.fileno())
             while True:
                 checkpoint()
