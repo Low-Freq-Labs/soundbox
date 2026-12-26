@@ -22,7 +22,7 @@ numpy==2.4.6
 scipy==1.18.0
 packaging==26.2
 pathspec==1.1.1
-pillow==12.3.0
+pillow==13.0.0
 prompt_toolkit==3.0.53
 psutil==7.2.2
 pycparser==3.0

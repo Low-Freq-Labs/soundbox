@@ -50,6 +50,24 @@ class Reencode(unittest.TestCase):
         w, h = Image.open(io.BytesIO(out)).size
         self.assertLessEqual(max(w, h), artencode.MAX_SIDE)
 
+    def test_truncated_progressive_cover_keeps_original_without_derivative(self):
+        data = _img_bytes("JPEG", progressive=True)[:-2]  # Missing end-of-image marker.
+        self.assertEqual(artencode.kind(data), "progressive")
+        self.assertIsNone(artencode.to_baseline_jpeg(data))
+        self.assertIsNone(artencode.to_rockbox_cover(data))
+        self.assertEqual(artencode.ensure_device_safe(data), data)
+
+    def test_tiff_cover_preserves_color_and_aspect_in_baseline_jpeg(self):
+        from PIL import Image
+        data = _img_bytes("TIFF", size=(80, 40))
+        out = artencode.to_baseline_jpeg(data)
+        self.assertEqual(artencode.kind(out), "baseline")
+        with Image.open(io.BytesIO(out)) as image:
+            self.assertEqual(image.size, (80, 40))
+            self.assertEqual(image.mode, "RGB")
+            for actual, expected in zip(image.getpixel((40, 20)), (200, 40, 40)):
+                self.assertAlmostEqual(actual, expected, delta=3)
+
     def test_undecodable_returns_none(self):
         self.assertIsNone(artencode.to_baseline_jpeg(b"junk"))
 
