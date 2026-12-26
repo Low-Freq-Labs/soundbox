@@ -8,7 +8,6 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
-import sys
 import tempfile
 import threading
 import unittest
@@ -21,13 +20,47 @@ from desktop.app import MainWindow
 from desktop.metadata_controller import ACKS, KEY
 from soundbox import metadata_cleanup_policy, metadata_protocol_catalog as catalog
 from soundbox import rekordbox_metadata_field_store as fields
-from soundbox.native_reader_process import NativeReaderProcess
 from soundbox.providers import Providers
 from soundbox.rekordbox_installations import RekordboxInstallation
 from soundbox.rekordbox_write import _connect
 from soundbox.state_repository import StateRepository, read_state
-from soundbox.worker_process import WorkerProcess
+from soundbox.worker_protocol import ProtocolError
+from tests.support.native_fixture_reader import fixture_readers
 from tests.test_metadata_batch import generated_source
+
+
+class FixtureReaderIsolation(unittest.TestCase):
+    def test_discovery_and_foreign_paths_are_refused_in_both_readers(self):
+        from pyrekordbox import config
+        from soundbox import rekordbox_db
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        local = root / "fixture"
+        local.mkdir()
+        outside = root / "other"
+        outside.mkdir()
+        alias = local / "alias"
+        alias.symlink_to(outside, target_is_directory=True)
+        # A broken fixture guard must fail here before any real discovery or read.
+        self.enterContext(mock.patch.object(config, "update_config",
+                                            side_effect=AssertionError("Discovery escaped fixture")))
+        self.enterContext(mock.patch.object(rekordbox_db, "load_live",
+                                            side_effect=AssertionError("Read escaped fixture")))
+        with fixture_readers(local, local / "master.db") as create:
+            with self.assertRaisesRegex(AssertionError, "Unexpected configuration discovery"):
+                config.update_config()
+            with self.assertRaisesRegex(ValueError, "Outside the generated library tree"):
+                rekordbox_db.load_live()
+            reader = create(local)
+            try:
+                for path in (outside / "master.db", alias / "master.db"):
+                    with self.subTest(path=path):
+                        with self.assertRaisesRegex(ValueError, "Outside the generated library tree"):
+                            rekordbox_db.load_live(path)
+                        with self.assertRaisesRegex(ProtocolError, "Outside the generated library tree"):
+                            reader.read_preview(path)
+            finally:
+                reader.close()
 
 
 class DefaultMetadataEditing(unittest.TestCase):
@@ -54,21 +87,7 @@ class DefaultMetadataEditing(unittest.TestCase):
                      '_arm_waveform_rechecks', '_schedule_stock_artwork', '_repair_import_locations'):
             self.enterContext(mock.patch.object(MainWindow, name))
         self.enterContext(mock.patch('desktop.player.NativeDeckBackend', side_effect=RuntimeError('Isolated metadata test')))
-        self.bootstrap = self.root / 'reader.py'
-        self.bootstrap.write_text(
-            'import sys\nfrom pathlib import Path\n'
-            f'sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\n'
-            'import pyrekordbox.db6.database as database\nimport pyrekordbox.config as config\n'
-            f'database.get_config=lambda *a, **k: {{"db_path": {str(self.source)!r}}}\n'
-            'database.get_rekordbox_pid=lambda: None\n'
-            'def deny(*a, **k): raise AssertionError("No config discovery in fixture reader")\n'
-            'config.update_config=deny\n'
-            'from soundbox import rekordbox_db\noriginal=rekordbox_db.load_live\n'
-            'def scoped(source=None, **kwargs):\n'
-            f'    if not Path(source).resolve().is_relative_to({str(self.root)!r}): raise AssertionError("Foreign source")\n'
-            '    return original(source, **kwargs)\n'
-            'rekordbox_db.load_live=scoped\n'
-            'from soundbox.worker_entry import main\nraise SystemExit(main(sys.argv[2:]))\n')
+        self.enterContext(fixture_readers(self.root, self.source))
         self.windows = []
         self.addCleanup(self._close_windows)
         self.w = self.open_window(self.root / 'ユーザー α')
@@ -111,9 +130,6 @@ class DefaultMetadataEditing(unittest.TestCase):
         w = MainWindow(providers=Providers('public'), isolated_dir=root,
                        repository=repo, initial_state=repo.load())
         self.windows.append(w)
-        w.native_reader.close()
-        w.native_reader = NativeReaderProcess(root, process=WorkerProcess('native-read', root,
-            command=(sys.executable, str(self.bootstrap))))
         return w
 
     def _close_windows(self):

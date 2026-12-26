@@ -9,7 +9,7 @@ from unittest import mock
 
 from soundbox import library_codec
 from soundbox.library import Library, Playlist, Track
-from soundbox.native_reader_process import NativeReaderProcess
+from tests.support.native_fixture_reader import fixture_readers
 from soundbox.rekordbox_write import _connect
 from soundbox.worker_protocol import ProtocolError
 
@@ -111,7 +111,8 @@ class FreshNativeReaderOwnership(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         path = root/'master.db'
         fixture(path)
-        reader = NativeReaderProcess(root/'reader')
+        create_reader = self.enterContext(fixture_readers(root, path))
+        reader = create_reader(root / 'reader')
         self.addCleanup(reader.close)
         previous = reader.read_preview(path)
         first = reader.read_metadata(previous)
