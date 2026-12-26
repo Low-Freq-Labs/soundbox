@@ -193,7 +193,7 @@ class SourceExclusions(unittest.TestCase):
         url = "https://soundcloud.com/dubplatedealerfuk/song"
         with patch.object(discovery, "_download") as download, \
                 patch.object(discovery, "_full") as full, \
-                patch.object(discovery.urllib.request, "urlopen") as request:
+                patch.object(discovery.urllib.request.OpenerDirector, "open") as request:
             self.assertIsNone(discovery.fetch_thumb("https://images.invalid/a.jpg", url))
             self.assertIsNone(discovery.fetch_by_url(url))
             self.assertIsNone(discovery._page_og_image(url))
