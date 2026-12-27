@@ -476,6 +476,11 @@ again after the move and before disposal, including edits made through an
 open file handle. If installation fails, restoration
 requires a healthy attachment, the original file and a free playlist name.
 A retry can locate the previous file directly and must prove ownership again.
+Removing that playlist while replacement is unresolved preserves the claim,
+manifest row and referenced media. A pending removal also blocks re-export
+of that playlist. Sync checks both claim names for unchanged and removed
+playlists before publishing other changes. These lookups use the exact
+saved spelling even when the new name differs only in case.
 If an installation acknowledgement is lost, both files can remain. SoundBox
 preserves an unverified occupant for review. A destination I/O failure during
 cleanup also stops further publication and leaves evidence for recovery.

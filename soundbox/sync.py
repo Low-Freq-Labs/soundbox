@@ -44,7 +44,7 @@ from .rockbox_media import RockboxMediaError
 from .source_acquisition import SourceContract, SourceAcquisitionError, acquire_source
 from .device_staging import (
     DestinationWriteError, NewFilePublication, PublicationOwnershipLost, copy_stream, destination_io,
-    destination_write_failed, device_output, new_file_output, open_parent, previous_claim, staged_output,
+    destination_write_failed, device_output, new_file_output, open_parent, staged_output,
 )
 from .export_snapshot import source_paths
 from .ipod_export_metadata import freeze_display_rows, frozen_pair
@@ -1169,6 +1169,16 @@ def _captured_export_manifest(target: Path, session: DeviceSession | None, *,
     return manifest.parse(payload)
 
 
+def _playlist_claim_conflict(session: DeviceSession, error: OSError) -> SyncReport:
+    report = SyncReport(dry_run=False, mount_identity=session.mount_identity)
+    if destination_write_failed(error):
+        report.interrupt_cleanup(error)
+    else:
+        report.playlists.append(PlaylistReport(name='Rockbox cleanup',
+            errors=[f'Playlist cleanup stopped: {error}']))
+    return report
+
+
 def run(
     lib: Library,
     selected: list[Playlist],
@@ -1296,7 +1306,13 @@ def run(
     exact_art_sides = tuple(sorted(retained_art_sides, reverse=True))
     selected_keys = {manifest.playlist_key(pl) for pl in selected}
     requested_keys = set(selected_keys) if resume is None else set()
-    for row in managed_files.values():
+    used_playlist_paths = {}
+    saved_paths: dict[str, list[Path]] = {}
+    for path, row in managed_files.items():
+        if row.get('kind') == 'playlist':
+            used_playlist_paths[_destination_key(path)] = row.get('source')
+            if row.get('owned') is True and isinstance(row.get('source'), str):
+                saved_paths.setdefault(row['source'], []).append(Path(path.lstrip('/')))
         row["playlists"] = [
             key for key in (row.get("playlists") or [])
             if key not in selected_keys
@@ -1341,13 +1357,71 @@ def run(
                         f"{_fmt_size(need)} but only {_fmt_size(free)} is free. "
                         f"Delete some tracks from the device or export fewer playlists.")
 
+    playlists_root = target / "Playlists"
+
+    def playlist_destinations(plist: Playlist) -> list[Path]:
+        out_paths: list[Path] = []
+        if layout in ("tree", "both"):
+            out_paths.append(pl_mod.tree_playlist_path(playlists_root, plist.destination_folder_path, plist.name))
+        if layout in ("flat", "both"):
+            out_paths.append(pl_mod.flat_playlist_path(playlists_root, [] if concise_playlists else plist.destination_folder_path, plist.name))
+
+        resolved_paths: list[Path] = []
+        playlist_identity = manifest.playlist_key(plist)
+        for op in out_paths:
+            key = _destination_key(str(op.relative_to(target)))
+            if key in used_playlist_paths and used_playlist_paths[key] != playlist_identity:
+                base = op
+                suffix = hashlib.sha1(playlist_identity.encode("utf-8")).hexdigest()[:6]
+                counter = 1
+                while key in used_playlist_paths and used_playlist_paths[key] != playlist_identity:
+                    token = suffix if counter == 1 else f"{suffix}-{counter}"
+                    op = base.with_name(f"{base.stem}_{token}{base.suffix}")
+                    key = _destination_key(str(op.relative_to(target)))
+                    counter += 1
+            used_playlist_paths[key] = playlist_identity
+            resolved_paths.append(op)
+
+        # Root playlists share one destination in the tree and flat layouts.
+        return list(dict.fromkeys(resolved_paths))
+
+    planned_outputs: dict[int, tuple[list[Path], list[Path]]] = {}
+
+    def plan_batch(start: int) -> None:
+        # Only an exact output spelling can resume a replacement claim.
+        # Destination aliases share a FAT key but hash to different claims.
+        displaced: list[Path] = []
+        outputs: list[Path] = []
+        for index in range(start, len(selected)):
+            playlist = selected[index]
+            key = manifest.playlist_key(playlist)
+            if key not in requested_keys:
+                continue
+            destinations = playlist_destinations(playlist)
+            old = [path for path in saved_paths.get(key, ()) if target / path not in destinations]
+            planned_outputs[index] = destinations, old
+            displaced.extend(old)
+            outputs.extend(path.relative_to(target) for path in destinations)
+        if not dry_run:
+            assert session is not None
+            require_clear_claims(session, displaced, replacement_claim, retirement_claim)
+            require_clear_claims(session, outputs, retirement_claim)
+
     report = SyncReport(dry_run=dry_run)
-    if not dry_run and session is not None:
+    if not dry_run:
+        assert session is not None
         report.mount_identity = session.mount_identity
+        from .playlist_retirement import (
+            PENDING_RETIREMENT, replacement_claim, require_clear_claims, retirement_claim,
+        )
+    try:
+        plan_batch(0)
+    except OSError as error:
+        assert session is not None
+        return _playlist_claim_conflict(session, error)
     report.sanitized_media = sum(
         1 for planned in files.values()
         if planned.removed_embedded_images)
-    playlists_root = target / "Playlists"
     music_root = target / "Music"
 
     if validate_inputs is not None:
@@ -1361,6 +1435,7 @@ def run(
     bytes_copied = 0
     written_dirs: set[Path] = set()  # folders we actually wrote → scoped AppleDouble scrub
 
+    initial_count = len(selected)
     total = len(files)
     if _extension_stream is not None:
         _extension_stream.initialize(lib, selected, files, previous_manifest, target=target, session=session)
@@ -1619,6 +1694,13 @@ def run(
         for path in sorted(copied_paths | already) if path in managed_files)
 
     def stopped_report() -> SyncReport:
+        # A later claim conflict can stop the batch after a sibling installed.
+        if published_new and session is not None and rockbox_media_cache is not None:
+            from .transaction_outcome import record_outcome
+            recovery, prior = prior_publications()
+            record_outcome(session, recovery, 'recovery required',
+                           local_root=rockbox_media_cache.root, local_only=True,
+                           published_playlists={**prior, **published_new})
         report.cancelled = cancelled
         report.written_dirs = written_dirs
         report.playlists = [PlaylistReport(name=plist.display_path,
@@ -1667,11 +1749,6 @@ def run(
             record_outcome(session, Path(f'rockbox-interrupted-{time.time_ns()}'), 'recovery required',
                            error=global_errors[-1], local_root=rockbox_media_cache.root,
                            local_only=True, verified_files=verified)
-            if published_new:
-                recovery, prior = prior_publications()
-                record_outcome(session, recovery, 'recovery required',
-                               local_root=rockbox_media_cache.root, local_only=True,
-                               published_playlists={**prior, **published_new})
         global_errors.append('Device I/O failed. Eject normally and reconnect before retrying.')
         return stopped_report()
 
@@ -1750,11 +1827,6 @@ def run(
             with destination_io(path, 'readback'):
                 require_playlist_entity(path, path.lstat())
 
-    used_playlist_paths = {
-        _destination_key(path): row.get('source')
-        for path, row in managed_files.items() if row.get('kind') == 'playlist'
-    }
-
     def publication_stopped():
         nonlocal cancelled
         if cancellation_enabled() and not user_cancelled():
@@ -1764,6 +1836,16 @@ def run(
                 cancelled = True
                 return True
         return False
+
+    # Include additions accepted during the copy phase before any sibling installs.
+    if len(selected) > initial_count:
+        try:
+            plan_batch(initial_count)
+        except OSError as exc:
+            if destination_write_failed(exc):
+                return interrupted_report(exc)
+            global_errors.append(f"ERROR writing playlists: {exc}")
+            return stopped_report()
 
     for idx, plist in enumerate(selected):
         entries = entries_by_pl[idx]
@@ -1795,45 +1877,34 @@ def run(
             incomplete.add(manifest.playlist_key(plist))
             reason='CANCELLED' if cancelled else 'INCOMPLETE'
             text+=(f'# {reason}: {skipped} track(s) not exported — sync the device to finish\n')
-        out_paths: list[Path] = []
-        if layout in ("tree", "both"):
-            out_paths.append(pl_mod.tree_playlist_path(playlists_root, plist.destination_folder_path, plist.name))
-        if layout in ("flat", "both"):
-            out_paths.append(pl_mod.flat_playlist_path(playlists_root, [] if concise_playlists else plist.destination_folder_path, plist.name))
-
-        resolved_paths: list[Path] = []
         playlist_identity = manifest.playlist_key(plist)
-        for op in out_paths:
-            key = _destination_key(str(op.relative_to(target)))
-            if key in used_playlist_paths and used_playlist_paths[key] != playlist_identity:
-                base = op
-                suffix = hashlib.sha1(playlist_identity.encode("utf-8")).hexdigest()[:6]
-                counter = 1
-                while key in used_playlist_paths and used_playlist_paths[key] != playlist_identity:
-                    token = suffix if counter == 1 else f"{suffix}-{counter}"
-                    op = base.with_name(f"{base.stem}_{token}{base.suffix}")
-                    key = _destination_key(str(op.relative_to(target)))
-                    counter += 1
-            used_playlist_paths[key] = playlist_identity
-            resolved_paths.append(op)
+        destinations, displaced = planned_outputs[idx]
+        if not dry_run:
+            assert session is not None
+            try:
+                require_clear_claims(session, displaced, replacement_claim, retirement_claim)
+                require_clear_claims(session, [op.relative_to(target) for op in destinations], retirement_claim)
+            except OSError as exc:
+                if destination_write_failed(exc):
+                    return interrupted_report(exc)
+                global_errors.append(f"ERROR writing playlist {plist.display_path}: {exc}")
+                return stopped_report()
 
-        # Root playlists share one destination in the tree and flat layouts.
-        for op in dict.fromkeys(resolved_paths):
+        for op in destinations:
             if not dry_run:
                 if publication_stopped():
                     return stopped_report()
-                device_playlist_path = "/" + str(
-                    op.relative_to(target)).replace(os.sep, "/")
+                relative = op.relative_to(target)
+                device_playlist_path = "/" + relative.as_posix()
                 previous_playlist = managed_files.get(
                     device_playlist_path) or {}
+                assert session is not None
                 try:
-                    from .playlist_retirement import PENDING_RETIREMENT
                     if PENDING_RETIREMENT in previous_playlist:
                         raise OSError(f'pending old playlist retirement at {op}; its file was preserved')
                     if previous_playlist and (previous_playlist.get('kind') != 'playlist'
                             or previous_playlist.get('source') != playlist_identity):
                         raise OSError(f"playlist ownership conflict at {op}")
-                    assert session is not None
                     encoded = text.encode("utf-8")
                     digest = hashlib.sha256(encoded).hexdigest()
                     # A missing prior file can only be recreated exclusively.
@@ -1855,15 +1926,7 @@ def run(
                     playlist_stat = None
                     if occupied:
                         if replace_owned:
-                            with destination_io(op, 'claim'), session.parent_fd(op) as (parent, name):
-                                claim = previous_claim(name)
-                                try:
-                                    os.stat(claim, dir_fd=parent, follow_symlinks=False)
-                                except FileNotFoundError:
-                                    pass
-                                else:
-                                    raise OSError(f'Playlist recovery required. Review both {op} and '
-                                                  f'{op.parent / claim} before retrying. Both were preserved.')
+                            require_clear_claims(session, [relative], replacement_claim)
                         proof = (prior_publications()[1].get(device_playlist_path)
                                  if rockbox_media_cache is not None else None)
                         if not isinstance(proof, list) or len(proof) != 4 or proof[0] != playlist_identity:
@@ -2195,7 +2258,9 @@ def resync(
 
     drift = manifest.diff(m, lib, extra)
     drifted_keys = {k for k, *_ in (drift.renamed + drift.moved + drift.changed)}
-    from .playlist_retirement import legacy_flat_playlists
+    from .playlist_retirement import (
+        legacy_flat_playlists, replacement_claim, require_clear_claims, retirement_claim,
+    )
     name_migrations = legacy_flat_playlists(m, wanted)
     drifted_keys.update(name_migrations)
     # Explicit Sync checks current managed inputs; idle diff remains a bounded
@@ -2208,10 +2273,14 @@ def resync(
     expected_profile = NORMALIZED_MEDIA_PROFILE if rockbox_media_cache is not None else "original"
     prior_files = m.get("files") or {}
     prior_paths_by_key: dict[str, set[str]] = {}
+    prior_playlists = {}
     for path, row in prior_files.items():
         if isinstance(row, dict) and row.get("kind") == "track":
             for key in row.get("playlists") or ():
                 prior_paths_by_key.setdefault(key, set()).add(path)
+        elif (isinstance(row, dict) and row.get('kind') == 'playlist'
+                and row.get('owned') is True and isinstance(row.get('source'), str)):
+            prior_playlists[path] = row['source']
     changed_media_paths: set[str] = set()
     changed_art_paths: set[str] = set()
     art_variants = _artwork_variants(
@@ -2238,6 +2307,14 @@ def resync(
             drifted_keys.add(key)
     to_export = [p for p in wanted if manifest.playlist_key(p) in drifted_keys]
     session.revalidate()
+    # The writer may resume an exact replacement. All other rows, including
+    # removals, need clear claims before a changed sibling can publish.
+    replacing = {manifest.playlist_key(playlist) for playlist in to_export}
+    retained = [Path(path.lstrip('/')) for path, key in prior_playlists.items() if key not in replacing]
+    try:
+        require_clear_claims(session, retained, replacement_claim, retirement_claim)
+    except OSError as error:
+        return _playlist_claim_conflict(session, error)
     if not to_export and validate_inputs is not None:
         validate_inputs()
     if not to_export and not removed_keys:

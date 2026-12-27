@@ -1,11 +1,11 @@
 """Rockbox playlist retirement; no media or foreign file ownership."""
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import hashlib
 import os
 from pathlib import Path
 
 from . import playlists, stock_delete
-from .device_staging import claim_descriptor, claim_epoch
+from .device_staging import claim_descriptor, claim_epoch, destination_io, previous_claim
 from .library import Playlist
 from .manifest import playlist_key, require_playlist_owner
 
@@ -83,17 +83,51 @@ def verify_playlist(row: dict, handle: int, original: os.stat_result) -> None:
         raise OSError('Previous playlist changed. The file was preserved.')
 
 
+def retirement_claim(relative: Path) -> Path:
+    token = hashlib.sha256(relative.as_posix().encode()).hexdigest()
+    return Path('.soundbox') / ('playlist-retire-' + token + '.m3u8')
+
+
+def _require_absent(parent: int, claim: Path, relative: Path) -> None:
+    try:
+        with destination_io(claim, 'claim'):
+            os.stat(claim.name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise OSError(f'Playlist recovery required. Review {relative} and {claim} before retrying.')
+
+
+def replacement_claim(relative: Path) -> Path:
+    return relative.with_name(previous_claim(relative.name))
+
+
+def require_clear_claims(session, paths: Sequence[Path], *lookups: Callable[[Path], Path]) -> None:
+    """Probe exact names only, opening each pinned parent once per batch."""
+    groups: dict[Path, list[tuple[Path, Path]]] = {}
+    for relative in paths:
+        for lookup in lookups:
+            claim = lookup(relative)
+            groups.setdefault(claim.parent, []).append((claim, relative))
+    for directory, claims in groups.items():
+        with destination_io(directory, 'claim'):
+            try:
+                with session.parent_fd(claims[0][0]) as (parent, _):
+                    for claim, relative in claims:
+                        _require_absent(parent, claim, relative)
+            except FileNotFoundError:
+                session.revalidate()
+
+
 def retire_playlist(session, relative: Path, row: dict) -> None:
     """Prove the old owned text bytes, then use the guarded entity claim primitive."""
     if (type(row.get('size')) is not int or row['size'] < 0 or not isinstance(row.get('sha256'), str)
             or len(row['sha256']) != 64):
         raise OSError('The old playlist has no exact saved byte proof')
-    token = hashlib.sha256(relative.as_posix().encode()).hexdigest()
-    claim = Path('.soundbox') / ('playlist-retire-' + token + '.m3u8')
+    claim = retirement_claim(relative)
     item = stock_delete.capture(session, relative)
+    require_clear_claims(session, [relative], replacement_claim)
     if item is None:
-        if stock_delete.capture(session, claim) is not None:
-            raise OSError(f'Previous playlist retained at {claim}')
+        require_clear_claims(session, [relative], retirement_claim)
         return
     with session.parent_fd(relative) as (parent, name):
         handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
@@ -106,5 +140,6 @@ def retire_playlist(session, relative: Path, row: dict) -> None:
 
             def verify_claim() -> None:
                 verify_playlist(row, handle, opened)
+                require_clear_claims(session, [relative], replacement_claim)
 
             stock_delete.retire(session, item, claim, before_unlink=verify_claim)

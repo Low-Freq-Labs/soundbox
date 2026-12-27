@@ -96,6 +96,60 @@ class RockboxStreamWriterTests(unittest.TestCase):
         self.assertTrue(first.is_file())
         return first
 
+    def test_late_retirement_conflict_keeps_exact_sibling_retry_evidence(self):
+        self._late_retirement_retry(cached=True)
+
+    def test_late_retirement_retry_without_local_proof_preserves_uncertain_sibling(self):
+        self._late_retirement_retry(cached=False)
+
+    def _late_retirement_retry(self, *, cached):
+        import hashlib
+
+        def export(selected):
+            if cached:
+                return self.run_writer(RockboxExportStream(), selected=selected)
+            return sync.run(self.library, selected, self.target, layout='flat', dry_run=False)
+
+        self.assertTrue(export([self.first, self.second]).publication_complete)
+        baseline = manifest.read_device_manifest(self.target)
+        first = self.target / 'Playlists/First.m3u8'
+        second = self.target / 'Playlists/Second.m3u8'
+        original = first.read_bytes()
+        other_identity = second.stat().st_ino
+        token = hashlib.sha256(b'Playlists/Second.m3u8').hexdigest()
+        claim = self.target / '.soundbox' / f'playlist-retire-{token}.m3u8'
+        write = sync.DeviceSession.atomic_write
+
+        def arrive(session, path, data, **kwargs):
+            result = write(session, path, data, **kwargs)
+            if path.name == first.name:
+                claim.write_bytes(b'disputed')
+            return result
+
+        changed = [replace(self.first, keys=['0', '0']), self.second]
+        with mock.patch.object(sync.DeviceSession, 'atomic_write', arrive):
+            report = export(changed)
+        self.assertFalse(report.publication_complete)
+        self.assertFalse(report.device_write_interrupted)
+        self.assertTrue(any(claim.name in error for item in report.playlists for error in item.errors))
+        self.assertEqual(claim.read_bytes(), b'disputed')
+        installed_bytes = first.read_bytes()
+        self.assertNotEqual(installed_bytes, original)
+        installed = first.stat().st_ino
+        self.assertEqual(second.stat().st_ino, other_identity)
+        self.assertEqual(manifest.read_device_manifest(self.target), baseline)
+
+        claim.rename(self.root / 'retained')
+        retry = export(changed)
+        if cached:
+            self.assertTrue(retry.publication_complete, retry.playlists)
+        else:
+            self.assertFalse(retry.publication_complete)
+            self.assertTrue(any('unowned playlist conflict' in error for error in retry.playlists[0].errors))
+        self.assertEqual(first.stat().st_ino, installed)
+        self.assertEqual(first.read_bytes(), installed_bytes)
+        self.assert_playlist('First', 2)
+
     def test_retry_refuses_changed_predecessor_even_with_matching_playlist(self):
         first = self._interrupt_after_first_playlist(volume_uuid='A')
         original = first.stat()
