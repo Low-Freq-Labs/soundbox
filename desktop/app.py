@@ -4345,40 +4345,15 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
 
     def _close_library_processes(self):
         """Join every helper off the GUI while Qt remains alive for teardown."""
-        from .workers import OneShotTask
+        from .startup import join_cleanup
+        from .startup_preparation import close_helpers
         services = [getattr(self, name, None) for name in ('_cache_process', 'native_reader')]
         services = [service for service in services if service is not None]
         queries = vars(self).get('_browser_queries')
         if queries is not None:
             services.append(queries.service)
-        if not services:
-            return
-
-        def close():
-            for service in services:
-                while True:
-                    try:
-                        service.close()
-                        break
-                    except (OSError, RuntimeError) as exc:
-                        process = service.process if hasattr(service, 'process') else service.worker.process
-                        if process is None or process.poll() is not None:
-                            LOG.warning('Library helper shutdown reported: %s', exc)
-                            break
-                        # A timeout closes admission but retains this actor.
-                        LOG.warning('Waiting for owned library helper: %s', exc)
-
-        class JoinTask(OneShotTask):
-            def cancel(self):
-                # Closing admission cannot cancel the required owned join.
-                pass
-
-        owner = TaskOwner(self)
-        worker = JoinTask(close)
-        owner.adopt(worker)
-        worker.start()
-        owner.drain()
-        owner.deleteLater()
+        if services:
+            join_cleanup(self, lambda: close_helpers(services))
 
     def _start_library_cache(self, lib):
         if getattr(self, "_state_maintenance", False) or getattr(self, '_shutting_down', False):
@@ -4408,8 +4383,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._oneshots = getattr(self, "_oneshots", [])
         self._oneshots.append(w)
         w.done.connect(self._on_library_cache_done)
-        self._cache_tasks.adopt(w, self._finish_library_cache)
-        w.start()
+        if not self._cache_tasks.start(w, self._finish_library_cache):
+            self._on_library_cache_done(w.result)
 
     def _on_library_cache_done(self, result):
         if isinstance(result, Exception):

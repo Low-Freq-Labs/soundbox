@@ -229,6 +229,93 @@ assert startup.window._cache_process.process.poll() is not None
 assert startup.window.native_reader.worker.process.poll() is not None
 ''', area)
 
+    def test_startup_refusal_reports_once_and_closes_unclaimed_services(self):
+        self.probe("""
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QMessageBox
+from desktop.startup import Startup, _Preparation
+
+app = QApplication([])
+startup = Startup(app)
+startup.prepared = SimpleNamespace(claimed=False, close=Mock())
+with patch.object(_Preparation, 'start', side_effect=RuntimeError('launch refused')), \\
+        patch.object(QMessageBox, 'critical') as report, patch('sys.excepthook') as hook:
+    expired = []
+    QTimer.singleShot(4000, lambda: (expired.append(True), app.quit()))
+    startup.start()
+    app.exec()
+assert not expired, 'Startup failed to request shutdown'
+report.assert_called_once_with(None, 'SoundBox could not start', 'launch refused')
+hook.assert_called_once()
+assert startup.stopping and not startup.tasks.pending
+startup.prepared.close.assert_called_once_with()
+assert startup.window is None
+""")
+
+    def test_required_join_runs_once_off_gui_for_refusal_before_or_after_launch(self):
+        self.probe("""
+import threading, time
+from unittest.mock import patch
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+from desktop.startup import join_cleanup, _Preparation
+
+app = QApplication([])
+original = _Preparation.start
+gui = threading.get_ident()
+for launched in (False, True):
+    calls, ticks = [], []
+    def close():
+        calls.append(threading.get_ident())
+        time.sleep(.05)
+    def refuse(worker):
+        if launched:
+            original(worker)
+        raise RuntimeError('launch refused')
+    timer = QTimer()
+    timer.timeout.connect(lambda: ticks.append(True))
+    timer.start(2)
+    with patch.object(_Preparation, 'start', refuse):
+        join_cleanup(app, close)
+    timer.stop()
+    assert len(calls) == 1 and calls[0] != gui, calls
+    assert len(ticks) > 1, ticks
+""")
+
+    def test_refused_cleanup_keeps_dispatching_through_application_quit(self):
+        self.probe("""
+import threading
+from unittest.mock import patch
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+from desktop.startup import join_cleanup, _Preparation
+
+app = QApplication([])
+ack = threading.Event()
+results = []
+
+def close():
+    QTimer.singleShot(0, app, interrupt)
+    results.append(ack.wait(2))
+
+def interrupt():
+    QTimer.singleShot(0, app, ack.set)
+    app.quit()
+
+def start():
+    with patch.object(_Preparation, 'start', side_effect=RuntimeError('refused')):
+        join_cleanup(app, close)
+
+QTimer.singleShot(0, app, start)
+expired = []
+QTimer.singleShot(4000, app, lambda: (expired.append(True), app.quit()))
+app.exec()
+assert not expired
+assert results == [True], results
+""")
+
     def test_prepared_state_refuses_another_area_or_second_consumer(self):
         from unittest import mock
         from desktop.startup_preparation import PreparedStartup

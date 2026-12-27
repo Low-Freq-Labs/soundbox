@@ -66,6 +66,28 @@ class CacheDesktopLifetime(unittest.TestCase):
         self.assertEqual(host._cache_tasks.pending, 0)
         self.assertEqual(host._oneshots, [])
 
+    def test_cache_launch_refusal_releases_owner_and_starts_only_latest_snapshot(self):
+        from desktop.workers import OneShotTask
+        host = self.host()
+        writes = []
+        host._cache_process = SimpleNamespace(available=True, write=lambda lib, *_a, **_k: writes.append(lib))
+        host._on_library_cache_done = mock.Mock()
+        latest = Library({}, [], 'latest')
+        with mock.patch.object(OneShotTask, 'start', side_effect=RuntimeError('cache refused')):
+            try:
+                host._cache_library()
+            except RuntimeError:
+                host._cache_tasks._retire_worker(host._libcache_worker)
+                raise
+        host._on_library_cache_done.assert_called_once()
+        self.assertIsInstance(host._on_library_cache_done.call_args.args[0], RuntimeError)
+        host.lib = latest
+        host._cache_library()
+        self.wait_for(lambda: not host._cache_tasks.pending)
+        self.assertEqual(writes, [latest])
+        self.assertIsNone(host._libcache_worker)
+        self.assertEqual(host._oneshots, [])
+
     def test_unavailable_helper_never_uses_parent_cache_writer(self):
         host = self.host();host._cache_process = SimpleNamespace(available=False)
         with mock.patch('desktop.app.libcache.dump', side_effect=AssertionError('No GUI fallback')):
