@@ -104,7 +104,7 @@ class MetadataTruthValidation(unittest.TestCase):
             self.assertIs(self.w.settings[source_truth.TARGETS],targets)
             self.assertIs(self.w.settings[source_truth.MIGRATION]['order'],order)
             self.assertEqual(self.controller._truth_observed_proof,proof)
-            self.assertEqual(self.controller._migration_error(force_truth=True),'')
+            self.assertEqual(self.controller._migration_error(),'')
         self.assertEqual(fresh_canonical.call_count,5)
         self.assertEqual(len(progress_threads),5)
         self.assertNotIn(gui,progress_threads)

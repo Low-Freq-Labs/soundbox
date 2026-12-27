@@ -209,7 +209,7 @@ _WINDOW_EVENT_TYPES = frozenset((
     QEvent.Quit, QEvent.Resize, QEvent.Show, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick,
     QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.Wheel,
     QEvent.ApplicationActivate, QEvent.ApplicationDeactivate, QEvent.MouseMove,
-    QEvent.ShortcutOverride, QEvent.KeyRelease,
+    QEvent.ShortcutOverride, QEvent.KeyRelease, QEvent.WindowDeactivate,
 ))
 
 
@@ -1928,6 +1928,14 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self.player_bar.resynchronize_transport()
             self.grid_controller.set_current(self.player_bar.current_track(), force=True)
             return super().eventFilter(obj, ev)
+        if (event_type == QEvent.ApplicationDeactivate
+                or (event_type == QEvent.WindowDeactivate and obj is self)
+                # Cocoa can deliver Show before registering the active popup.
+                or (event_type == QEvent.Show and isinstance(obj, QWidget)
+                    and (obj.windowType() == Qt.Popup or obj.isModal()))):
+            for nudge in getattr(self, 'grid_edit_buttons', ())[1:3]:
+                nudge.cancel_hold()
+            self._keyboard_router.release_grid_holds()
         if event_type == QEvent.ApplicationDeactivate:
             self._keyboard_router.release_all()
             self.player_bar.release_input_holds()
@@ -2003,6 +2011,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._keyboard_router.keymap = Keymap(state)
         return True
 
+    def _grid_input_owner(self):
+        bar = self.player_bar
+        return (self._prep_source_occurrence(), bar.current_track(), bar._load_request_token,
+                bar._analysis_generation)
+
     def _dispatch_keyboard_action(self, action):
         if action in NAVIGATION:
             self._navigate_browser_selection(action)
@@ -2018,15 +2031,14 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             # song at key-down: a held key must never start editing the next song.
             operation = action.split('.')[1]
             track_id = pb.current_track()
-            load_request = pb._load_request_token
-            generation = pb._analysis_generation
+            captured = self._grid_input_owner()
             timer = QTimer(self)
             timer.setSingleShot(True)
             def release_grid():
                 timer.stop()
                 timer.deleteLater()
             def repeat_grid():
-                if pb._load_request_token is not load_request or pb._analysis_generation != generation:
+                if self._grid_input_owner() != captured:
                     timer.stop()
                     return
                 focus = QApplication.focusWidget()
@@ -3058,6 +3070,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         for button, operation in zip(self.grid_edit_buttons,
                                      ('downbeat', 'left', 'right', 'double', 'halve')):
             button.clicked.connect(lambda _checked=False, op=operation: self._edit_grid(op))
+        for nudge in self.grid_edit_buttons[1:3]:
+            nudge.capture = self._grid_input_owner
         self.grid_edit_buttons[0].pressed.connect(
             lambda: LOG.info('Grid bar-start button pressed: track=%s', self.player_bar.current_track()))
         self.bpm_value = BpmValue(prep)

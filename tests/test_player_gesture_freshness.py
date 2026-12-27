@@ -183,9 +183,15 @@ class PlayerGestureFreshness(_PlayerFixture, unittest.TestCase):
 
     def test_grid_key_repeat_stops_at_load_reservation_before_track_id_changes(self):
         from desktop.app import MainWindow
+
+        class GridHost(QObject):
+            lib = None
+            _prep_source_occurrence = MainWindow._prep_source_occurrence
+            _grid_input_owner = MainWindow._grid_input_owner
+
         for direction in ('left', 'right'):
             with self.subTest(direction=direction):
-                host = QObject()
+                host = GridHost()
                 host.player_bar, _deck = self.player(False)
                 host._space_should_play = lambda _focus: True
                 host._edit_grid = mock.Mock(return_value=True)
