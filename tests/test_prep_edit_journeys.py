@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import QStandardPaths, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QStandardPaths, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -317,14 +317,35 @@ class NativePrepJourneys(unittest.TestCase):
         prep.add_retry_actions(menu)
         action, = menu.actions()
         with mock.patch.dict(w.settings, {prep_edits.KEY: [{}]}):
+            from shiboken6 import isValid
             invalid = Menu(w)
-            prep.add_retry_actions(invalid)
-            self.assertFalse(invalid.actions())
+            with mock.patch('desktop.app.QMenu', return_value=invalid), mock.patch.object(invalid, 'exec') as show:
+                w._save_retry_menu(w.status_label.rect().center())
+                show.assert_not_called()
+            QCoreApplication.sendPostedEvents(invalid, QEvent.DeferredDelete)
+            self.assertFalse(isValid(invalid))
             with mock.patch.object(prep, '_retry_targets') as retry:
                 action.trigger()
                 retry.assert_not_called()
             self.assertEqual(w.settings[prep_edits.KEY], [{}])
             self.assertIn('attention', w.tag_controller.footer_status_text)
+
+    def test_retry_menu_retires_partial_actions_on_population_failure(self):
+        from shiboken6 import isValid
+        w = self.window
+        created = []
+
+        def fail(menu):
+            created.extend((menu, menu.addAction('Incomplete')))
+            raise RuntimeError('population failed')
+
+        with mock.patch.object(w.prep_controller, 'add_retry_actions', side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, 'population failed'):
+                w._save_retry_menu(w.status_label.rect().center())
+        menu, action = created
+        QCoreApplication.sendPostedEvents(menu, QEvent.DeferredDelete)
+        self.assertFalse(isValid(menu))
+        self.assertFalse(isValid(action))
 
     def test_retry_menu_keyboard_only(self):
         self._restore_double()
@@ -334,14 +355,15 @@ class NativePrepJourneys(unittest.TestCase):
         w.activateWindow()
         label.setFocus(Qt.TabFocusReason)
         self.wait(label.hasFocus)
-        with mock.patch('desktop.app.exec_transient_menu') as execute:
+        from desktop.choices import Menu
+        menu = Menu(w)
+        with mock.patch('desktop.app.QMenu', return_value=menu), mock.patch.object(menu, 'exec') as execute:
             QTest.keyClick(label, Qt.Key_F10, Qt.ShiftModifier)
             execute.assert_called_once()
-            menu, point = execute.call_args.args
+            point, = execute.call_args.args
             self.assertTrue(label.rect().contains(label.mapFromGlobal(point)))
             action, = menu.actions()
             self.assertIn('Retry tempo save', action.text())
-            menu.deleteLater()
 
     def test_retained_failure_remains_visible_after_transient_status_and_restart(self):
         self._restore_double()

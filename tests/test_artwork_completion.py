@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QCoreApplication, QEvent, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QThread, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
@@ -276,6 +276,56 @@ class ArtworkCompletion(unittest.TestCase):
         self.assertGreater(dialog._image.pixelColor(10, 10).blue(), 200)
         window._refresh_model_art.assert_called()
         window._queue_stock_artwork.assert_called_once_with({'1'})
+
+    def test_progress_only_refreshes_status_for_accepted_cache_changes(self):
+        artifact = Path(self.temp.name) / 'presence.wav'
+        artifact.write_bytes(b'fixture')
+        for outcome, scans in (('cover', 1), ('miss', 1), ('failure', 0), ('rejected', 0),
+                               ('stale miss', 0)):
+            with self.subTest(outcome=outcome):
+                window = _Window()
+                self.addCleanup(window.deleteLater)
+                window.lib = library(path=str(artifact))
+                window.art_cache = ArtCache(Path(self.temp.name) / outcome).for_library(window.lib)
+                window._state_repository = SimpleNamespace(writable=True)
+                window._art_worker = None
+                window._art_restart = False
+                window._art_status_timer = QTimer(window)
+                window._art_status_timer.setInterval(60_000)
+                window.player_bar = SimpleNamespace(is_playing=lambda: False)
+                window.overrides = {}
+                window.titles = {}
+                window._background_status_available = lambda: False
+                window._queue_stock_artwork = Mock()
+                window._refresh_info_artwork = Mock()
+                deliveries = []
+                window._refresh_model_art = Mock(side_effect=lambda: deliveries.append(
+                    (QThread.currentThread(), window._art_worker is not None)))
+
+                def fetch(*_args):
+                    if outcome == 'failure':
+                        raise OSError('provider unavailable')
+                    if outcome == 'rejected':
+                        window.art_cache.store_none('1')
+                    return None if outcome in ('miss', 'stale miss') else result('blue')
+
+                provider = SimpleNamespace(fetch_best=fetch)
+                window.providers = SimpleNamespace(allows=lambda _: True, artwork=provider)
+                with patch.object(ArtFillWorker, 'DELAY', 0):
+                    window._start_art_fill()
+                    if outcome == 'stale miss':
+                        # Hold queued notifications until the old cache is detached.
+                        self.assertTrue(window._art_worker.wait(3000))
+                        window.art_cache = ArtCache(Path(self.temp.name) / 'new').for_library(window.lib)
+                    self.settle(lambda: window._art_worker is None)
+                self.assertEqual(deliveries, [(self.app.thread(), True)] * scans)
+                self.assertEqual(window._refresh_model_art.call_count, scans)
+                self.assertEqual(window._refresh_info_artwork.call_count, int(outcome == 'cover'))
+                # The final fallback rebalance still has its own reconciliation.
+                self.assertTrue(window._art_status_timer.isActive())
+                window._art_status_timer.stop()
+                window._flush_art_status()
+                self.assertEqual(window._refresh_model_art.call_count, scans + 1)
 
     def test_production_auto_notification_rejects_old_cache_and_source_aba(self):
         window = _Window()
