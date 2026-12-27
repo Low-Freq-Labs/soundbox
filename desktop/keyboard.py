@@ -206,6 +206,15 @@ class KeyboardRouter:
         self.dispatch = dispatch
         self.held: dict[int, tuple[str, Callable[[], None]]] = {}
 
+    def release_grid_holds(self):
+        releases = {}
+        for physical, (action, release) in tuple(self.held.items()):
+            if action in ('grid.left', 'grid.right'):
+                del self.held[physical]
+                releases[id(release)] = release
+        for release in releases.values():
+            release()
+
     def release_all(self):
         releases = {id(release): release for _action, release in self.held.values()}
         self.held.clear()

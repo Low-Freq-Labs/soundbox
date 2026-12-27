@@ -139,6 +139,45 @@ class BpmValue(QLineEdit):
         super().focusOutEvent(event)
 
 
+class NudgeButton(QToolButton):
+    """Retain the exact deck load for the whole native pointer sequence."""
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.capture = lambda: ()
+        self._pressed_load = None
+        self._cancelled = False
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._pressed_load = self.capture()
+            self._cancelled = False
+        super().mousePressEvent(event)
+
+    def cancel_hold(self):
+        if self._pressed_load is not None:
+            self._cancelled = True
+            self.setDown(False)
+
+    def mouseMoveEvent(self, event):
+        if self._pressed_load is not None and self._pressed_load != self.capture():
+            self.cancel_hold()
+        if not self._cancelled:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            if self._cancelled or self._pressed_load != self.capture():
+                self.setDown(False)
+            self._pressed_load = None
+            self._cancelled = False
+        super().mouseReleaseEvent(event)
+
+    def timerEvent(self, event):
+        if self._pressed_load is not None and self._pressed_load != self.capture():
+            self.cancel_hold()
+        super().timerEvent(event)
+
+
 def grid_edit_buttons(parent=None) -> list[QToolButton]:
     actions = (
         ("downbeat", "Set the first beat of a bar to the current position."),
@@ -149,7 +188,7 @@ def grid_edit_buttons(parent=None) -> list[QToolButton]:
     )
     buttons = []
     for action, description in actions:
-        button = QToolButton(parent)
+        button = NudgeButton(parent) if action in ('left', 'right') else QToolButton(parent)
         button.setObjectName("GridEditButton")
         button.setAccessibleName(description)
         button.setIcon(_grid_icon(action))
