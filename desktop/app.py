@@ -2882,7 +2882,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         outer.addWidget(self._bottom_bar())
         self.status_label.setFocusPolicy(Qt.TabFocus)
         self.status_label.setAccessibleName('Save status and actions')
-        self.status_label.setAccessibleDescription('Press Shift+F10 for available save actions')
+        self.status_label.setAccessibleDescription('When a tempo retry is available, press Shift+F10 for save actions')
         retry_menu = QShortcut(QKeySequence('Shift+F10'), self.status_label)
         retry_menu.setContext(Qt.WidgetShortcut)
         retry_menu.activated.connect(lambda: self._save_retry_menu(self.status_label.rect().center()))

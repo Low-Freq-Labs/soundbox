@@ -71,6 +71,7 @@ class PrepEditController(QObject):
         self._grid_capture_wanted = None
         self._source_attention = {}
         self._parked_endpoints = {}
+        self._unapplied_preparations = {}
         self._grid_capture_tasks.drained.connect(self._start_grid_capture)
 
     def current_grid_owner(self, tid):
@@ -638,8 +639,22 @@ class PrepEditController(QObject):
         return (owner.job_id == job['id'] and prepared == job['prepared']
                 and self._endpoint_bound(job) and self._source_job_current(owner))
 
+    def _permission_refused_before_apply(self, job):
+        # Never infer an untouched request from an error string or a restart.
+        proof = self._unapplied_preparations.get(job['track_id'])
+        if proof is None or job['track_id'] not in self.errors:
+            return False
+        owner, prepared, refused = proof
+        return (refused and owner.job_id == job['id'] and prepared == job['prepared']
+                and self._source_job_current(owner) and not self._job_needs_source_attention(job))
+
     def _refresh_priority(self):
         jobs = self.pending
+        if self._unapplied_preparations:
+            active = {job['track_id']: job['id'] for job in jobs if job['prepared'] is not None}
+            for tid, (owner, _, _) in tuple(self._unapplied_preparations.items()):
+                if active.get(tid) != owner.job_id or not self._source_job_current(owner):
+                    del self._unapplied_preparations[tid]
         if self._parked_endpoints:
             # Only session observations expire. Durable requests and unresolved
             # source results remain with their original owners.
@@ -892,15 +907,15 @@ class PrepEditController(QObject):
             self._status('');self.window._finish_edit_status(quiet=True);return
         if self.retry(obsolete_version_only=True):
             return
-        if self.tags.prep_priority:
-            # Unknown outcomes stay exclusive. Only a fresh pre-write
-            # observation can release an endpoint refusal for this session.
-            selected = next(j for j in self.pending if j['prepared'] is not None and not self._parked(j))
-            if self._job_needs_source_attention(selected) or selected['track_id'] in self.errors:
-                return
-        else:
-            selected = next((j for j in self.pending if not j['error'] and j['track_id'] not in self.errors
-                             and not self._job_needs_source_attention(j)), None)
+        # A permission refusal can yield within prep without giving another
+        # domain the source lane. A possible native result still owns it.
+        selected = next((j for j in self.pending if j['prepared'] is not None
+                         and not self._parked(j) and not self._permission_refused_before_apply(j)), None)
+        if selected is None:
+            selected = next((j for j in self.pending if j['prepared'] is None and not j['error']
+                             and j['track_id'] not in self.errors and not self._job_needs_source_attention(j)), None)
+        elif self._job_needs_source_attention(selected) or selected['track_id'] in self.errors:
+            return
         if selected is None:return
         owned_capture = (self._owned_queue_capture()
             if (type(selected['version']) is int and selected['version'] == 2 and selected['native_ready']
@@ -1071,6 +1086,7 @@ class PrepEditController(QObject):
             return result
         def completed(worker):
             self.busy=False
+            preparation = self._unapplied_preparations.pop(tid, None)
             if owned_capture is not None and (source_owner is None
                     or not self._source_job_current(source_owner)
                     or not grid_admission.capture_current(owned_capture)
@@ -1092,10 +1108,13 @@ class PrepEditController(QObject):
                 self._fail(tid, worker.error)
                 return
             result=worker.result
+            if preparation is not None and (result.get('waiting') or result.get('permission_attention')):
+                owner, prepared, _ = preparation
+                self._unapplied_preparations[tid] = (owner, prepared, bool(result.get('permission_attention')))
             if result.get('permission_attention'):
                 self.errors[tid] = 'Saved library changed; reload before retrying prep edits'
-                self.timer.stop()
                 self._status(self.errors[tid])
+                self.schedule()
                 return
             if result.get('waiting'):
                 self._native_owner_not_before=time.monotonic()+2.0
@@ -1127,7 +1146,9 @@ class PrepEditController(QObject):
                 def native_saved(_ack):
                     self.busy = False
                     self._refresh_priority()
-                    if kind == 'completed':
+                    if kind == 'prepared':
+                        self._unapplied_preparations[tid] = (source_owner, deepcopy(result['prepared']), False)
+                    else:
                         self.state_lane.acknowledge(job['id'], op['id'])
                         fresh = w.lib.tracks_by_id[tid]
                         w.lib.tracks_by_id[tid] = replace(fresh, bpm=f"{result['row']['BPM']/100:.2f}", **result['cue_fields'])

@@ -53,6 +53,9 @@ class SaveStatus:
         lane = tags.tag_state_lane
         try:
             pending = tags.pending
+            if pending and tags.queue_error(presentation=True):
+                self._reset_progress()
+                return 'Saved My Tag assignment needs attention — check the original library before retrying'
             jobs = prep.pending if prep is not None else ()
             counts = Counter(_label(op) for job in jobs for op in job['operations'])
             if pending:

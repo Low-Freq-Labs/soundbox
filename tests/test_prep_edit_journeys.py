@@ -352,6 +352,7 @@ class NativePrepJourneys(unittest.TestCase):
         w = self.window
         label = w.status_label
         self.assertTrue(label.focusPolicy() & Qt.TabFocus)
+        self.assertIn('When a tempo retry is available', label.accessibleDescription())
         w.activateWindow()
         label.setFocus(Qt.TabFocusReason)
         self.wait(label.hasFocus)

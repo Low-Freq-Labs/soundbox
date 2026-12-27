@@ -237,9 +237,10 @@ source authority and never replaces the writer's fresh checks.
 
 When an older version saved a prepared Double or manual BPM request with
 `Unverified grid/audio end bounds`, reopening preserves it. Right-click the footer
-or focus it with Tab and press Shift+F10. Choose **Retry tempo save** for that track. The retained request releases
-the shared lane only after a worker checks recovery and proves the unchanged
-predecessor. Uncertain outcomes continue to reserve the lane. The next accepted
+or focus it with Tab and press Shift+F10. Choose **Retry tempo save** for that track. Only this tempo-endpoint
+refusal releases the shared lane, and only after a worker checks recovery and
+matches the exact native predecessor and grid digest. This observation expires
+on restart. Uncertain outcomes continue to reserve the lane. The next accepted
 grid or cue gesture can resume that exact request before the new operation.
 Setting the existing downbeat retries just that track. Current worker errors,
 changed identities and Analysis Lock still block admission. The source writer

@@ -193,7 +193,10 @@ playlist, tag definition, metadata and USB settings queues for restart. An unres
 grid reserves the source writer. For the retained tempo endpoint refusal only,
 a joined worker can release that reservation after recovery and verification
 of the exact native predecessor and grid digest. This session-only observation
-does not clear the error or grant a write. Later gestures on the same track
+does not clear the error or grant a write. If permission verification refuses
+a request prepared in this session before its first native attempt, another
+prep track can reach its own checks. Other writer domains remain excluded.
+A restored request has no such proof. Later gestures on the same track
 retain their ordered predecessor. Right-clicking the footer offers a scoped
 retry with fresh worker checks. Restart requires a new observation. Quit verifies the complete ordered
 queues against the current repository on a worker and rechecks source ownership,

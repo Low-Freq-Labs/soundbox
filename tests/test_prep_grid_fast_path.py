@@ -296,6 +296,54 @@ class PrepGridFastPath(unittest.TestCase):
         self.make_window()
         return job
 
+    def test_permission_refusal_keeps_reservation_but_allows_other_track_checks(self):
+        from soundbox.state_io import StateChangedError
+        self.close_window()
+        self.jobs[1]['error'] = ''
+        self.initial['settings'][prep_edits.KEY] = deepcopy(self.jobs)
+        self.repository.save(self.initial)
+        w = self.make_window()
+        prep = w.prep_controller
+        tags = w.tag_controller
+        attempts = []
+
+        def capture(_lib, _domains, expected):
+            tid = next(value for key, value in expected.items() if key[-1] == 'track_id')
+            def check():
+                attempts.append(tid)
+                if len(attempts) > 1:
+                    raise StateChangedError('Generated permission refusal')
+            return check
+
+        with mock.patch.object(w.grid_controller, '_requires_authority', True), \
+                mock.patch.object(tags, 'native_permission_intent_required', return_value=True), \
+                mock.patch.object(tags, 'capture_native_permission_intent', side_effect=capture):
+            self.wait(lambda: '7' in prep.errors and not prep.busy, pump=True)
+            self.assertTrue(tags.prep_priority)
+            saved = read_state(self.repository.path)['settings'][prep_edits.KEY]
+            self.assertIsNotNone(saved[0]['prepared'])
+            self.wait(lambda: '8' in prep.errors and not prep.busy, pump=True)
+        self.assertEqual(attempts, ['7', '7', '8'])
+        self.assertTrue(tags.prep_priority)
+        self.assertFalse(self.native.attempted)
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], saved)
+
+        # A restored request may have reached the writer before shutdown.
+        # Another refusal cannot recreate this session's proof.
+        self.close_window()
+        w = self.make_window()
+        prep = w.prep_controller
+        tags = w.tag_controller
+        with mock.patch.object(w.grid_controller, '_requires_authority', True), \
+                mock.patch.object(tags, 'native_permission_intent_required', return_value=True), \
+                mock.patch.object(tags, 'capture_native_permission_intent', side_effect=capture):
+            self.wait(lambda: '7' in prep.errors and not prep.busy, pump=True)
+            prep.pump()
+            self.assertFalse(prep.busy)
+        self.assertEqual(attempts, ['7', '7', '8', '7'])
+        self.assertTrue(tags.prep_priority)
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], saved)
+
     def test_first_set_after_restart_recovers_prepared_double_and_survives_another_restart(self):
         original = self.restore_endpoint_failure()
         self.ready_selection()
