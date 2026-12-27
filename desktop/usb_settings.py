@@ -98,6 +98,7 @@ class UsbSettingsController(QObject):
         self.facts=facts_factory or (lambda dev:device_facts(dev,cached_only=True))
         self.closing=False;self._captures={};self._completed=None;self._active=None
         self._not_before=0.0
+        self._renewing = None
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.timeout.connect(self.pump)
         self.admission=SourceIntentAdmission(self,QUEUE,self._admission_changed,current_owner=self._owner)
         self.ack=SourceQueueAcknowledgement(self,QUEUE)
@@ -264,12 +265,13 @@ class UsbSettingsController(QObject):
             delay=0 if self._completed is not None else max(0,round((self._not_before-monotonic())*1000))
             self.timer.start(delay)
 
-    @staticmethod
-    def _next_job(queue):
+    def _next_job(self, queue, *, present=False):
         """Keep per-volume order while a failed volume awaits explicit retry."""
         blocked = set()
         for index, job in enumerate(queue):
             if job['error']:
+                if present and job['uuid'] not in blocked:
+                    self._attention(job['error'], self._binding(job))
                 blocked.add(job['uuid'])
             elif job['uuid'] not in blocked:
                 return index
@@ -286,9 +288,7 @@ class UsbSettingsController(QObject):
             self._acknowledge();return
         if not self.pending:return
         queue = deepcopy(w.settings.get(QUEUE, []))
-        if queue[0]['error']:
-            self._attention(queue[0]['error'], self._binding(queue[0]))
-        queue = queue[self._next_job(queue):]
+        queue = queue[self._next_job(queue, present=True):]
         if not queue:
             return
         head = queue[0]
@@ -399,30 +399,42 @@ class UsbSettingsController(QObject):
             return False
         captured=self._capture(binding)
         if captured is None:return False
-        # A joined result owns the queue until its own acknowledgement.
-        # Its USB may differ from a failed volume at the front.
+        snapshot, role = binding
+        scope = captured['scope']
+        volume = snapshot.facts.volume_uuid
+
+        def matches(job):
+            return (job['uuid'] == volume and job['role'] == role
+                    and (job['source'], job['source_kind'], job['library_id']) == scope[0])
+
+        # A joined result or renewal owns its local acknowledgement even
+        # when an unrelated volume has an earlier failed intention.
+        if self.ack.pending:
+            owner = self._completed[0][0] if self._completed is not None else self._renewing
+            return owner is not None and matches(owner) and self.ack.retry()
         if self._completed is not None:
-            if not self.ack.pending:
-                return False
-            head = self._completed[0][0]
-        else:
-            head = self.pending[0]
-        snapshot,role=binding;scope=captured['scope']
-        if (head['uuid']!=snapshot.facts.volume_uuid or head['role']!=role
-                or (head['source'],head['source_kind'],head['library_id'])!=scope[0]):return False
-        if self.ack.pending:return self.ack.retry()
-        if self.admission.pending:return self.admission.retry()
-        previous=deepcopy(self.window.settings.get(QUEUE,[]));head=previous[0]
+            return False
+        if self.admission.pending:
+            return any(matches(row) for row in self.admission.rows) and self.admission.retry()
+
+        previous = deepcopy(self.window.settings.get(QUEUE, []))
+        start = next((i for i, row in enumerate(previous) if row['uuid'] == volume), None)
+        if start is None or not matches(previous[start]):
+            return False
+        head = previous[start]
         renewed=[]
-        for job in previous:
-            if any(job[key]!=head[key] for key in ('uuid','role','source','source_kind','library_id')):break
+        for job in previous[start:]:
+            if not matches(job):break
             renewed.append({**job,'device':str(snapshot.target),'token':snapshot.mount_token,
                  'mount_epoch':captured['mount'].mount_epoch,'repository_generation':scope[2],'error':''})
         if not self._guard(renewed[0],captured,check_paths=False):return False
         def committed():
+            self._renewing = None
             for job in renewed:self._captures[job['operation_id']]=captured
             self._not_before=monotonic()+.25;self.schedule()
-        return self.ack.start(previous,[*renewed,*previous[len(renewed):]],committed,
+        self._renewing = head
+        desired = previous[:start] + renewed + previous[start + len(renewed):]
+        return self.ack.start(previous,desired,committed,
             lambda error:self._attention('USB retry NOT saved — '+str(error),binding))
 
     def stop(self):

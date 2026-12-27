@@ -136,6 +136,36 @@ class UsbAutoSettings(unittest.TestCase):
         self.entered.clear()
         return self.attach('USB-B', 'uuid-B', 8)
 
+    def _two_failed_volumes(self):
+        import errno
+        from soundbox.device_staging import DestinationWriteError
+        other = self._failed_head_with_second_usb()
+        controller = self.controller
+        self.failure = DestinationWriteError(errno.EIO, 'second offline')
+        self.assertTrue(controller.enqueue(other, {'device_name': 'Other'}))
+        self.wait(lambda: len(controller.pending) == 2 and all(row['error'] for row in controller.pending)
+                  and self.settled())
+        self.failure = ''
+        fresh = self.attach('USB-B', 'uuid-B', 9)
+        self.window.usb_device_pages.settings_binding = fresh
+        return fresh
+
+    def test_reconnected_second_usb_retries_without_first_after_both_failed(self):
+        fresh = self._two_failed_volumes()
+        controller = self.controller
+        first = controller.pending[0]
+        self.assertTrue(controller.retry(fresh))
+        self.wait(lambda: controller.pending == [first] and self.settled())
+        self.assertEqual(self.written, [{'device_name': 'Other'}])
+        self.assertEqual(read_state(self.window._state_repository.path)['settings'][QUEUE], [first])
+
+    def test_reconnected_second_usb_shows_its_own_error_when_selected(self):
+        fresh = self._two_failed_volumes()
+        attention = self.window.usb_device_pages.set_settings_error
+        attention.reset_mock()
+        self.controller.pump()
+        attention.assert_called_once_with(self.controller.pending[1]['error'], fresh)
+
     def test_reconnected_head_cannot_preempt_another_settings_worker(self):
         other = self._failed_head_with_second_usb()
         controller = self.controller
