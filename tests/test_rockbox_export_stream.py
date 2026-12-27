@@ -162,6 +162,26 @@ class RockboxStreamWriterTests(unittest.TestCase):
         self.assertFalse(report.publication_complete)
         self.assertTrue(any('replaced' in error for row in report.playlists for error in row.errors))
 
+        current = manifest.load(self.target)
+        self.assertFalse(current['files']['/Playlists/First.m3u8']['owned'])
+        self.assertEqual(current['playlists']['first']['sig'], 'partial')
+        identity = first.stat().st_ino
+        retry = self.run_writer(RockboxExportStream(), selected=[self.first, self.second])
+        self.assertFalse(retry.publication_complete)
+        self.assertEqual(first.stat().st_ino, identity)
+        self.assertTrue(any('ownership' in error for row in retry.playlists for error in row.errors))
+
+    def test_later_export_cannot_replace_identical_foreign_playlist(self):
+        self.assertTrue(self.run_writer(RockboxExportStream()).publication_complete)
+        first = self.target / 'Playlists/First.m3u8'
+        foreign = first.with_suffix('.foreign')
+        foreign.write_bytes(first.read_bytes())
+        identity = foreign.stat().st_ino
+        foreign.replace(first)
+        retry = self.run_writer(RockboxExportStream())
+        self.assertFalse(retry.publication_complete)
+        self.assertEqual(first.stat().st_ino, identity)
+
     def test_playlist_stat_eio_after_manifest_flush_does_not_clean_stage(self):
         import errno
         import os

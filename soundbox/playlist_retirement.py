@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from . import playlists, stock_delete
 from .library import Playlist
-from .manifest import playlist_key
+from .manifest import playlist_key, require_playlist_owner
 
 PENDING_RETIREMENT = 'pending_playlist_name_retirement'
 
@@ -72,7 +72,9 @@ def retire_playlist(session, relative: Path, row: dict) -> None:
     with session.parent_fd(relative) as (parent, name):
         handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         try:
-            if item.epoch != stock_delete._epoch(os.fstat(handle)) or item.size != row['size']:
+            opened = os.fstat(handle)
+            require_playlist_owner(row, opened)
+            if item.epoch != stock_delete._epoch(opened) or item.size != row['size']:
                 raise OSError('The old playlist changed; its file was preserved')
             digest = hashlib.sha256()
             while data := os.read(handle, 128 * 1024):

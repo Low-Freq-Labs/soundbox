@@ -264,6 +264,17 @@ class UsbSettingsController(QObject):
             delay=0 if self._completed is not None else max(0,round((self._not_before-monotonic())*1000))
             self.timer.start(delay)
 
+    @staticmethod
+    def _next_job(queue):
+        """Keep per-volume order while a failed volume awaits explicit retry."""
+        blocked = set()
+        for index, job in enumerate(queue):
+            if job['error']:
+                blocked.add(job['uuid'])
+            elif job['uuid'] not in blocked:
+                return index
+        return len(queue)
+
     def pump(self):
         w=self.window
         if self.closing or not self._owner() or self._active or self.admission_pending:return
@@ -274,8 +285,13 @@ class UsbSettingsController(QObject):
         if self._completed is not None:
             self._acknowledge();return
         if not self.pending:return
-        queue=deepcopy(w.settings.get(QUEUE,[]));head=queue[0]
-        if head['error']:self._attention(head['error'],self._binding(head));return
+        queue = deepcopy(w.settings.get(QUEUE, []))
+        if queue[0]['error']:
+            self._attention(queue[0]['error'], self._binding(queue[0]))
+        queue = queue[self._next_job(queue):]
+        if not queue:
+            return
+        head = queue[0]
         captured=self._captures.get(head['operation_id'])
         if captured is None or not self._guard(head,captured):
             self._fail(queue[:1],'USB mount or library session changed; use Retry on the original USB');return
@@ -350,10 +366,12 @@ class UsbSettingsController(QObject):
     def _acknowledge(self):
         batch,result,error,captured=self._completed;w=self.window
         previous=deepcopy(w.settings.get(QUEUE,[]))
-        if previous[:len(batch)]!=batch:
+        start = self._next_job(previous)
+        end = start + len(batch)
+        if previous[start:end] != batch:
             self._attention('USB settings queue changed; saved intentions need review',self._binding(batch[0]));return
-        if error:desired=[{**job,'error':error} for job in previous[:len(batch)]]+previous[len(batch):]
-        else:desired=previous[len(batch):]
+        retained = [{**job, 'error': error} for job in batch] if error else []
+        desired = previous[:start] + retained + previous[end:]
         original_scope=self._scope()
         def current():
             # The joined worker already verified its original USB readback.
@@ -377,10 +395,19 @@ class UsbSettingsController(QObject):
         self.ack.start(previous,desired,committed,failed,current=current)
 
     def retry(self,binding):
-        if self.closing or self.queue_error() or not self.pending:return False
+        if self.closing or self.queue_error() or not self.pending or self._active:
+            return False
         captured=self._capture(binding)
         if captured is None:return False
-        head=self.pending[0];snapshot,role=binding;scope=captured['scope']
+        # A joined result owns the queue until its own acknowledgement.
+        # Its USB may differ from a failed volume at the front.
+        if self._completed is not None:
+            if not self.ack.pending:
+                return False
+            head = self._completed[0][0]
+        else:
+            head = self.pending[0]
+        snapshot,role=binding;scope=captured['scope']
         if (head['uuid']!=snapshot.facts.volume_uuid or head['role']!=role
                 or (head['source'],head['source_kind'],head['library_id'])!=scope[0]):return False
         if self.ack.pending:return self.ack.retry()
@@ -394,7 +421,7 @@ class UsbSettingsController(QObject):
         if not self._guard(renewed[0],captured,check_paths=False):return False
         def committed():
             for job in renewed:self._captures[job['operation_id']]=captured
-            self._completed=None;self._not_before=monotonic()+.25;self.schedule()
+            self._not_before=monotonic()+.25;self.schedule()
         return self.ack.start(previous,[*renewed,*previous[len(renewed):]],committed,
             lambda error:self._attention('USB retry NOT saved — '+str(error),binding))
 

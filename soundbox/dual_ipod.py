@@ -44,7 +44,7 @@ from .ipod_policy import pace_classic_usb as _pace_classic_usb
 from .library import Library, Playlist
 from .transaction_outcome import (RecoveryPayloads, begin_recovery, record_outcome,
                                   resume_completed_payload_retirement, _RETIREMENT)
-from .device_staging import destination_write_failed
+from .device_staging import destination_io, destination_write_failed
 from . import stock_delete
 from .operation_control import (
     checkpoint, cancellation_disabled, CommittedOperationError, OperationCancelled, phase_progress, record_metric,
@@ -2811,6 +2811,28 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
     if conflicts:
         from .dual_recovery import redirect_copies
         plan = redirect_copies(plan, session, conflicts)
+
+    def check_adoptions(*, readback: bool = False) -> None:
+        # Only first-generation adoptions lack an earlier ownership manifest.
+        # Recheck the witnessed file at each catalog boundary. Coarse FAT
+        # timestamps cannot prove bytes, so hash again at terminal readback.
+        for item in plan.file_adoptions:
+            if item.published_entity is None:
+                continue
+            with destination_io(plan.target, 'readback'):
+                live = session.guard(item.relative_path)
+                if readback:
+                    verifier = plan.interrupted_verifier
+                    valid = verifier is not None and verifier.verify(
+                        live, relative_path=item.relative_path, size=item.size,
+                        sha256=item.sha256, published_entity=item.published_entity)
+                else:
+                    info = live.lstat()
+                    valid = stat_mod.S_ISREG(info.st_mode) and item.published_entity == (
+                        info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                if not valid:
+                    raise DualIpodError(f"First export adopted file changed: {item.relative_path}")
+
     songs = IpodSongProgress(len(plan.stock.copies) + len(plan.stock.rewrites)
         + sum(item.kind == 'rockbox-media' for item in plan.media_copies + plan.file_rewrites))
     source_refresh = (admitted, plan) if plan is not admitted and not conflicts else None
@@ -3136,6 +3158,7 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
             plan = replace(plan, stock=bind_partial_reference(plan.stock, reference))
         require_finalization_current()
         if plan.stock.requires_commit:
+            check_adoptions()
             try:
                 stock_result = commit_stock_ipod_sync(
                     plan.stock,
@@ -3258,10 +3281,14 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
             display_publication = display_update.publish(session)
         if not plan.catalog_only:
             require_finalization_current()
-            session.atomic_write(manifest_path, plan.manifest_payload)
+            if any(item.published_entity is not None for item in plan.file_adoptions):
+                session.atomic_write(manifest_path, plan.manifest_payload, before_publish=check_adoptions)
+            else:
+                session.atomic_write(manifest_path, plan.manifest_payload)
             manifest_published = True
             if _sha256(manifest_path) != plan.manifest_digest:
                 raise DualIpodError("Dual manifest failed verification")
+            check_adoptions(readback=True)
         session.revalidate()
     except Exception as original_exc:
         with cancellation_disabled():

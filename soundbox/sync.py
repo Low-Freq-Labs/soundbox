@@ -403,7 +403,7 @@ class DeviceSession:
             nonlocal published
             published = os.fstat(output.fileno())
         with staged_output(destination, self.parent_fd, self.revalidate, replace=replace,
-                           before_publish=before_publish, after_publish=None if replace else capture) as output:
+                           before_publish=before_publish, after_publish=capture) as output:
             output.write(data)
         return published
 
@@ -1831,33 +1831,43 @@ def run(
                     assert session is not None
                     encoded = text.encode("utf-8")
                     digest = hashlib.sha256(encoded).hexdigest()
+                    # A missing prior file can only be recreated exclusively.
+                    # A changed occupant needs independent interruption evidence.
+                    replace_owned = bool(previous_playlist)
                     occupied = False
-                    if not previous_playlist:
+                    if not previous_playlist or 'published_entity' in previous_playlist:
                         with destination_io(op, 'playlist'):
                             try:
-                                op.lstat()
+                                existing = op.lstat()
                             except FileNotFoundError:
-                                pass
+                                replace_owned = False
                             else:
-                                occupied = True
+                                occupied = previous_playlist.get('published_entity') != manifest.playlist_entity(existing)
+                    playlist_stat = None
                     if occupied:
                         proof = (prior_publications()[1].get(device_playlist_path)
                                  if rockbox_media_cache is not None else None)
                         if not isinstance(proof, list) or len(proof) != 4 or proof[0] != playlist_identity:
-                            raise OSError(f"unowned playlist conflict at {op}")
+                            raise OSError(f"unowned playlist conflict at {op} (ownership unverified)")
                         with destination_io(op, 'readback'):
                             current = _verify_playlist_readback(session, op, encoded)
                         if proof != [playlist_identity, *_playlist_entity(current, digest)]:
-                            raise OSError(f"unowned playlist conflict at {op}")
-                        new_entities[op] = _copy_epoch(current)
+                            raise OSError(f"unowned playlist conflict at {op} (ownership unverified)")
+                        playlist_stat = current
                         manifest_precondition['expected_payload'] = manifest_predecessor_payload
                     else:
                         with cancellation_disabled(), destination_io(op, 'playlist'):
-                            playlist_stat = session.atomic_write(op, encoded, replace=bool(previous_playlist))
-                        if playlist_stat is not None and not previous_playlist:
-                            new_entities[op] = _copy_epoch(playlist_stat)
-                            if rockbox_media_cache is not None:
-                                published_new[device_playlist_path] = [playlist_identity, *_playlist_entity(playlist_stat, digest)]
+                            if replace_owned and 'published_entity' in previous_playlist:
+                                def check_owner(path=op, row=previous_playlist):
+                                    with destination_io(path, 'playlist'):
+                                        manifest.require_playlist_owner(row, path.lstat())
+                                playlist_stat = session.atomic_write(op, encoded, before_publish=check_owner)
+                            else:
+                                playlist_stat = session.atomic_write(op, encoded, replace=replace_owned)
+                        if playlist_stat is not None and rockbox_media_cache is not None:
+                            published_new[device_playlist_path] = [playlist_identity, *_playlist_entity(playlist_stat, digest)]
+                    if playlist_stat is not None:
+                        new_entities[op] = _copy_epoch(playlist_stat)
                     playlist_payloads[op] = encoded
                     managed_files[device_playlist_path] = {
                         "kind": "playlist",
@@ -1868,6 +1878,8 @@ def run(
                         "sha256": digest,
                         "playlists": [playlist_identity],
                     }
+                    if playlist_stat is not None:
+                        managed_files[device_playlist_path]['published_entity'] = manifest.playlist_entity(playlist_stat)
                     written_dirs.update(
                         _dirs_up_to(op.parent, playlists_root))
                 except OSError as exc:
@@ -1973,8 +1985,13 @@ def run(
                         if actual_payload is None or manifest.parse(actual_payload) != published_manifest:
                             raise OSError('Rockbox manifest readback did not match the published generation')
                         for playlist_path, expected in playlist_payloads.items():
-                            current = _verify_playlist_readback(session, playlist_path, expected)
-                            require_playlist_entity(playlist_path, current)
+                            try:
+                                current = _verify_playlist_readback(session, playlist_path, expected)
+                                require_playlist_entity(playlist_path, current)
+                            except OSError as error:
+                                if playlist_path in new_entities and error.errno is None and not destination_write_failed(error):
+                                    manifest.disown_playlist(session, actual_payload, playlist_path)
+                                raise
                     report.publication_complete = True
                     record_metric('rockbox_committed_copy_bytes', bytes_copied)
                     if _extension_stream is not None:
@@ -1996,8 +2013,7 @@ def run(
 def _playlist_entity(info: os.stat_result, digest: str) -> tuple[str, int, str]:
     # Mount numbers can change on reconnect. Require the published file ID,
     # creation and modification times, plus an independent exact-byte read.
-    birth = getattr(info, 'st_birthtime_ns', info.st_ctime_ns)
-    return (f'{info.st_ino}:{birth}:{info.st_mtime_ns}', info.st_size, digest)
+    return (manifest.playlist_entity(info), info.st_size, digest)
 
 
 def _verify_playlist_readback(session: DeviceSession, path: Path, expected: bytes) -> os.stat_result:
@@ -2041,6 +2057,8 @@ def _prune_manifest_owned(
             try:
                 with session.parent_fd(path) as (parent, name):
                     try:
+                        if kind == 'playlist' and 'published_entity' in row:
+                            manifest.require_playlist_owner(row, os.stat(name, dir_fd=parent, follow_symlinks=False))
                         os.unlink(name, dir_fd=parent)
                     except FileNotFoundError:
                         pass

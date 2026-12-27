@@ -94,6 +94,19 @@ class CdjExportLaneLifecycle(unittest.TestCase):
         self.assertTrue(plan.closed)
         self.assertNotEqual(lane.value,1000)
 
+    def test_queued_export_stops_before_planning_after_another_writer_fails(self):
+        lane = self.lane()
+        controller = self.controller
+        with mock.patch.object(controller, '_plan') as plan:
+            with mock.patch.object(self.host._device_coordinator, 'owned', return_value=True):
+                controller.kick()
+                self.assertEqual(lane.caption, 'Waiting for USB ownership')
+            self.host._cdj_write_failures = {lane.path: lane.request.identity}
+            controller.kick()
+            plan.assert_not_called()
+        self.assertIsNone(lane.request)
+        self.assertIn('reconnect', lane.caption)
+
     def test_failing_mount_stays_suspended_after_join(self):
         import errno
         from soundbox.device_staging import DestinationWriteError

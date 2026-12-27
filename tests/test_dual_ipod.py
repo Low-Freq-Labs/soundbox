@@ -2886,6 +2886,37 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertEqual(live.stat().st_ino, before.st_ino)
         self.assertNotIn('/' + first.relative_path.as_posix(), device_manifest.load(self.ipod)['files'])
 
+    def _replace_first_adoption_at_publication(self, *, after):
+        selected, first, _ = self._interrupt_first_export()
+        retry = self._plan(selected, preserve_conflicts=True)
+        self.assertEqual(len(retry.file_adoptions), 1)
+        live = self.ipod / first.relative_path
+        foreign = live.with_suffix('.other')
+        foreign.write_bytes(live.read_bytes())
+        identity = foreign.stat().st_ino
+        manifest = device_manifest.manifest_path(self.ipod.resolve())
+        original = DeviceSession.atomic_write
+
+        def publish(session, path, data, **options):
+            if path == manifest and not after:
+                foreign.replace(live)
+            result = original(session, path, data, **options)
+            if path == manifest and after:
+                foreign.replace(live)
+            return result
+
+        with mock.patch.object(DeviceSession, 'atomic_write', publish):
+            with self.assertRaisesRegex(DualIpodError, 'adopted file changed'):
+                commit_dual_ipod_sync(retry)
+        self.assertEqual(live.stat().st_ino, identity)
+        self.assertFalse(manifest.exists())
+
+    def test_first_adoption_rechecked_before_manifest_rename(self):
+        self._replace_first_adoption_at_publication(after=False)
+
+    def test_first_adoption_rechecked_after_manifest_rename(self):
+        self._replace_first_adoption_at_publication(after=True)
+
     def test_first_export_only_recovers_locally_witnessed_publications(self):
         selected, first, second = self._interrupt_first_export()
         # The incomplete journal alone cannot establish ownership of either file.

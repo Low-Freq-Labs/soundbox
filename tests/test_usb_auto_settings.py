@@ -125,6 +125,66 @@ class UsbAutoSettings(unittest.TestCase):
         self.assertEqual(len(self.started), 1)
         self.assertFalse(self.written)
 
+    def _failed_head_with_second_usb(self):
+        import errno
+        from soundbox.device_staging import DestinationWriteError
+        controller = self.controller
+        self.failure = DestinationWriteError(errno.EIO, 'offline')
+        self.assertTrue(controller.enqueue(self.binding, {'device_name': 'First'}))
+        self.wait(lambda: bool(controller.pending and controller.pending[0]['error']) and self.settled())
+        self.failure = ''
+        self.entered.clear()
+        return self.attach('USB-B', 'uuid-B', 8)
+
+    def test_reconnected_head_cannot_preempt_another_settings_worker(self):
+        other = self._failed_head_with_second_usb()
+        controller = self.controller
+        self.release.clear()
+        try:
+            self.assertTrue(controller.enqueue(other, {'device_name': 'Other'}))
+            self.wait(self.entered.is_set)
+            fresh = self.attach('USB-A', 'uuid-A', 9)
+            self.assertFalse(controller.retry(fresh))
+        finally:
+            self.release.set()
+        self.wait(lambda: len(controller.pending) == 1 and self.settled())
+        self.assertTrue(controller.retry(fresh))
+        self.wait(lambda: not controller.pending and self.settled())
+        self.assertEqual(self.written, [{'device_name': 'Other'}, {'device_name': 'First'}])
+
+    def test_nonhead_ack_failure_retries_only_from_its_own_usb_without_rewriting(self):
+        other = self._failed_head_with_second_usb()
+        controller = self.controller
+        failed = controller.pending
+        repository = self.window._state_repository
+        original = repository.commit_patch
+
+        def commit(patch):
+            replacements, _ = patch.edits()
+            if replacements.get(('settings', QUEUE)) == failed:
+                raise OSError('Second USB ACK failure')
+            return original(patch)
+
+        with mock.patch.object(repository, 'commit_patch', side_effect=commit):
+            self.assertTrue(controller.enqueue(other, {'device_name': 'Other'}))
+            self.wait(lambda: bool(controller.ack.error))
+        self.assertFalse(controller.retry(self.binding))
+        self.assertTrue(controller.retry(other))
+        self.wait(lambda: controller.pending == failed and self.settled())
+        self.assertEqual(self.written, [{'device_name': 'Other'}])
+        self.assertEqual(read_state(repository.path)['settings'][QUEUE], failed)
+
+    def test_failed_settings_stay_durable_while_another_usb_completes(self):
+        other = self._failed_head_with_second_usb()
+        controller = self.controller
+        failed = controller.pending[0]
+        self.assertTrue(controller.enqueue(other, {'device_name': 'Other'}))
+        self.wait(lambda: self.written and self.settled() and len(controller.pending) == 1)
+        self.assertEqual(self.written, [{'device_name': 'Other'}])
+        self.assertEqual([job['uuid'] for job, _ in self.started], ['uuid-A', 'uuid-B'])
+        self.assertEqual(read_state(self.window._state_repository.path)['settings'][QUEUE], [failed])
+        self.assertFalse(controller.retry(self.binding))
+
     def test_failed_attachment_cannot_start_settings_recovery(self):
         w = self.window
         dev = str(self.binding[0].target)

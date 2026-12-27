@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,6 +70,17 @@ class CompositePlaylistStatus:
 
     entries: dict[str, tuple[str, ...]]
     changed_keys: frozenset[str]
+
+
+def playlist_entity(info: os.stat_result) -> str:
+    """Bind playlist custody across remounts without depending on st_dev."""
+    birth = getattr(info, 'st_birthtime_ns', info.st_ctime_ns)
+    return f'{info.st_ino}:{birth}:{info.st_mtime_ns}'
+
+
+def require_playlist_owner(row: dict, info: os.stat_result) -> None:
+    if 'published_entity' in row and row['published_entity'] != playlist_entity(info):
+        raise OSError('Playlist ownership changed. The replacement was preserved.')
 
 
 def manifest_path(device_root) -> Path:
@@ -425,6 +437,23 @@ def entry_for(playlist, hidden=frozenset(), removals=None, *,
     if playlist.export_folder_path is not None:
         entry['export_folder_path'] = list(playlist.destination_folder_path)
     return entry
+
+
+def disown_playlist(session: DeviceSession, payload: bytes, path: Path) -> None:
+    """Withdraw only this generation's disputed claim, never a successor's."""
+    current = parse(payload)
+    row = current['files']['/' + path.relative_to(session.target).as_posix()]
+    row['owned'] = False
+    current['playlists'][row['source']]['sig'] = 'partial'
+    current['generation'] += 1
+
+    def check_generation():
+        from .device_staging import destination_io
+        with destination_io(session.target, 'manifest'):
+            if read_device_manifest(session.target, session=session) != payload:
+                raise ManifestPublicationConflict('Playlist ownership changed during readback')
+
+    save(session.target, current, session=session, before_publish=check_generation)
 
 
 def record_export(device_root, playlists, incomplete=(), hidden=frozenset(),

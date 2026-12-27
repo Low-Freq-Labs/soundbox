@@ -257,7 +257,8 @@ class CdjExports(QObject):
         return tuple(output)
 
     def current(self, request):
-        if request is None:return False
+        if request is None or cdj_suspended(self.host, request.identity.path):
+            return False
         if request.volume_uuid:
             current=device_facts(request.identity.path,cached_only=True).volume_uuid
             if current and current!=request.volume_uuid:return False

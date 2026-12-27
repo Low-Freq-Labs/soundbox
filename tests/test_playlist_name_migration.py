@@ -115,6 +115,15 @@ class RockboxPlaylistNameMigration(unittest.TestCase):
         with mock.patch.object(sync, 'run', side_effect=AssertionError('Clean migration repeated')):
             self.assertEqual(sync.resync(self.lib, self.target).playlists, [])
 
+    def test_identical_replacement_is_not_owned_for_retirement(self):
+        replacement = self.old.with_suffix('.other')
+        replacement.write_bytes(self.old_bytes)
+        identity = replacement.stat().st_ino
+        replacement.replace(self.old)
+        report = sync.resync(self.lib, self.target)
+        self.assertTrue(report.playlists[0].errors)
+        self.assertEqual(self.old.stat().st_ino, identity)
+
     def test_same_size_user_edit_to_owned_old_file_is_kept_with_attention(self):
         changed = bytearray(self.old_bytes); changed[-1] ^= 1; self.old.write_bytes(changed)
         with mock.patch('soundbox.playlist_retirement.stock_delete.retire',
