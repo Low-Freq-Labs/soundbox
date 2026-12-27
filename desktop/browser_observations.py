@@ -44,6 +44,16 @@ class BrowserObservations(QObject):
             self.requested = True
             self.timer.start(0)
 
+    def rows_changed(self):
+        """Editing display values does not change the library's file inventory."""
+        scope = self._scope()
+        if self.imported is not self.window.imported or self.scope is None or self.scope[-1] != scope[-1]:
+            self.schedule()
+        elif self.imported and self.scope != scope:
+            # A canonical save invalidates menu hints. Refresh imports without
+            # bringing forward the next whole-library check.
+            self.schedule(idle=True)
+
     def _observe_idle(self):
         self.idle_ticks += 1
         if (not self.closed and (self.window.imported or (self.window.lib and self.idle_ticks >= 10)) and not self.requested

@@ -146,6 +146,9 @@ int main(void) {
     } else if (errno != ENOENT) return refuse("The installation path could not be checked.");
     int running = processes_closed();
     if (running == 1) return refuse("Quit Soundbox normally and wait for its background work to finish, then run the installer again.");
-    if (running < 0) return refuse("Could not prove Soundbox and its helpers are closed. Quit Soundbox normally, then retry.");
+    if (running < 0)
+        return refuse("Could not prove Soundbox and its helpers are closed. "
+                      "Some process information or app metadata was unavailable. "
+                      "This can include another app. Save your work, quit open apps normally, then retry.");
     return 0;
 }

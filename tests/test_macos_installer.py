@@ -322,6 +322,8 @@ int main(int argc, char **argv) {{
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('Could not prove Soundbox', result.stderr)
+                    self.assertIn('process information', result.stderr)
+                    self.assertNotIn('Quit Soundbox normally', result.stderr)
     def test_existing_foreign_app_or_symlink_is_refused(self):
         self.fixture_bundle(self.target)
         (self.target / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': 'foreign'}))
@@ -375,6 +377,8 @@ int main(int argc, char **argv) {{
             result = self.check(process.pid)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('Could not prove Soundbox', result.stderr)
+            self.assertIn('another app', result.stderr)
+            self.assertNotIn('Quit Soundbox normally', result.stderr)
             metadata.unlink()
             metadata.write_bytes(plistlib.dumps({'CFBundleIdentifier': 'foreign'}))
             result = self.check(process.pid)

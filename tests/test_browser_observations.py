@@ -42,6 +42,83 @@ class BrowserHints(unittest.TestCase):
             QTest.qWait(1)
         self.assertTrue(predicate())
 
+    def invalidate(self, ids):
+        from desktop.app import MainWindow
+        w = self.window
+        w._browser_observations = self.owner
+        w._row_cache = {}
+        w._cache_gen = 0
+        w._schedule_artists_refresh = lambda changed: None
+        w._warm_timer = mock.Mock()
+        MainWindow._invalidate_rows(w, ids)
+
+    def settle(self):
+        self.until(lambda: not self.owner.requested and not self.owner.owner.pending)
+
+    def test_row_edits_preserve_external_file_checks_and_pending_results(self):
+        from soundbox.file_locations import is_missing
+        path = self.root / 'returning.wav'
+        self.window.lib.tracks_by_id = {'track': SimpleNamespace(path=path)}
+        self.window.table = QFrame(self.window)
+        self.window.table.viewport = lambda: self.window.table
+        self.owner.poll.stop()
+        self.owner.schedule()
+        self.settle()
+        self.assertEqual(self.window.table.missing_tracks, {'track'})
+        path.write_bytes(b'present')
+        with mock.patch('desktop.browser_observations.is_missing', wraps=is_missing) as check:
+            for _ in range(10):
+                self.invalidate(['track'])
+                self.settle()
+                check.assert_not_called()
+                self.owner._observe_idle()
+            self.settle()
+            check.assert_called_once_with(path)
+        self.assertFalse(self.window.table.missing_tracks)
+
+        entered, release = threading.Event(), threading.Event()
+
+        def held(audio):
+            entered.set()
+            if not release.wait(3):
+                raise RuntimeError('Generated observation timed out')
+            return True
+
+        with mock.patch('desktop.browser_observations.is_missing', side_effect=held) as check:
+            try:
+                self.invalidate(None)
+                self.until(entered.is_set)
+                self.invalidate(['track'])
+            finally:
+                release.set()
+                self.settle()
+            check.assert_called_once_with(path)
+        self.assertEqual(self.window.table.missing_tracks, {'track'})
+
+    def test_row_edits_refresh_stale_menu_hints_and_changed_inventories(self):
+        path = self.root / 'native.wav'
+        self.window.lib.tracks_by_id = {'native': SimpleNamespace(path=path)}
+        self.owner.poll.stop()
+        self.owner.schedule()
+        self.settle()
+        self.window._state_repository.generation += 1
+        self.assertFalse(self.owner.missing())
+        with mock.patch('desktop.browser_observations.is_missing', return_value=True) as check:
+            self.invalidate(['native'])
+            self.settle()
+            self.assertEqual(self.owner.missing(), {'b'})
+            check.assert_not_called()
+            self.window.imported = {'c': {'path': str(self.root / 'gone.wav')}}
+            self.invalidate(['c'])
+            self.settle()
+            self.assertEqual(self.owner.missing(), {'c'})
+            check.assert_called_once_with(path)
+            check.reset_mock()
+            self.window.lib.source_library_id = 'new'
+            self.invalidate(['native'])
+            self.settle()
+            check.assert_called_once_with(path)
+
     def test_native_browser_marker_clears_after_the_audio_returns(self):
         path = self.root / 'native.wav'
         self.window.lib.tracks_by_id = {'native': SimpleNamespace(path=path)}
