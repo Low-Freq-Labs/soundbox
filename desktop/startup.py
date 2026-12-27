@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QElapsedTimer, QLockFile, QObject, QRectF, QStandardPaths, QThread, QTimer, Qt
+from PySide6.QtCore import QElapsedTimer, QLockFile, QMetaObject, QObject, QRectF, QStandardPaths, QThread, QTimer, Qt
 from PySide6.QtGui import QCursor, QPainter
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
@@ -79,7 +79,7 @@ def join_cleanup(parent, operation):
     loop = QEventLoop()
     with ThreadPoolExecutor(max_workers=1) as executor:
         future = executor.submit(operation)
-        future.add_done_callback(lambda _: QTimer.singleShot(0, loop, loop.quit))
+        future.add_done_callback(lambda _: QMetaObject.invokeMethod(loop, 'quit', Qt.QueuedConnection))
         loop.exec(QEventLoop.ExcludeUserInputEvents)
         # Quit can interrupt exec while a helper still needs GUI delivery.
         while not future.done():
@@ -202,7 +202,7 @@ class Startup(QObject):
 
     def _request_quit(self):
         # aboutToQuit drains the owner. Let the reporting worker retire first.
-        QTimer.singleShot(0, self, self.application.quit)
+        QMetaObject.invokeMethod(self.application, 'quit', Qt.QueuedConnection)
 
     def _finish_window(self):
         if self.stopping or self.window is None:
