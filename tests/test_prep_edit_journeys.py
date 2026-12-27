@@ -211,6 +211,136 @@ class NativePrepJourneys(unittest.TestCase):
         self.open_window()
         return job
 
+    def test_prep_capacity_rejection_leaves_cue_and_keyboard_previews_unchanged(self):
+        w = self.window
+        panel = w.player_bar.cue_panel
+        before = list(w.player_bar.wave._beat_times)
+        lane = w.prep_controller.state_lane
+        with mock.patch.object(lane, 'occupancy', return_value=({'logical-2': 2048}, 0)):
+            release = w._dispatch_keyboard_action('grid.right')
+            release()
+            self.assertIn('2,048 operations', w.status_label.toolTip())
+            self.assertEqual(w.player_bar.wave._beat_times, before)
+            self.assertIsNone(panel._cues['hot'][0])
+            self.assertTrue(panel.hot_slots[0].isEnabled())
+            QTest.mouseClick(panel.hot_slots[0], Qt.LeftButton)
+            self.assertIsNone(panel._cues['hot'][0])
+            self.assertFalse(lane.pending)
+            w._set_status_text('Ready')
+            self.assertIn('Change rejected', w.status_label.text())
+            self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [])
+        QTest.mouseClick(panel.hot_slots[0], Qt.LeftButton)
+        self.settle()
+        self.assertIsNotNone(panel._cues['hot'][0])
+        self.assertNotIn('Change rejected', w.tag_controller.footer_status_text)
+
+    def test_new_endpoint_refusal_requires_observation_before_yielding_without_restart(self):
+        from soundbox.rekordbox_write import WriteProofError
+        job = self._restore_double()
+        w = self.window
+        prep = w.prep_controller
+        self.assertTrue(prep.retry())
+        self.wait(lambda: not prep.busy and not prep.admission_pending)
+        before = self.dat_path.read_bytes()
+        with mock.patch.object(grid_store.PilotGridStore, 'apply',
+                               side_effect=WriteProofError(job['error'])) as apply:
+            prep._native_owner_not_before = 0
+            prep.schedule()
+            self.wait(lambda: apply.called and not prep.busy and not prep.admission_pending)
+            self.wait(lambda: not w.tag_controller.prep_priority and not prep.busy)
+            self.assertEqual(apply.call_count, 1)
+        self.assertEqual(self.dat_path.read_bytes(), before)
+        pending, = read_state(self.repository.path)['settings'][prep_edits.KEY]
+        self.assertEqual(pending['prepared'], job['prepared'])
+        self.assertEqual(pending['error'], job['error'])
+        self.assertTrue(prep._parked(prep.pending[0]))
+        self.assertTrue(prep.retry())
+        self.settle()
+        self.assertEqual(grid.read_grid(self.dat_path.read_bytes())[0].tempo, 18000)
+
+    def test_reconciliation_overrides_retry_and_departure_retires_only_observation(self):
+        from dataclasses import replace
+        from desktop.choices import Menu
+
+        job = self._restore_double()
+        w = self.window
+        prep = w.prep_controller
+        owner = prep._source_job_owner(job)
+        prep._native_owner_not_before = 0
+        prep.schedule()
+        self.wait(lambda: not w.tag_controller.prep_priority and not prep.busy)
+        self.assertTrue(prep._parked_endpoints)
+        menu = Menu(w)
+        prep.add_retry_actions(menu)
+        action, = menu.actions()
+        with mock.patch.object(w.lib, 'source_binding_issues', {job['track_id']: 'ambiguous'}):
+            self.assertFalse(prep.retry_endpoint(owner, job['prepared']))
+            self.assertNotIn('right-click', w.tag_controller.footer_status_text)
+        with mock.patch.object(prep, 'busy', True):
+            self.assertFalse(prep.retry_endpoint(owner, job['prepared']))
+        key = prep._attention_key(owner)
+        prep._source_attention[key] = (owner, None, 'unpublished')
+        self.assertIn('Reconciliation required', w.tag_controller.footer_status_text)
+        self.assertNotIn('right-click', w.tag_controller.footer_status_text)
+        blocked = Menu(w)
+        prep.add_retry_actions(blocked)
+        self.assertFalse(blocked.actions())
+        action.trigger()
+        self.assertFalse(prep.busy)
+        previous = w.lib
+        w.lib = replace(previous, source_library_id='another-library')
+        try:
+            prep._refresh_priority()
+            self.assertTrue(w.tag_controller.prep_priority)
+            self.assertFalse(prep._parked_endpoints)
+            self.assertNotIn('Reconciliation required', w.tag_controller.footer_status_text)
+            self.assertNotIn('right-click', w.tag_controller.footer_status_text)
+            self.assertFalse(prep.retry_endpoint(owner, job['prepared']))
+            copied_owner = prep._source_job_owner(job)
+            self.assertTrue(prep._source_job_current(copied_owner))
+            self.assertFalse(prep.retry_endpoint(copied_owner, job['prepared']))
+            copied = Menu(w)
+            prep.add_retry_actions(copied)
+            self.assertFalse(copied.actions())
+            self.assertIn(key, prep._source_attention)
+        finally:
+            w.lib = previous
+        self.assertIn('Reconciliation required', w.tag_controller.footer_status_text)
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [job])
+
+    def test_retained_failure_remains_visible_after_transient_status_and_restart(self):
+        self._restore_double()
+        for attempt in range(2):
+            if attempt:
+                self.close_window()
+                self.repository = StateRepository(self.root/'app/library.json')
+                self.open_window()
+            w = self.window
+            w._set_status_text('Ready')
+            self.assertIn('Generated', w.status_label.text())
+            self.assertIn('Unverified grid/audio end bounds', w.status_label.text())
+            self.assertIn('BPM 1', w.status_label.toolTip())
+        from desktop.choices import Menu
+        prep = w.prep_controller
+        before = self.dat_path.read_bytes()
+        prep._native_owner_not_before = 0
+        prep.schedule()
+        self.wait(lambda: not w.tag_controller.prep_priority and not prep.busy)
+        self.assertEqual(self.dat_path.read_bytes(), before)
+        self.assertTrue(read_state(self.repository.path)['settings'][prep_edits.KEY][0]['error'])
+        completed = []
+        self.assertTrue(w.tag_controller.run_playlist_job(lambda: True, lambda worker: completed.append(worker.result)))
+        self.wait(lambda: completed == [True])
+        menu = Menu(w)
+        prep.add_retry_actions(menu)
+        action, = menu.actions()
+        self.assertIn('Retry tempo save', action.text())
+        action.trigger()
+        self.settle()
+        self.assertEqual(grid.read_grid(self.dat_path.read_bytes())[0].tempo, 18000)
+        w._set_status_text('Ready')
+        self.assertNotIn('bounds', w.status_label.text())
+
     def test_cold_prepared_double_and_ready_assignment_drain_with_new_cues(self):
         from copy import deepcopy
         from threading import Event

@@ -16,6 +16,20 @@ order while physical writes serialize. RAM feedback never means durable success.
 | Tag Quit | Explicit Quit finishes active work and healthy RAM admission, then freshly verifies the retained durable tag queue on an ordered checkpoint. It starts no further tag assignment transaction. New tag/prep gestures cancel that tag Quit. Unsaved RAM failures remain attention. |
 | Devices and other domains | Their existing separate leases, guarded publication, safe cancellation and recovery remain in force. Desktop transport does not acquire device ownership or native write permission. |
 
+The footer distinguishes edits awaiting local storage from the local queue.
+Counts refer to operations, including each cue and tempo change. Hover over
+the footer for the complete message. The elapsed time starts when work is
+observed in this session and resets after verified library acknowledgement.
+An idle minute without progress prompts a source and storage check. Active
+writes and readback confirmations keep their own status. A failed save takes
+precedence over ordinary activity, including after reopening.
+
+The footer warns as My Tags approaches 256 assignments, including clicks
+still waiting for local storage. Prep tracks have a separate limit of 256,
+with 2,048 operations per track. Deferred long-grid preparation checks the
+128-task lane limit. A rejected gesture must be repeated after space opens.
+Previously accepted intentions remain queued.
+
 The isolated Cocoa regression holds tag admission, source mutation, readback and
 canonical ACK separately. At every boundary it loads another generated song,
 operates existing cues, Session CUE and Play/Pause by pointer and keyboard, seeks

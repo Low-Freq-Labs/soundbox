@@ -138,6 +138,9 @@ class TagEditController(TagAssignmentIntents, QObject):
         self._state_commit_token = None
         self._source_ack_tokens=set()
         self.foreground_waiting = False
+        from .save_status import SaveStatus
+        self.save_status = SaveStatus(self)
+        self.saved.connect(self.save_status.acknowledged)
         self._init_tag_intents(intent_owner if intent_owner is not None else
             parent if parent is not None and hasattr(parent, 'settings') and hasattr(parent, '_save_state') else None)
 
@@ -184,7 +187,7 @@ class TagEditController(TagAssignmentIntents, QObject):
     @property
     def footer_status_text(self):
         """Routine metadata and canonical checkpoints stay in background controls."""
-        return self._update_status_text(include_metadata=False)
+        return self.save_status.text() or self._update_status_text(include_metadata=False)
 
     def _update_status_text(self, *, include_metadata):
         if include_metadata and self.state_commit_owned:return 'Saving song details…'
@@ -776,7 +779,9 @@ class TagEditController(TagAssignmentIntents, QObject):
             recovered.add(job['library_id'])
 
     def reason(self, selected_ids) -> str:
-        if self.queue_error():return self.queue_error()
+        invalid = self.queue_error(presentation=True)
+        if invalid:
+            return invalid
         asynchronous = self.tag_state_lane.enabled
         if self.tag_state_lane.error:return 'My Tag save needs attention — ' + self.tag_state_lane.error
         if self.pending and (not asynchronous or self.pending[0]['error'] or self._tag_ack_conflict):
@@ -849,7 +854,7 @@ class TagEditController(TagAssignmentIntents, QObject):
         result = []
         requests = ([restore_request(job['request']) for job in self.pending
                      if self._tag_source_current(job)] if self._tag_intent_owner is not None
-                    and not self.queue_error() else [self._pending] if self._pending else [])
+                    and not self.queue_error(presentation=for_display) else [self._pending] if self._pending else [])
         requests.extend(self.tag_state_lane.requests())
         projected = {}
         for request in requests:

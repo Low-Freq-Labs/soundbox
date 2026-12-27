@@ -2880,6 +2880,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         outer.addWidget(self.body_stack, 1)
 
         outer.addWidget(self._bottom_bar())
+        self.status_label.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.status_label.customContextMenuRequested.connect(self._save_retry_menu)
 
     def _browser_body(self):
         """Resize the shared playlist/device column without collapsing either pane."""
@@ -3284,6 +3286,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                                assignment_reasons={tag.tag_id:self.tag_definition_controller.assignment_reason(
                                    tag.tag_id,tag.source_uuid) for tag in tags})
         self._sync_edit_status()
+
+    def _save_retry_menu(self, point):
+        menu = QMenu(self)
+        self.prep_controller.add_retry_actions(menu)
+        exec_transient_menu(menu, self.status_label.mapToGlobal(point))
 
     def _sync_edit_status(self):
         if not hasattr(self, 'status_label'):

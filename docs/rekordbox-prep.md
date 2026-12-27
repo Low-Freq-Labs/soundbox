@@ -236,7 +236,10 @@ persisting the resolved operation. A captured UI eligibility reason grants no
 source authority and never replaces the writer's fresh checks.
 
 When an older version saved a prepared Double or manual BPM request with
-`Unverified grid/audio end bounds`, reopening preserves it. The next accepted
+`Unverified grid/audio end bounds`, reopening preserves it. Right-click the footer
+and choose **Retry tempo save** for that track. The retained request releases
+the shared lane only after a worker checks recovery and proves the unchanged
+predecessor. Uncertain outcomes continue to reserve the lane. The next accepted
 grid or cue gesture can resume that exact request before the new operation.
 Setting the existing downbeat retries just that track. Current worker errors,
 changed identities and Analysis Lock still block admission. The source writer

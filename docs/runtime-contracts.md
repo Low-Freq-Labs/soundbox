@@ -189,8 +189,13 @@ Deferred full checkpoints during prep Quit preserve the canonical prep leaf or
 absence under the checkpoint's original revision, while saving unrelated curation.
 
 Window close and Command-Q can leave validated idle analysis, conversion, import,
-playlist, tag definition, metadata and USB settings queues for restart. A prepared
-grid may reserve the source writer indefinitely. Quit verifies the complete ordered
+playlist, tag definition, metadata and USB settings queues for restart. An unresolved prepared
+grid reserves the source writer. For the retained tempo endpoint refusal only,
+a joined worker can release that reservation after recovery and verification
+of the exact native predecessor and grid digest. This session-only observation
+does not clear the error or grant a write. Later gestures on the same track
+retain their ordered predecessor. Right-clicking the footer offers a scoped
+retry with fresh worker checks. Restart requires a new observation. Quit verifies the complete ordered
 queues against the current repository on a worker and rechecks source ownership,
 runtime values and active writers before closing. Unregistered metadata also
 requires a matching import and unchanged track and binding evidence. Verification

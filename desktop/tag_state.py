@@ -62,11 +62,15 @@ class TagStateLane(QObject):
             and self._bindings(row['ids'], getattr(c._tag_intent_owner, 'lib', lib)) == row['bindings'])
 
     def admit(self, job, request, assignment, ids):
-        if len(self.queue) + len(self.controller.pending) >= 256 or self.failed:
+        if len(self.queue) + len(self.controller.pending) >= 256:
+            self.controller.save_status.reject('My Tags', 'My Tags queue full (256 assignments)')
+            return False
+        if self.failed:
             return False
         row = dict(job=job, request=request, assignment=assignment, ids=tuple(ids),
                    bindings=self._bindings(ids), epoch=self.controller._tag_state_epoch())
         self.queue.append(row)
+        self.controller.save_status.accept('My Tags')
         self.controller.changed.emit()
         self.schedule()
         return True
