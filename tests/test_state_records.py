@@ -375,6 +375,28 @@ class SongStateRecords(unittest.TestCase):
                     self.assertEqual(files(root), before)
                     self.assertEqual(read_state(path), values(1))
 
+    def test_repeated_record_validates_once_but_counts_and_detaches_each_entry(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'library.json'
+            job = dict(id='same', grid=result(rows=80)['beats'])
+            incoming = {'settings': {'pending_prep_edits': [job, copy.deepcopy(job)]}}
+            StateRepository(path).save(incoming)
+            physical = json.loads(path.read_bytes())
+            entries = physical['records']['pending_prep_edits']['entries']
+            self.assertEqual(entries[0][1], entries[1][1])
+            budget = len(state_records.encode(incoming))
+            with (mock.patch.object(state_records, 'MAX_BYTES', budget),
+                  mock.patch.object(state_records, 'encode', wraps=state_records.encode) as encode):
+                expanded, _, _ = state_records.expand(path, copy.deepcopy(physical))
+            self.assertEqual(expanded, incoming)
+            self.assertEqual(encode.call_args_list.count(mock.call(job)), 1)
+            first, second = expanded['settings']['pending_prep_edits']
+            first['grid'][0][0] = 99
+            self.assertEqual(second, job)
+            with mock.patch.object(state_records, 'MAX_BYTES', budget - 1):
+                with self.assertRaisesRegex(ValueError, 'state exceeds'):
+                    state_records.expand(path, copy.deepcopy(physical))
+
     def test_completing_head_and_reordering_queue_reuses_untouched_song_records(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / 'library.json'
