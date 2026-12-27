@@ -310,12 +310,17 @@ def _replace_verified(parent: int, name: str, temporary: str, handle: int,
             _rename_new(parent, name, claim)
             record_metric('device_claim_renames')
 
-        def require_claim() -> None:
+        def require_claim() -> os.stat_result:
             revalidate()
             moved = os.fstat(old)
             if (not _owned(parent, claim, old) or moved.st_size != before.st_size
                     or moved.st_mtime_ns != before.st_mtime_ns):
                 raise OSError(f'Previous file changed during publication at {claim}')
+            verify(old, before)
+            revalidate()
+            if claim_epoch(os.fstat(old)) != claim_epoch(moved) or not _owned(parent, claim, old):
+                raise OSError(f'Previous file changed during verification at {claim}')
+            return moved
 
         try:
             with destination_io(None, 'rename'):
@@ -335,10 +340,9 @@ def _replace_verified(parent: int, name: str, temporary: str, handle: int,
             except OSError as restore:
                 raise OSError(restore.errno, f'Previous file retained at {claim}') from error
             raise
-        if not _owned(parent, name, handle):
+        moved = require_claim()
+        if not _owned(parent, name, handle) or not unlink_unchanged_claim(parent, claim, old, moved):
             raise OSError(f'Publication changed. Previous file retained at {claim}')
-        require_claim()
-        os.unlink(claim, dir_fd=parent)
 
 
 class DestinationWriteError(OSError):

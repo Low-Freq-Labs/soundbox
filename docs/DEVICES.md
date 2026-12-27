@@ -247,8 +247,13 @@ outputs; it does not rewrite the desktop original. Existing device-owned playbac
 history and unknown native fields remain intact.
 
 A destination I/O failure while staging new, unindexed stock tracks stops
-publication and retains the executing recovery plan. A verified empty setup
-can remain. After replacements begin, rollback and reconciliation still apply.
+publication and retains the executing recovery plan. This includes checking
+free space, applying file metadata, capturing ownership and sealing a partial
+export after cancellation. Unsupported FAT metadata remains optional. A
+first export can retain its signed empty catalog and unindexed artwork.
+If a catalog rename loses its acknowledgement, the populated catalog may
+already be present. Preserve the journal and verify the actual generation
+on reconnect. Earlier media replacements still require reconciliation.
 
 Managed media/artwork is staged and checked before `iTunesDB` publishes. Native
 artwork links, bounded format records and opaque bytes belong to that device;
@@ -458,10 +463,17 @@ claim only while the same manifest generation is still present. A later
 export can recreate a missing playlist exclusively. An occupant at a
 disputed path still blocks export.
 
+When a playlist leaves the managed library, SoundBox checks its saved length,
+digest and any recorded file identity before claiming it for removal. A
+changed playlist or an unresolved claim stops cleanup before orphaned media
+is removed. The prior manifest remains available for reconciliation.
+
 For a standalone Rockbox replacement, SoundBox checks the prior file against
 its manifest entry and moves it to a reserved `.previous` name before installing
 the flushed playlist. Older entries require the saved size and digest. Both
-moves require exclusive rename support. If installation fails, restoration
+moves require exclusive rename support. SoundBox checks the claimed bytes
+again after the move and before disposal, including edits made through an
+open file handle. If installation fails, restoration
 requires a healthy attachment, the original file and a free playlist name.
 A retry can locate the previous file directly and must prove ownership again.
 If an installation acknowledgement is lost, both files can remain. SoundBox

@@ -1,4 +1,7 @@
+import errno
+import os
 import tempfile
+from unittest import mock
 import unittest
 from pathlib import Path
 from urllib.parse import quote
@@ -30,10 +33,133 @@ class TestResync(unittest.TestCase):
     def _music(self):
         return sorted(p.name for p in (self.dev / "Music").glob("*/*") if p.is_dir())
 
+    def _export_orphan(self):
+        playlist = Playlist('Removed', [], ['a'], pid='1')
+        engine.export_playlists(self._lib(playlist), [playlist], self.dev, dry_run=False)
+        relative, = self._m3u8s()
+        return self.dev / relative, '/' + relative
+
+    def _assert_playlist_conflict(self, path, expected):
+        before = manifest.manifest_path(self.dev).read_bytes()
+        report = engine.resync_device(self._lib(), self.dev)
+        self.assertEqual(path.read_bytes(), expected)
+        self.assertFalse(report.publication_complete)
+        self.assertFalse(report.device_write_interrupted)
+        self.assertTrue(any('Playlist cleanup stopped' in error
+                            for item in report.playlists for error in item.errors))
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), before)
+        self.assertEqual(self._music(), ['A'])
+
+    def test_orphan_legacy_playlist_requires_saved_bytes(self):
+        path, key = self._export_orphan()
+        saved = manifest.load(self.dev)
+        saved['files'][key].pop('published_entity')
+        manifest.save(self.dev, saved)
+        replacement = self.dev / 'replacement'
+        payload = b'x' * path.stat().st_size
+        replacement.write_bytes(payload)
+        replacement.replace(path)
+        self._assert_playlist_conflict(path, payload)
+
+    def test_orphan_playlist_same_entity_and_timestamp_require_saved_bytes(self):
+        path, key = self._export_orphan()
+        info = path.stat()
+        payload = b'x' * info.st_size
+        with path.open('r+b') as output:
+            output.write(payload)
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        self.assertEqual(path.stat().st_ino, info.st_ino)
+        self.assertEqual(manifest.load(self.dev)['files'][key]['published_entity'],
+                         manifest.playlist_entity(path.stat()))
+        self._assert_playlist_conflict(path, payload)
+
+    def test_orphan_playlist_substitution_after_stat_is_preserved(self):
+        path, _ = self._export_orphan()
+        replacement = self.dev / 'replacement'
+        replacement.write_bytes(b'foreign')
+        stat = os.stat
+        swaps = []
+
+        def substitute(name, *args, **kwargs):
+            result = stat(name, *args, **kwargs)
+            if not swaps and kwargs.get('dir_fd') is not None and name == path.name:
+                swaps.append(name)
+                replacement.replace(path)
+            return result
+
+        with mock.patch.object(os, 'stat', substitute):
+            self._assert_playlist_conflict(path, b'foreign')
+        self.assertEqual(swaps, [path.name])
+
+    def test_orphan_same_inode_edit_during_claim_preserves_playlist_and_media(self):
+        from soundbox import stock_delete
+        path, _ = self._export_orphan()
+        info = path.stat()
+        changed = b'z' * info.st_size
+        move = stock_delete._exclusive_move
+        edits = []
+
+        def edit(parent, name, holding, claim):
+            if name == path.name:
+                edits.append(name)
+                writer.write(changed)
+                os.utime(writer.fileno(), ns=(info.st_atime_ns, info.st_mtime_ns))
+            move(parent, name, holding, claim)
+
+        with path.open('r+b', buffering=0) as writer, mock.patch.object(stock_delete, '_exclusive_move', edit):
+            self._assert_playlist_conflict(path, changed)
+        self.assertEqual(edits, [path.name])
+        self.assertEqual(path.stat().st_ino, info.st_ino)
+
+    def test_orphan_claim_digest_eio_never_restores_or_deletes(self):
+        from soundbox import stock_delete
+        path, _ = self._export_orphan()
+        payload = path.read_bytes()
+        baseline = manifest.manifest_path(self.dev).read_bytes()
+        read = os.pread
+        move = stock_delete._exclusive_move
+        moves = []
+        faults = []
+
+        def claim(*args):
+            move(*args)
+            moves.append(args[-1])
+
+        def fail(handle, size, offset):
+            if moves:
+                faults.append(offset)
+                raise OSError(errno.EIO, 'claim unavailable')
+            return read(handle, size, offset)
+
+        with mock.patch.object(stock_delete, '_exclusive_move', claim), mock.patch.object(os, 'pread', fail):
+            result = engine.resync_device(self._lib(), self.dev)
+        self.assertTrue(result.device_write_interrupted)
+        self.assertEqual(faults, [0])
+        retained, = moves
+        self.assertFalse(path.exists())
+        self.assertEqual((self.dev / '.soundbox' / retained).read_bytes(), payload)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), baseline)
+        self.assertEqual(self._music(), ['A'])
+
+    def test_orphan_playlist_lost_claim_ack_keeps_evidence_on_retry(self):
+        from soundbox import stock_delete
+        path, _ = self._export_orphan()
+        payload = path.read_bytes()
+        baseline = manifest.manifest_path(self.dev).read_bytes()
+        move = stock_delete._exclusive_move
+
+        def lose_ack(*args):
+            move(*args)
+            raise OSError(errno.EIO, 'lost claim acknowledgement')
+
+        with mock.patch.object(stock_delete, '_exclusive_move', lose_ack):
+            report = engine.resync_device(self._lib(), self.dev)
+        self.assertTrue(report.device_write_interrupted)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), baseline)
+        claim, = (self.dev / '.soundbox').glob('playlist-retire-*.m3u8')
+        self._assert_playlist_conflict(claim, payload)
+
     def test_orphan_playlist_stat_eio_stops_before_next_unlink_and_manifest_save(self):
-        import errno
-        import os
-        from unittest import mock
         selected = [Playlist('First', [], ['a'], pid='1'), Playlist('Second', [], ['b'], pid='2')]
         engine.export_playlists(self._lib(*selected), selected, self.dev, dry_run=False)
         baseline = manifest.manifest_path(self.dev).read_bytes()

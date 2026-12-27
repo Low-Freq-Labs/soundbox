@@ -1,11 +1,11 @@
-"""Selected Rockbox flat-name migration; no media or foreign file ownership."""
+"""Rockbox playlist retirement; no media or foreign file ownership."""
 from collections.abc import Sequence
 import hashlib
 import os
 from pathlib import Path
-from uuid import uuid4
 
 from . import playlists, stock_delete
+from .device_staging import claim_descriptor, claim_epoch
 from .library import Playlist
 from .manifest import playlist_key, require_playlist_owner
 
@@ -61,27 +61,50 @@ def legacy_flat_playlists(current: dict, selected: Sequence[Playlist]) -> dict[s
     return output
 
 
+def verify_playlist(row: dict, handle: int, original: os.stat_result) -> None:
+    """Recheck the same descriptor before and after a claim without moving its offset."""
+    # Rename can change the ctime fallback used by older filesystem bindings.
+    # The open descriptor ties each fresh byte check to the admitted entity.
+    require_playlist_owner(row, original)
+    info = os.fstat(handle)
+    if type(row.get('size')) is not int or row['size'] != info.st_size or not row.get('sha256'):
+        raise OSError('Previous playlist lacks matching byte evidence. File preserved.')
+    digest = hashlib.sha256()
+    offset = 0
+    while offset < info.st_size:
+        block = os.pread(handle, min(info.st_size - offset, 128 * 1024), offset)
+        if not block:
+            raise OSError('Previous playlist ended early. File preserved.')
+        digest.update(block)
+        offset += len(block)
+    after = os.fstat(handle)
+    if (digest.hexdigest() != row['sha256'] or claim_epoch(after) != claim_epoch(info)
+            or after.st_uid != info.st_uid):
+        raise OSError('Previous playlist changed. The file was preserved.')
+
+
 def retire_playlist(session, relative: Path, row: dict) -> None:
     """Prove the old owned text bytes, then use the guarded entity claim primitive."""
     if (type(row.get('size')) is not int or row['size'] < 0 or not isinstance(row.get('sha256'), str)
             or len(row['sha256']) != 64):
         raise OSError('The old playlist has no exact saved byte proof')
+    token = hashlib.sha256(relative.as_posix().encode()).hexdigest()
+    claim = Path('.soundbox') / ('playlist-retire-' + token + '.m3u8')
     item = stock_delete.capture(session, relative)
     if item is None:
+        if stock_delete.capture(session, claim) is not None:
+            raise OSError(f'Previous playlist retained at {claim}')
         return
     with session.parent_fd(relative) as (parent, name):
         handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        try:
+        with claim_descriptor(handle):
             opened = os.fstat(handle)
-            require_playlist_owner(row, opened)
-            if item.epoch != stock_delete._epoch(opened) or item.size != row['size']:
+            if item.epoch != claim_epoch(opened):
                 raise OSError('The old playlist changed; its file was preserved')
-            digest = hashlib.sha256()
-            while data := os.read(handle, 128 * 1024):
-                digest.update(data)
-            if item.epoch != stock_delete._epoch(os.fstat(handle)) or digest.hexdigest() != row['sha256']:
-                raise OSError('The old playlist changed; its file was preserved')
-        finally:
-            os.close(handle)
-    stock_delete.verify(session, item)
-    stock_delete.retire(session, item, Path('.soundbox') / ('playlist-retire-' + uuid4().hex + '.m3u8'))
+            verify_playlist(row, handle, opened)
+            stock_delete.verify(session, item)
+
+            def verify_claim() -> None:
+                verify_playlist(row, handle, opened)
+
+            stock_delete.retire(session, item, claim, before_unlink=verify_claim)

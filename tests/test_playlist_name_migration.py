@@ -156,11 +156,11 @@ class RockboxPlaylistNameMigration(unittest.TestCase):
     def test_foreign_entry_replacement_after_hash_is_never_retired(self):
         from soundbox import stock_delete
         real = stock_delete.retire
-        def replace_before_claim(session, item, claim):
+        def replace_before_claim(session, item, claim, **kwargs):
             replacement = self.target / 'replacement.m3u8'
             replacement.write_bytes(b'Foreign replacement')
             replacement.replace(self.old)
-            return real(session, item, claim)
+            return real(session, item, claim, **kwargs)
         with mock.patch.object(stock_delete, 'retire', side_effect=replace_before_claim):
             report = sync.resync(self.lib, self.target)
         self.assertTrue(report.playlists[0].errors)

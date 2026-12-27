@@ -1,8 +1,8 @@
-"""Metadata-only entity guards for explicitly confirmed native iPod deletion.
+"""File identity guards for device copy custody and confirmed removal.
 
 These primitives prove current file entities; callers independently admit their
-retirement. Native deletion requires its indexed selection. Playlist-name
-migration separately requires exact manifest ownership and text-byte proof.
+retirement. Native deletion requires its indexed selection. Rockbox playlist
+retirement separately requires exact manifest ownership and text-byte proof.
 No audio payload is read here.
 """
 from __future__ import annotations
@@ -16,13 +16,13 @@ from typing import TYPE_CHECKING
 import unicodedata
 
 from .device_staging import (
-    _owned, claim_descriptor, claim_epoch as _epoch, destination_io, destination_write_failed,
+    PublicationOwnershipLost, _owned, claim_descriptor, claim_epoch as _epoch, destination_io, destination_write_failed,
     unlink_unchanged_claim,
     exclusive_rename as _exclusive_move,
 )
 
 if TYPE_CHECKING:
-    from .sync import DeviceSession
+    from .sync import DeviceSession, VerifiedCopyReceipt
 
 
 class IndexedDeleteError(RuntimeError):
@@ -63,6 +63,18 @@ def capture(session: DeviceSession, relative: Path, *,
     except FileNotFoundError:
         session.revalidate()
         return None
+
+
+def capture_verified_copy(session: DeviceSession, relative: Path, receipt: VerifiedCopyReceipt,
+                          *, size: int, sha256: str) -> IndexedFile:
+    """Establish cleanup custody while the original verified descriptor is live."""
+    destination = session.target / relative
+    with destination_io(destination, 'identity'):
+        item = capture(session, relative)
+        receipt.require_current(session, destination, size=size, sha256=sha256)
+        if item is None:
+            raise PublicationOwnershipLost('Verified new media disappeared before ownership capture')
+        return item
 
 
 def verify(session: DeviceSession, item: IndexedFile) -> None:

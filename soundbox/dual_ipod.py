@@ -2985,15 +2985,9 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
     deleted_orphan_items: list[DualOrphanDelete] = []
 
     def remember_copy(item: DualFileCopy, destination: Path, receipt: sync_mod.VerifiedCopyReceipt) -> None:
-        # Classify a failed custody observation before the copy context
-        # decides whether it can retire a rejected payload on this mount.
-        with destination_io(destination, 'identity'):
-            entity = stock_delete.capture(session, item.relative_path)
-            receipt.require_current(session, destination, size=item.size, sha256=item.sha256)
-            if entity is None:
-                raise DualIpodError(f'New dual copy disappeared: {destination}')
-            copied_entities[destination] = entity
-            copied.append(destination)
+        copied_entities[destination] = stock_delete.capture_verified_copy(
+            session, item.relative_path, receipt, size=item.size, sha256=item.sha256)
+        copied.append(destination)
 
     staging_new_files = False
     try:
@@ -3160,7 +3154,7 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
             from .transaction_outcome import write_partial_export_receipt
             with destination_io(recovery_abs, 'partial_receipt'):
                 session.atomic_write(recovery / 'plan.json', json.dumps(journal, sort_keys=True).encode('utf-8'))
-                reference = write_partial_export_receipt(session, recovery, partial_receipt)
+            reference = write_partial_export_receipt(session, recovery, partial_receipt)
             from .ipod_partial_export import bind_partial_reference
             plan = replace(plan, stock=bind_partial_reference(plan.stock, reference))
         require_finalization_current()

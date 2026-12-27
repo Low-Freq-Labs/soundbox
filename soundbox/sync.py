@@ -58,6 +58,24 @@ class _ManifestPrecondition(TypedDict, total=False):
     expected_payload: bytes | None
 
 
+def _require_copy_space(destination: Path, handle: int, size: int) -> None:
+    with destination_io(destination, 'space'):
+        space = os.fstatvfs(handle)
+    if space.f_bavail * space.f_frsize < size:
+        raise OSError(f'Insufficient device space for {destination.name}')
+
+
+def _copy_metadata(destination: Path, handle: int, source: os.stat_result) -> None:
+    """FAT metadata is optional, but a failing destination cannot be published."""
+    try:
+        with destination_io(destination, 'metadata'):
+            os.fchmod(handle, stat_mod.S_IMODE(source.st_mode))
+            os.utime(handle, ns=(source.st_atime_ns, source.st_mtime_ns))
+    except (OSError, RuntimeError) as error:
+        if destination_write_failed(error):
+            raise
+
+
 def _copy_epoch(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
             info.st_mode, info.st_nlink, info.st_uid)
@@ -229,19 +247,11 @@ class DeviceSession:
             raise RuntimeError(
                 f"REFUSING external device tree reserved for rekordbox/CDJ: "
                 f"{candidate}")
-        # Resolve the nearest existing parent so a symlink cannot redirect a
-        # later mkdir/copy beyond the pinned volume.
-        parent = candidate.parent
-        while not parent.exists() and parent != self.target:
-            parent = parent.parent
-        resolved_parent = parent.resolve(strict=True)
-        try:
-            unresolved_tail = candidate.relative_to(parent)
-        except ValueError:
-            unresolved_tail = Path(candidate.name)
-        effective_candidate = (resolved_parent / unresolved_tail).resolve(
-            strict=False)
-        if not is_within(effective_candidate, self.target):
+        # New leaves and parents can be absent. All other lookup failures
+        # must reach the transaction before it attempts another device write.
+        with destination_io(candidate, 'identity'):
+            effective_candidate = Path(os.path.realpath(candidate, strict=os.path.ALLOW_MISSING))
+        if not effective_candidate.is_relative_to(self.target):
             raise RuntimeError(
                 f"REFUSING path outside device target: {candidate}")
         if (
@@ -301,9 +311,7 @@ class DeviceSession:
             opened = os.fstat(input_file.fileno())
             if _copy_epoch(opened) != _copy_epoch(before):
                 raise OSError('Source payload changed before verified copy')
-            space = os.fstatvfs(publication.handle)
-            if space.f_bavail * space.f_frsize < expected_size:
-                raise OSError(f'Insufficient device space for {destination.name}')
+            _require_copy_space(destination, publication.handle, expected_size)
             output = publication.output
             copy_started = time.monotonic_ns()
             phase_progress('Copying to device', 0, expected_size, destination.name)
@@ -336,11 +344,7 @@ class DeviceSession:
                     or source.resolve(strict=True) != canonical):
                 raise OSError('Source payload changed during verified copy')
             record_metric('device_bytes_written', size)
-            try:
-                os.fchmod(publication.handle, stat_mod.S_IMODE(after.st_mode))
-                os.utime(publication.handle, ns=(after.st_atime_ns, after.st_mtime_ns))
-            except (OSError, RuntimeError):
-                pass  # Same best-effort FAT timestamp/mode policy as atomic_copy.
+            _copy_metadata(destination, publication.handle, after)
             if (source_epoch != _copy_epoch(os.fstat(input_file.fileno()))
                     or source_epoch != _copy_epoch(canonical.lstat())
                     or source.resolve(strict=True) != canonical):
@@ -801,9 +805,7 @@ def _safe_copy(
         # copied bytes below. Prehashing the same source adds a redundant pass.
         # Uncontracted callers still establish their original fresh digest.
         source_hash = expected_sha256 or _sha256(src)
-        space = os.fstatvfs(output.fileno())
-        if space.f_bavail * space.f_frsize < size:
-            raise OSError(f"Insufficient device space for {dst.name}")
+        _require_copy_space(dst, output.fileno(), size)
         phase_progress("Copying to device", 0, size, dst.name)
         with canonical.open('rb') as source:
             if (_copy_epoch(os.fstat(source.fileno())) != source_epoch
@@ -837,11 +839,7 @@ def _safe_copy(
             record_metric('device_staged_verified_bytes', size)
         if revalidate is not None:
             revalidate()
-        try:
-            os.fchmod(output.fileno(), stat_mod.S_IMODE(before.st_mode))
-            os.utime(output.fileno(), ns=(before.st_atime_ns, before.st_mtime_ns))
-        except (OSError, RuntimeError):
-            pass                             # FAT can't store full metadata
+        _copy_metadata(dst, output.fileno(), before)
     record_metric('device_staged_copy_published_bytes', size)
 
 
@@ -1879,8 +1877,9 @@ def run(
                     else:
                         with cancellation_disabled(), destination_io(op, 'playlist'):
                             if replace_owned:
+                                from .playlist_retirement import verify_playlist
                                 def check_owner(handle, info, row=previous_playlist):
-                                    _verify_previous_playlist(row, handle, info)
+                                    verify_playlist(row, handle, info)
                                 playlist_stat = session.atomic_write(op, encoded, verify_previous=check_owner)
                             else:
                                 playlist_stat = session.atomic_write(op, encoded, replace=False)
@@ -2037,23 +2036,6 @@ def _playlist_entity(info: os.stat_result, digest: str) -> tuple[str, int, str]:
     return (manifest.playlist_entity(info), info.st_size, digest)
 
 
-def _verify_previous_playlist(row: dict, handle: int, info: os.stat_result) -> None:
-    manifest.require_playlist_owner(row, info)
-    # FAT can hide a same-size edit within a single timestamp interval.
-    if row.get('size') != info.st_size or not row.get('sha256'):
-        raise OSError('Previous playlist lacks matching byte evidence')
-    digest = hashlib.sha256()
-    remaining = info.st_size
-    while remaining:
-        block = os.read(handle, min(remaining, 128 * 1024))
-        if not block:
-            raise OSError('Previous playlist ended early')
-        digest.update(block)
-        remaining -= len(block)
-    if digest.hexdigest() != row['sha256'] or _copy_epoch(os.fstat(handle)) != _copy_epoch(info):
-        raise OSError('Previous playlist changed. The replacement was preserved.')
-
-
 def _verify_playlist_readback(session: DeviceSession, path: Path, expected: bytes) -> os.stat_result:
     """Bounded no-follow catalog readback; never opens source or device audio."""
     with session.parent_fd(path) as (parent, name):
@@ -2074,20 +2056,39 @@ def _verify_playlist_readback(session: DeviceSession, path: Path, expected: byte
     return current
 
 
+class _PlaylistCleanupConflict(RuntimeError):
+    """The current playlist could not be retired under its saved ownership proof."""
+
+
 def _prune_manifest_owned(
         session: DeviceSession, rows: dict[str, dict], *,
         media: bool) -> int:
     """Delete only unreferenced paths explicitly owned by manifest v2."""
     removed = 0
     emptied: set[Path] = set()
-    from .playlist_retirement import PENDING_RETIREMENT
+    from .playlist_retirement import PENDING_RETIREMENT, retire_playlist
+    from .stock_delete import IndexedDeleteError
+    # Validate playlist custody before removing any of its orphaned media.
     for device_path, row in list(rows.items()):
+        if row.get('kind') != 'playlist' or row.get('playlists') or PENDING_RETIREMENT in row:
+            continue
+        if row.get('owned'):
+            relative = Path(device_path.lstrip('/'))
+            try:
+                with destination_io(relative, 'retirement'):
+                    path = session.guard(relative)
+                    retire_playlist(session, relative, row)
+            except (OSError, IndexedDeleteError) as error:
+                if destination_write_failed(error):
+                    raise
+                raise _PlaylistCleanupConflict(f'Playlist cleanup stopped for {relative}: {error}') from error
+            emptied.add(path.parent)
+            removed += 1
+        rows.pop(device_path)
+    for device_path, row in list(rows.items()) if media else ():
         # Retained migration evidence has its own exact-byte/claim retirement.
         # Even an invalid proof must never fall through to generic unlink.
         if row.get("playlists") or PENDING_RETIREMENT in row:
-            continue
-        kind = str(row.get("kind") or "")
-        if kind != "playlist" and not media:
             continue
         path = session.guard(
             session.target / str(device_path).lstrip("/"))
@@ -2095,8 +2096,6 @@ def _prune_manifest_owned(
             try:
                 with destination_io(path, 'retirement'), session.parent_fd(path) as (parent, name):
                     try:
-                        if kind == 'playlist' and 'published_entity' in row:
-                            manifest.require_playlist_owner(row, os.stat(name, dir_fd=parent, follow_symlinks=False))
                         os.unlink(name, dir_fd=parent)
                     except FileNotFoundError:
                         pass
@@ -2302,6 +2301,10 @@ def resync(
                 _prune_manifest_owned(session, rows, media=media_prune)
                 session.revalidate()
                 manifest.save(target, mm, session=session)
+        except _PlaylistCleanupConflict as conflict:
+            report.publication_complete = False
+            report.playlists.append(PlaylistReport(name='Rockbox cleanup', errors=[str(conflict)]))
+            return report
         except OSError as error:
             if not destination_write_failed(error):
                 raise

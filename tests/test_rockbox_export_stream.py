@@ -252,6 +252,39 @@ class RockboxStreamWriterTests(unittest.TestCase):
         self.assertEqual(claim.read_bytes(), original)
         self.assertIn(claim.name, str(result.playlists[0].errors))
 
+    def test_open_writer_edit_during_playlist_claim_prevents_install(self):
+        self._assert_open_writer_edit(after_install=False)
+
+    def test_open_writer_edit_after_playlist_install_prevents_disposal(self):
+        self._assert_open_writer_edit(after_install=True)
+
+    def _assert_open_writer_edit(self, *, after_install):
+        import os
+        from soundbox import device_staging
+        self.assertTrue(self.run_writer(RockboxExportStream()).publication_complete)
+        first = self.target / 'Playlists/First.m3u8'
+        claim = first.with_name(device_staging.previous_claim(first.name))
+        info = first.stat()
+        changed = b'x' * info.st_size
+        rename = device_staging._rename_new
+        edits = []
+
+        def edit(parent, source, destination):
+            rename(parent, source, destination)
+            if destination == (first.name if after_install else claim.name):
+                edits.append(destination)
+                writer.write(changed)
+                os.utime(writer.fileno(), ns=(info.st_atime_ns, info.st_mtime_ns))
+                self.assertEqual(claim.stat().st_ino, info.st_ino)
+
+        with first.open('r+b', buffering=0) as writer, mock.patch.object(device_staging, '_rename_new', edit):
+            result = self.run_writer(RockboxExportStream(), selected=[replace(self.first, keys=['0', '0'])])
+        self.assertEqual(len(edits), 1)
+        self.assertFalse(result.publication_complete)
+        self.assertTrue(result.playlists[0].errors)
+        self.assertEqual(first.exists(), after_install)
+        self.assertEqual(claim.read_bytes(), changed)
+
     def test_owned_playlist_requires_bytes_even_when_identity_matches(self):
         import os
         self.assertTrue(self.run_writer(RockboxExportStream()).publication_complete)

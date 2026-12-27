@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from . import stock_delete
+from .device_staging import destination_io
 from .state_io import atomic_bytes
 
 LOG = logging.getLogger("soundbox")
@@ -67,6 +68,7 @@ def _intention_bytes(rows: dict) -> bytes:
     return json.dumps(clean, sort_keys=True, separators=(',', ':')).encode('utf-8')
 
 
+@destination_io(None, 'partial_receipt')
 def write_partial_export_receipt(session: Any, directory: Path, receipt: dict) -> dict:
     """Seal a separately versioned intention to this exact transaction entity."""
     expected_kind = ('soundbox-dual-partial-export' if directory.parent.name == 'dual-recovery'

@@ -117,7 +117,8 @@ from .stock_ipod_signing import verified_stock_signing_context, sign_stock_datab
 from .stock_ipod_native_preserve import preserve_native_catalog
 from .stock_ithmb_transaction import hash_existing_segment, require_file_baseline, publish_new_segments
 from .sync import DeviceSession, VerifiedCopyReceipt, assert_target_safe
-from .device_staging import PublicationOwnershipLost, destination_write_failed, new_file_output
+from .device_staging import (PublicationOwnershipLost, claim_descriptor, destination_io,
+                             destination_write_failed, new_file_output)
 from .device_plan_selection import StockContentIndex
 
 
@@ -158,7 +159,7 @@ class InterruptedStockCopy(StockIpodError):
 
     def __init__(self, directory: Path):
         self.recovery_directory = directory
-        super().__init__('The iPod stopped accepting new files before playlist publication.')
+        super().__init__('The iPod stopped responding during export. Verify the catalog after reconnecting.')
 
 
 @dataclass(frozen=True)
@@ -3753,7 +3754,7 @@ def _require_copy_cleanup_catalog(session: DeviceSession, relative: Path,
         raise PublicationOwnershipLost('Stock catalog changed; newly copied media is retained')
     with session.parent_fd(relative) as (parent, name):
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        try:
+        with claim_descriptor(descriptor):
             if stock_delete._epoch(os.fstat(descriptor)) != observed.epoch:
                 raise PublicationOwnershipLost('Stock catalog changed before new-media cleanup')
             offset = 0
@@ -3765,8 +3766,6 @@ def _require_copy_cleanup_catalog(session: DeviceSession, relative: Path,
                     or stock_delete._epoch(os.fstat(descriptor)) != observed.epoch
                     or stock_delete._epoch(os.stat(name, dir_fd=parent, follow_symlinks=False)) != observed.epoch):
                 raise PublicationOwnershipLost('Stock catalog changed during new-media cleanup')
-        finally:
-            os.close(descriptor)
     session.revalidate()
 
 
@@ -4097,7 +4096,7 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
     verified_media_paths: set[Path] = set()
     committed = False
     artwork_committed = False
-    staging_new_files = False
+    staging_new_files = True
     try:
         if plan.first_export is not None:
             plan.first_export.publish(session, recovery)
@@ -4105,7 +4104,6 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
             checkpoint()
         partial_receipt = None
         try:
-            staging_new_files = True
             for copy_item in plan.copies:
                 checkpoint()
                 songs.start(copy_item.source)
@@ -4135,11 +4133,8 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                             on_progress=copy_progress) as receipt:
                         if not isinstance(receipt, VerifiedCopyReceipt):
                             raise PublicationOwnershipLost('New media copy lost its exact publication receipt')
-                        entity = stock_delete.capture(session, copy_item.relative_path)
-                        receipt.require_current(session, destination, size=copy_item.size, sha256=copy_item.sha256)
-                        if entity is None:
-                            raise PublicationOwnershipLost('Verified new media disappeared before ownership capture')
-                        copied_entities[destination] = entity
+                        copied_entities[destination] = stock_delete.capture_verified_copy(
+                            session, copy_item.relative_path, receipt, size=copy_item.size, sha256=copy_item.sha256)
                     copied.append(destination)
                 except PublicationOwnershipLost as ownership_error:
                     raise PublicationOwnershipLost(
@@ -4156,8 +4151,8 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                     on_track_committed(copy_item.relative_path)
                 if plan.dual_boot:
                     _pace_classic_usb()
-            staging_new_files = False
             for rewrite_item in plan.rewrites:
+                staging_new_files = False
                 checkpoint()
                 songs.start(rewrite_item.source)
                 destination = session.guard(rewrite_item.relative_path)
@@ -4205,7 +4200,7 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                     _pace_classic_usb()
             checkpoint()
         except OperationCancelled:
-            staging_new_files = False
+            staging_new_files = not rewritten
             if not (should_finalize_partial and should_finalize_partial()):
                 raise
             from .ipod_partial_export import partial_stock_plan
@@ -4225,9 +4220,10 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                 raise
             plan, partial_receipt = partial
             require_finalization_current()
-            session.revalidate()
-            if _sha256(database) != plan.database_sha256_before:
-                raise StockIpodError('Native catalog changed before partial finalization')
+            with destination_io(database, 'readback'):
+                session.revalidate()
+                if _sha256(database) != plan.database_sha256_before:
+                    raise StockIpodError('Native catalog changed before partial finalization')
             from .transaction_outcome import write_partial_export_receipt
             reference = write_partial_export_receipt(session, recovery, partial_receipt)
             from .ipod_partial_export import bind_partial_reference
@@ -4246,16 +4242,24 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                 artwork_total += len(plan.rendered_artwork.artwork_db)
         artwork_started = time.monotonic_ns()
         artwork_progress = _StockProgress('iTunes artwork', artwork_total, 'Saving cover art')
-        session.revalidate()
-        if _sha256(database) != plan.database_sha256_before:
-            raise StockIpodError("iTunesDB changed during media copy; aborting")
-        if plan.preserve_play_counts:
-            current_play_counts = play_counts.read_bytes() if play_counts.is_file() else None
-            if current_play_counts != original_play_counts:
-                raise StockIpodError('Play Counts changed before playlist ordering; make a fresh plan')
+        with destination_io(database, 'readback'):
+            session.revalidate()
+            if _sha256(database) != plan.database_sha256_before:
+                raise StockIpodError("iTunesDB changed during media copy; aborting")
+            if plan.preserve_play_counts:
+                try:
+                    current_play_counts = play_counts.read_bytes()
+                except FileNotFoundError:
+                    current_play_counts = None
+                if current_play_counts != original_play_counts:
+                    raise StockIpodError('Play Counts changed before playlist ordering; make a fresh plan')
+        # A first export creates only absent artwork leaves until iTunesDB
+        # replaces the verified empty catalog. Existing artwork may be rewritten.
         if plan.rendered_artwork is not None and (
                 plan.rendered_artwork.publish_artwork_db
                 or plan.rendered_artwork.range_writes):
+            if plan.first_export is None:
+                staging_new_files = False
             if plan.rendered_artwork.incremental:
                 def remember_artwork_journal(path):
                     nonlocal recovery_payloads
@@ -4294,10 +4298,9 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                     else:
                         session.atomic_concat(
                             [segment.path for segment in ithmb.segments], destination)
-                    if destination.stat().st_size != ithmb.size or _sha256(
-                            destination) != ithmb.sha256:
-                        raise StockIpodError(
-                            f"Committed artwork failed verification: {destination}")
+                    with destination_io(destination, 'readback'):
+                        if destination.stat().st_size != ithmb.size or _sha256(destination) != ithmb.sha256:
+                            raise StockIpodError(f"Committed artwork failed verification: {destination}")
                     artwork_progress.advance(ithmb.size, str(ithmb.relative_path))
             if plan.rendered_artwork.publish_artwork_db:
                 require_finalization_current()
@@ -4309,9 +4312,9 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                                           hashlib.sha256(payload).hexdigest(), artwork_entities)
                 else:
                     session.atomic_write(artwork_db, plan.rendered_artwork.artwork_db)
-                if _sha256(artwork_db) != hashlib.sha256(
-                        plan.rendered_artwork.artwork_db).hexdigest():
-                    raise StockIpodError("Committed ArtworkDB failed verification")
+                with destination_io(artwork_db, 'readback'):
+                    if _sha256(artwork_db) != hashlib.sha256(plan.rendered_artwork.artwork_db).hexdigest():
+                        raise StockIpodError("Committed ArtworkDB failed verification")
                 artwork_committed = True
                 artwork_progress.advance(len(plan.rendered_artwork.artwork_db), 'ArtworkDB')
         require_finalization_current()
@@ -4322,6 +4325,7 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
         with cancellation_disabled():
             if plan.first_export is not None:
                 from .device_staging import staged_output
+                @destination_io(database, 'identity')
                 def require_first_catalog():
                     _require_copy_cleanup_catalog(session, plan.database_relative_path, original_database)
                     for entity in artwork_entities.values():
@@ -4342,9 +4346,11 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
         record_metric('ipod_database_elapsed_ns', time.monotonic_ns() - database_started)
     except Exception as original_exc:
         with cancellation_disabled():
-            if staging_new_files and destination_write_failed(original_exc):
-                # No replacement or playlist publication has started. Keep
-                # unindexed files and the executing journal for reconciliation.
+            # A catalog swap can land before its acknowledgement. On first
+            # use even the empty catalog belongs to this transaction, so a
+            # failed final mount check must not roll back the installed files.
+            if (staging_new_files and (not committed or plan.first_export is not None)
+                    and destination_write_failed(original_exc)):
                 root = (plan.rockbox_media_cache.root if plan.rockbox_media_cache
                         else Path(tempfile.gettempdir()) / 'soundbox-source-staging')
                 verified = tuple((str(item.relative_path), item.size, item.sha256)

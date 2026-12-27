@@ -2101,6 +2101,42 @@ class StockIpodSync(unittest.TestCase):
         self.assertFalse((self.ipod / plan.copies[0].relative_path).exists())
         self.assertFalse((self.ipod / ".soundbox").exists())
 
+    def test_existing_catalog_lost_install_ack_retains_generation_and_recovery(self):
+        import errno
+        plan = self._copy_ownership_plan()
+        self.assertIsNone(plan.first_export)
+        self.assertIsNone(plan.rendered_artwork)
+        self.assertFalse(plan.rewrites)
+        self.assertTrue(plan.copies)
+        database = self.ipod / plan.database_relative_path
+        counts = database.parent / 'Play Counts'
+        original = database.read_bytes()
+        pending = counts.read_bytes()
+        self.assertNotEqual(original, plan.rendered_database)
+        replace = os.replace
+        writes = []
+
+        def lose_ack(source, destination, **kwargs):
+            replace(source, destination, **kwargs)
+            if destination == database.name and kwargs.get('dst_dir_fd') is not None:
+                writes.append(destination)
+                raise OSError(errno.EIO, 'catalog installation acknowledgement lost')
+
+        with (mock.patch.object(os, 'replace', lose_ack),
+              mock.patch.object(stock_ipod.stock_delete, 'retire', wraps=stock_ipod.stock_delete.retire) as retire,
+              self.assertRaises(stock_ipod.InterruptedStockCopy) as caught):
+            commit_stock_ipod_sync(plan)
+        self.assertEqual(writes, [database.name])
+        retire.assert_not_called()
+        self.assertTrue(caught.exception.device_write_interrupted)
+        self.assertEqual(database.read_bytes(), plan.rendered_database)
+        self.assertEqual(counts.read_bytes(), pending)
+        for item in plan.copies:
+            self.assertEqual(_hash(self.ipod / item.relative_path), item.sha256)
+        recovery = caught.exception.recovery_directory
+        self.assertEqual((recovery / 'iTunesDB.before').read_bytes(), original)
+        self.assertEqual(json.loads((recovery / 'plan.json').read_bytes())['transaction_state'], 'executing')
+
     def test_database_write_failure_removes_only_new_media(self):
         plan = plan_stock_ipod_sync(
             self.library, [self.playlist], self.ipod,
