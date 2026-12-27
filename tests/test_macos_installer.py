@@ -323,6 +323,17 @@ int main(int argc, char **argv) {{
         other = self.root / 'other'; other.mkdir(exist_ok=True); self.target.symlink_to(other)
         self.assertNotEqual(self.check().returncode, 0)
 
+    def test_existing_bundle_requires_its_own_contents_and_plist(self):
+        other = self.fixture_bundle(self.root / 'Separate.app')
+        self.target.mkdir(parents=True, exist_ok=True)
+        contents = self.target / 'Contents'
+        contents.symlink_to(other / 'Contents')
+        self.assertNotEqual(self.check().returncode, 0)
+        contents.unlink()
+        contents.mkdir()
+        (contents / 'Info.plist').symlink_to(other / 'Contents/Info.plist')
+        self.assertNotEqual(self.check().returncode, 0)
+
     def test_owned_renamed_bundle_native_helper_requires_normal_quit(self):
         app = self.fixture_bundle(self.root / 'Renamed Fixture.app')
         helper = app / 'Contents/Frameworks/generated-helper'

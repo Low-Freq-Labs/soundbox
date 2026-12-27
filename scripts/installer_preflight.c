@@ -6,6 +6,7 @@
 #include <sys/sysctl.h>
 #include <sys/proc.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,30 +25,52 @@ static int refuse(const char *message) {
     return 1;
 }
 
+/* Inspect only the opened bundle's own metadata. A path check followed by
+ * reopening the plist could read a different file from the one we bounded. */
+static CFPropertyListRef bundle_plist(const char *bundle) {
+    const int directory = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int app = open(bundle, directory);
+    if (app < 0) return NULL;
+    int contents = openat(app, "Contents", directory);
+    close(app);
+    if (contents < 0) return NULL;
+    int fd = openat(contents, "Info.plist", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    close(contents);
+    if (fd < 0) return NULL;
+
+    struct stat info;
+    CFPropertyListRef plist = NULL;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode)
+            && info.st_size > 0 && info.st_size <= 1024 * 1024) {
+        CFIndex length = (CFIndex)info.st_size;
+        CFMutableDataRef data = CFDataCreateMutable(NULL, length);
+        if (data) {
+            CFDataSetLength(data, length);
+            UInt8 *bytes = CFDataGetMutableBytePtr(data);
+            UInt8 extra;
+            if (bytes && read(fd, bytes, (size_t)length) == length && read(fd, &extra, 1) == 0)
+                plist = CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL);
+            CFRelease(data);
+        }
+    }
+    close(fd);
+    return plist;
+}
+
 /* Return 1 only for the exact signed-bundle identifier, 0 for another bundle,
  * and -1 for an unreadable/invalid plist. Reading never opens the application. */
 static int bundle_identity(const char *bundle) {
-    char path[PROC_PIDPATHINFO_MAXSIZE];
-    if (snprintf(path, sizeof(path), "%s/Contents/Info.plist", bundle) >= (int)sizeof(path)) return -1;
-    struct stat value_stat;
-    if (lstat(path, &value_stat) || !S_ISREG(value_stat.st_mode)
-            || value_stat.st_size <= 0 || value_stat.st_size > 1024 * 1024) return -1;
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
-    if (!url) return -1;
-    CFReadStreamRef stream = CFReadStreamCreateWithFile(NULL, url);
-    CFRelease(url);
-    if (!stream) return -1;
-    if (!CFReadStreamOpen(stream)) { CFRelease(stream); return -1; }
-    CFPropertyListRef value = CFPropertyListCreateWithStream(NULL, stream, 0, kCFPropertyListImmutable, NULL, NULL);
-    CFReadStreamClose(stream); CFRelease(stream);
+    CFPropertyListRef value = bundle_plist(bundle);
     if (!value) return -1;
     int result = -1;
     if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
         CFTypeRef identifier = CFDictionaryGetValue(value, CFSTR("CFBundleIdentifier"));
         if (identifier && CFGetTypeID(identifier) == CFStringGetTypeID()) {
             CFStringRef expected = CFStringCreateWithCString(NULL, SOUNDBOX_BUNDLE_ID, kCFStringEncodingUTF8);
-            result = CFEqual(identifier, expected) ? 1 : 0;
-            CFRelease(expected);
+            if (expected) {
+                result = CFEqual(identifier, expected) ? 1 : 0;
+                CFRelease(expected);
+            }
         }
     }
     CFRelease(value); return result;
