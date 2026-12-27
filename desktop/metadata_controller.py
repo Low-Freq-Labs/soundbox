@@ -819,7 +819,7 @@ class MetadataController(QObject):
             self.schedule()
         self.tasks.adopt(worker,completed);worker.start();return False
 
-    def _migration_error(self,*,force_truth=False):
+    def _migration_error(self):
         pause_error=self._pause_error()
         if pause_error:return pause_error
         try:
@@ -1285,7 +1285,7 @@ class MetadataController(QObject):
         if descriptor is None:return False
         if not self._ensure_truth_validation():return True
         descriptor=w.settings.get(source_truth.MIGRATION)
-        error=self._migration_error(force_truth=True)
+        error=self._migration_error()
         if error:self.status(error,attention=True);return True
         if descriptor.get('format')==_BUILDING:
             if self.background_paused:self.status(BACKGROUND_PAUSED_STATUS)
@@ -1963,6 +1963,11 @@ class MetadataController(QObject):
             return
         self._dispatch_legacy_field(turn, window)
 
+    def _prep_reserved(self, job):
+        prep = getattr(self.window, 'prep_controller', None)
+        return prep is not None and prep.reserves_native_row(
+            job['source'], job['library_id'], job['native_id'])
+
     def _admit_queue_turn(self, window) -> MetadataQueueTurn | None:
         """Evaluate guards lazily in priority order before capturing a job.
 
@@ -2042,6 +2047,13 @@ class MetadataController(QObject):
         if failed_job is not None:
             self.status('Metadata save needs attention — ' + failed_job['error'], attention=True)
             return
+        if group is not None and any(self._prep_reserved(job) for job in group.jobs):
+            # Keep durable requests and receipts, but rebuild the RAM prefix.
+            self._release_readback_group()
+            group = None
+        if self._prep_reserved(self.pending[0]):
+            # Prep completion wakes this queue via the shared idle signal.
+            return
         if self._path_change_pending(self.pending[0]['local_id']):
             self.timer.start(2000)
             return
@@ -2072,7 +2084,8 @@ class MetadataController(QObject):
             jobs=[]
             limit = self.cleanup_batch_size if self.migration_pending else self.batch_size
             for candidate in batch_prefix(self.pending,limit):
-                if self._path_change_pending(candidate['local_id']):break
+                if self._prep_reserved(candidate) or self._path_change_pending(candidate['local_id']):
+                    break
                 jobs.append(candidate)
             if len(jobs)>1:
                 group=MetadataReadbackGroup(jobs,self._truth_epoch(),self._truth_source_context())

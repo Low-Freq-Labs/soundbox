@@ -177,6 +177,9 @@ class TagAsyncState(unittest.TestCase):
         controller.pending = []
         lane.queue = deque(dict(kind='bulk', tid='other') for _ in range(127))
         self.assertFalse(lane.capacity_reason('other', bulk=True))
+        lane.queue.append(dict(kind='save', tid='other', committed=lambda: None))
+        lane.queue.append(dict(kind='fast', tid='other', committed=lambda: None))
+        self.assertFalse(lane.capacity_reason('other', bulk=True))
         lane.queue.append(dict(kind='bulk', tid='other'))
         self.assertIn('Wait for pending', lane.capacity_reason('other', bulk=True))
         self.assertFalse(lane.capacity_reason('other', bulk=False))

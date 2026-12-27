@@ -282,15 +282,28 @@ class PrepGridFastPath(unittest.TestCase):
         self.addCleanup(release.set)
         return entered, release
 
-    def restore_endpoint_failure(self):
+    def restore_endpoint_failure(self, *, full=False, metadata_jobs=()):
         self.close_window()
         base = dict(self.jobs[0], operations=[], grid=self.rows)
         job = prep_edits.operation(base, 'grid', 'double')
         request = rekordbox_grid.GridEdit('7', job['source_uuid'], self.native.snapshot().revision, 'double', 0)
         job['prepared'] = dict(operation_id=job['operations'][0]['id'], kind='grid',
                                request=json.loads(json.dumps(asdict(request))))
+        if full:
+            # Alternate two verified shifts. Each contributes a distinct ID.
+            right = prep_edits.operation(job, 'grid', 'shift', 1)
+            left = prep_edits.operation(right, 'grid', 'shift', -1)
+            self.assertEqual(left['grid'], job['grid'])
+            for index in range(2047):
+                step = (right, left)[index % 2]['operations'][-1]
+                job['operations'].append(dict(step, id=str(UUID(int=10000 + index))))
+            job = {**right, 'operations': job['operations'], 'prepared': job['prepared']}
         job['error'] = 'Unverified grid/audio end bounds'
+        prep_edits.validate([job])
         self.jobs[0] = job
+        if metadata_jobs:
+            from desktop.metadata_controller import KEY
+            self.initial['settings'][KEY] = deepcopy(list(metadata_jobs))
         self.initial['settings'][prep_edits.KEY] = deepcopy(self.jobs)
         self.repository.save(self.initial)
         self.make_window()
@@ -377,6 +390,118 @@ class PrepGridFastPath(unittest.TestCase):
         self.finish_selected()
         self.assertEqual(self.native.applied, [original['operations'][0]['id']])
         self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [self.jobs[1]])
+
+    def title_job(self, tid):
+        from soundbox.rekordbox_metadata_store import request_for
+        track = self.library.tracks_by_id[tid]
+        request = request_for(self.library.source_library_id, track.native_id, track.source_uuid,
+                              track.path, 'title', 'Generated change', track.name,
+                              operation_id=UUID(int=5000 + int(tid)).hex)
+        return dict(id=request['operation_id'], source=str(self.source),
+                    library_id=self.library.source_library_id, local_id=tid,
+                    native_id=track.native_id, track_uuid=track.source_uuid,
+                    path=str(track.path), field='title', value=request['value'],
+                    request=request, retry=False, error='')
+
+    def test_parked_tempo_pins_native_metadata_row_across_restart_until_ack(self):
+        from desktop.metadata_controller import KEY
+        metadata = self.title_job('7')
+        original = self.restore_endpoint_failure(metadata_jobs=[metadata])
+        turns = []
+
+        def capture(_turn, window):
+            saved = read_state(self.repository.path)['settings']
+            turns.append((deepcopy(window.settings[KEY]), saved[KEY], saved[prep_edits.KEY]))
+
+        for attempt in range(2):
+            if attempt:
+                self.close_window()
+                self.repository = StateRepository(self.root / 'app/library.json')
+                self.make_window()
+            w = self.window
+            controller = w.metadata_controller
+            # Stop at the native metadata dispatch boundary, after real timer
+            # delivery and admission. No test call to pump after grid retry.
+            self.enterContext(mock.patch.object(controller, '_dispatch_legacy_field', side_effect=capture))
+            self.ready_selection()
+            self.assertTrue(w.tag_controller.prep_priority)
+            self.wait(lambda: not w.tag_controller.prep_priority, pump=True)
+            controller.pump()
+            self.assertFalse(turns)
+            self.assertFalse(self.native.attempted)
+            saved = read_state(self.repository.path)['settings']
+            self.assertEqual(saved[prep_edits.KEY][0], original)
+            self.assertEqual(saved[KEY], [metadata])
+            self.assertEqual(controller.pending, [metadata])
+
+        controller.timer.stop()
+        w.player_bar.wave._position_ms = next(row[1] for row in original['grid'] if row[0] == 1)
+        self.assertTrue(w._edit_grid('downbeat'))
+        self.finish_selected()
+        self.wait(lambda: bool(turns))
+        self.assertEqual(self.native.applied, [original['operations'][0]['id']])
+        self.assertTrue(all(turn == ([metadata], [metadata], [self.jobs[1]]) for turn in turns))
+
+    def test_parked_tempo_splits_deferred_metadata_group_without_losing_request(self):
+        from desktop.metadata_batch import MetadataReadbackGroup
+        from desktop.metadata_controller import KEY
+        jobs = [self.title_job('8'), self.title_job('7')]
+        self.restore_endpoint_failure(metadata_jobs=jobs)
+        w = self.window
+        controller = w.metadata_controller
+        with mock.patch.object(controller, '_dispatch_legacy_field'):
+            self.ready_selection()
+            self.wait(lambda: not w.tag_controller.prep_priority, pump=True)
+        controller.timer.stop()
+        controller._readback_group = MetadataReadbackGroup(
+            jobs, controller._truth_epoch(), controller._truth_source_context())
+        controller._readback_group.continuation = controller._group_continuation(controller._readback_group)
+        with mock.patch.object(controller, 'reason', return_value=''), \
+                mock.patch.object(w.tag_controller, 'native_permission_intent_required', return_value=False), \
+                mock.patch.object(w.tag_controller, '_run_source_job', return_value=False) as dispatch:
+            controller.pump()
+            dispatch.assert_called_once()
+            self.assertIsNone(controller._readback_group)
+            controller.timer.stop()
+            controller.pump()
+            self.assertEqual(dispatch.call_count, 2)
+            self.assertIsNone(controller._readback_group)
+        controller.timer.stop()
+        self.assertEqual(controller.pending, jobs)
+        self.assertEqual(read_state(self.repository.path)['settings'][KEY], jobs)
+
+    def test_full_history_allows_only_retry_at_existing_bar_start(self):
+        original = self.restore_endpoint_failure(full=True)
+        self.ready_selection()
+        w = self.window
+        self.assertEqual(len(original['operations']), 2048)
+        w.player_bar.wave._position_ms = next(row[1] for row in original['grid'] if row[0] == 2)
+        self.assertFalse(w._edit_grid('downbeat'))
+        self.assertFalse(w._edit_grid('shift', 1))
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], self.jobs)
+        w.player_bar.wave._position_ms = next(row[1] for row in original['grid'] if row[0] == 1)
+        self.assertTrue(w._edit_grid('downbeat'))
+        self.wait(lambda: not w.prep_controller.admission_pending and not w.prep_controller.busy)
+        saved, sibling = read_state(self.repository.path)['settings'][prep_edits.KEY]
+        self.assertEqual(saved, {**original, 'error': ''})
+        self.assertEqual(sibling, self.jobs[1])
+        self.assertFalse(self.native.attempted)
+
+    def test_bulk_admission_excludes_local_and_native_ack_rows(self):
+        self.ready_selection()
+        w = self.window
+        lane = w.prep_controller.state_lane
+        track = w.lib.tracks_by_id['7']
+        self.assertFalse(lane.pending)
+        try:
+            lane.queue.extend(dict(kind='bulk', tid='7') for _ in range(127))
+            for kind in ('fast', 'save'):
+                lane.queue.append(dict(kind=kind, tid='7', committed=lambda: None))
+            with mock.patch.object(lane, 'schedule'), mock.patch.object(w.prep_controller, '_status'):
+                self.assertTrue(lane.admit_preparation(track, 'grid', 'shift', 1))
+                self.assertFalse(lane.admit_preparation(track, 'grid', 'shift', 1))
+        finally:
+            lane.queue.clear()
 
     def test_endpoint_recovery_preserves_live_errors_and_analysis_lock(self):
         self.restore_endpoint_failure()

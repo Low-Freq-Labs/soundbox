@@ -459,6 +459,14 @@ class PrepEditController(QObject):
         if not reason and lane is not None and lane.enabled:
             bulk = lane.prepares_large_grid(tid, kind)
             reason = lane.capacity_reason(tid, bulk=bulk)
+            if reason and kind == 'grid' and operation == 'downbeat' and not lane.pending:
+                # A Set on an existing bar start can retry the frozen head
+                # without appending an operation. Keep the normal ownership
+                # checks and no-change detection in both grid paths below.
+                job = self.job(tid)
+                if (edits.retryable_grid_endpoint(job) and type(value) is int
+                        and any(row[0] == 1 and row[1] == value for row in job['grid'])):
+                    reason = ''
         if reason:
             self.window._flash_status(reason, 10)
             return False
@@ -635,6 +643,11 @@ class PrepEditController(QObject):
         owner, prepared = proof
         return (owner.job_id == job['id'] and prepared == job['prepared']
                 and self._endpoint_bound(job) and self._source_job_current(owner))
+
+    def reserves_native_row(self, source, library_id, native_id):
+        # A parked tempo request still pins its complete native row revision.
+        return any((owner.source, owner.library_id, owner.native_id) == (source, library_id, native_id)
+                   for owner, _prepared in self._parked_endpoints.values())
 
     def _permission_refused_before_apply(self, job):
         # Never infer an untouched request from an error string or a restart.

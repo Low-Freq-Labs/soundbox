@@ -304,9 +304,13 @@ class PrepStateLane(QObject):
             and type(parts.get('beats')) is FrozenList and len(parts['beats']) >= _BULK_GRID_ROWS
             and type(epoch) is tuple and len(epoch) == 5 and all(type(value) is int for value in epoch))
 
+    def _bulk_full(self):
+        # Both local save and native ACK rows carry a committed callback.
+        return sum('committed' not in row for row in self.queue) >= _MAX_BULK_GESTURES
+
     def capacity_reason(self, tid, *, bulk):
         """Check durable and staged edits without counting ACKs as new input."""
-        if bulk and len(self.queue) >= _MAX_BULK_GESTURES:
+        if bulk and self._bulk_full():
             return 'Wait for pending cue/grid edits to finish'
         sizes = {}
         for job in self.controller.pending:
@@ -332,7 +336,7 @@ class PrepStateLane(QObject):
 
     def admit_preparation(self, track, kind, operation, value=0, **cue):
         """Capture scalar intent now; prepare complete long-grid results later."""
-        if len(self.queue) >= _MAX_BULK_GESTURES or self._bulk_owner.stopping:
+        if self._bulk_full() or self._bulk_owner.stopping:
             self.window._flash_status('Wait for pending cue/grid edits to finish', 10)
             return False
         gesture = PrepGesture(str(uuid4()), kind, operation, value,

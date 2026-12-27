@@ -195,7 +195,9 @@ playlist, tag definition, metadata and USB settings queues for restart. An unres
 grid reserves the source writer. For the retained tempo endpoint refusal only,
 a joined worker can release that reservation after recovery and verification
 of the exact native predecessor and grid digest. This session-only observation
-does not clear the error or grant a write. If permission verification refuses
+does not clear the error or grant a write. A metadata change to the same
+native row would invalidate the prepared revision. Metadata dispatch waits
+at that row and ends any earlier batch before it. If permission verification refuses
 a request prepared in this session before its first native attempt, another
 prep track can reach its own checks. Other writer domains remain excluded.
 A restored request has no such proof. Later gestures on the same track
