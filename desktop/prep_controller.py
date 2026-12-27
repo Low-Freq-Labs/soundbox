@@ -537,6 +537,17 @@ class PrepEditController(QObject):
         lane = getattr(self, 'state_lane', None)
         return bool(lane is not None and lane.enabled and lane.prepares_large_grid(tid, 'grid'))
 
+    def _prep_candidates(self):
+        """Rotate across tracks without changing the durable per-track FIFO."""
+        queue = self.pending
+        previous = getattr(self, '_last_offered_job', None)
+        start = next((index + 1 for index, job in enumerate(queue) if job['id'] == previous), 0)
+        for offset in range(len(queue)):
+            job = queue[(start + offset) % len(queue)]
+            if job['error'] or job['track_id'] in self.errors or self._job_needs_source_attention(job):
+                continue
+            yield job
+
     def request_grid(self, tid, operation, value):
         if operation == 'double' and not self.defers_grid_preparation(tid):
             from soundbox.grid_tempo_intents import resolve_grid_gesture
@@ -872,7 +883,9 @@ class PrepEditController(QObject):
         self.busy=True
         if not self.tags.run_prep_job(lambda:self._renew_identity(job),completed):
             self.busy=False;self.timer.start(2000)
-        else:self._status('Checking audio for cue/grid edits…')
+        else:
+            self._last_offered_job = job['id']
+            self._status('Checking audio for cue/grid edits…')
 
     def pump(self):
         from .tag_controller import device_blocks_library_work
@@ -899,8 +912,7 @@ class PrepEditController(QObject):
             if self._job_needs_source_attention(selected) or selected['track_id'] in self.errors:
                 return
         else:
-            selected = next((j for j in self.pending if not j['error'] and j['track_id'] not in self.errors
-                             and not self._job_needs_source_attention(j)), None)
+            selected = next(self._prep_candidates(), None)
         if selected is None:return
         owned_capture = (self._owned_queue_capture()
             if (type(selected['version']) is int and selected['version'] == 2 and selected['native_ready']
@@ -924,7 +936,9 @@ class PrepEditController(QObject):
         if not lib or lib.source_kind!='rekordbox-db' or not self.tags.verified:
             self.timer.start(2000);return
         if not track:
-            self.timer.start(2000);return
+            self._last_offered_job = job['id']
+            self.timer.start(2000)
+            return
         if (not self._job_matches(job,lib,track) or tid in getattr(lib,'source_binding_issues',{})):
             self._fail(tid,'Prep edits belong to a different source; intentions preserved');return
         if job.get('identity_pending'):
@@ -941,9 +955,13 @@ class PrepEditController(QObject):
                         for pending in publisher.pending)):
             # The accepted initial-analysis profile requires zero cues. Do not
             # disqualify its already captured save by publishing this cue first.
-            self.timer.start(2000);return
+            self._last_offered_job = job['id']
+            self.timer.start(2000)
+            return
         if track.imported or not track.source_analysis_path and not bare_cue:
-            self.timer.start(2000);return
+            self._last_offered_job = job['id']
+            self.timer.start(2000)
+            return
         permission = None
         domain = 'grid' if op['kind'] == 'grid' else 'cues'
         needs_permission = ((self.window.grid_controller._requires_authority
@@ -1199,8 +1217,13 @@ class PrepEditController(QObject):
                 w.settings[edits.KEY]=previous;self._fail(tid,str(exc));return
             saved()
         self.busy=True
-        if not self.tags.run_prep_job(work,completed):self.busy=False;self.timer.start(2000)
-        else:self._status('Updating beatgrid…' if operation_kind=='grid' else 'Updating cue…')
+        if not self.tags.run_prep_job(work, completed):
+            self.busy = False
+            self.timer.start(2000)
+            return
+        # A busy owner, delayed ACK or refused worker cannot consume a turn.
+        self._last_offered_job = selected['id']
+        self._status('Updating beatgrid…' if operation_kind == 'grid' else 'Updating cue…')
 
     def retry(self, *, obsolete_version_only=False):
         if self.busy or self.admission_pending and not self.state_lane.blocked_on_failed_capture:return False

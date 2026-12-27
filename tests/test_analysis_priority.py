@@ -257,6 +257,259 @@ class WaveformPriority(unittest.TestCase):
         host._save_state.assert_called_once()
         host._analysis_offer_source_turn.assert_called_once_with(self.lib)
 
+    def test_alternating_analysis_and_idle_turns_include_local_admission(self):
+        from desktop.analysis_priority import AnalysisPriorityMixin
+        from desktop.tag_controller import TagEditController
+        from types import SimpleNamespace
+        from PySide6.QtWidgets import QFrame
+
+        host = QFrame()
+        self.addCleanup(host.deleteLater)
+        host.lib = self.lib
+        host._shutting_down = host._state_maintenance = False
+        tags = host.tag_controller = TagEditController(self.root/'alternating', host, store_factory=lambda _: None)
+        self.addCleanup(tags.shutdown)
+        turns = []
+        token = object()
+        def offer(kind):
+            if tags.reserve_state_commit(token):
+                turns.append(kind)
+        host.playlist_controller = SimpleNamespace(pending=True, pump=lambda: offer('playlist'))
+        host.media_controller = SimpleNamespace(pending=True, pump=lambda: offer('media'))
+        admission = SimpleNamespace(pending=True, pump=lambda: offer('local'))
+        host.metadata_controller = SimpleNamespace(pending=False, admission=admission)
+        for index in range(60):
+            if index % 2:
+                AnalysisPriorityMixin._offer_idle_library_turn(host)
+            else:
+                AnalysisPriorityMixin._analysis_offer_source_turn(host, host.lib)
+            self.assertTrue(tags.release_state_commit(token))
+        self.assertEqual(turns, ['playlist', 'media', 'local'] * 20)
+
+    def test_ordinary_turn_respects_withdrawn_and_suspended_source_wakeups(self):
+        from types import SimpleNamespace
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QFrame
+        from desktop.analysis_priority import AnalysisPriorityMixin
+        from desktop.tag_controller import TagEditController
+
+        host = QFrame()
+        self.addCleanup(host.deleteLater)
+        host.lib = self.lib
+        host._shutting_down = host._state_maintenance = False
+        tags = host.tag_controller = TagEditController(self.root/'paused', host, store_factory=lambda _: None)
+        self.addCleanup(tags.shutdown)
+        calls = []
+        timer = QTimer(host)
+        host.metadata_controller = SimpleNamespace(
+            pending=[True], timer=timer, pump=lambda: calls.append('metadata'))
+        host.playlist_controller = SimpleNamespace(pending=[True], pump=lambda: calls.append('playlist'))
+        AnalysisPriorityMixin._offer_idle_library_turn(host)
+        timer.start(0)
+        timer.blockSignals(True)
+        AnalysisPriorityMixin._offer_idle_library_turn(host)
+        timer.blockSignals(False)
+        AnalysisPriorityMixin._offer_idle_library_turn(host)
+        self.assertEqual(calls, ['playlist', 'playlist', 'playlist', 'metadata'])
+
+    def test_nested_analysis_offer_cannot_overwrite_ordinary_turn(self):
+        from desktop.analysis_priority import AnalysisPriorityMixin
+        from types import SimpleNamespace
+
+        tags = SimpleNamespace(_analysis_fair_kind='metadata', checking=False, busy=False,
+                               _start_next_cue=mock.Mock())
+        host = SimpleNamespace(tag_controller=tags, lib=self.lib, _shutting_down=False,
+                               _state_maintenance=False, _analysis_source_turn=None)
+        AnalysisPriorityMixin._analysis_offer_source_turn(host, host.lib)
+        tags._start_next_cue.assert_not_called()
+        self.assertEqual(tags._analysis_fair_kind, 'metadata')
+        self.assertIsNone(host._analysis_source_turn)
+
+    def test_continuous_playlist_dispatch_leaves_turns_for_durable_tag_admission(self):
+        from types import SimpleNamespace
+        from desktop.analysis_priority import AnalysisPriorityMixin
+        from tests.test_tag_async_state import TagAsyncState
+
+        fixture = TagAsyncState()
+        fixture.setUpClass()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        host, tags = fixture.w, fixture.tags
+        pending = list(range(32))
+        completed = []
+        admitted = []
+        published = []
+        tags.saved.connect(lambda _: published.append(len(completed)))
+        def observe():
+            if tags.pending and not admitted:
+                admitted.append(len(completed))
+        tags.changed.connect(observe)
+        def finish(worker):
+            self.assertFalse(worker.error)
+            completed.append(pending.pop(0))
+        def pump():
+            tags.run_playlist_job(lambda: True, finish)
+        host.playlist_controller = SimpleNamespace(pending=pending, pump=pump)
+        tags.idle.connect(lambda: AnalysisPriorityMixin._offer_idle_library_turn(host))
+        tags.idle.emit()
+        self.assertTrue(tags.busy)
+        self.assertTrue(tags.request(['one'], '11', True))
+        self.assertTrue(tags.tag_state_lane.pending)
+        fixture.wait(lambda: not pending and bool(published))
+        fixture.settled()
+        self.assertEqual(completed, list(range(32)))
+        self.assertEqual(admitted, [1])
+        self.assertEqual(published, [1])
+        self.assertEqual(len(fixture.writes), 1)
+        self.assertEqual(fixture.source.tracks_by_id['one'].source_tag_ids, ['11'])
+
+    def test_joined_release_resumes_rotation_after_worker_failure_and_exclusive_ack(self):
+        from types import SimpleNamespace
+        from desktop.analysis_priority import AnalysisPriorityMixin
+        from desktop.tag_controller import TagEditController
+        from PySide6.QtWidgets import QFrame
+        host = QFrame()
+        self.addCleanup(host.deleteLater)
+        host.lib = self.lib
+        host._shutting_down = host._state_maintenance = False
+        tags = host.tag_controller = TagEditController(self.root/'joined', host, store_factory=lambda _: None)
+        self.addCleanup(tags.shutdown)
+        turns = []
+        outcomes = []
+        token = object()
+        def controller(kind, submit):
+            lane = SimpleNamespace(pending=list(range(12)))
+            def pump():
+                index = lane.pending[0]
+                def work():
+                    turns.append((kind, index))
+                    if kind == 'playlists' and index == 3:
+                        raise OSError('isolated rejection')
+                    return index
+                def finish(worker):
+                    outcomes.append((kind, lane.pending.pop(0), bool(worker.error)))
+                    if kind == 'metadata' and index == 5:
+                        tags.reserve_source_ack(token)
+                submit(work, finish)
+            lane.pump = pump
+            return lane
+        host.playlist_controller = controller('playlists', tags.run_playlist_job)
+        host.metadata_controller = controller('metadata', lambda fn, done: tags._run_source_job('metadata', fn, done))
+        host.media_controller = controller('media', tags.run_media_job)
+        tags.idle.connect(lambda: AnalysisPriorityMixin._offer_idle_library_turn(host))
+        tags.idle.emit()
+        def wait_until(predicate):
+            end = time.monotonic() + 5
+            while not predicate() and time.monotonic() < end:
+                QTest.qWait(2)
+            self.assertTrue(predicate())
+        wait_until(lambda: tags.source_ack_pending)
+        self.assertFalse(tags.busy)
+        tags.idle.emit()
+        self.assertFalse(tags.busy)
+        self.assertEqual(len(turns), 17)
+        tags.release_source_ack(token)
+        wait_until(lambda: len(outcomes) == 36)
+        expected = [(kind, i) for i in range(12) for kind in ('playlists', 'metadata', 'media')]
+        self.assertEqual(turns, expected)
+        self.assertEqual(outcomes, [(kind, i, (kind, i) == ('playlists', 3)) for kind, i in expected])
+        self.assertFalse(tags.busy)
+
+    def test_refused_pump_before_each_launch_cannot_consume_another_tracks_turn(self):
+        from types import SimpleNamespace
+        from desktop.prep_controller import PrepEditController
+
+        class Owner(SimpleNamespace):
+            pump = PrepEditController.pump
+            _prep_candidates = PrepEditController._prep_candidates
+
+            def _source_job_owner(self, job):
+                self.selected = job['id']
+
+            def submit(self, work, completed):
+                if self.tags.source_ack_pending:
+                    return False
+                self.launches.append(self.selected)
+                return True
+
+        track = SimpleNamespace(imported=False, source_analysis_path='fixture')
+        lib = SimpleNamespace(tracks_by_id={'A': track, 'B': track}, source_kind='rekordbox-db')
+        tags = SimpleNamespace(prep_priority=False, busy=False, checking=False, grid_waiting=False,
+                               verified=True, source_ack_pending=False)
+        w = SimpleNamespace(_shutting_down=False, _state_maintenance=False, _refresh_worker=None,
+                            lib=lib, grid_controller=SimpleNamespace(_requires_authority=False))
+        jobs = [dict(track_id=k, id=k, source='fixture', library_id='library', error='', version=2, native_ready=False, prepared=None,
+                     operations=[dict(id=f'{k}{i}', kind='grid', operation='double') for i in range(64)])
+                for k in 'AB']
+        owner = Owner(window=w, tags=tags, pending=jobs, errors={}, state_lane=SimpleNamespace(pending=False),
+                      closing=False, quit_requested=False, busy=False, _owned_queue_capture=lambda: True,
+                      _refresh_priority=lambda: None, retry=lambda **kwargs: False,
+                      _job_needs_source_attention=lambda job: False, _native_owner_not_before=0,
+                      timer=SimpleNamespace(start=lambda *_: None), _job_matches=lambda *_: True,
+                      _status=lambda *_: None, launches=[])
+        tags.run_prep_job = owner.submit
+        with mock.patch('desktop.tag_controller.device_blocks_library_work', return_value=False):
+            for field in ('busy', 'checking', 'source_ack_pending'):
+                for _ in range(32):
+                    count = len(owner.launches)
+                    setattr(tags, field, True)
+                    owner.pump()
+                    self.assertEqual(len(owner.launches), count)
+                    setattr(tags, field, False)
+                    owner.pump()
+                    self.assertEqual(len(owner.launches), count + 1)
+                    next(job for job in jobs if job['id'] == owner.launches[-1])['operations'].pop(0)
+                    owner.busy = False
+                self.assertEqual(owner.launches[-32:], ['A', 'B'] * 16)
+
+    def test_prep_tracks_rotate_without_mutating_or_skipping_a_retained_head(self):
+        from types import SimpleNamespace
+        from desktop.prep_controller import PrepEditController
+        jobs = [dict(id=i, track_id=str(i), error='', operations=[1, 2]) for i in range(5)]
+        jobs[2]['error'] = 'retained'
+        owner = SimpleNamespace(pending=jobs, errors={}, _job_needs_source_attention=lambda job: job['id'] == 3)
+        turns = []
+        for _ in range(120):
+            selected = next(PrepEditController._prep_candidates(owner))
+            owner._last_offered_job = selected['id']
+            turns.append(selected['id'])
+        self.assertEqual(turns, [0, 1, 4] * 40)
+        self.assertEqual([job['id'] for job in jobs], list(range(5)))
+        self.assertTrue(all(job['operations'] == [1, 2] for job in jobs))
+        self.assertEqual(jobs[2]['error'], 'retained')
+
+    def test_idle_round_robin_without_analysis_keeps_progress_across_refusals(self):
+        from types import SimpleNamespace
+        from desktop.analysis_priority import AnalysisPriorityMixin
+        from desktop.tag_controller import TagEditController
+        from PySide6.QtWidgets import QFrame
+        host = QFrame()
+        self.addCleanup(host.deleteLater)
+        host.lib = self.lib
+        host._shutting_down = host._state_maintenance = False
+        tags = host.tag_controller = TagEditController(self.root/'ordinary', host, store_factory=lambda _: None)
+        self.addCleanup(tags.shutdown)
+        seen = []
+        def offer(kind):
+            if tags.source_job_owned:
+                return
+            tags._run_source_job(kind, lambda: seen.append(kind), lambda _: None)
+        for name, kind in (('playlist_controller', 'playlists'), ('metadata_controller', 'metadata'),
+                           ('shared_import_controller', 'registration'), ('native_analysis_controller', 'analysis'),
+                           ('media_controller', 'media')):
+            setattr(host, name, SimpleNamespace(pending=[True], pump=lambda k=kind: offer(k)))
+        host.prep_controller = SimpleNamespace(pending=[True], pump=lambda: None)
+        for index in range(50):
+            AnalysisPriorityMixin._offer_idle_library_turn(host)
+            self.assertTrue(tags.busy)
+            AnalysisPriorityMixin._offer_idle_library_turn(host)
+            end = time.monotonic() + 3
+            while tags.busy and time.monotonic() < end:
+                QTest.qWait(2)
+            self.assertFalse(tags.busy)
+            self.assertEqual(len(seen), index + 1)
+        self.assertEqual(seen, ['playlists', 'metadata', 'registration', 'analysis', 'media'] * 10)
+
     def test_rotating_source_turns_do_not_starve_eligible_domains_behind_continuous_cues(self):
         from types import MethodType,SimpleNamespace
         from PySide6.QtWidgets import QFrame

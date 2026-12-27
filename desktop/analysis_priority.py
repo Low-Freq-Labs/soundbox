@@ -120,6 +120,8 @@ class AnalysisPriorityMixin:
             self._start_next_analysis()
 
     def _analysis_offer_source_turn(self, library):
+        if getattr(self.tag_controller, '_analysis_fair_kind', ''):
+            return
         self._analysis_source_turn = None
         if (self._shutting_down or self._state_maintenance or self.lib is None
                 or (str(library.source), library.source_library_id)
@@ -130,6 +132,25 @@ class AnalysisPriorityMixin:
                 or getattr(tags, 'prep_priority', False)):
             return
         self._analysis_source_turn = (str(self.lib.source), self.lib.source_library_id)
+        AnalysisPriorityMixin._offer_library_turn(self, ordinary=False)
+
+    def _offer_idle_library_turn(self):
+        """Offer joined lane releases to waiting domains in rotating order."""
+        tags = self.tag_controller
+        if (self.lib is None or self._shutting_down or self._state_maintenance
+                or tags._closing or tags.quit_requested or tags.owner.stopping
+                or tags.busy or tags.checking or tags.admission_paused or tags.prep_priority
+                or tags.source_ack_pending or tags.tag_ack_pending or tags.state_commit_owned
+                or tags._analysis_blocks_source() or getattr(tags, '_analysis_fair_kind', '')):
+            return
+        tags._ordinary_turn = True
+        try:
+            AnalysisPriorityMixin._offer_library_turn(self, ordinary=True)
+        finally:
+            tags._ordinary_turn = False
+
+    def _offer_library_turn(self, *, ordinary):
+        tags = self.tag_controller
         # Offer every existing head its normal admission checks before the next
         # DSP phase. A dependent/failed head cannot strand an unrelated queue,
         # and no accepted source FIFO is reordered to manufacture a runnable job.
@@ -144,12 +165,41 @@ class AnalysisPriorityMixin:
                    ('analysis', getattr(self, 'native_analysis_controller', None), 'pump'),
                    ('removal', getattr(self, 'removal_controller', None), 'pump'),
                    ('media', getattr(self, 'media_controller', None), 'pump'))
-        scope = self._analysis_source_turn
+        # Both release paths share one cursor and the same domain order.
+        # Timer-only admissions can lose every idle interval to a source pump.
+        prep = getattr(self, 'prep_controller', None)
+        domains += (('tag-admission', getattr(tags, 'tag_state_lane', None), 'pump'),
+                    ('prep-admission', getattr(prep, 'state_lane', None), 'pump'))
+        for name in ('playlist', 'tag_definition', 'metadata', 'removal'):
+            controller = getattr(self, name + '_controller', None)
+            domains += ((name + '-admission', getattr(controller, 'admission', None), 'pump'),)
+        scope = (str(self.lib.source), self.lib.source_library_id)
         cursor = (getattr(self, '_analysis_source_cursor', 0)
                   if getattr(self, '_analysis_source_cursor_scope', None) == scope else 0)
         for offset in range(len(domains)):
             index = (cursor + offset) % len(domains)
             kind, controller, method = domains[index]
+            if ordinary or kind.endswith('-admission'):
+                if kind == 'tags':
+                    if not tags.pending or (tags._tag_waiting and tags._tag_timer.isActive()):
+                        continue
+                elif kind == 'cues':
+                    if not tags._cue_queue:
+                        continue
+                elif kind == 'grid':
+                    if not tags.grid_waiting:
+                        continue
+                elif kind == 'removal':
+                    if controller is None or not controller.pending_delete_ids:
+                        continue
+                elif not getattr(controller, 'pending', None):
+                    continue
+            if ordinary and not kind.endswith('-admission'):
+                # A durable row is not necessarily scheduled. Let the domain
+                # withdraw its wakeup or pause delivery without losing its place.
+                timer = getattr(controller, 'timer', None)
+                if timer is not None and (timer.signalsBlocked() or not timer.isActive()):
+                    continue
             pump = getattr(controller, method, None)
             tags._analysis_fair_kind = kind
             try:
@@ -157,9 +207,14 @@ class AnalysisPriorityMixin:
                     pump()
             finally:
                 tags._analysis_fair_kind = ''
-            if tags.busy or tags.checking:
+            if self.lib is None or scope != (str(self.lib.source), self.lib.source_library_id):
+                break
+            if tags.busy or tags.checking or getattr(tags, 'state_commit_owned', False):
                 self._analysis_source_cursor_scope = scope
                 self._analysis_source_cursor = (index + 1) % len(domains)
+                break
+            if (getattr(tags, 'prep_priority', False)
+                    or getattr(tags, 'source_ack_pending', False) or getattr(tags, 'tag_ack_pending', False)):
                 break
 
     def _analysis_local_admitted(self):

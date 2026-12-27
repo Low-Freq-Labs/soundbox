@@ -656,6 +656,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.tag_controller.analysis_admission = self._analysis_source_priority
         self.tag_controller.source_admitted = self._analysis_source_admitted
         self.tag_controller.idle.connect(self._analysis_lane_released)
+        # A canonical release can still be inside TaskOwner delivery. Let the
+        # owner retire and the controllers schedule their heads before pumping.
+        self.tag_controller.idle.connect(self._offer_idle_library_turn, Qt.QueuedConnection)
         self.grid_controller = GridEditController(self.tag_controller, self,
                                                   cache_dir=self._track_analysis_dir,
                                                   prepare_cache=self._prepare_grid_cache,

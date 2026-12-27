@@ -524,9 +524,14 @@ class MediaConversionController(QObject):
                 publish=getattr(w,'_on_refresh_done',None)
                 if 'library' in result and callable(publish):publish(result['library'],prepared_native_ids=())
                 self.schedule()
+        if self.tags.foreground_waiting and any(
+                tid not in lib.tracks_by_id or lib.tracks_by_id[tid].path != Path(job['path'])
+                for tid in job['ids']):
+            self.schedule()
+            return
         self.active=set(job['ids'])
         self.path_changes.reserve(job)
-        if not self.tags.run_media_job(work,finished):
+        if not self.tags.run_media_job(work, finished, targets=tuple(job['ids'])):
             self.path_changes.settle(job);self.active.clear();self.schedule()
 
     def fail(self,job,message):

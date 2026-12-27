@@ -181,7 +181,9 @@ class TagAssignmentIntents:
 
     @property
     def assignment_reserved(self):
-        return self.assignment_owned and self._tag_definition_state(self.pending[0])[0]=='ready'
+        # A queued gesture cannot reserve an already owned continuation.
+        return (not self.source_ack_pending and self.assignment_owned
+                and self._tag_definition_state(self.pending[0])[0] == 'ready')
 
     def _tag_definition_state(self,job):
         """Return ready/waiting/error without borrowing a future native row."""

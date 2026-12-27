@@ -238,7 +238,9 @@ class SharedImportController(QObject):
             self.status(analysis_waiting)
             self.timer.start();return
         playlists=getattr(w,'playlist_controller',None)
-        if not self.source_priority and playlists and playlists.pending and not (
+        # Only a native destination may claim a playlist predecessor.
+        # Collection and custom drops still recover the shared journal first.
+        if job['destination']['kind'] == 'native' and not self.source_priority and playlists and playlists.pending and not (
                 analysis_priority and job['request'] is None and not job.get('media_ready',False)):
             self.timer.start();return
         if not self.registration_factory and load_authority(self.tags.data_root/'rekordbox-registration-authority.json',

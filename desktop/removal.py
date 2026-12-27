@@ -353,6 +353,51 @@ class RemovalController(QObject):
         if error:return 'A selected song has a save error; resolve it before deleting — '+error
         return ''
 
+    def independent_targets(self, targets):
+        """Only queued reviews can yield to unrelated analysis or conversion."""
+        from unicodedata import normalize
+        from .source_jobs import conversion_paths
+        w = self.window
+        if (not targets or w.lib is None or self.preparing or self.admission_pending
+                or w.settings.get(KEY) is not None):
+            return False
+        reviews = w.settings.get(REVIEW, [])
+        if not isinstance(reviews, list) or not all(isinstance(row, dict) for row in reviews):
+            return False
+        selected = set()
+        for row in reviews:
+            if not self._matches_source(row) or row.get('error'):
+                continue
+            ids = row.get('ids')
+            if not isinstance(ids, list) or not ids or not all(isinstance(tid, str) for tid in ids):
+                return False
+            selected.update(ids)
+        if not selected or selected.intersection(targets):
+            return False
+
+        def identities(ids):
+            result = set()
+            for tid in ids:
+                track = w.lib.tracks_by_id.get(tid)
+                if track is None or tid in w.lib.source_binding_issues:
+                    return None
+                if track.native_id:
+                    result.add(('id', track.native_id))
+                if track.source_uuid:
+                    result.add(('uuid', track.source_uuid))
+                # A scheduling hint only. Native owners still verify actual
+                # files in the worker, including aliases and source changes.
+                for path in (track.path, track.native_path):
+                    if not path.is_absolute() or '..' in path.parts or not path.name:
+                        return None
+                    for candidate in conversion_paths(path):
+                        result.add(('path', normalize('NFD', candidate).casefold()))
+            return result
+
+        reserved = identities(selected)
+        requested = identities(targets)
+        return bool(reserved and requested and reserved.isdisjoint(requested))
+
     def _selected_prior_work(self,ids):
         """Earlier selected edits drain; later edits on other songs never veto."""
         w=self.window;lib=w.lib;ids=set(ids)

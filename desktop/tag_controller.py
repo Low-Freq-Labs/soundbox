@@ -138,6 +138,7 @@ class TagEditController(TagAssignmentIntents, QObject):
         self._state_commit_token = None
         self._source_ack_tokens=set()
         self.foreground_waiting = False
+        self._ordinary_turn = False
         from .save_status import SaveStatus
         self.save_status = SaveStatus(self)
         self.saved.connect(self.save_status.acknowledged)
@@ -253,13 +254,13 @@ class TagEditController(TagAssignmentIntents, QObject):
         source controller's turn may pass deferred cue/grid logical holds;
         active work, recovery/prepared reservations and fresh guards remain.
         """
-        return (self.busy or self.checking or self.admission_paused or self.state_commit_owned or self.source_ack_pending or self.assignment_reserved or self.tag_ack_pending
+        return (self.busy or self.checking or self.admission_paused or self.state_commit_owned or self.source_ack_pending or (self.assignment_reserved and not self._fair_source_turn()) or self.tag_ack_pending
                 or (bool(self._cue_queue) or self.grid_waiting) and not self._fair_source_turn())
 
     def _fair_source_turn(self, kind=None):
         selected=getattr(self,'_analysis_fair_kind','')
         return bool(selected and (kind is None or selected==kind) and not self.prep_priority
-                    and getattr(self,'analysis_priority',lambda:False)()
+                    and (self._ordinary_turn or getattr(self,'analysis_priority',lambda:False)())
                     and not self._analysis_blocks_source())
 
     def configure(self, lib, verified: bool):
@@ -1028,8 +1029,14 @@ class TagEditController(TagAssignmentIntents, QObject):
             return False
         return self._run_source_job('playlists',callback,finished)
 
-    def run_analysis_job(self, callback, finished):
-        if (self.foreground_waiting or self.prep_priority
+    def _independent_turn(self, kind, targets):
+        removal = getattr(self._tag_intent_owner, 'removal_controller', None)
+        return bool(removal and self._fair_source_turn(kind) and removal.independent_targets(targets))
+
+    def run_analysis_job(self, callback, finished, *, targets=()):
+        if self.foreground_waiting and not self._independent_turn('analysis', targets):
+            return False
+        if (self.prep_priority
                 or (self._cue_queue or self.grid_waiting) and not self._fair_source_turn('analysis')):return False
         return self._run_source_job('analysis',callback,finished)
 
@@ -1050,14 +1057,17 @@ class TagEditController(TagAssignmentIntents, QObject):
             return False
         return self._run_source_job('removal',callback,finished,source_ack_token=source_ack_token)
 
-    def run_media_job(self,callback,finished):
-        if (self.foreground_waiting or self.prep_priority
+    def run_media_job(self, callback, finished, *, targets=()):
+        if self.foreground_waiting and not self._independent_turn('media', targets):
+            return False
+        if (self.prep_priority
                 or (self._cue_queue or self.grid_waiting) and not self._fair_source_turn('media')):return False
         return self._run_source_job('media',callback,finished)
 
     def run_registration_job(self, callback, finished, *, cancelling=False) -> bool:
         if (not getattr(self, 'analysis_priority', lambda: False)()
-                and (self.prep_priority or self._cue_queue or self.grid_waiting)):
+                and (self.prep_priority or self._cue_queue or self.grid_waiting)
+                and not self._fair_source_turn('registration')):
             return False
         return self._run_source_job('registration-cancel' if cancelling else 'registration',callback,finished)
 
@@ -1073,7 +1083,9 @@ class TagEditController(TagAssignmentIntents, QObject):
             return False
         # The assignment pump itself yields to prepared prep. Its queue
         # reservation cannot also deny the turn that releases that wait.
-        if self.assignment_reserved and not (kind == 'prep' and self.prep_priority):
+        reserved_prep = kind == 'prep' and self.prep_priority
+        continuation = metadata_turn or removal_turn
+        if self.assignment_reserved and not (reserved_prep or continuation or self._fair_source_turn(kind)):
             return False
         if self.source_ack_pending and not (metadata_turn or removal_turn):
             return False
@@ -1094,11 +1106,11 @@ class TagEditController(TagAssignmentIntents, QObject):
             try:
                 finished(worker)
             finally:
-                if self._cue_queue and not self.busy and not self.state_commit_owned and not self.prep_priority:
-                    self._start_next_cue()
                 self.changed.emit()
                 if not self.busy and not self.state_commit_owned:
                     self.idle.emit()
+                    if self._cue_queue and not self.busy:
+                        self._start_next_cue()
 
         worker = _TagTask(callback, operation=kind,admitted_at=admitted_at)
         priority = QThread.LowPriority if kind in ('playlists','analysis','registration','media') else QThread.InheritPriority
@@ -1106,7 +1118,7 @@ class TagEditController(TagAssignmentIntents, QObject):
         return True
 
     def _start_next_cue(self):
-        if self.assignment_reserved or self.source_ack_pending:return
+        if self.source_ack_pending or (self.assignment_reserved and not self._fair_source_turn('cues')):return
         if self.busy or self.checking or self.admission_paused or self.state_commit_owned or self.prep_priority or self.owner.stopping:return
         if self._analysis_blocks_source():
             QTimer.singleShot(500, self, self._start_next_cue)
@@ -1192,9 +1204,7 @@ class TagEditController(TagAssignmentIntents, QObject):
             self._cue_queue.clear()
             self._ready = False
             self._probe_error = worker.error
-        if self._cue_queue:
-            if not self.prep_priority:self._start_next_cue()
-        else:
+        if not self._cue_queue:
             self._cue_aliases.clear()
         for track_id in changed_tracks:
             self.cue_changed.emit(track_id)
@@ -1204,7 +1214,9 @@ class TagEditController(TagAssignmentIntents, QObject):
             self.changed.emit()
             if worker.error:
                 self.failed.emit(worker.error)
-            self.idle.emit()
+        self.idle.emit()
+        if self._cue_queue and not self.busy:
+            self._start_next_cue()
 
     def _finish(self, worker):
         self.last_operation = self._busy_kind or 'tags'
