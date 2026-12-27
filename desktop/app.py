@@ -1472,7 +1472,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._browser_views_retained = None
         observations = vars(self).get('_browser_observations')
         if observations is not None:
-            observations.schedule()
+            if track_ids is None:
+                observations.schedule()
+            else:
+                observations.rows_changed()
         if track_ids is None:
             self._row_cache.clear()
         else:
