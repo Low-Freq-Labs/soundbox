@@ -16,8 +16,14 @@ The installer replaces the application bundle and preserves AppData, Keychain
 items, source libraries, artwork, original conversions and unfinished recovery
 outside that bundle. It never launches or terminates SoundBox. Its native
 preinstall checker refuses a running app/helper or an unverifiable process
-observation. A per-user AppData instance check protects existing users without
-assuming a particular home directory. App launch during replacement is unsupported.
+observation. It checks enclosing apps even for renamed helpers. An exact
+SoundBox identifier takes precedence. An unrelated app with unreadable
+metadata can also block installation through the existing verification error.
+For an existing target it accepts up to 1 MiB of metadata
+from the bundle’s own regular `Contents/Info.plist`. It refuses symbolic links
+at the bundle, `Contents` or plist. A per-user AppData instance check protects
+existing users without assuming a particular home directory. App launch during
+replacement is unsupported.
 
 The application is locally signed; the installer is unsigned and not Apple
 notarized. This is not a Developer ID distribution. If macOS blocks an official
