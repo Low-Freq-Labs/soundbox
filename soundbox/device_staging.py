@@ -159,6 +159,7 @@ def staged_output(
     *, before_publish: Callable[[], None] | None = None,
     verify_previous: Callable[[int, os.stat_result], None] | None = None,
     after_publish: Callable[[int], None] | None = None, mode: int = 0o666,
+    expected_previous: os.stat_result | None = None,
     replace: bool = True,
 ) -> Iterator[BinaryIO]:
     """Keep one exclusively created file open through publication and cleanup.
@@ -189,6 +190,11 @@ def staged_output(
                             _require_parent(destination, parent_fd, identity, name)
                         _replace_verified(fd, name, temporary, handle, verify_previous, check_parent)
                     elif replace:
+                        if expected_previous is not None:
+                            current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                            if (claim_epoch(current) != claim_epoch(expected_previous)
+                                    or current.st_uid != expected_previous.st_uid):
+                                raise OSError(f'Destination changed before replacement: {name}')
                         os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
                     else:
                         _rename_new(fd, temporary, name)

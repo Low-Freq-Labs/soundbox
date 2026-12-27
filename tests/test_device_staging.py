@@ -535,15 +535,15 @@ class DeviceStaging(unittest.TestCase):
             destination=target/'copied';destination.write_bytes(b'keep old payload')
             session=DeviceSession(target,[source],create=False)
             digest=hashlib.sha256(source.read_bytes()).hexdigest();copy=sync.copy_stream
-            def replace_after_copy(input_file,output):
-                copy(input_file,output)
+            def replace_after_copy(input_file,output,**kwargs):
+                copy(input_file,output,**kwargs)
                 replacement=source.with_suffix('.replacement');replacement.write_bytes(source.read_bytes())
                 replacement.replace(source)
             with mock.patch.object(sync,'copy_stream',side_effect=replace_after_copy):
                 with self.assertRaisesRegex(OSError,'Source payload changed'):
                     session.atomic_copy(source,destination,expected_sha256=digest)
             self.assertEqual(destination.read_bytes(),b'keep old payload')
-            def corrupt_copy(_source,output):output.write(b'wrong copied bytes')
+            def corrupt_copy(_source,output,**kwargs):output.write(b'wrong copied bytes')
             with mock.patch.object(sync,'copy_stream',side_effect=corrupt_copy):
                 with self.assertRaisesRegex(OSError,'verification'):
                     session.atomic_copy(source,destination,expected_sha256=digest)

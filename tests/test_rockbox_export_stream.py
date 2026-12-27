@@ -156,6 +156,36 @@ class RockboxStreamWriterTests(unittest.TestCase):
         self.target = self.target.rename(self.root / 'USB 1')
         return self.target / relative
 
+    def test_drifted_resync_adopts_verified_installed_sibling(self):
+        import errno
+        initial = self.run_writer(RockboxExportStream(), selected=[self.first, self.second], volume_uuid='A')
+        self.assertTrue(initial.publication_complete)
+        self.library.playlists = [replace(self.first, keys=['0', '0']), replace(self.second, keys=['1'])]
+
+        def resync():
+            return sync.resync(self.library, self.target, rockbox_media_cache=self.cache, volume_uuid='A')
+
+        first = self.target / 'Playlists/First.m3u8'
+        original = first.read_bytes()
+        baseline = manifest.read_device_manifest(self.target)
+        write = sync.DeviceSession.atomic_write
+
+        def stop(session, path, data, **kwargs):
+            if path.name == 'Second.m3u8':
+                raise OSError(errno.EIO, 'offline')
+            return write(session, path, data, **kwargs)
+
+        with mock.patch.object(sync.DeviceSession, 'atomic_write', stop):
+            self.assertTrue(resync().device_write_interrupted)
+        self.assertEqual(manifest.read_device_manifest(self.target), baseline)
+        installed = first.read_bytes(), first.stat().st_ino
+        self.assertNotEqual(installed[0], original)
+        result = resync()
+        self.assertTrue(result.publication_complete, result.playlists)
+        self.assertEqual((first.read_bytes(), first.stat().st_ino), installed)
+        self.assert_playlist('First', 2)
+        self.assert_playlist('Second', 1)
+
     def test_retry_reads_legacy_uuid_receipt_at_original_path(self):
         from soundbox import transaction_outcome
         record = transaction_outcome.record_outcome
@@ -934,6 +964,87 @@ class RockboxStreamWriterTests(unittest.TestCase):
         self.assertFalse(report.completed_media)
         self.assertFalse(list(arrival.parent.glob('*.sbpart')))
         self.assertNotIn('/' + arrival.relative_to(self.target.resolve()).as_posix(), manifest.load(self.target)['files'])
+
+    def test_repair_stat_failure_never_reports_previous_digest(self):
+        self._copy_stat_failure(missing=False, stale_digest=True)
+
+    def test_repair_stat_failure_with_incomplete_prior_row(self):
+        self._copy_stat_failure(missing=False, stale_digest=False)
+
+    def test_missing_target_stat_failure_never_reports_previous_digest(self):
+        self._copy_stat_failure(missing=True, stale_digest=True)
+
+    def test_missing_target_stat_failure_with_incomplete_prior_row(self):
+        self._copy_stat_failure(missing=True, stale_digest=False)
+
+    def _copy_stat_failure(self, *, missing, stale_digest):
+        import errno
+        import hashlib
+        import json
+        self.assertTrue(self.run_writer(RockboxExportStream()).publication_complete)
+        first = self.target / 'Playlists/First.m3u8'
+        saved = manifest.load(self.target)
+        key, = (path for path, row in saved['files'].items() if row['kind'] == 'track')
+        failed = self.target.resolve() / key.lstrip('/')
+        old = failed.read_bytes()
+        if missing:
+            failed.unlink()
+        if not stale_digest:
+            saved['files'][key].pop('sha256')
+            manifest.save(self.target, saved)
+        baseline = first.read_bytes(), manifest.read_device_manifest(self.target)
+        (self.sources / '0.wav').write_bytes((self.sources / '2.wav').read_bytes())
+        selected = [replace(self.first, keys=['1', '0', '2'])]
+        copy = sync.DeviceSession.atomic_copy
+        stat = Path.stat
+        writes = []
+        faults = []
+
+        def install(session, source, destination, **kwargs):
+            self.assertFalse(faults, 'copy after destination failure')
+            result = copy(session, source, destination, **kwargs)
+            writes.append(destination)
+            return result
+
+        def observe(path, *args, **kwargs):
+            if path == failed and failed in writes:
+                faults.append(path)
+                raise OSError(errno.EIO, 'post-install metadata unavailable')
+            return stat(path, *args, **kwargs)
+
+        with mock.patch.object(sync.DeviceSession, 'atomic_copy', install), \
+                mock.patch.object(Path, 'stat', observe), \
+                mock.patch.object(sync.DeviceSession, 'atomic_write', side_effect=AssertionError('catalog write')):
+            report = self.run_writer(RockboxExportStream(), selected=selected)
+        self.assertEqual(faults, [failed])
+        self.assertEqual([path.name for path in writes], ['Song 1.wav', 'Song 0.wav'])
+        self.assertNotEqual(failed.read_bytes(), old)
+        self.assertEqual((first.read_bytes(), manifest.read_device_manifest(self.target)), baseline)
+        self.assertTrue(report.device_write_interrupted)
+        self.assertFalse(report.publication_complete)
+        self.assertTrue(any('post-install metadata unavailable' in error for error in report.playlists[0].errors))
+        self.assertEqual(report.playlists[0].copied, 1)
+        good = writes[0]
+        completed, = report.completed_media
+        expected = ['/' + good.relative_to(self.target.resolve()).as_posix(), good.stat().st_size,
+                    hashlib.sha256(good.read_bytes()).hexdigest()]
+        self.assertEqual(list(completed[:3]), expected)
+        self.assertEqual(report.bytes_to_copy, expected[1])
+        receipt, = (self.cache.root / 'transaction-outcomes-v1').glob('*.json')
+        self.assertEqual(json.loads(receipt.read_bytes())['verified_before_failure'], [expected])
+
+    def test_cached_owned_repair_preview_is_read_only(self):
+        self.assertTrue(self.run_writer(RockboxExportStream()).publication_complete)
+        media, = self.target.rglob('Song 0.wav')
+        media.write_bytes(b'changed')
+        before = {p: (p.stat().st_ino, p.read_bytes()) for p in self.target.rglob('*') if p.is_file()}
+        with mock.patch.object(sync.DeviceSession, 'atomic_copy', side_effect=AssertionError('preview write')):
+            result = sync.run(self.library, [self.first], self.target, dry_run=True, rockbox_media_cache=self.cache)
+        self.assertEqual(result.playlists[0].copied, 1)
+        self.assertEqual(result.bytes_to_copy, (self.sources / '0.wav').stat().st_size)
+        self.assertEqual(result.completed_media, ())
+        self.assertEqual({p: (p.stat().st_ino, p.read_bytes()) for p in self.target.rglob('*') if p.is_file()}, before)
+        self.assertFalse(list((self.cache.root / 'transaction-outcomes-v1').glob('*.json')))
 
     def test_media_eio_stops_device_writes_and_retry_rechecks_completed_audio(self):
         import errno

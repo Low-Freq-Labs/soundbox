@@ -451,8 +451,17 @@ Before a first dual export has a manifest, a retry pairs the executing device
 plan with completed copies recorded on this Mac and the original stock database
 digest. It checks each candidate's file identity and verifies every byte before
 publication. It rechecks adopted files before publishing the catalogs and
-verifies the bytes again at final readback. Standalone Rockbox can reuse an
-earlier new playlist from the interrupted batch when the volume, prior
+verifies the bytes again at final readback.
+
+Standalone Rockbox counts a new or repaired song as copied only after
+checking the published file and refreshing its inventory row. An interrupted
+copy cannot contribute the previous row to a new recovery receipt. Dry runs
+only estimate copies and never repair owned files. A new song or cover
+requires an unused name. For an owned repair, the writer checks the prior
+file through the pinned parent immediately before replacement. Another
+writer can still change that name between the check and the rename.
+
+SoundBox can reuse an earlier new playlist from the interrupted batch when the volume, prior
 manifest, playlist identity, file identity and fresh contents agree with
 its local record. A volume UUID lets SoundBox find a new playlist receipt
 after the same device returns at a different mount path. Older receipts
@@ -483,6 +492,19 @@ manifest row and referenced media. A pending removal also blocks re-export
 of that playlist. Sync checks both claim names for unchanged and removed
 playlists before publishing other changes. These lookups use the exact
 saved spelling even when the new name differs only in case.
+Cleanup can stop after deleting a playlist but before updating the manifest.
+Before skipping a wanted playlist or reusing its inventory, Sync checks the
+managed playlist name, size and recorded file identity. A changed playlist
+can resume from a previous claim or a verified publication receipt. The
+writer checks the corresponding bytes and identity before reuse. Planned
+songs and covers without a surviving prior playlist binding need fresh
+name and size checks. Files that may have been orphaned and older files
+reused in a changed playlist also need a fresh digest matching the saved
+record. Matching bytes grant no new ownership. Unchanged legacy media
+outside the changed playlists receive metadata checks only. Use Deep Verify
+to detect same-size changes there. A missing file stops Sync through the
+existing error path. Explicit Export checks the
+source and destination bytes for repair.
 If an installation acknowledgement is lost, both files can remain. SoundBox
 preserves an unverified occupant for review. A destination I/O failure during
 cleanup also stops further publication and leaves evidence for recovery.

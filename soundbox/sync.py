@@ -103,13 +103,47 @@ class VerifiedCopyReceipt:
         return True
 
 
-def _sha256(path: Path) -> str:
+def _sha256(path: Path, *, expected: os.stat_result | None = None) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    stream = (path.open("rb") if expected is None else
+              os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb'))
+    with stream as handle:
+        if expected is not None and _copy_epoch(os.fstat(handle.fileno())) != _copy_epoch(expected):
+            raise OSError(f"Media destination changed: {path}")
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             checkpoint()
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _destination_stat(path: Path) -> os.stat_result | None:
+    """Only absence permits a new exclusive install. Never suppress I/O failure."""
+    with destination_io(path, 'identity'):
+        try:
+            return path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+
+
+def _require_install(path: Path, published: os.stat_result) -> None:
+    with destination_io(path, 'readback'):
+        current = path.stat(follow_symlinks=False)
+        if current.st_nlink != 1 or _copy_epoch(current) != _copy_epoch(published):
+            raise OSError(f"Copied payload failed verification: {path}")
+
+
+def _destination_payload(path: Path, size: int, digest: str) -> tuple[os.stat_result | None, bool]:
+    """Return the observed occupant and exact match for a regular destination leaf."""
+    existing = _destination_stat(path)
+    if existing is None:
+        return None, False
+    if not stat_mod.S_ISREG(existing.st_mode) or existing.st_nlink != 1:
+        raise OSError(f"Invalid media destination: {path}")
+    with destination_io(path, 'readback'):
+        matches = existing.st_size == size and _sha256(path, expected=existing) == digest
+        if _copy_epoch(path.stat(follow_symlinks=False)) != _copy_epoch(existing):
+            raise OSError(f"Media destination changed: {path}")
+        return existing, matches
 
 
 def _destination_key(path: str) -> str:
@@ -276,8 +310,9 @@ class DeviceSession:
         return staged_output(destination, self.parent_fd, self.revalidate, replace=replace)
 
     def atomic_copy(self, source: Path, destination: Path, *, expected_sha256: str = '',
-                    replace: bool = True) -> None:
-        _safe_copy(source, self.guard(destination), session=self, expected_sha256=expected_sha256, replace=replace)
+                    replace: bool = True, expected_previous: os.stat_result | None = None) -> os.stat_result:
+        return _safe_copy(source, self.guard(destination), session=self,
+                          expected_sha256=expected_sha256, replace=replace, expected_previous=expected_previous)
 
     @contextmanager
     def atomic_copy_verified(self, source: Path, destination: Path, *,
@@ -766,7 +801,8 @@ def verify_managed(target: Path, *, deep: bool = False) -> list[str]:
 def _safe_copy(
     src: Path, dst: Path, *, revalidate: Callable[[], None] | None = None,
     session: DeviceSession | None = None, expected_sha256: str = '', replace: bool = True,
-) -> None:
+    expected_previous: os.stat_result | None = None,
+) -> os.stat_result:
     """Copy file DATA to a temp file in the destination folder, then ATOMICALLY
     rename it into place.
 
@@ -780,6 +816,19 @@ def _safe_copy(
     Timestamp/mode preservation is best-effort on FAT/fskit. All production calls
     use the session's pinned parent; the standalone helper pins its given parent.
     """
+    published: os.stat_result | None = None
+
+    def remember(parent: int) -> None:
+        nonlocal published
+        published = os.fstat(output.fileno())
+        current = os.stat(dst.name, dir_fd=parent, follow_symlinks=False)
+        # Rename can change ctime. Compare the post-allocation descriptor,
+        # then require the named file to match its full published epoch.
+        if (published.st_size != size or published.st_nlink != 1
+                or _copy_epoch(published)[:4] != _copy_epoch(staged_info)[:4]
+                or _copy_epoch(published) != _copy_epoch(current)):
+            raise OSError(f"Published file changed: {dst}")
+
     if session is None:
         dst = dst.parent.resolve(strict=True) / dst.name
         parent_info = dst.parent.stat()
@@ -790,9 +839,11 @@ def _safe_copy(
             with open_parent(dst.parent, identity, path.relative_to(dst.parent)) as parent:
                 yield parent
 
-        staging = staged_output(dst, parent_fd, revalidate or (lambda: None), replace=replace)
+        staging = staged_output(dst, parent_fd, revalidate or (lambda: None),
+                                replace=replace, after_publish=remember, expected_previous=expected_previous)
     else:
-        staging = session._staged_output(dst, replace=replace)
+        staging = staged_output(dst, session.parent_fd, session.revalidate,
+                                replace=replace, after_publish=remember, expected_previous=expected_previous)
     with staging as output:
         canonical = src.resolve(strict=True)
         before = canonical.lstat()
@@ -813,7 +864,7 @@ def _safe_copy(
                     or src.resolve(strict=True) != canonical):
                 raise OSError(f'Source payload changed before copy: {src}')
             # A native two-FD copy cannot distinguish source and target EIO.
-            if replace:
+            if replace and not expected_sha256:
                 copy_stream(source, output)
             else:
                 copy_stream(source, output, allow_native=False)
@@ -840,7 +891,11 @@ def _safe_copy(
         if revalidate is not None:
             revalidate()
         _copy_metadata(dst, output.fileno(), before)
+        with destination_io(dst, 'identity'):
+            staged_info = os.fstat(output.fileno())
+    assert published is not None
     record_metric('device_staged_copy_published_bytes', size)
+    return published
 
 
 def assert_target_safe(target: Path, sources: list[Path]) -> None:
@@ -1114,14 +1169,14 @@ def _export_artwork(
         if not (reuse_inventory and previous.get("owned") is True
                 and previous.get("sha256") == digest and previous.get("size") == size):
             cover = session.guard(target / path.lstrip("/"))
-            present = cover.exists()
-            if present and _sha256(cover) != digest:
-                if previous.get("owned") is not True:
+            occupant, matches = _destination_payload(cover, size, digest)
+            present = occupant is not None
+            if not matches:
+                if present and previous.get("owned") is not True:
                     raise OSError(f"unowned artwork conflict at {cover}")
-                session.atomic_copy(payload, cover)
-                written_dirs.update(_dirs_up_to(cover.parent, target / "Music"))
-            elif not present:
-                session.atomic_copy(payload, cover)
+                published = session.atomic_copy(payload, cover, expected_sha256=digest,
+                                                replace=present, expected_previous=occupant)
+                _require_install(cover, published)
                 written_dirs.update(_dirs_up_to(cover.parent, target / "Music"))
         else:
             present = True
@@ -1211,10 +1266,20 @@ def run(
     True the copy stops cleanly (files already copied are kept).
     """
     requested_target = target.expanduser()
-    target = requested_target.resolve()
+    report = SyncReport(dry_run=dry_run)
+    try:
+        with destination_io(requested_target, 'identity'):
+            target = Path(os.path.realpath(requested_target, strict=os.path.ALLOW_MISSING))
+        target_present = _destination_stat(target) is not None
+        if concise_playlists is None:
+            concise_playlists = rockbox_media_cache is not None
+            if not concise_playlists and target_present:
+                marker = _destination_stat(target / '.rockbox')
+                concise_playlists = marker is not None and stat_mod.S_ISDIR(marker.st_mode)
+    except DestinationWriteError as error:
+        report.interrupt_device(error, 'preflight')
+        return report
     resume = _extension_stream.resume_snapshot() if _extension_stream is not None else None
-    if concise_playlists is None:
-        concise_playlists = rockbox_media_cache is not None or (target / '.rockbox').is_dir()
     if concise_playlists:
         from .playlist_names import unique_playlist_names
         unique_playlist_names(playlist.name for playlist in selected)
@@ -1225,7 +1290,7 @@ def run(
         session.revalidate()
         if target != session.target:
             raise RuntimeError("Export target differs from the captured device")
-    elif target.exists():
+    elif target_present:
         session = DeviceSession(target, guard_paths, create=False)
     if session is not None and manifest.has_composite_ownership(target, session=session):
         raise RuntimeError(
@@ -1285,8 +1350,12 @@ def run(
     elif not dry_run:
         if validate_inputs is not None:
             validate_inputs()
-        if target.exists():
-            raise RuntimeError(f"Device target appeared during export planning: {target}")
+        try:
+            if _destination_stat(target) is not None:
+                raise RuntimeError(f"Device target appeared during export planning: {target}")
+        except DestinationWriteError as error:
+            report.interrupt_device(error, 'preflight')
+            return report
         session = DeviceSession(
             requested_target,
             [*guard_paths, *[path for pf in files.values()
@@ -1336,26 +1405,25 @@ def run(
     # exceeds free space do we pay for the precise per-file "already present?" check.
     if not dry_run and files:
         try:
-            st = os.statvfs(target)
-            free = st.f_bavail * st.f_frsize
-        except OSError:
-            free = None
-        if free is not None:
+            with destination_io(target, 'space'):
+                st = os.statvfs(target)
+                free = st.f_bavail * st.f_frsize
             gross = sum(pf.size for pf in files.values())
             if gross > free:
                 present = 0
                 for pf in files.values():
-                    try:
-                        if pf.target_path.exists() and pf.target_path.stat().st_size == pf.size:
-                            present += pf.size  # already on the device — won't re-copy
-                    except OSError:
-                        pass
+                    existing = _destination_stat(pf.target_path)
+                    if existing is not None and existing.st_size == pf.size:
+                        present += pf.size
                 need = gross - present
                 if need > free:
                     raise NotEnoughSpace(
                         f"Not enough space on {target.name or target}: needs "
                         f"{_fmt_size(need)} but only {_fmt_size(free)} is free. "
                         f"Delete some tracks from the device or export fewer playlists.")
+        except DestinationWriteError as error:
+            report.interrupt_device(error, 'preflight')
+            return report
 
     playlists_root = target / "Playlists"
 
@@ -1407,7 +1475,6 @@ def run(
             require_clear_claims(session, displaced, replacement_claim, retirement_claim)
             require_clear_claims(session, outputs, retirement_claim)
 
-    report = SyncReport(dry_run=dry_run)
     if not dry_run:
         assert session is not None
         report.mount_identity = session.mount_identity
@@ -1601,43 +1668,18 @@ def run(
             previous = managed_files.get(device_path) or {}
             # Captured bytes outrank a previous stat-only manifest hint.
             expected_hash = captured_hash or _sha256(pf.source)
-            was_present = tgt.exists()
-            if was_present:
-                with destination_io(tgt, 'readback'):
-                    actual_hash = _sha256(tgt) if tgt.stat().st_size == pf.size else ""
-                if actual_hash == expected_hash:
-                    already.add(device_path)
-                elif (device_path in managed_files and previous.get("owned", False)
-                      and session is not None):
-                    # Only a manifest-owned destination may be repaired.
-                    session.atomic_copy(pf.source, tgt, expected_sha256=expected_hash)
-                    bytes_copied += pf.size
-                    copied_paths.add(device_path)
-                    written_dirs.update(_dirs_up_to(tgt.parent, music_root))
-                else:
-                    conflicts.add(device_path)
-                    global_errors.append(f"CONFLICT (kept existing, not overwritten): {tgt}")
-            elif dry_run:
-                # Plan only: count as would-copy, write nothing.
-                bytes_copied += pf.size
-                copied_paths.add(device_path)
+            occupant, matches = _destination_payload(tgt, pf.size, expected_hash)
+            was_present = occupant is not None
+            if was_present and not matches and previous.get("owned") is not True:
+                conflicts.add(device_path)
+                global_errors.append(f"CONFLICT (kept existing, not overwritten): {tgt}")
             else:
-                # WRITE: session revalidates the pinned mount and atomic path.
-                assert session is not None
-                session.atomic_copy(pf.source, tgt, expected_sha256=expected_hash, replace=False)
-                bytes_copied += pf.size  # count only AFTER a successful copy
-                copied_paths.add(device_path)
-                written_dirs.update(_dirs_up_to(tgt.parent, music_root))
-            if not dry_run and device_path in copied_paths:
-                # _safe_copy proved the captured digest on its open temporary
-                # before publication. Do not reread the whole device file here;
-                # cancellation must still record ownership of that completed copy.
-                with destination_io(tgt, 'readback'):
-                    actual_size = tgt.stat().st_size
-                if actual_size != pf.size:
-                    copied_paths.discard(device_path)
-                    raise OSError(f"Copied payload failed verification: {tgt}")
-            if device_path in already or device_path in copied_paths:
+                if not matches and not dry_run:
+                    assert session is not None
+                    installed = session.atomic_copy(pf.source, tgt, expected_sha256=expected_hash,
+                                                    replace=was_present, expected_previous=occupant)
+                    _require_install(tgt, installed)
+                    written_dirs.update(_dirs_up_to(tgt.parent, music_root))
                 managed_files[device_path] = {
                     "kind": "track",
                     "owned": (
@@ -1652,6 +1694,11 @@ def run(
                         set(previous.get("playlists") or ())
                         | memberships.get(device_path, set())),
                 }
+                if matches:
+                    already.add(device_path)
+                else:
+                    bytes_copied += pf.size
+                    copied_paths.add(device_path)
         except OperationCancelled:
             cancelled = True
             break
@@ -1664,8 +1711,11 @@ def run(
         finally:
             staged.close()
             pf.source = original_source
-        if not dry_run and tgt.parent.is_dir():
+        if not dry_run and device_path not in conflicts:
             try:
+                directory = _destination_stat(tgt.parent)
+                if directory is None or not stat_mod.S_ISDIR(directory.st_mode):
+                    raise OSError(f"Missing media directory: {tgt.parent}")
                 _export_artwork(
                     pf, target, session, managed_files, memberships.get(device_path, set()),
                     artwork_by_parent, art_cache, rockbox_art_cache, exact_art_sides,
@@ -1689,9 +1739,10 @@ def run(
 
     report.bytes_to_copy = bytes_copied
     cancelled = cancelled or bool(should_cancel and should_cancel())
-    report.completed_media = tuple((path, int(managed_files[path]['size']),
-        str(managed_files[path]['sha256']), str(managed_files[path]['source']))
-        for path in sorted(copied_paths | already) if path in managed_files)
+    if not dry_run:
+        report.completed_media = tuple((path, int(managed_files[path]['size']),
+            str(managed_files[path]['sha256']), str(managed_files[path]['source']))
+            for path in sorted(copied_paths | already) if path in managed_files)
 
     def stopped_report() -> SyncReport:
         # A later claim conflict can stop the batch after a sibling installed.
@@ -1743,7 +1794,7 @@ def run(
         # Keep verified copies in the report. A fresh export must hash any
         # unindexed file again and cannot infer ownership from matching bytes.
         report.device_write_interrupted = True
-        if rockbox_media_cache is not None and session is not None:
+        if not dry_run and rockbox_media_cache is not None and session is not None:
             from .transaction_outcome import record_outcome
             verified = tuple((path, size, digest) for path, size, digest, _ in report.completed_media
                              if path in copied_paths)
@@ -2260,7 +2311,7 @@ def resync(
     drift = manifest.diff(m, lib, extra)
     drifted_keys = {k for k, *_ in (drift.renamed + drift.moved + drift.changed)}
     from .playlist_retirement import (
-        legacy_flat_playlists, replacement_claim, require_clear_claims, retirement_claim,
+        legacy_flat_playlists, replacement_claim, require_clear_claims, require_sync_inventory, retirement_claim,
     )
     name_migrations = legacy_flat_playlists(m, wanted)
     drifted_keys.update(name_migrations)
@@ -2298,6 +2349,7 @@ def resync(
         if source is not None and not _artwork_current(
                 prior_files, Path(path).parent, source, art_variants, planned.track_id):
             changed_art_paths.add(path)
+    changed_folders: set[str] = set()
     for index, playlist in enumerate(wanted):
         key = manifest.playlist_key(playlist)
         desired_paths = {entry.device_path for entry in entries[index]
@@ -2306,6 +2358,8 @@ def resync(
         if (desired_paths != prior_paths
                 or desired_paths & (changed_media_paths | changed_art_paths)):
             drifted_keys.add(key)
+        if key in drifted_keys:
+            changed_folders.update(path.rsplit('/', 1)[0] for path in desired_paths)
     to_export = [p for p in wanted if manifest.playlist_key(p) in drifted_keys]
     session.revalidate()
     # The writer may resume an exact replacement. All other rows, including
@@ -2314,6 +2368,8 @@ def resync(
     retained = [Path(path.lstrip('/')) for path, key in prior_playlists.items() if key not in replacing]
     try:
         require_clear_claims(session, retained, replacement_claim, retirement_claim)
+        require_sync_inventory(session, prior_files, {manifest.playlist_key(p) for p in wanted},
+                               replacing, files.keys(), changed_folders)
     except OSError as error:
         return _playlist_claim_conflict(session, error)
     if not to_export and validate_inputs is not None:

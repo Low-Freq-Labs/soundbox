@@ -1,13 +1,15 @@
 """Rockbox playlist retirement; no media or foreign file ownership."""
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 import hashlib
 import os
 from pathlib import Path
+import re
+import stat
 
 from . import playlists, stock_delete
 from .device_staging import claim_descriptor, claim_epoch, destination_io, previous_claim
 from .library import Playlist
-from .manifest import playlist_key, require_playlist_owner
+from .manifest import playlist_entity, playlist_key, require_playlist_owner
 
 PENDING_RETIREMENT = 'pending_playlist_name_retirement'
 
@@ -66,21 +68,25 @@ def verify_playlist(row: dict, handle: int, original: os.stat_result) -> None:
     # Rename can change the ctime fallback used by older filesystem bindings.
     # The open descriptor ties each fresh byte check to the admitted entity.
     require_playlist_owner(row, original)
+    _verify_bytes(row, handle)
+
+
+def _verify_bytes(row: dict, handle: int) -> None:
     info = os.fstat(handle)
     if type(row.get('size')) is not int or row['size'] != info.st_size or not row.get('sha256'):
-        raise OSError('Previous playlist lacks matching byte evidence. File preserved.')
+        raise OSError('Previous file lacks matching byte evidence. File preserved.')
     digest = hashlib.sha256()
     offset = 0
     while offset < info.st_size:
         block = os.pread(handle, min(info.st_size - offset, 128 * 1024), offset)
         if not block:
-            raise OSError('Previous playlist ended early. File preserved.')
+            raise OSError('Previous file ended early. File preserved.')
         digest.update(block)
         offset += len(block)
     after = os.fstat(handle)
     if (digest.hexdigest() != row['sha256'] or claim_epoch(after) != claim_epoch(info)
             or after.st_uid != info.st_uid):
-        raise OSError('Previous playlist changed. The file was preserved.')
+        raise OSError('Previous file changed. The file was preserved.')
 
 
 def retirement_claim(relative: Path) -> Path:
@@ -116,6 +122,96 @@ def require_clear_claims(session, paths: Sequence[Path], *lookups: Callable[[Pat
                         _require_absent(parent, claim, relative)
             except FileNotFoundError:
                 session.revalidate()
+
+
+def _inventory_stat(parent: int, relative: Path, device: int) -> os.stat_result:
+    info = os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_dev != device or info.st_nlink != 1:
+        raise OSError(f'Invalid managed file: {relative}')
+    return info
+
+
+def require_sync_inventory(session, files: dict, wanted: set[str], replacing: set[str],
+                           planned: Collection[str], changed_folders: set[str]) -> None:
+    """An interrupted cleanup may have unlinked a file without updating its row."""
+    groups: dict[Path, list[tuple[Path, dict]]] = {}
+    for path, row in files.items():
+        if (not isinstance(row, dict) or row.get('kind') != 'playlist' or row.get('owned') is not True
+                or PENDING_RETIREMENT in row or not isinstance(row.get('source'), str)
+                or row['source'] not in wanted or row['source'] not in (row.get('playlists') or ())):
+            continue
+        relative = Path(path.lstrip('/'))
+        groups.setdefault(relative.parent, []).append((relative, row))
+
+    device = session.mount_identity[0]
+    surviving = set()
+    legacy = set()
+    for directory, entries in groups.items():
+        with destination_io(directory, 'identity'), session.parent_fd(entries[0][0]) as (parent, _):
+            for relative, row in entries:
+                key = row['source']
+                try:
+                    info = _inventory_stat(parent, relative, device)
+                except FileNotFoundError:
+                    if key not in replacing:
+                        raise OSError(f'Missing managed playlist: {relative}') from None
+                    require_clear_claims(session, [relative], retirement_claim)
+                    try:
+                        _inventory_stat(parent, replacement_claim(relative), device)
+                    except FileNotFoundError:
+                        raise OSError(f'Missing managed playlist: {relative}') from None
+                    continue
+                if row.get('published_entity') == playlist_entity(info) and info.st_size == row.get('size'):
+                    surviving.add(key)
+                elif key not in replacing:
+                    require_playlist_owner(row, info)
+                    if info.st_size != row.get('size'):
+                        raise OSError(f'Managed playlist changed: {relative}')
+                    legacy.add(key)
+                # The writer separately proves a drifted sibling or replacement claim.
+
+    # Before the writer changes memberships, check exact planned paths that
+    # could have been orphaned. A legacy playlist alone cannot prove survival.
+    planned_dirs = None
+    for path, row in files.items():
+        if not isinstance(row, dict):
+            continue
+        retained = not surviving.isdisjoint(row.get('playlists') or ())
+        if retained and not changed_folders:
+            continue
+        if row.get('kind') == 'artwork':
+            if planned_dirs is None:
+                planned_dirs = {track.rsplit('/', 1)[0] for track in planned}
+            if path.rsplit('/', 1)[0] not in planned_dirs:
+                continue
+        elif row.get('kind') != 'track' or path not in planned:
+            continue
+        changed = path.rsplit('/', 1)[0] in changed_folders
+        if changed and row.get('owned') is True:
+            digest = row.get('sha256')
+            if (type(row.get('size')) is not int or row['size'] < 0
+                    or not isinstance(digest, str) or re.fullmatch('[0-9a-f]{64}', digest) is None):
+                raise OSError(f'Missing managed file evidence: {path}')
+        if retained:
+            continue
+        relative = Path(path.lstrip('/'))
+        with destination_io(relative, 'identity'), session.parent_fd(relative) as (parent, _):
+            info = _inventory_stat(parent, relative, device)
+            if info.st_size != row.get('size'):
+                raise OSError(f'Managed file changed: {relative}')
+            if changed or legacy.isdisjoint(row.get('playlists') or ()):
+                _require_media_bytes(parent, relative, info, row)
+
+
+def _require_media_bytes(parent: int, relative: Path, info: os.stat_result, row: dict) -> None:
+    """Prove reusable bytes without conferring ownership on an unowned occupant."""
+    handle = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with claim_descriptor(handle):
+        if claim_epoch(os.fstat(handle)) != claim_epoch(info):
+            raise OSError(f'Managed file replaced: {relative}')
+        _verify_bytes(row, handle)
+        if claim_epoch(_inventory_stat(parent, relative, info.st_dev)) != claim_epoch(info):
+            raise OSError(f'Managed file replaced: {relative}')
 
 
 def retire_playlist(session, relative: Path, row: dict) -> None:

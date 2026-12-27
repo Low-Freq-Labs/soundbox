@@ -28,6 +28,22 @@ class CdjTransactionTests(unittest.TestCase):
             self.session.atomic_copy(self.candidate / relative, target, replace=False)
         self.assertEqual(target.read_bytes(), b'foreign')
 
+    def test_copy_checks_observed_occupant_and_returns_installed_identity(self):
+        path = self.target / 'Contents/Artist/track.wav'
+        source = self.candidate / 'Contents/Artist/track.wav'
+        self.put(path, b'prior')
+        before = path.stat()
+        foreign = self.root / 'new'
+        foreign.write_bytes(b'other')
+        foreign.replace(path)
+        with self.assertRaisesRegex(OSError, 'changed before replacement'):
+            self.session.atomic_copy(source, path, expected_previous=before)
+        self.assertEqual(path.read_bytes(), b'other')
+        current = self.session.atomic_copy(source, path, expected_previous=path.stat())
+        self.assertTrue(current is not None)
+        self.assertEqual((current.st_dev, current.st_ino), (path.stat().st_dev, path.stat().st_ino))
+        self.assertEqual(path.read_bytes(), source.read_bytes())
+
     def test_cleanup_directory_error_is_committed_but_suspends_device(self):
         import errno
         plan = self.plan()
