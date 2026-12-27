@@ -452,6 +452,11 @@ class _ReviewFetch(QThread):
             self.error = str(exc)
 
 
+def _launch_failed(worker):
+    # TaskOwner retires a refused launch with the exception in result.
+    return isinstance(getattr(worker, "result", None), Exception)
+
+
 class ArtReviewDialog(QDialog):
     changed = Signal(str)
     exclusions_changed = Signal()
@@ -843,8 +848,7 @@ class ArtReviewDialog(QDialog):
     def _adopt_cover(self, selected, *, image=None, comparison=None):
         worker = _ReviewCover(selected, image=image, comparison=comparison)
         self._cover_worker = worker
-        self._tasks.adopt(worker, self._cover_retired)
-        worker.start()
+        self._tasks.start(worker, self._cover_retired)
 
     def _cover_failed(self, row, message):
         self._snapshot = None
@@ -863,7 +867,9 @@ class ArtReviewDialog(QDialog):
         try:
             if (not self._tasks.stopping and not worker._stop
                     and self._cover_generation == selected.generation and self._row == selected.row):
-                if self.cache is selected.cache and self.cache.selection_current(selected.artwork):
+                if _launch_failed(worker):
+                    self._cover_failed(selected.row, "Could not start loading the cover. Select the track again.")
+                elif self.cache is selected.cache and self.cache.selection_current(selected.artwork):
                     cached = self._cached_choices(selected.row[0])
                     exclusions = tuple(self.cache.source_exclusions())
                     if cached != selected.cached or exclusions != selected.exclusions:
@@ -1016,9 +1022,8 @@ class ArtReviewDialog(QDialog):
             accept_preview=_PreviewComparison(comparison.snapshot, comparison.exclusions))
         token = self._generation
         worker.found.connect(lambda cand, data, t=token, c=comparison: self._found(cand, data, t, comparison=c))
-        self._tasks.adopt(worker, lambda w, t=token, c=comparison: self._search_retired(w, t, comparison=c))
         self._worker = worker
-        worker.start()
+        self._tasks.start(worker, lambda w: self._search_retired(w, token, comparison=comparison))
 
     def _selected_comparison(self):
         return _CoverSelection(self._cover_generation, self._row, self.cache,
@@ -1068,13 +1073,12 @@ class ArtReviewDialog(QDialog):
         self._busy = True
         token = self._generation
         worker.found.connect(lambda c, data, t=token, p=comparison: self._found(c, data, t, comparison=p))
-        self._tasks.adopt(worker, lambda w, t=token, c=comparison: self._search_retired(w, t, comparison=c))
         self._controls()
         self.status.setText("Loading the prepared comparison…")
         # The current cover is decoded. A slow remote thumbnail need not
         # block navigation, playback or Keep on the loading page.
         self._reveal()
-        worker.start()
+        self._tasks.start(worker, lambda w: self._search_retired(w, token, comparison=comparison))
 
     def _search_retired(self, _worker, token=None, *, comparison=None):
         if self._tasks.stopping:
@@ -1091,6 +1095,10 @@ class ArtReviewDialog(QDialog):
         if comparison is not None and not self._comparison_current(comparison):
             self._snapshot = None
             self.status.setText("The cover changed. Select the track again.")
+            self._controls()
+            return
+        if _launch_failed(_worker):
+            self.status.setText("Could not start the comparison. Use More → Refresh to retry.")
             self._controls()
             return
         if self._row and self._snapshot:
@@ -1141,6 +1149,13 @@ class ArtReviewDialog(QDialog):
             self.status.setText("This list has been checked this session. Open All to check other covers.")
             return
         self._preparing = True
+        worker = _ReviewScan(self.cache, self.provider, rows, fresh=fresh, online=online)
+        worker.scanned.connect(self._scanned)
+        worker.restored.connect(self._scan_restored)
+        worker.progress.connect(self._scan_progress)
+        self._prepare_worker = worker
+        if not self._tasks.start(worker, self._scan_retired):
+            return
         self._failures = 0
         self._checked.clear()
         self._saved_count = self._reviewed_count = 0
@@ -1158,13 +1173,6 @@ class ArtReviewDialog(QDialog):
         self.status.setText("Restoring saved review progress… Your covers stay unchanged.")
         self._loading_progress.setText("Restoring saved checks and decisions…")
         self._library_progress.setText("Restoring saved checks and decisions…")
-        worker = _ReviewScan(self.cache, self.provider, rows, fresh=fresh, online=online)
-        worker.scanned.connect(self._scanned)
-        worker.restored.connect(self._scan_restored)
-        worker.progress.connect(self._scan_progress)
-        self._tasks.adopt(worker, self._scan_retired)
-        self._prepare_worker = worker
-        worker.start()
 
     def _scanned(self, tid, result):
         if self._tasks.stopping:
@@ -1217,6 +1225,12 @@ class ArtReviewDialog(QDialog):
         self._inline_spinner.set_running(False)
         self._list_refresh.stop()
         self.stop_scan.hide()
+        if _launch_failed(worker):
+            self.status.setText("Could not start checking covers. Please try again.")
+            if not self._suggested - self._dismissed:
+                self._show_empty(self.status.text())
+            self._controls()
+            return
         self._filter()
         if self._row and not self._busy:
             self._selected(self.tracks.currentItem())
@@ -1331,8 +1345,7 @@ class ArtReviewDialog(QDialog):
         self._controls()
         self.status.setText("Fetching the approved cover…")
         tid, expected = self._row[0], self._snapshot
-        self._tasks.adopt(worker, lambda w: self._apply_retired(w, tid, expected))
-        worker.start()
+        self._tasks.start(worker, lambda w: self._apply_retired(w, tid, expected))
 
     def _choose_other(self):
         if self._busy or not self._row or self._snapshot is None:
@@ -1361,8 +1374,7 @@ class ArtReviewDialog(QDialog):
         self._busy = True
         self._controls()
         self.status.setText(f"Finding the artist profile for {artist}… Your cover stays unchanged.")
-        self._tasks.adopt(worker, lambda w: self._profile_retired(w, tid, artist, expected))
-        worker.start()
+        self._tasks.start(worker, lambda w: self._profile_retired(w, tid, artist, expected))
 
     def _profile_retired(self, worker, tid, artist, expected):
         if self._tasks.stopping:
@@ -1373,6 +1385,9 @@ class ArtReviewDialog(QDialog):
         result = worker.result
         if not self._row or self._row[0] != tid:
             self.status.setText("Selection changed. Your cover is unchanged.")
+            return
+        if _launch_failed(worker):
+            self.status.setText("Could not start the profile search. Your cover is unchanged.")
             return
         if result is None:
             self.status.setText(worker.error or "No matching artist profile found. Your cover is unchanged.")
@@ -1412,6 +1427,8 @@ class ArtReviewDialog(QDialog):
         self._busy = False
         self._worker = None
         try:
+            if _launch_failed(worker):
+                raise ValueError("Could not start the download. Please try again.")
             if worker.result is None:
                 raise ValueError(worker.error or "The suggested cover could not be downloaded.")
             row = self._rows[tid]

@@ -140,9 +140,10 @@ class ArtworkRequests(TaskOwner):
                 window._finish_oneshot(finished, owned=True)
                 self.changed.emit()
 
-        self.adopt(worker, retired)
         window._oneshots = [*getattr(window, '_oneshots', ()), worker]
-        worker.start()
+        # True transfers ownership. Even a launch refusal completes through
+        # retired with an exception, so the caller must not settle it twice.
+        super().start(worker, retired)
         return True
 
     def manual_pending(self, track_id=None):

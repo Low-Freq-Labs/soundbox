@@ -197,8 +197,8 @@ class ArtPickerDialog(QDialog):
             self._worker = _CandidateSearch(artist, title, provider)
             self._worker.found.connect(self._add_candidate)
             self._worker.done.connect(self._search_done)
-            self._tasks.adopt(self._worker)
-            self._worker.start()
+            if not self._tasks.start(self._worker):
+                self.status.setText("Search could not start. Choose an image file or paste a URL.")
         else:
             self.status.setText("Choose an image from your Mac.")
             scroll.hide()

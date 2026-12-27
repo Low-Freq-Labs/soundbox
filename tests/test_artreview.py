@@ -451,7 +451,98 @@ class ReviewUI(unittest.TestCase):
         while dialog._tasks.pending and time.monotonic() < deadline:
             _app.processEvents()
             time.sleep(.001)
+        if dialog._tasks.pending:
+            states = [(type(w).__name__, w.isRunning(), w.isFinished(), w in dialog._tasks._join_pending)
+                      for w in dialog._tasks._workers]
+            self.fail(f"Pending artwork tasks (type, running, finished, joining): {states}")
+
+    def refuse_launch(self, worker_type, action):
+        dialog = self.dialog
+        with patch.object(worker_type, "start", side_effect=RuntimeError("launch refused")) as start:
+            try:
+                action()
+                start.assert_called_once()
+                self.wait_idle()
+            finally:
+                # A broken launch path must not hang shutdown in test cleanup.
+                for worker in tuple(dialog._tasks._workers):
+                    if isinstance(worker, worker_type) and not worker.isRunning() and not worker.isFinished():
+                        dialog._tasks._retire_worker(worker)
+        self.assertIn("Could not start", dialog.status.text())
+        self.assertFalse(dialog._busy)
+        self.assertFalse(dialog._preparing)
+        self.assertIsNone(dialog._worker)
+        self.assertIsNone(dialog._prepare_worker)
+        self.assertIsNone(dialog._cover_worker)
+        self.assertEqual(self.cache.cover_snapshot("1"), self.before)
+        self.assertFalse(self.cache.has_review_undo("1"))
+
+    def test_refused_cover_and_scan_preserve_completed_work_and_allow_retry(self):
+        from desktop.artreview import _ReviewCover, _ReviewScan
+        dialog = self.dialog
+        self.wait_idle()
+        dialog._checked.add("1")
+        self.refuse_launch(_ReviewScan, lambda: dialog._scan(fresh=True))
+        self.assertIn("1", dialog._checked)
+        self.assertTrue(dialog.scan.isEnabled())
+        self.refuse_launch(_ReviewCover, lambda: dialog._selected(dialog.tracks.currentItem()))
+        self.assertIsNone(dialog._snapshot)
+        dialog._selected(dialog.tracks.currentItem())
+        self.wait_idle()
+        self.assertEqual(dialog._snapshot, self.before)
+
+    def test_refused_search_and_preview_do_not_record_empty_checks(self):
+        from desktop.artreview import _CandidateSearch, _ReviewPreview
+        dialog = self.dialog
+        self.wait_idle()
+        dialog._checked.clear()
+        dialog._cached.clear()
+        dialog._metadata.clear()
+        self.refuse_launch(_CandidateSearch, dialog._search)
+        self.refuse_launch(_ReviewPreview, lambda: dialog._load_preview(self.provider.search_candidates()))
+        self.assertNotIn("1", dialog._checked)
+        self.assertNotIn("1", dialog._cached)
+        self.assertNotIn("1", dialog._metadata)
+        self.assertTrue(dialog.find.isEnabled())
+        dialog._search()
+        self.wait_idle()
+        self.assertIn("1", dialog._checked)
+        self.assertEqual(dialog.candidates.count(), 1)
+
+    def test_refused_profile_and_replacement_never_apply(self):
+        from desktop.artreview import _ReviewFetch
+        dialog = self.dialog
+        self.wait_idle()
+        dialog._search()
+        self.wait_idle()
+        with patch.object(self.provider, "fetch_profile_art", create=True):
+            dialog._controls()
+            self.refuse_launch(_ReviewFetch, dialog._use_profile)
+        self.refuse_launch(_ReviewFetch, dialog._approve)
+        self.assertTrue(dialog.use.isEnabled())
+        self.assertTrue(dialog.tracks.isEnabled())
+        dialog.shutdown()
+
+    def test_refused_download_during_close_preserves_replacement_and_undo(self):
+        from desktop.artreview import _ReviewFetch
+        dialog = self.dialog
+        self.wait_idle()
+        dialog._search()
+        self.wait_idle()
+        with patch.object(_ReviewFetch, "start", side_effect=RuntimeError("launch refused")):
+            try:
+                dialog._approve()
+            except RuntimeError:
+                for worker in tuple(dialog._tasks._workers):
+                    dialog._tasks._retire_worker(worker)
+                raise
+        self.assertEqual(dialog._tasks.pending, 1)
+        self.cache.apply_review("1", self.before, result("green"))
+        current = self.cache.cover_snapshot("1")
+        dialog.shutdown()
         self.assertEqual(dialog._tasks.pending, 0)
+        self.assertEqual(self.cache.cover_snapshot("1"), current)
+        self.assertTrue(self.cache.has_review_undo("1"))
 
     def test_unknown_offers_managed_default_without_search_and_undo_survives_restart(self):
         from desktop.artreview import ArtReviewDialog
