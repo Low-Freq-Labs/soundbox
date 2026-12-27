@@ -129,6 +129,9 @@ an account describing itself as an archive does not trigger that rule.
 Custom exclusions live in `art/source-policy.json` and follow ordinary backup.
 Preserved images remain recoverable without making an excluded source eligible.
 
+Online artwork uses HTTP or HTTPS links. Direct page and image requests check
+redirects too. Local files still use the file chooser.
+
 Offline tests cover request, matching, persistence and worker boundaries. They do
 not certify live Keychain consent, a user's application-token exchange or service
 access. See [release boundaries](release-boundaries.md),

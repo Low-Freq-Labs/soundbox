@@ -2,7 +2,7 @@
 
 Optional SoundCloud discovery/account implementation; excluded from public packages.
 
-- `discovery.py`: artwork candidates and artist suggestions.
+- `discovery.py`: artwork candidates, artist suggestions and HTTP(S) artwork requests.
 - `connection.py`: connection factory, Keychain credentials and disposable account metadata.
 - `operations.py`: bounded provider operations and cancellation.
 - Core `soundbox.providers` admits the fixed module/actions from the signed build profile.

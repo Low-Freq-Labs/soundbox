@@ -24,7 +24,7 @@ from desktop.workers import RefreshWorker
 from soundbox import native_recovery_scope as recovery
 from soundbox import rekordbox_cue_store as cues
 from soundbox import rekordbox_metadata_field_store as fields
-from soundbox.native_reader_process import NativeReaderProcess
+from tests.support.native_fixture_reader import fixture_readers
 from soundbox.rekordbox_analysis_store import shared_root
 from soundbox.rekordbox_write import RecoveryRequired, _connect
 from tests.test_metadata_batch import generated_source
@@ -59,7 +59,8 @@ class ColdAliasRecovery(unittest.TestCase):
         self.window = QFrame()
         self.window.settings = {}
         self.controller = TagEditController(self.data, self.window, store_factory=lambda _: None)
-        self.reader = NativeReaderProcess(self.root / 'reader')
+        create_reader = self.enterContext(fixture_readers(self.root, self.source))
+        self.reader = create_reader(self.root / 'reader')
         self.addCleanup(self.close)
 
     def close(self):

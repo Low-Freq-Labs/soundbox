@@ -74,6 +74,37 @@ class _Window(TrackInfoMixin, QFrame):
         return {**track.to_row(), **self.local.get(track.track_id, {})}
 
 
+class TrackInfoCursor(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_absent_resource_keeps_native_wait_without_decoding(self):
+        from desktop import track_info
+        with mock.patch.object(track_info, 'QFile') as files, \
+                mock.patch.object(track_info, 'QImage', wraps=QImage) as decode:
+            files.exists.return_value = False
+            cursor = track_info._themed_wait_cursor()
+        decode.assert_not_called()
+        self.assertEqual(cursor.shape(), track_info.Qt.WaitCursor)
+
+    def test_present_resource_keeps_accent_and_dark_detail(self):
+        from desktop import track_info
+        image = QImage(16, 16, QImage.Format_ARGB32)
+        image.fill(QColor('black'))
+        image.setPixelColor(1, 1, QColor('white'))
+        with mock.patch.object(track_info, 'QFile') as files, \
+                mock.patch.object(track_info, 'QImage', return_value=image) as decode:
+            files.exists.return_value = True
+            cursor = track_info._themed_wait_cursor()
+        files.exists.assert_called_once_with(':/qt-project.org/mac/cursors/images/spincursor.png')
+        decode.assert_called_once_with(files.exists.call_args.args[0])
+        pixels = cursor.pixmap().toImage()
+        self.assertEqual(pixels.pixelColor(1, 1), QColor(track_info.theme.PURPLE))
+        self.assertEqual(pixels.pixelColor(0, 0), QColor('black'))
+        self.assertEqual(cursor.hotSpot(), track_info.QCursor(track_info.Qt.WaitCursor).hotSpot())
+
+
 class SelectedInfoPreparation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

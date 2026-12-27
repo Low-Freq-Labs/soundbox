@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from email.message import Message
 import hashlib
 import io
 import json
@@ -335,7 +336,6 @@ class SoundCloudConnection(unittest.TestCase):
         self.assertEqual(self.connection.entries(), ())
 
     def test_basic_auth_and_resolve_redirect_only_forward_to_exact_api_user_endpoint(self):
-        from email.message import Message
         from unittest.mock import MagicMock
         response = MagicMock()
         response.__enter__.return_value.read.return_value = b'{"kind":"user","id":42}'
@@ -548,6 +548,25 @@ class MetadataRequestCancellation(unittest.TestCase):
         self.assertEqual(error.exception.status, 503)
         self.assertNotIn('private-token', str(error.exception))
         self.assertTrue(body.closed)
+
+    def test_malformed_api_redirects_close_before_location_parsing(self):
+        import urllib.response
+
+        url = 'https://api.soundcloud.com/resolve'
+        for code in (301, 302, 303, 307, 308):
+            with self.subTest(code=code):
+                headers = Message()
+                headers['Location'] = 'https://[invalid'
+                response = urllib.response.addinfourl(io.BytesIO(), headers, url, code)
+                response.msg = 'Redirect'
+                self.addCleanup(response.close)
+                with patch.object(urllib.request, 'getproxies', return_value={}), \
+                        patch.object(urllib.request.OpenerDirector, '_open',
+                                     return_value=response) as transport:
+                    with self.assertRaises(sc.ConnectionError):
+                        sc._json_request(url, resolve_user=True)
+                transport.assert_called_once()
+                self.assertTrue(response.closed)
 
     def test_resolve_redirect_carries_get_cancellation(self):
         from unittest.mock import Mock

@@ -191,7 +191,8 @@ class CollectionSelection(unittest.TestCase):
             finally:conn.close()
             guard=SimpleNamespace(case=SimpleNamespace(audio=audio,source=root,trash=root/'trash',root=root))
             before=source.read_bytes()
-            with NativeOnlyRemoval.forbid_asset_io(guard):
+            from tests.support.native_fixture_reader import fixture_database
+            with fixture_database(root, source), NativeOnlyRemoval.forbid_asset_io(guard):
                 library=rekordbox_db.load_live(source,resolve_media_paths=False)
             self.assertEqual(source.read_bytes(),before)
             self.assertEqual(list(library.tracks_by_id),['1']);self.assertEqual(library.source_library_id,'synthetic-reader')

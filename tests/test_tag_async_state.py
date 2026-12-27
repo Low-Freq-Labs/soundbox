@@ -131,6 +131,57 @@ class TagAsyncState(unittest.TestCase):
         try:self.request()
         finally:self.tags.prep_priority=previous;self.tags._tag_timer.stop()
 
+    def test_assignment_alone_reserves_the_lane_against_ordinary_grid_and_prep(self):
+        self.request_durable_only()
+        self.assertFalse(self.tags.prep_priority)
+        self.assertTrue(self.tags.assignment_reserved)
+        self.assertFalse(self.tags.busy or self.tags.checking or self.tags.state_commit_owned)
+        self.assertFalse(self.tags.tag_ack_pending or self.tags.source_ack_pending)
+        work = mock.Mock()
+        self.assertFalse(self.tags.run_grid_job(work, lambda _: None))
+        self.assertFalse(self.tags.run_prep_job(work, lambda _: None))
+        work.assert_not_called()
+        self.tags._pump_tag_intent()
+        self.settled()
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(len(self.saved), 1)
+
+    def test_ready_assignment_yields_to_prepared_work_in_either_arrival_order(self):
+        for prepared_first in (True, False):
+            with self.subTest(prepared_first=prepared_first):
+                self.tags.prep_priority = prepared_first
+                if prepared_first:
+                    self.request()
+                else:
+                    self.request_durable_only()
+                    self.tags.prep_priority = True
+                self.assertTrue(self.tags.assignment_reserved)
+                self.tags._pump_tag_intent()
+                self.assertTrue(self.tags._tag_timer.isActive())
+                turns = []
+                def work():
+                    turns.append('prep')
+                def finish(worker):
+                    turns.append('joined')
+                    self.tags.prep_priority = False
+                token = object()
+                self.tags.reserve_source_ack(token)
+                self.assertFalse(self.tags.run_prep_job(work, finish))
+                self.tags.release_source_ack(token)
+                self.assertFalse(self.tags.run_grid_job(work, finish))
+                self.assertTrue(self.tags.run_prep_job(work, finish))
+                self.assertFalse(self.tags.run_prep_job(work, finish))
+                self.settled()
+                self.assertEqual(turns, ['prep', 'joined'])
+                self.assertEqual(len(self.writes), 1)
+                self.assertEqual(len(self.saved), 1)
+                self.assertEqual(read_state(self.w._state_repository.path)['settings'][KEY], [])
+                self.source = library()
+                self.w.lib = library()
+                self.tags.configure(self.w.lib, True)
+                self.writes.clear()
+                self.saved.clear()
+
     def test_one_worker_ack_clears_queue_and_promotes_order_before_publication_without_gui_scan(self):
         main=self.main
         class WorkerMap(dict):
@@ -296,6 +347,9 @@ class TagAsyncState(unittest.TestCase):
         self.w._commit_tag_state=delayed
         self.request();self.wait(lambda:bool(calls))
         self.assertTrue(self.tags.tag_ack_pending);self.assertFalse(self.saved)
+        self.tags.prep_priority = True
+        self.assertFalse(self.tags.run_prep_job(lambda: None, lambda _: None))
+        self.tags.prep_priority = False
         self.tags.idle.emit();self.settled()
         self.assertEqual(len(self.saved),1);self.assertEqual(len(self.writes),1)
 

@@ -69,12 +69,36 @@ main for every change. Never commit or push directly to main. Include the
 failure mode, regression evidence, user impact and remaining limits. Check
 the [workflow scope](.github/workflows/README.md) and [agent rules](AGENTS.md).
 
-CodeRabbit owns conversational review. Mark the PR ready and verify an actual
-review covers the final changes. If automatic review is unavailable, comment
-`@coderabbitai review`. Recheck legitimate findings, repeat validation for
-changed inputs and resolve each discussion with evidence. Wait for Sonny's
-explicit approval of the final revision before merging, even when GitHub
-allows a solo maintainer to merge.
+Apply the [risk criteria](AGENTS.md#risk-based-review) to the entire diff.
+Explain the classification in the PR. Use higher risk if uncertain. For
+example, a routine dependency refresh becomes higher risk when it changes
+certificate trust. Review tier never reduces validation or branch protection.
+
+Every PR needs an independent engineering agent who did not implement the
+change. Inspect the diff and surrounding behavior, check the root cause and
+regression evidence, and challenge unnecessary complexity. Record the agent's
+identity, full reviewed SHA, findings and disposition in the PR, including
+when there are no findings. Self-review does not count.
+
+- **Lower risk** can merge after independent review and all applicable checks.
+  Reserve CodeRabbit for higher risk by putting `@coderabbitai ignore` in the
+  [PR description](https://docs.coderabbit.ai/guides/commands) before automatic
+  review starts. Do not wait for an optional CodeRabbit review.
+- **Higher risk** also requires actual CodeRabbit review. Remove any ignore
+  instruction. Coordinate included capacity in the shared ledger before
+  marking the PR ready. If automatic review is skipped, request it with
+  `@coderabbitai review` when included capacity is available. Verify the
+  reviewed SHA and files. A status, walkthrough or rate-limit notice alone
+  is insufficient. Keep the merge pending while required review is blocked
+  and continue unrelated work without incurring charges.
+
+Resolve legitimate findings before merge. Document disagreements and resolve
+threads. If the head changes, reassess risk, repeat affected validation and
+required gates, and renew independent review and required CodeRabbit coverage
+for the revised diff. Confirm the base is current and required checks pass.
+Under [standing remediation authority](AGENTS.md#remediation-authority),
+agents may merge qualified remediation PRs without individual sign-off. Use
+the exact reviewed head SHA as a merge precondition.
 
 CodeAnt owns repository analysis and complementary PR security checks.
 Keep all reports in an ignored, access-restricted `.audit/codeant/` directory.
@@ -87,7 +111,7 @@ private fixtures or scanner exports in reviews, commits, CI output or artifacts.
 2. Validate a candidate locally before scheduling a fix. Map the private record
    to the authorized task, regression evidence and PR. Keep public descriptions
    free of sensitive details. Preserve rejected findings with their rationale.
-3. After an approved merge, check for an existing completed run on the merged
+3. After a merge, check for an existing completed run on the merged
    SHA before triggering any scan. Confirm scope, trial or plan entitlement,
    incremental cost and retention of prior results. Obtain explicit approval
    before any charge. Keep supplemental requests on hold until verified.
