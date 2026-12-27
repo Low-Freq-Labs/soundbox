@@ -361,7 +361,8 @@ class _ReviewCover(QThread):
         _ = self.selection.snapshot.digest
         if self._stop or self.isInterruptionRequested():
             return
-        if not self._decoded:
+        # Managed defaults have no stored cover. The GUI resolves the pool photo.
+        if not self._decoded and self.selection.snapshot.data:
             image = read_image(self.selection.snapshot.data)
             if self._stop or self.isInterruptionRequested():
                 return

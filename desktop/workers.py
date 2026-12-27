@@ -819,6 +819,7 @@ class ArtFillWorker(QThread):
     failed = Signal(str)
     profile_changed = Signal(str)
     cover_changed = Signal(str)
+    miss_recorded = Signal()
 
     DELAY = 1.6  # seconds between fetches — polite, never a burst
 
@@ -949,6 +950,8 @@ class ArtFillWorker(QThread):
                 ok += 1
                 self.changed_track_ids.add(t.track_id)
                 self.cover_changed.emit(t.track_id)
+            elif stored:
+                self.miss_recorded.emit()
             self.progress.emit(i, total)
             self._cancelled.wait(self.DELAY)
         self.cache.rebalance_default_photos()
