@@ -819,7 +819,7 @@ class MetadataController(QObject):
             self.schedule()
         self.tasks.adopt(worker,completed);worker.start();return False
 
-    def _migration_error(self,*,force_truth=False):
+    def _migration_error(self):
         pause_error=self._pause_error()
         if pause_error:return pause_error
         try:
@@ -1285,7 +1285,7 @@ class MetadataController(QObject):
         if descriptor is None:return False
         if not self._ensure_truth_validation():return True
         descriptor=w.settings.get(source_truth.MIGRATION)
-        error=self._migration_error(force_truth=True)
+        error=self._migration_error()
         if error:self.status(error,attention=True);return True
         if descriptor.get('format')==_BUILDING:
             if self.background_paused:self.status(BACKGROUND_PAUSED_STATUS)

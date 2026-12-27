@@ -82,18 +82,17 @@ static int app_path_running(const char *executable) {
     /* Inspect each ancestor app, including a native helper under Frameworks or
      * nested app bundles. A renamed Soundbox bundle keeps the same identifier. */
     char *cursor = path;
-    const char *leaf = strrchr(executable, '/'); leaf = leaf ? leaf + 1 : executable;
-    int known_helper = !strcmp(leaf, "Soundbox") || !strcmp(leaf, "soundbox-cdj")
-                       || !strcmp(leaf, "soundbox-ipod-identity");
+    int result = 0;
     while ((cursor = strstr(cursor, ".app/Contents/"))) {
         char *end = cursor + 4; char saved = *end; *end = '\0';
         int identity = bundle_identity(path);
-        int named = !strcmp(strrchr(path, '/') ? strrchr(path, '/') + 1 : path, "Soundbox.app");
         *end = saved;
-        if (identity == 1 || (identity < 0 && (named || known_helper))) return identity == 1 ? 1 : -1;
+        if (identity == 1) return 1;
+        /* A foreign helper cannot rule out an unreadable enclosing app. */
+        if (identity < 0) result = -1;
         cursor = end + 1;
     }
-    return 0;
+    return result;
 }
 
 static int processes_closed(void) {
@@ -123,10 +122,12 @@ static int processes_closed(void) {
                     && kernel_info.kp_proc.p_pid == pid
                     && kernel_info.kp_proc.p_stat == SZOMB) continue;
             if (kill(pid, 0) == -1 && errno == ESRCH) continue;
-            result = -1; break;
+            result = -1;
+            continue;
         }
         int running = app_path_running(path);
-        if (running) { result = running; break; }
+        if (running == 1) { result = 1; break; }
+        if (running < 0) result = -1;
     }
     free(pids); return result;
 }

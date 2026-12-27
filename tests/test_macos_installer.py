@@ -204,12 +204,18 @@ class NativeInstallerPreflight(unittest.TestCase):
 #undef main
 #include <sys/wait.h>
 static int fixture_pid;
+static int second_pid;
 int fixture_listpids(void *buffer, int bytes) {{
-    if (!buffer) return 1;
-    if (bytes < (int)sizeof(pid_t)) return 0;
-    ((pid_t *)buffer)[0] = fixture_pid ? fixture_pid : getpid(); return 1;
+    int count = second_pid ? 2 : 1;
+    if (!buffer) return count;
+    if (bytes < count * (int)sizeof(pid_t)) return 0;
+    ((pid_t *)buffer)[0] = fixture_pid ? fixture_pid : getpid();
+    if (second_pid) ((pid_t *)buffer)[1] = second_pid;
+    return count;
 }}
 int main(int argc, char **argv) {{
+    if (argc == 3 && !strcmp(argv[1], "path"))
+        return 1 + app_path_running(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "zombie")) {{
         fixture_pid = fork();
         if (fixture_pid < 0) return 90;
@@ -221,6 +227,7 @@ int main(int argc, char **argv) {{
         return result;
     }}
     fixture_pid = argc > 1 ? atoi(argv[1]) : 0;
+    second_pid = argc > 2 ? atoi(argv[2]) : 0;
     return preflight_main();
 }}
 ''')
@@ -349,10 +356,57 @@ int main(int argc, char **argv) {{
             result = self.check(process.pid)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('Quit Soundbox normally', result.stderr)
+            unrelated = self.root / 'Other.app/Contents/MacOS/other-helper'
+            unrelated.parent.mkdir(parents=True)
+            shutil.copy2(helper, unrelated)
+            with subprocess.Popen([str(unrelated)], stdout=subprocess.PIPE, text=True) as other:
+                try:
+                    self.assertEqual(other.stdout.readline(), 'ready\n')
+                    for first, second in ((other, process), (process, other)):
+                        result = subprocess.run([self.binary, str(first.pid), str(second.pid)],
+                                                capture_output=True, text=True)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn('Quit Soundbox normally and wait', result.stderr)
+                finally:
+                    other.terminate()
+            metadata = app / 'Contents/Info.plist'
+            original = metadata.rename(app / 'original.plist')
+            metadata.symlink_to(original)
+            result = self.check(process.pid)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Could not prove Soundbox', result.stderr)
+            metadata.unlink()
+            metadata.write_bytes(plistlib.dumps({'CFBundleIdentifier': 'foreign'}))
+            result = self.check(process.pid)
+            self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIsNone(process.poll())
         finally:
             process.terminate(); process.wait(timeout=5)
             process.stdout.close()
+
+    def test_nested_helper_preserves_unknown_ancestors_unless_an_identity_matches(self):
+        outer = self.fixture_bundle(self.root / 'Outer.app')
+        inner = self.fixture_bundle(outer / 'Contents/Frameworks/Inner.app')
+        helper = inner / 'Contents/MacOS/generated-helper'
+        contents = outer / 'Contents'
+        contents.rename(outer / 'linked')
+        contents.symlink_to(outer / 'linked')
+        foreign = plistlib.dumps({'CFBundleIdentifier': 'foreign'})
+
+        def identity():
+            # The fixture offsets the signed tri-state for process exit.
+            return subprocess.run([self.binary, 'path', helper]).returncode - 1
+
+        self.assertEqual(identity(), 1)
+        (inner / 'Contents/Info.plist').write_bytes(foreign)
+        self.assertEqual(identity(), -1)
+        contents.unlink()
+        (outer / 'linked').rename(contents)
+        self.assertEqual(identity(), 1)
+        (outer / 'Contents/Info.plist').write_bytes(foreign)
+        self.assertEqual(identity(), 0)
+        (inner / 'Contents/Info.plist').unlink()
+        self.assertEqual(identity(), -1)
 
     def test_running_renamed_main_with_missing_info_fails_closed(self):
         app = self.fixture_bundle(self.root / 'MissingMetadata.app')
