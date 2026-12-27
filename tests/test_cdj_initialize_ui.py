@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from desktop.devices import DeviceFacts
 from soundbox.device_operations import DeviceSessionIdentity
@@ -49,6 +49,34 @@ class CdjInitializeUI(unittest.TestCase):
         self.assertFalse(host.started)
         self.prepare.assert_not_called()
         self.commit.assert_not_called()
+
+    def test_recovery_confirmation_cannot_authorize_a_failed_or_replaced_mount(self):
+        for failed in (True, False):
+            with self.subTest(failed=failed):
+                host, _ = self.host()
+                self.addCleanup(host.deleteLater)
+                self.warning.reset_mock()
+
+                def confirm(*args):
+                    mounts = host._device_coordinator.mounts
+                    if failed:
+                        host._cdj_write_failures = {host.dev: mounts[host.dev]}
+                    else:
+                        mounts[host.dev] = DeviceSessionIdentity(host.dev, 7)
+                    return QMessageBox.Yes
+
+                preview = {'state': 'executing', 'files': 1}
+                with (mock.patch('soundbox.cdj_transaction.CdjSession') as session,
+                      mock.patch('soundbox.cdj_transaction.recover', return_value=preview) as recover,
+                      mock.patch('desktop.cdj.QMessageBox.question', side_effect=confirm) as question):
+                    host._recover_cdj(host.dev)
+                    self.deliver(host)
+                    question.assert_called_once()
+                    self.assertEqual(len(host.started), 1)
+                    recover.assert_called_once_with(session.return_value, mock.ANY, dry_run=True)
+                    self.assertFalse(host._exporting)
+                    self.warning.assert_called_once_with(host, 'CDJ USB operation stopped', mock.ANY)
+                    self.assertEqual(host._flash_status.call_args.args[0], 'CDJ USB operation stopped')
 
     def test_generic_usb_configure_only_empty_native_assets_without_source_capture_or_format(self):
         for role in ('generic_usb','ipod_usb'):

@@ -197,6 +197,13 @@ class ViewProjection:
         self.objects = object_positions(self.rows)
         self._order_ids = tuple(authored)
 
+    def invalidate_queries(self):
+        """Discard the result and both position maps as one revision."""
+        self.revision += 1
+        self.filtered.clear()
+        self.filtered_positions.clear()
+        self.filtered_objects.clear()
+
     @property
     def order_ids(self):
         """Captured authored order; valid only with this owned row projection."""
@@ -345,17 +352,17 @@ class BrowserViews:
 
     def invalidate_queries(self, changed=None):
         for projection in (self.collection, *self.custom.values(), *self.native.values()):
-            if changed is not None and changed.isdisjoint(projection.positions):
+            if changed is not None and projection.positions.keys().isdisjoint(changed):
                 continue
-            projection.revision += 1
-            projection.filtered.clear()
-            projection.filtered_positions.clear()
-            projection.filtered_objects.clear()
+            projection.invalidate_queries()
 
     def patch_rows(self, updates):
         """Keep authored occurrences and update only detached musical cells."""
         self.row_store.patch(updates)
-        self.invalidate_queries()
+        if updates:
+            # One changed song costs one lookup per playlist. For batches,
+            # keep the existing sweep instead of testing each song per list.
+            self.invalidate_queries(updates.keys() if len(updates) == 1 else None)
 
 
 @dataclass

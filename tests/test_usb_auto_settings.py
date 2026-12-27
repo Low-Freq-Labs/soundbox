@@ -166,6 +166,17 @@ class UsbAutoSettings(unittest.TestCase):
         self.controller.pump()
         attention.assert_called_once_with(self.controller.pending[1]['error'], fresh)
 
+    def test_retry_does_not_rebind_a_job_across_repository_generation(self):
+        self._failed_head_with_second_usb()
+        controller = self.controller
+        before = controller.pending
+        fresh = self.attach('USB-A', 'uuid-A', 9)
+        with mock.patch.object(self.window._state_repository, 'generation',
+                               before[0]['repository_generation'] + 1):
+            self.assertFalse(controller.retry(fresh))
+        self.assertEqual(controller.pending, before)
+        self.assertFalse(self.written)
+
     def test_reconnected_head_cannot_preempt_another_settings_worker(self):
         other = self._failed_head_with_second_usb()
         controller = self.controller

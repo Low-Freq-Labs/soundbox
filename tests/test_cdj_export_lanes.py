@@ -107,6 +107,21 @@ class CdjExportLaneLifecycle(unittest.TestCase):
         self.assertIsNone(lane.request)
         self.assertIn('reconnect', lane.caption)
 
+    def test_suspension_keeps_pending_device_failure_when_addition_retires(self):
+        import errno
+        from soundbox.device_staging import DestinationWriteError
+        lane = self.lane()
+        lane.session = mock.Mock()
+        lane.delta_worker = mock.Mock()
+        failure = DestinationWriteError(errno.EIO, 'offline')
+        self.controller._finish(lane, failure)
+        self.assertIs(lane.pending_terminal, failure)
+        lane.delta_worker = None
+        with mock.patch.object(self.controller, 'present'):
+            self.controller.kick()
+        self.assertIs(lane.result, failure)
+        self.assertIn('reconnect', lane.caption)
+
     def test_failing_mount_stays_suspended_after_join(self):
         import errno
         from soundbox.device_staging import DestinationWriteError

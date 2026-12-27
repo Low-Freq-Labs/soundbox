@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 import ctypes
 import errno
+import hashlib
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -69,6 +70,19 @@ def _owned(fd: int, name: str, handle: int) -> bool:
                for row in (info, after))
 
 
+def claim_epoch(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_mode, info.st_nlink)
+
+
+def unlink_unchanged_claim(parent: int, name: str, handle: int, moved: os.stat_result) -> bool:
+    """Check the post-move descriptor and name after all caller admission work."""
+    if claim_epoch(os.fstat(handle)) != claim_epoch(moved) or not _owned(parent, name, handle):
+        return False
+    os.unlink(name, dir_fd=parent)
+    return True
+
+
 @contextmanager
 def _publication_parent(destination: Path, parent_fd: ParentContext, *, require_absent: bool = False,
                         ) -> Iterator[tuple[int, str, tuple[int, int]]]:
@@ -88,13 +102,18 @@ def _publication_parent(destination: Path, parent_fd: ParentContext, *, require_
         yield parent, name, (info.st_dev, info.st_ino)
 
 
+def _require_parent(destination: Path, parent_fd: ParentContext, identity: tuple[int, int],
+                    name: str) -> None:
+    with parent_fd(destination) as (current, leaf):
+        info = os.fstat(current)
+        if (info.st_dev, info.st_ino) != identity or leaf != name:
+            raise RuntimeError('Device parent changed before publication')
+
+
 def _require_stage(destination: Path, parent_fd: ParentContext, identity: tuple[int, int],
                    parent: int, name: str, temporary: str, handle: int) -> None:
     with destination_io(destination, 'identity'):
-        with parent_fd(destination) as (current, leaf):
-            info = os.fstat(current)
-            if (info.st_dev, info.st_ino) != identity or leaf != name:
-                raise RuntimeError('Device parent changed before publication')
+        _require_parent(destination, parent_fd, identity, name)
         if not _owned(parent, temporary, handle):
             raise RuntimeError('Device temporary file changed before publication')
 
@@ -138,6 +157,7 @@ def device_output(handle: int, destination: Path, mode: Literal['w+b', 'r+b'], *
 def staged_output(
     destination: Path, parent_fd: ParentContext, revalidate: Callable[[], None],
     *, before_publish: Callable[[], None] | None = None,
+    verify_previous: Callable[[int, os.stat_result], None] | None = None,
     after_publish: Callable[[int], None] | None = None, mode: int = 0o666,
     replace: bool = True,
 ) -> Iterator[BinaryIO]:
@@ -163,7 +183,12 @@ def staged_output(
                 checkpoint()
                 _require_stage(destination, parent_fd, identity, fd, name, temporary, handle)
                 with destination_io(destination, 'rename'):
-                    if replace:
+                    if verify_previous is not None:
+                        def check_parent() -> None:
+                            revalidate()
+                            _require_parent(destination, parent_fd, identity, name)
+                        _replace_verified(fd, name, temporary, handle, verify_previous, check_parent)
+                    elif replace:
                         os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
                     else:
                         _rename_new(fd, temporary, name)
@@ -174,8 +199,11 @@ def staged_output(
         except BaseException as error:
             if not destination_write_failed(error):
                 try:
-                    if _owned(fd, temporary, handle):
-                        os.unlink(temporary, dir_fd=fd)
+                    with destination_io(destination, 'cleanup'):
+                        if _owned(fd, temporary, handle):
+                            os.unlink(temporary, dir_fd=fd)
+                except DestinationWriteError:
+                    raise
                 except OSError:
                     pass  # An inaccessible mount retains only our own stage.
             raise
@@ -237,6 +265,80 @@ def _rename_new(parent: int, temporary: str, name: str) -> None:
     # Darwin RENAME_EXCL=4. No replacing fallback: a new media payload has no
     # authority over an occupant which appeared after planning.
     exclusive_rename(parent, temporary, parent, name)
+
+
+def previous_claim(name: str) -> str:
+    """Bounded recovery lookup only. Its name grants no custody."""
+    return '.soundbox-' + hashlib.sha256(os.fsencode(name)).hexdigest() + '.previous'
+
+
+@contextmanager
+def claim_descriptor(handle: int) -> Iterator[None]:
+    """Classify a destination fault before a close error can mask it."""
+    try:
+        with destination_io(None, 'claim'):
+            yield
+    finally:
+        with destination_io(None, 'close'):
+            os.close(handle)
+
+
+def _replace_verified(parent: int, name: str, temporary: str, handle: int,
+                      verify: Callable[[int, os.stat_result], None], revalidate: Callable[[], None]) -> None:
+    """Keep the prior occupant until the flushed replacement owns the live name."""
+    # A retry can locate a prior claim without scanning the directory. The
+    # name is only a lookup key. The manifest must still prove its identity.
+    claim = previous_claim(name)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        old = os.open(name, flags, dir_fd=parent)
+        resume = False
+    except FileNotFoundError:
+        try:
+            old = os.open(claim, flags, dir_fd=parent)
+        except FileNotFoundError:
+            _rename_new(parent, temporary, name)
+            return
+        resume = True
+    with claim_descriptor(old):
+        before = os.fstat(old)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise OSError(f'Unsafe previous file at {name}')
+        verify(old, before)
+        if not resume:
+            revalidate()
+            _rename_new(parent, name, claim)
+            record_metric('device_claim_renames')
+
+        def require_claim() -> None:
+            revalidate()
+            moved = os.fstat(old)
+            if (not _owned(parent, claim, old) or moved.st_size != before.st_size
+                    or moved.st_mtime_ns != before.st_mtime_ns):
+                raise OSError(f'Previous file changed during publication at {claim}')
+
+        try:
+            with destination_io(None, 'rename'):
+                require_claim()
+                if not _owned(parent, temporary, handle):
+                    raise OSError(f'Staged file changed before publishing {name}')
+                _rename_new(parent, temporary, name)
+        except Exception as error:
+            # On a failed device retain both leaves for recovery. Otherwise
+            # restore without taking the name from a later arrival.
+            if destination_write_failed(error):
+                raise
+            try:
+                require_claim()
+                _rename_new(parent, claim, name)
+                record_metric('device_restore_renames')
+            except OSError as restore:
+                raise OSError(restore.errno, f'Previous file retained at {claim}') from error
+            raise
+        if not _owned(parent, name, handle):
+            raise OSError(f'Publication changed. Previous file retained at {claim}')
+        require_claim()
+        os.unlink(claim, dir_fd=parent)
 
 
 class DestinationWriteError(OSError):
@@ -351,32 +453,40 @@ class NewFilePublication:
             claim = '.soundbox-rejected-' + secrets.token_hex(16) + '.sbpart'
             claimed = False
             try:
-                self.require_current()
-                # First claim the current leaf without replacing anything.
-                # A late foreign leaf is restored or retained, never disposed
-                # merely because our original entity was valid earlier.
-                _rename_new(self.parent, self.name, claim)
-                claimed = True
-                if not _owned(self.parent, claim, self.handle):
-                    raise PublicationOwnershipLost('New media was replaced during cleanup')
-                self.revalidate()
-                with self.parent_fd(self.destination) as (current, _name):
-                    info = os.fstat(current)
-                    if (info.st_dev, info.st_ino) != self.parent_identity:
-                        raise PublicationOwnershipLost('New media parent changed during cleanup')
-                os.unlink(claim, dir_fd=self.parent)
+                with destination_io(self.destination, 'cleanup'):
+                    self.require_current()
+                    # First claim the current leaf without replacing anything.
+                    # A late foreign leaf is restored or retained, never disposed
+                    # merely because our original entity was valid earlier.
+                    _rename_new(self.parent, self.name, claim)
+                    claimed = True
+                    moved = os.fstat(self.handle)
+                    if not _owned(self.parent, claim, self.handle):
+                        raise PublicationOwnershipLost('New media was replaced during cleanup')
+                    self.revalidate()
+                    with self.parent_fd(self.destination) as (current, _name):
+                        info = os.fstat(current)
+                        if (info.st_dev, info.st_ino) != self.parent_identity:
+                            raise PublicationOwnershipLost('New media parent changed during cleanup')
+                    if unlink_unchanged_claim(self.parent, claim, self.handle, moved):
+                        return
             except Exception as exc:
-                if claimed:
+                if claimed and not destination_write_failed(exc):
                     try:
-                        _rename_new(self.parent, claim, self.name)
+                        with destination_io(self.destination, 'cleanup'):
+                            _rename_new(self.parent, claim, self.name)
                     except OSError as restore_error:
                         raise PublicationOwnershipLost(
                             f'New media cleanup is uncertain; claimed evidence retained at '
-                            f'{self.destination.parent / claim}: {restore_error}') from exc
+                            f'{self.destination.parent / claim}: {restore_error}') from restore_error
                 raise PublicationOwnershipLost(
                     'New media could not be safely retired; replacement and recovery retained') from exc
-        elif not self.published and _owned(self.parent, self.temporary, self.handle):
-            os.unlink(self.temporary, dir_fd=self.parent)
+            raise PublicationOwnershipLost(
+                f'Claim changed during final cleanup. Evidence retained at {self.destination.parent / claim}')
+        elif not self.published:
+            with destination_io(self.destination, 'cleanup'):
+                if _owned(self.parent, self.temporary, self.handle):
+                    os.unlink(self.temporary, dir_fd=self.parent)
 
 
 @contextmanager

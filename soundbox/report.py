@@ -50,6 +50,14 @@ class SyncReport:
     publication_complete: bool = False
     device_write_interrupted: bool = False
 
+    def interrupt_cleanup(self, error: OSError) -> None:
+        self.device_write_interrupted = True
+        self.publication_complete = False
+        if not self.playlists:
+            self.playlists.append(PlaylistReport(name='Rockbox cleanup'))
+        self.playlists[0].errors.append(
+            f'Device cleanup failed: {error}. Eject normally and reconnect before retrying.')
+
     def print(self) -> None:
         mode = "DRY-RUN (nothing written)" if self.dry_run else "SYNC"
         print(f"\n===== Soundbox {mode} report =====")

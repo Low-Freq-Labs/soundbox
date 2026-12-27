@@ -304,6 +304,8 @@ def tag_rule_reference(rule, tag_id):
     try:
         if not isinstance(rule, str) or not 0 < len(rule) <= 1024**2:
             raise ValueError('Unbounded or empty intelligent rule')
+        if '<!DOCTYPE' in rule or '<!ENTITY' in rule:
+            raise ValueError('Unsupported intelligent rule declaration')
         tree = ET.fromstring(rule)
         conditions = list(tree.iter('CONDITION'))
         if tree.tag != 'NODE' or not conditions:

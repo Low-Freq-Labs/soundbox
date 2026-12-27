@@ -187,7 +187,7 @@ class CdjSession(DeviceSession):
                 raise
 
     def _publish(self, stream, destination, should_cancel=lambda:False, expected_sha256=None, *,
-                 replace=True, before_publish=None):
+                 replace=True, before_publish=None, verify_previous=None):
         import hashlib
         copied=hashlib.sha256() if expected_sha256 else None
         size=os.fstat(stream.fileno()).st_size if copied is not None else 0
@@ -198,7 +198,7 @@ class CdjSession(DeviceSession):
         label=relative.as_posix()
         if copied is not None:phase_progress('CDJ copying',0,size,label)
         with staged_output(destination, self.parent_fd, self.revalidate,
-                           before_publish=before_publish, after_publish=self._flush_directory,
+                           before_publish=before_publish, verify_previous=verify_previous, after_publish=self._flush_directory,
                            mode=0o600, replace=replace) as output:
             while True:
                 _check_cancel(should_cancel, 'CDJ publication cancelled')
@@ -218,9 +218,9 @@ class CdjSession(DeviceSession):
                 raise ValueError('Candidate changed while copying')
         if copied is not None:phase_progress('CDJ copying',done,size,label)
 
-    def atomic_write(self, destination, data, *, replace=True, before_publish=None):
+    def atomic_write(self, destination, data, *, replace=True, before_publish=None, verify_previous=None):
         with cancellation_disabled(), destination_io(destination):
-            self._publish(io.BytesIO(data), destination, replace=replace, before_publish=before_publish)
+            self._publish(io.BytesIO(data), destination, replace=replace, before_publish=before_publish, verify_previous=verify_previous)
 
     def atomic_copy(self, source, destination, *, should_cancel=lambda:False, expected_sha256=None, replace=True):
         with Path(source).open('rb') as stream:

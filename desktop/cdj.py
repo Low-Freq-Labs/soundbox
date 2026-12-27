@@ -1059,8 +1059,10 @@ class CdjDeviceMixin:
                     QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
                 self._finish_cdj(dev,None,cancelled=True)
                 return
-            if cdj_suspended(self, dev):
-                self._finish_cdj(dev, None, cancelled=True)
+            try:
+                require_current()
+            except RuntimeError as error:
+                self._finish_cdj(dev, error)
                 return
             def apply(_cancel,_progress):
                 from soundbox.cdj_usb import digest

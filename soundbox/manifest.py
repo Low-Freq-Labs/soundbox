@@ -74,7 +74,12 @@ class CompositePlaylistStatus:
 
 def playlist_entity(info: os.stat_result) -> str:
     """Bind playlist custody across remounts without depending on st_dev."""
-    birth = getattr(info, 'st_birthtime_ns', info.st_ctime_ns)
+    # macOS Python exposes birth time in seconds. ctime changes on rename,
+    # including the move to a recovery claim on the same volume.
+    birth = getattr(info, 'st_birthtime_ns', None)
+    if birth is None:
+        seconds = getattr(info, 'st_birthtime', None)
+        birth = info.st_ctime_ns if seconds is None else round(seconds * 1_000_000_000)
     return f'{info.st_ino}:{birth}:{info.st_mtime_ns}'
 
 

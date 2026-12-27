@@ -2983,6 +2983,18 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
     deleted_orphans = 0
     deleted_orphan_bytes = 0
     deleted_orphan_items: list[DualOrphanDelete] = []
+
+    def remember_copy(item: DualFileCopy, destination: Path, receipt: sync_mod.VerifiedCopyReceipt) -> None:
+        # Classify a failed custody observation before the copy context
+        # decides whether it can retire a rejected payload on this mount.
+        with destination_io(destination, 'identity'):
+            entity = stock_delete.capture(session, item.relative_path)
+            receipt.require_current(session, destination, size=item.size, sha256=item.sha256)
+            if entity is None:
+                raise DualIpodError(f'New dual copy disappeared: {destination}')
+            copied_entities[destination] = entity
+            copied.append(destination)
+
     staging_new_files = False
     try:
         journal = {
@@ -3063,11 +3075,7 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                     with session.atomic_copy_verified(copy_source, destination,
                             expected_size=file_item.size, expected_sha256=file_item.sha256,
                             on_progress=songs.work if file_item.kind == 'rockbox-media' else None) as receipt:
-                        entity = stock_delete.capture(session, file_item.relative_path)
-                        receipt.require_current(session, destination, size=file_item.size, sha256=file_item.sha256)
-                        if entity is None:raise DualIpodError(f'New dual copy disappeared: {destination}')
-                        copied_entities[destination] = entity
-                        copied.append(destination)
+                        remember_copy(file_item, destination, receipt)
                 finally:
                     if prepared is not None:
                         assert plan.rockbox_media_cache is not None
@@ -3078,9 +3086,9 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                     progress_done += 1
                     emit_progress(str(file_item.relative_path))
                     _pace_classic_usb()
-            staging_new_files = False
             for rewrite_item in plan.file_rewrites:
                 checkpoint()
+                staging_new_files = False
                 if rewrite_item.kind == 'rockbox-media':
                     songs.start(rewrite_item.source)
                 destination = session.guard(rewrite_item.relative_path)
@@ -3120,7 +3128,6 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                     _pace_classic_usb()
             checkpoint()
         except OperationCancelled:
-            staging_new_files = False
             if not (should_finalize_partial and should_finalize_partial()):
                 raise
             from .ipod_partial_export import partial_dual_plan
@@ -3136,6 +3143,9 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
             if partial is None:
                 raise
             plan, partial_receipt = partial
+            # Cancel narrows the intended catalog. Only an actual rewrite
+            # changes whether the existing catalogs still stand on their own.
+            staging_new_files = not rewritten
             require_finalization_current()
             changed_playlists = [item for item in plan.playlists if item.changed]
             for item in plan.artwork_copies:
@@ -3144,21 +3154,22 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                 destination = session.guard(item.relative_path)
                 with session.atomic_copy_verified(item.source, destination,
                         expected_size=item.size, expected_sha256=item.sha256) as receipt:
-                    entity = stock_delete.capture(session, item.relative_path)
-                    receipt.require_current(session, destination, size=item.size, sha256=item.sha256)
-                    if entity is None:
-                        raise DualIpodError('Partial artwork lost its publication owner')
-                    copied_entities[destination] = entity
-                    copied.append(destination)
+                    remember_copy(item, destination, receipt)
+                verified_media_paths.add(item.relative_path)
             journal['intended_manifest_sha256'] = plan.manifest_digest
-            session.atomic_write(recovery / 'plan.json', json.dumps(journal, sort_keys=True).encode('utf-8'))
             from .transaction_outcome import write_partial_export_receipt
-            reference = write_partial_export_receipt(session, recovery, partial_receipt)
+            with destination_io(recovery_abs, 'partial_receipt'):
+                session.atomic_write(recovery / 'plan.json', json.dumps(journal, sort_keys=True).encode('utf-8'))
+                reference = write_partial_export_receipt(session, recovery, partial_receipt)
             from .ipod_partial_export import bind_partial_reference
             plan = replace(plan, stock=bind_partial_reference(plan.stock, reference))
         require_finalization_current()
         if plan.stock.requires_commit:
             check_adoptions()
+        # Either firmware can publish first. From here the catalog owner
+        # determines which changes require reconciliation.
+        staging_new_files = False
+        if plan.stock.requires_commit:
             try:
                 stock_result = commit_stock_ipod_sync(
                     plan.stock,

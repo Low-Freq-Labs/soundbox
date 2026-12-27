@@ -2871,6 +2871,112 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertEqual(_hash(self.ipod / first.relative_path), first.sha256)
         return selected, first, second
 
+    def test_copy_custody_eio_never_retires_the_verified_payload(self):
+        import errno
+        plan = self._plan()
+        first = plan.media_copies[0]
+        path = plan.target / first.relative_path
+        capture = dual_ipod.stock_delete.capture
+        faults = []
+
+        def observe(session, relative, **kwargs):
+            if session.target == plan.target and relative == first.relative_path and path.exists():
+                faults.append(relative)
+                raise OSError(errno.EIO, 'copy custody unavailable')
+            return capture(session, relative, **kwargs)
+
+        with mock.patch.object(dual_ipod.stock_delete, 'capture', observe):
+            with self.assertRaises(dual_ipod.InterruptedMediaWrite) as caught:
+                commit_dual_ipod_sync(plan)
+        self.assertEqual(faults, [first.relative_path])
+        self.assertEqual(_hash(path), first.sha256)
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+        self.assertFalse(device_manifest.manifest_path(plan.target).exists())
+
+    def test_cancelled_partial_plan_eio_preserves_verified_media(self):
+        self._assert_partial_write_interrupted('plan.json')
+
+    def test_cancelled_partial_receipt_eio_preserves_verified_media(self):
+        self._assert_partial_write_interrupted('partial-export.json')
+
+    def _assert_partial_write_interrupted(self, fault_name):
+        import errno
+        from threading import Event
+        from soundbox.operation_control import operation_scope
+        extra = self.sources / 'another24.wav'
+        _wave(extra, 1323, 300, width=3)
+        self.library.tracks_by_id['another'] = Track('another', 'Another', 'Fixture', extra.as_uri())
+        self.playlist.keys = ['safe', 'unsafe', 'another']
+        plan = self._plan()
+        first, second = plan.media_copies
+        self.assertFalse(plan.file_rewrites)
+        database = plan.target / plan.stock.database_relative_path
+        before = database.read_bytes()
+        cancel = Event()
+        faults = []
+        later = []
+        write = DeviceSession.atomic_write
+        retire = dual_ipod.stock_delete.retire
+
+        def progress(done, _total, _name):
+            if done:
+                cancel.set()
+
+        def fail(session, path, data, **kwargs):
+            if session.target == plan.target:
+                if faults:
+                    later.append(path)
+                elif cancel.is_set() and Path(path).name == fault_name:
+                    faults.append(path)
+                    raise OSError(errno.EIO, 'partial publication failed')
+            return write(session, path, data, **kwargs)
+
+        def observe(session, item, claim, **kwargs):
+            if faults and session.target == plan.target:
+                later.append(item.relative_path)
+            return retire(session, item, claim, **kwargs)
+
+        with operation_scope(cancel), mock.patch.object(DeviceSession, 'atomic_write', fail), \
+                mock.patch.object(dual_ipod.stock_delete, 'retire', observe):
+            with self.assertRaises(dual_ipod.InterruptedMediaWrite) as caught:
+                commit_dual_ipod_sync(plan, progress, should_finalize_partial=cancel.is_set)
+        self.assertEqual(len(faults), 1)
+        self.assertEqual(later, [])
+        self.assertEqual(_hash(plan.target / first.relative_path), first.sha256)
+        self.assertFalse((plan.target / second.relative_path).exists())
+        self.assertEqual(database.read_bytes(), before)
+        self.assertFalse(device_manifest.manifest_path(plan.target).exists())
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+
+    def test_pre_catalog_adoption_eio_retains_staged_media_and_journal(self):
+        import errno
+        selected, first, second = self._interrupt_first_export()
+        retry = self._plan(selected, preserve_conflicts=True)
+        adopted = retry.target / first.relative_path
+        staged = retry.target / second.relative_path
+        database = retry.target / 'iPod_Control/iTunes/iTunesDB'
+        before = database.read_bytes()
+        original = Path.lstat
+        faults = []
+
+        def observe(path, *args, **kwargs):
+            if path == adopted and staged.exists():
+                faults.append(path)
+                raise OSError(errno.EIO, 'adopted file unavailable')
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'lstat', observe):
+            with self.assertRaises(dual_ipod.InterruptedMediaWrite) as caught:
+                commit_dual_ipod_sync(retry)
+        self.assertEqual(faults, [adopted])
+        self.assertEqual(database.read_bytes(), before)
+        self.assertEqual(_hash(staged), second.sha256)
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+        self.assertFalse(device_manifest.manifest_path(self.ipod).exists())
+
     def test_first_export_rejects_identical_replacement_at_plan_and_preflight(self):
         selected, first, _ = self._interrupt_first_export()
         retry = self._plan(selected, preserve_conflicts=True)

@@ -221,16 +221,31 @@ class TrackModel(QAbstractTableModel):
                 return projection.filtered_positions.get(key)
         return None
 
-    def visible_track_rows(self, track_id):
+    def _authored_offsets(self, track_id):
+        """None means no current index. An empty tuple means no match."""
         projection = self._projection
         if projection is None or projection.rows is not self._all_rows:
             return None
         first = projection.positions.get(track_id)
         if first is None:
             return ()
-        offsets = projection.duplicate_positions.get(track_id, (first,))
-        if self._rows is projection.rows:
+        return projection.duplicate_positions.get(track_id, (first,))
+
+    def _track_occurrences(self, track_id):
+        offsets = self._authored_offsets(track_id)
+        if offsets is None:
+            return (row for row in self._all_rows if row.get('id') == track_id)
+        return (self._all_rows[index] for index in offsets)
+
+    def first_track_row(self, track_id):
+        """Return the first authored occurrence, even when filtered out."""
+        return next(self._track_occurrences(track_id), None)
+
+    def visible_track_rows(self, track_id):
+        offsets = self._authored_offsets(track_id)
+        if not offsets or self._rows is self._all_rows:
             return offsets
+        projection = self._projection
         from soundbox.browser_views import ProjectedRows
         if isinstance(self._rows, ProjectedRows) and self._rows.baseline is projection.rows:
             return tuple(position for offset in offsets
@@ -259,10 +274,7 @@ class TrackModel(QAbstractTableModel):
             fields.update(changed)
         if not fields:
             return True
-        projection.revision += 1
-        projection.filtered.clear()
-        projection.filtered_positions.clear()
-        projection.filtered_objects.clear()
+        projection.invalidate_queries()
         if self._filter or self._sort and self._sort[0] in fields:
             self._sort_dirty = True
             self._apply_filter(unchanged_ok=True)
@@ -280,8 +292,7 @@ class TrackModel(QAbstractTableModel):
         so the caller can retain its ordinary complete rendering path.
         """
         if self._projection is not None:
-            self._projection.revision += 1
-            self._projection.filtered.clear()
+            self._projection.invalidate_queries()
         by_id={row.get('id'):row for row in self._all_rows}
         if (len(by_id)!=len(self._all_rows) or any(type(key) is not str or not key for key in by_id)
                 or updates.keys()-by_id.keys()
@@ -455,18 +466,19 @@ class TrackModel(QAbstractTableModel):
         """Update the art-status column in place as the background fill progresses
         (kind_for_id: track_id -> cover/avatar/default/miss/blocked/'').
         Cheap; no reset."""
-        if self._projection is not None:
-            self._projection.revision += 1
-            self._projection.filtered.clear()
         changed = False
         for r in self._all_rows:
             k = kind_for_id(r.get("id", ""))
             if r.get("art", "") != k:
                 r["art"] = k
                 changed = True
-        if changed and self._sort and self._sort[0] == 'art':
+        if not changed:
+            return
+        if self._projection is not None:
+            self._projection.invalidate_queries()
+        if self._sort and self._sort[0] == 'art':
             self._sort_dirty = True
-        if changed and self._rows:
+        if self._rows:
             self.dataChanged.emit(self.index(0, ART_COL),
                                   self.index(len(self._rows) - 1, ART_COL),
                                   [Qt.DisplayRole, Qt.ToolTipRole])
@@ -480,18 +492,16 @@ class TrackModel(QAbstractTableModel):
                 or 'bpm_estimated' in values and type(values['bpm_estimated']) is not bool):
             raise ValueError('Invalid analysis columns')
         if self._projection is not None:
-            self._projection.revision += 1
-            self._projection.filtered.clear()
+            self._projection.invalidate_queries()
         changed: set[str] = set()
-        for row in self._all_rows:
-            if row.get('id') == track_id:
-                fields = {k for k, v in values.items() if row.get(k) != v}
-                if not fields:
-                    continue
-                row.update(values)
-                if fields & {'bpm', 'key'}:
-                    row.pop('_hay', None)
-                changed.update(fields)
+        for row in self._track_occurrences(track_id):
+            fields = {k for k, v in values.items() if row.get(k) != v}
+            if not fields:
+                continue
+            row.update(values)
+            if fields & {'bpm', 'key'}:
+                row.pop('_hay', None)
+            changed.update(fields)
         if not changed:
             return False
         if (self._filter and changed & {'bpm', 'key'}
@@ -501,10 +511,12 @@ class TrackModel(QAbstractTableModel):
             if self._rows is not previous:return True
         columns = [i for i, (key, _label, _hidden) in enumerate(COLUMNS)
                    if key in changed or key == 'bpm' and 'bpm_estimated' in changed]
-        for index, row in enumerate(self._rows):
-            if row.get('id') == track_id:
-                self.dataChanged.emit(self.index(index, min(columns)), self.index(index, max(columns)),
-                                      [Qt.DisplayRole, Qt.ToolTipRole])
+        visible = self.visible_track_rows(track_id)
+        if visible is None:
+            visible = (index for index, row in enumerate(self._rows) if row.get('id') == track_id)
+        for index in visible:
+            self.dataChanged.emit(self.index(index, min(columns)), self.index(index, max(columns)),
+                                  [Qt.DisplayRole, Qt.ToolTipRole])
         return False
 
     def rowCount(self, parent=None) -> int:

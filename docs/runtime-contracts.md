@@ -30,6 +30,8 @@ Those records and the manifest are inseparable.
   or installation. Backups materialize complete logical state.
 - Enforce the 64 MiB logical-state limit before replacing canonical bytes.
   Preserve legacy readable formats and existing record/digest semantics.
+  On load, validate each distinct record once. Count every reference toward
+  the logical limit and give each entry an independent copy.
 - Ordinary saves compare the actual canonical owner, generation, revision and
   selected values. Another completed writer cannot be adopted onto stale RAM.
 - Publish a worker's committed leaves into current state; unrelated preferences

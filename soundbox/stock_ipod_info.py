@@ -125,23 +125,6 @@ class StockIpodSnapshot:
     identity_conflict: bool = False
     play_counts_sha256: str = ""
     first_export: FirstStockExport | None = None
-    usb_mode: str = "unknown"
-
-    @property
-    def catalog_status(self) -> str:
-        """Describe the inspected catalog without granting writer admission."""
-        if self.first_export is not None:
-            return 'Created on first export'
-        profile = self.stock_format
-        if profile is None or not profile.database_profile:
-            return 'Unsupported catalog'
-        if profile.requires_fwid and not self.firewire_guid:
-            return 'Apple USB identity required'
-        if profile.requires_fwid and not profile.signature_verified:
-            return 'Signature verification failed'
-        if not profile.writable:
-            return 'Unsupported layout'
-        return 'Signature verified' if profile.requires_fwid else 'Unsigned catalog'
 
 
 def playback_refresh_compatible(before: StockIpodSnapshot, after: StockIpodSnapshot) -> bool:
@@ -408,8 +391,9 @@ def read_stock_ipod_snapshot(
     except OSError:
         recovery_count = 0
 
+    stock_format = inspect_stock_write_format(
+        captured.database, captured.artwork_database, usb_family=usb_family, firewire_guid=signing_guid)
     snapshot = StockIpodSnapshot(
-        usb_mode=usb_mode if usb_mode in ('apple', 'rockbox') else 'unknown',
         target=target,
         volume_name=target.name,
         volume_uuid=str(volume_uuid or ""),
@@ -436,8 +420,7 @@ def read_stock_ipod_snapshot(
         tracks=tuple(tracks),
         playlists=_playlist_snapshots(database, raw_tracks),
         artwork_database_sha256=captured.artwork_database_sha256,
-        stock_format=inspect_stock_write_format(captured.database, captured.artwork_database,
-            usb_family=usb_family, firewire_guid=signing_guid),
+        stock_format=stock_format,
         usb_family=usb_family,
         firewire_guid=signing_guid,
         serial_number=str(serial_number or ""),
@@ -451,6 +434,8 @@ def read_stock_ipod_snapshot(
         identity_conflict=identity_conflict,
         play_counts_sha256=captured.play_counts_sha256,
     )
-    logging.getLogger('soundbox').info('iPod inspection usb_mode=%s catalog=%s',
-                                      snapshot.usb_mode, snapshot.catalog_status)
+    logging.getLogger('soundbox').info(
+        'iPod inspection usb_mode=%s signature_required=%s identity_supplied=%s signature_verified=%s',
+        usb_mode if usb_mode in ('apple', 'rockbox') else 'unknown',
+        stock_format.requires_fwid, bool(signing_guid), stock_format.signature_verified)
     return snapshot

@@ -115,6 +115,9 @@ assignments. Order composes bounded adjacent leaf swaps within a category.
 Unsupported synced siblings, association states and category changes remain
 refused. A create/delete grant does not imply ordering or rename permission.
 
+The tag deletion preview reports an incomplete count when an intelligent
+playlist rule contains a document type or entity declaration.
+
 Intelligent playlists use exact My Tag ANY/OR rules. Ordinary, smart, normalized
 constructors, ordering, moves and deletion each retain their own bounds.
 [Native playlist organization](native-playlist-order.md) describes them.

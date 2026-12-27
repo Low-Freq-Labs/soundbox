@@ -30,6 +30,32 @@ class TestResync(unittest.TestCase):
     def _music(self):
         return sorted(p.name for p in (self.dev / "Music").glob("*/*") if p.is_dir())
 
+    def test_orphan_playlist_stat_eio_stops_before_next_unlink_and_manifest_save(self):
+        import errno
+        import os
+        from unittest import mock
+        selected = [Playlist('First', [], ['a'], pid='1'), Playlist('Second', [], ['b'], pid='2')]
+        engine.export_playlists(self._lib(*selected), selected, self.dev, dry_run=False)
+        baseline = manifest.manifest_path(self.dev).read_bytes()
+        playlists = self._m3u8s()
+        self.assertEqual(len(playlists), 2)
+        original = os.stat
+        attempts = []
+
+        def observe(name, *args, **kwargs):
+            if kwargs.get('dir_fd') is not None and str(name).endswith('.m3u8'):
+                attempts.append(name)
+                raise OSError(errno.EIO, 'playlist unavailable')
+            return original(name, *args, **kwargs)
+
+        with mock.patch.object(os, 'stat', observe):
+            report = engine.resync_device(self._lib(), self.dev)
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(report.device_write_interrupted)
+        self.assertFalse(report.publication_complete)
+        self.assertEqual(self._m3u8s(), playlists)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), baseline)
+
     def test_rename_move_add_remove_and_shared_safety(self):
         P1 = Playlist(name="SONNY.AIF", folder_path=[], keys=["a", "s"], pid="1")
         P2 = Playlist(name="Bass", folder_path=["crates"], keys=["b", "s"], pid="2")

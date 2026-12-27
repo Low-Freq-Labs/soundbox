@@ -230,3 +230,32 @@ class TrackInfoEditJourneys(unittest.TestCase):
 
     def test_save_then_move_recovers_failed_append_and_preserves_navigation(self):
         self.journey('metadata-first')
+
+
+class TrackInfoCocoaCursor(unittest.TestCase):
+    def test_real_wait_cursor_preserves_hotspot_and_themes_white_pixels(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QColor, QCursor, QImage, QPixmap
+        from PySide6.QtWidgets import QApplication
+        from desktop import track_info
+
+        app = QApplication.instance() or QApplication([])
+        self.assertEqual(app.platformName(), 'cocoa')
+        native = QCursor(Qt.WaitCursor)
+        source = QImage(':/qt-project.org/mac/cursors/images/spincursor.png')
+        self.assertFalse(source.isNull())
+        cursor = track_info._themed_wait_cursor()
+        self.assertEqual(cursor.hotSpot(), native.hotSpot())
+        actual = cursor.pixmap().toImage()
+        self.assertEqual(actual.size(), source.size())
+        white = 0
+        for y in range(source.height()):
+            for x in range(source.width()):
+                color = source.pixelColor(x, y)
+                if color.alpha() and color.name() == '#ffffff':
+                    accent = QColor(track_info.theme.PURPLE)
+                    accent.setAlpha(color.alpha())
+                    source.setPixelColor(x, y, accent)
+                    white += 1
+        self.assertGreater(white, 0)
+        self.assertEqual(actual, QPixmap.fromImage(source).toImage())

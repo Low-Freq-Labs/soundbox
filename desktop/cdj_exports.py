@@ -384,15 +384,15 @@ class CdjExports(QObject):
 
     def _kick_session(self,lane):
         if lane.request is None:return
+        if lane.pending_terminal is not None:
+            if lane.worker is None and lane.delta_worker is None:
+                self._finish_now(lane,lane.pending_terminal)
+            return
         if not self.current(lane.request):
             if lane.state is not None:
                 request_cancel(lane.state.cancellation,CancellationReason.STALE)
             if lane.worker is None:
                 self._finish(lane,OperationCancelled('USB or source changed; export outcome needs review'))
-            return
-        if lane.pending_terminal is not None:
-            if lane.worker is None and lane.delta_worker is None:
-                self._finish_now(lane,lane.pending_terminal)
             return
         if lane.latest_plan is not None and lane.delta_worker is None:
             ticket=lane.delta_ticket or lane.session.take_delta()

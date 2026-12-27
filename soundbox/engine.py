@@ -180,12 +180,15 @@ def export_playlists(
         expected_manifest_absent=expected_manifest_absent,
         **({'_extension_stream': _extension_stream} if _extension_stream is not None else {}),
     )
-    if (not dry_run and clean and not report.cancelled
+    if (not dry_run and clean and not report.cancelled and not report.device_write_interrupted
             and not any(row.errors for row in report.playlists)):
         if report.mount_identity is None:
             raise RuntimeError('Export has no captured device identity for cleanup')
-        sync_mod.clean_applefiles(target, report.written_dirs,
-                                 expected_mount_identity=report.mount_identity)
+        try:
+            sync_mod.clean_applefiles(target, report.written_dirs,
+                                      expected_mount_identity=report.mount_identity)
+        except sync_mod.DestinationWriteError as error:
+            report.interrupt_cleanup(error)
     return report
 
 

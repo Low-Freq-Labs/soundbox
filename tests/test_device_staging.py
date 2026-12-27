@@ -21,6 +21,137 @@ from soundbox.sync import clean_applefiles
 
 
 class DeviceStaging(unittest.TestCase):
+    def test_final_parent_check_cannot_authorize_disposal_of_a_changed_claim(self):
+        from soundbox import stock_delete
+        for indexed in (True, False):
+            for replace in (True, False):
+                with self.subTest(indexed=indexed, replace=replace), tempfile.TemporaryDirectory() as area:
+                    root = Path(area).resolve()
+                    session = DeviceSession(root, [])
+                    path = root / 'original'
+                    parent_fd = session.parent_fd
+                    claims = []
+
+                    @contextmanager
+                    def change_on_return(*args, **kwargs):
+                        with parent_fd(*args, **kwargs) as parent:
+                            yield parent
+                        # The final parent lookup happens after the claim was verified.
+                        pattern = 'claim' if indexed else '.soundbox-rejected-*.sbpart'
+                        if not claims and (matches := list(root.glob(pattern))):
+                            claim, = matches
+                            claims.append(claim)
+                            if replace:
+                                claim.rename(root / 'displaced')
+                            claim.write_bytes(b'foreign bytes')
+
+                    error = stock_delete.IndexedDeleteError if indexed else device_staging.PublicationOwnershipLost
+                    with mock.patch.object(session, 'parent_fd', change_on_return), self.assertRaises(error):
+                        if indexed:
+                            path.write_bytes(b'owned')
+                            item = stock_delete.capture(session, Path(path.name))
+                            stock_delete.retire(session, item, Path('claim'))
+                        else:
+                            with device_staging.new_file_output(path, session.parent_fd, session.revalidate) as output:
+                                output.write(b'owned')
+                                output.publish()
+                    claim, = claims
+                    self.assertEqual(claim.read_bytes(), b'foreign bytes')
+                    self.assertFalse(path.exists())
+                    if replace:
+                        self.assertEqual((root / 'displaced').read_bytes(), b'owned')
+
+    def test_indexed_cleanup_eio_does_not_attempt_a_restore(self):
+        from soundbox import stock_delete
+        with tempfile.TemporaryDirectory() as area:
+            target = Path(area).resolve()
+            session = DeviceSession(target, [])
+            (target / 'original').write_bytes(b'owned')
+            item = stock_delete.capture(session, Path('original'))
+            with mock.patch.object(os, 'unlink', side_effect=OSError(errno.EIO, 'failed unlink')), \
+                    mock.patch.object(stock_delete, '_exclusive_move', wraps=stock_delete._exclusive_move) as move, \
+                    self.assertRaises(OSError) as caught:
+                stock_delete.retire(session, item, Path('claim'))
+            self.assertEqual(move.call_count, 1)
+            self.assertTrue(device_staging.destination_write_failed(caught.exception))
+            self.assertEqual((target / 'claim').read_bytes(), b'owned')
+            self.assertFalse((target / 'original').exists())
+
+    def test_claim_eio_survives_secondary_descriptor_close_error(self):
+        with tempfile.TemporaryDirectory() as area:
+            root = Path(area).resolve()
+            session = DeviceSession(root, [])
+            path = root / 'original'
+            path.write_bytes(b'old')
+            close = os.close
+            handles = []
+
+            def fail_close(fd):
+                close(fd)
+                if fd in handles:
+                    handles.remove(fd)
+                    raise OSError(errno.EBADF, 'secondary close error')
+
+            with mock.patch.object(os, 'close', fail_close), \
+                    mock.patch.object(device_staging, '_rename_new', side_effect=OSError(errno.EIO, 'claim failed')), \
+                    self.assertRaises(OSError) as caught:
+                session.atomic_write(path, b'next', verify_previous=lambda fd, info: handles.append(fd))
+            self.assertFalse(handles)
+            self.assertTrue(device_staging.destination_write_failed(caught.exception))
+            self.assertEqual(path.read_bytes(), b'old')
+            stage, = root.glob('*.sbpart')
+            self.assertEqual(stage.read_bytes(), b'next')
+
+    def test_previous_verification_cannot_publish_into_a_displaced_parent(self):
+        with tempfile.TemporaryDirectory() as area:
+            target = Path(area).resolve()
+            session = DeviceSession(target, [])
+            parent = target / 'Playlists'
+            parent.mkdir()
+            path = parent / 'First'
+            path.write_bytes(b'owned')
+            displaced = target / 'displaced'
+
+            def change_parent(fd, info):
+                parent.rename(displaced)
+                parent.mkdir()
+                path.write_bytes(b'foreign')
+
+            with self.assertRaisesRegex(RuntimeError, 'parent changed'):
+                session.atomic_write(path, b'new', verify_previous=change_parent)
+            self.assertEqual(path.read_bytes(), b'foreign')
+            self.assertEqual((displaced / 'First').read_bytes(), b'owned')
+
+    def test_cleanup_eio_stops_restoration_and_surfaces_destination_failure(self):
+        for stage in (device_staging.staged_output, device_staging.new_file_output):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as area:
+                target = Path(area).resolve()
+                session = DeviceSession(target, [])
+                destination = target / 'new.wav'
+                attempts = []
+                rename = device_staging._rename_new
+
+                def fail(name, **kwargs):
+                    attempts.append(name)
+                    raise OSError(errno.EIO, 'cleanup failed')
+
+                def move(*args):
+                    if attempts:
+                        attempts.append(args[-1])
+                    rename(*args)
+
+                with mock.patch.object(os, 'unlink', fail), mock.patch.object(
+                        device_staging, '_rename_new', move), self.assertRaises(Exception) as caught:
+                    with stage(destination, session.parent_fd, session.revalidate) as output:
+                        output.write(b'pending')
+                        if stage is device_staging.new_file_output:
+                            output.publish()
+                        raise ValueError('source rejected')
+                self.assertEqual(len(attempts), 1, attempts)
+                self.assertTrue(device_staging.destination_write_failed(caught.exception))
+                self.assertEqual((target / attempts[0]).read_bytes(), b'pending')
+                self.assertFalse(destination.exists())
+
     def test_exclusive_stage_preserves_a_leaf_arriving_after_streaming(self):
         with tempfile.TemporaryDirectory() as area:
             target=Path(area).resolve();session=DeviceSession(target,[])

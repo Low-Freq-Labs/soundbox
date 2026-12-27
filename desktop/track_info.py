@@ -1,6 +1,6 @@
 """Track information with complete artwork on its first visible frame."""
 from copy import deepcopy
-from PySide6.QtCore import Qt, QThread, QEventLoop, QSize
+from PySide6.QtCore import Qt, QThread, QEventLoop, QSize, QFile
 from PySide6.QtGui import QColor, QCursor, QImage, QPixmap
 from PySide6.QtWidgets import (QApplication,QDialog,QDialogButtonBox,QGridLayout,QHBoxLayout,
     QLabel,QLineEdit,QMessageBox,QPlainTextEdit,QPushButton,QTabWidget,QVBoxLayout,QWidget)
@@ -69,7 +69,10 @@ def _themed_wait_cursor():
     cursor=QCursor(Qt.WaitCursor)
     # Use the pinned Cocoa plugin's own wheel so its silhouette and black
     # details stay exact. Other platforms/Qt resources retain their native wait.
-    image=QImage(':/qt-project.org/mac/cursors/images/spincursor.png')
+    resource = ':/qt-project.org/mac/cursors/images/spincursor.png'
+    if not QFile.exists(resource):
+        return cursor
+    image = QImage(resource)
     if image.isNull():return cursor
     accent=QColor(theme.PURPLE)
     for y in range(image.height()):

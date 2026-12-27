@@ -24,6 +24,7 @@ from PySide6.QtCore import QThread, Signal
 
 from soundbox import engine, metadata, rekordbox_db
 from soundbox.library import Playlist
+from soundbox.device_staging import DestinationWriteError
 from soundbox.export_snapshot import ExportSnapshot, capture_export
 from soundbox.providers import ArtworkProvider, provider_operation
 from soundbox.operation_control import (CancellationEvent, CancellationReason, OperationCancelled,
@@ -191,7 +192,8 @@ class ExportWorker(QThread):
                         rockbox_media_cache=self.rockbox_media_cache,
                         rockbox_art_cache=self.rockbox_art_cache,**options)
                     self._reports.append((device, rep))
-                    if any(p.errors for p in getattr(rep, "playlists", [])):
+                    if (getattr(rep, 'device_write_interrupted', False)
+                            or any(p.errors for p in getattr(rep, "playlists", []))):
                         self.cancel(CancellationReason.FAILURE)
                     elif getattr(rep, "cancelled", False):
                         self.cancel(getattr(self.cancellation, 'reason', None) or CancellationReason.FAILURE)
@@ -237,6 +239,10 @@ class ExportWorker(QThread):
             try:
                 engine.clean_device(dev, directories,
                                     expected_mount_identity=next(iter(identities)))
+            except DestinationWriteError as error:
+                for target, report in self._reports:
+                    if target == dev and isinstance(report, SyncReport):
+                        report.interrupt_cleanup(error)
             except Exception:  # noqa: BLE001
                 pass
         if self.rockbox_media_cache is not None:
@@ -836,6 +842,7 @@ class ArtFillWorker(QThread):
     failed = Signal(str)
     profile_changed = Signal(str)
     cover_changed = Signal(str)
+    miss_recorded = Signal()
 
     DELAY = 1.6  # seconds between fetches — polite, never a burst
 
@@ -966,6 +973,8 @@ class ArtFillWorker(QThread):
                 ok += 1
                 self.changed_track_ids.add(t.track_id)
                 self.cover_changed.emit(t.track_id)
+            elif stored:
+                self.miss_recorded.emit()
             self.progress.emit(i, total)
             self._cancelled.wait(self.DELAY)
         self.cache.rebalance_default_photos()

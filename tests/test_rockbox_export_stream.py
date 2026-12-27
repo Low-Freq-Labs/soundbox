@@ -171,6 +171,32 @@ class RockboxStreamWriterTests(unittest.TestCase):
         self.assertEqual(first.stat().st_ino, identity)
         self.assertTrue(any('ownership' in error for row in retry.playlists for error in row.errors))
 
+        first.unlink()
+        recovered = self.run_writer(RockboxExportStream(), selected=[self.first, self.second])
+        self.assertTrue(recovered.publication_complete)
+        self.assertTrue(manifest.load(self.target)['files']['/Playlists/First.m3u8']['owned'])
+
+    def test_terminal_symlink_substitution_withdraws_ownership(self):
+        first = self.target / 'Playlists/First.m3u8'
+        outside = self.root / 'foreign'
+        outside.write_bytes(b'protected')
+        record = manifest.record_export
+
+        def substitute(*args, **kwargs):
+            result = record(*args, **kwargs)
+            first.unlink()
+            first.symlink_to(outside)
+            return result
+
+        with mock.patch.object(manifest, 'record_export', substitute):
+            result = self.run_writer(RockboxExportStream())
+        self.assertFalse(result.publication_complete)
+        self.assertTrue(first.is_symlink())
+        self.assertEqual(outside.read_bytes(), b'protected')
+        current = manifest.load(self.target)
+        self.assertFalse(current['files']['/Playlists/First.m3u8']['owned'])
+        self.assertEqual(current['playlists']['first']['sig'], 'partial')
+
     def test_later_export_cannot_replace_identical_foreign_playlist(self):
         self.assertTrue(self.run_writer(RockboxExportStream()).publication_complete)
         first = self.target / 'Playlists/First.m3u8'
@@ -181,6 +207,172 @@ class RockboxStreamWriterTests(unittest.TestCase):
         retry = self.run_writer(RockboxExportStream())
         self.assertFalse(retry.publication_complete)
         self.assertEqual(first.stat().st_ino, identity)
+
+    def test_owned_playlist_substitution_after_stage_check_preserves_foreign_file(self):
+        from soundbox import device_staging
+        self.assertTrue(self.run_writer(RockboxExportStream()).publication_complete)
+        first = self.target / 'Playlists/First.m3u8'
+        foreign = first.with_suffix('.foreign')
+        foreign.write_bytes(b'foreign')
+        identity = foreign.stat().st_ino
+        require = device_staging._require_stage
+
+        def late(*args):
+            require(*args)
+            if args[0] == first.resolve() and foreign.exists():
+                foreign.replace(first)
+
+        with mock.patch.object(device_staging, '_require_stage', late):
+            result = self.run_writer(RockboxExportStream())
+        self.assertFalse(foreign.exists())
+        self.assertFalse(result.publication_complete)
+        self.assertEqual(first.stat().st_ino, identity)
+        self.assertEqual(first.read_bytes(), b'foreign')
+
+    def test_owned_playlist_late_arrival_after_claim_preserves_both_files(self):
+        from soundbox import device_staging
+        self.assertTrue(self.run_writer(RockboxExportStream()).publication_complete)
+        first = self.target / 'Playlists/First.m3u8'
+        original = first.read_bytes()
+        rename = device_staging._rename_new
+        claims = []
+
+        def arrive(parent, source, destination):
+            rename(parent, source, destination)
+            if source == first.name:
+                claims.append(first.parent / destination)
+                with first.open('xb') as entry:
+                    entry.write(b'foreign')
+
+        with mock.patch.object(device_staging, '_rename_new', arrive):
+            result = self.run_writer(RockboxExportStream())
+        self.assertFalse(result.publication_complete)
+        self.assertEqual(first.read_bytes(), b'foreign')
+        claim, = claims
+        self.assertEqual(claim.read_bytes(), original)
+        self.assertIn(claim.name, str(result.playlists[0].errors))
+
+    def test_owned_playlist_requires_bytes_even_when_identity_matches(self):
+        import os
+        self.assertTrue(self.run_writer(RockboxExportStream()).publication_complete)
+        first = self.target / 'Playlists/First.m3u8'
+        before = first.stat()
+        foreign = b'x' * before.st_size
+        # Truncating first can free the cluster that supplies the FAT inode.
+        with first.open('r+b') as stream:
+            stream.write(foreign)
+        os.utime(first, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(manifest.playlist_entity(first.stat()), manifest.playlist_entity(before))
+        self.assertFalse(self.run_writer(RockboxExportStream()).publication_complete)
+        self.assertEqual(first.read_bytes(), foreign)
+
+    def test_legacy_owned_playlist_requires_saved_bytes_before_upgrade(self):
+        self.assertTrue(self.run_writer(RockboxExportStream()).publication_complete)
+        first = self.target / 'Playlists/First.m3u8'
+        original = first.read_bytes()
+        key = '/Playlists/First.m3u8'
+        previous = manifest.load(self.target)
+        del previous['files'][key]['published_entity']
+        manifest.save(self.target, previous)
+        foreign = b'x' * len(original)
+        first.write_bytes(foreign)
+        self.assertFalse(self.run_writer(RockboxExportStream()).publication_complete)
+        self.assertEqual(first.read_bytes(), foreign)
+        first.write_bytes(original)
+        retry = self.run_writer(RockboxExportStream())
+        self.assertTrue(retry.publication_complete, retry.playlists)
+        self.assertEqual(manifest.load(self.target)['files'][key]['published_entity'],
+                         manifest.playlist_entity(first.stat()))
+
+    def test_lost_owned_install_ack_retains_both_generations_without_adoption(self):
+        import errno
+        from soundbox import device_staging
+        self.assertTrue(self.run_writer(RockboxExportStream()).publication_complete)
+        first = self.target / 'Playlists/First.m3u8'
+        original = first.read_bytes()
+        baseline = manifest.read_device_manifest(self.target)
+        rename = device_staging._rename_new
+        claims = []
+
+        def lose_ack(parent, source, destination):
+            rename(parent, source, destination)
+            if source == first.name:
+                claims.append(first.parent / destination)
+            if destination == first.name:
+                raise OSError(errno.EIO, 'lost install acknowledgement')
+
+        selected = [replace(self.first, keys=['0', '0'])]
+        with mock.patch.object(device_staging, '_rename_new', lose_ack):
+            result = self.run_writer(RockboxExportStream(), selected=selected)
+        self.assertTrue(result.device_write_interrupted)
+        self.assertEqual(baseline, manifest.read_device_manifest(self.target))
+        claim, = claims
+        installed = first.read_bytes()
+        self.assertNotEqual(installed, original)
+        retry = self.run_writer(RockboxExportStream(), selected=selected)
+        self.assertFalse(retry.publication_complete)
+        self.assertIn(claim.name, str(retry.playlists[0].errors))
+        self.assertEqual(first.read_bytes(), installed)
+        self.assertEqual(claim.read_bytes(), original)
+
+    def test_failed_install_does_not_restore_a_substituted_claim(self):
+        import errno
+        from soundbox import device_staging
+        self.assertTrue(self.run_writer(RockboxExportStream()).publication_complete)
+        first = self.target / 'Playlists/First.m3u8'
+        original = first.read_bytes()
+        retained = first.with_suffix('.retained')
+        claims = []
+        rename = device_staging._rename_new
+
+        def substitute(parent, source, destination):
+            if destination == first.name and not retained.exists():
+                claim, = claims
+                claim.rename(retained)
+                claim.write_bytes(b'foreign')
+                raise OSError(errno.ENOSPC, 'install failed')
+            rename(parent, source, destination)
+            if source == first.name:
+                claims.append(first.parent / destination)
+
+        with mock.patch.object(device_staging, '_rename_new', substitute):
+            result = self.run_writer(RockboxExportStream())
+        self.assertFalse(result.publication_complete)
+        self.assertEqual(retained.read_bytes(), original)
+        self.assertFalse(first.exists())
+        claim, = claims
+        self.assertEqual(claim.read_bytes(), b'foreign')
+        self.assertFalse(self.run_writer(RockboxExportStream()).publication_complete)
+        self.assertFalse(first.exists())
+        self.assertEqual(claim.read_bytes(), b'foreign')
+
+    def test_interrupted_owned_playlist_claim_resumes_without_directory_scan(self):
+        import errno
+        from soundbox import device_staging
+        self.assertTrue(self.run_writer(RockboxExportStream()).publication_complete)
+        first = self.target / 'Playlists/First.m3u8'
+        original = first.read_bytes()
+        baseline = manifest.read_device_manifest(self.target)
+        rename = device_staging._rename_new
+        claims = []
+
+        def lose_ack(parent, source, destination):
+            rename(parent, source, destination)
+            if source == first.name:
+                claims.append(first.parent / destination)
+                raise OSError(errno.EIO, 'lost claim acknowledgement')
+
+        with mock.patch.object(device_staging, '_rename_new', lose_ack):
+            result = self.run_writer(RockboxExportStream())
+        self.assertTrue(result.device_write_interrupted)
+        self.assertEqual(baseline, manifest.read_device_manifest(self.target))
+        claim, = claims
+        self.assertEqual(claim.read_bytes(), original)
+        self.assertFalse(first.exists())
+        retry = self.run_writer(RockboxExportStream())
+        self.assertTrue(retry.publication_complete, retry.playlists)
+        self.assertEqual(first.read_bytes(), original)
+        self.assertFalse(claim.exists())
 
     def test_playlist_stat_eio_after_manifest_flush_does_not_clean_stage(self):
         import errno

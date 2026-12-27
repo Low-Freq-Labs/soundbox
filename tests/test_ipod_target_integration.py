@@ -202,10 +202,12 @@ class NativeTargetIntegration(unittest.TestCase):
         w._device_mount_tokens[path] = root.stat().st_dev
         w._stock_view_cache.pop(path, None)
         reads = []
-        self.manager.read(path, w._device_profiles[path], after_result=reads.append)
-        self.until(lambda: bool(reads))
+        with self.assertLogs('soundbox', level='INFO') as logs:
+            self.manager.read(path, w._device_profiles[path], after_result=reads.append)
+            self.until(lambda: bool(reads))
         self.assertEqual(reads, [None], self.messages)
-        self.assertEqual(w._stock_view_cache[path][0].usb_mode, 'rockbox')
+        self.assertTrue(any('iPod inspection usb_mode=rockbox ' in line for line in logs.output))
+        self.assertTrue(w._stock_view_cache[path][0].stock_format.signature_verified)
         target = self.manager.get(path)
         w._begin_dual_ipod_sync(path, [self.fixture.playlist], preconfirmed=True, confirmed=True)
         self.until(lambda: target.request is None and not target.busy and target.result is not None)
@@ -274,9 +276,10 @@ class NativeTargetIntegration(unittest.TestCase):
             return w._stock_view_cache[path][0]
 
         with mock.patch('desktop.app.QMessageBox.question', side_effect=AssertionError('unexpected prompt')):
-            initial = connect()
+            with self.assertLogs('soundbox', level='INFO') as logs:
+                initial = connect()
+            self.assertTrue(any('iPod inspection usb_mode=apple ' in line for line in logs.output))
             self.assertEqual(json.loads(identity.read_bytes())['firewire_guid'], guid)
-            self.assertEqual(initial.usb_mode, "apple")
             self.assertFalse(initial.tracks)
             self.assertIsNone(initial.first_export)
             self.assertTrue(initial.stock_format.writable)
@@ -291,8 +294,9 @@ class NativeTargetIntegration(unittest.TestCase):
             self.facts[path] = replace(self.facts[path], usb_mode='rockbox', usb_serial='ROCKBOX',
                                        firewire_guid=candidate)
             w._stock_view_cache.pop(path)
-            connected = connect()
-            self.assertEqual(connected.usb_mode, 'rockbox')
+            with self.assertLogs('soundbox', level='INFO') as logs:
+                connected = connect()
+            self.assertTrue(any('iPod inspection usb_mode=rockbox ' in line for line in logs.output))
             self.assertTrue(connected.stock_format.signature_verified)
             self.assertTrue(connected.stock_format.writable)
             self.assertEqual(before, (database.read_bytes(), database.stat().st_ino))

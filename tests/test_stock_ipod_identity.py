@@ -236,15 +236,19 @@ class StockIdentitySnapshots(unittest.TestCase):
             with self.subTest(mode=mode), self.assertLogs('soundbox', level='INFO') as logs:
                 snapshot = read_stock_ipod_snapshot(self.root, usb_mode=mode,
                     firewire_guid=guid, usb_family='iPod Classic')
-                self.assertEqual(snapshot.usb_mode, expected)
-                self.assertEqual(snapshot.catalog_status, 'Signature verified')
+                self.assertTrue(snapshot.stock_format.signature_verified)
             self.assertIn('usb_mode=' + expected, logs.output[-1])
+            self.assertIn('signature_required=True identity_supplied=True signature_verified=True', logs.output[-1])
             self.assertNotIn(guid, logs.output[-1])
-        missing = read_stock_ipod_snapshot(self.root, usb_mode='rockbox', usb_family='iPod Classic')
-        self.assertEqual(missing.catalog_status, 'Apple USB identity required')
-        mismatch = read_stock_ipod_snapshot(self.root, usb_mode='rockbox',
-            firewire_guid='8899AABBCCDDEEFF', usb_family='iPod Classic')
-        self.assertEqual(mismatch.catalog_status, 'Signature verification failed')
+        with self.assertLogs('soundbox', level='INFO') as missing_log:
+            missing = read_stock_ipod_snapshot(self.root, usb_mode='rockbox', usb_family='iPod Classic')
+        self.assertFalse(missing.stock_format.writable)
+        self.assertIn('identity_supplied=False signature_verified=False', missing_log.output[-1])
+        with self.assertLogs('soundbox', level='INFO') as mismatch_log:
+            mismatch = read_stock_ipod_snapshot(self.root, usb_mode='rockbox',
+                firewire_guid='8899AABBCCDDEEFF', usb_family='iPod Classic')
+        self.assertIn('identity_supplied=True signature_verified=False', mismatch_log.output[-1])
+        self.assertNotIn('8899AABBCCDDEEFF', mismatch_log.output[-1])
         self.assertFalse(mismatch.stock_format.writable)
 
     def test_direct_conflicting_facts_suppress_saved_details_and_current_firmware_wins(self):

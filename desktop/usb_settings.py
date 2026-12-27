@@ -405,6 +405,7 @@ class UsbSettingsController(QObject):
 
         def matches(job):
             return (job['uuid'] == volume and job['role'] == role
+                    and job['repository_generation'] == scope[2]
                     and (job['source'], job['source_kind'], job['library_id']) == scope[0])
 
         # A joined result or renewal owns its local acknowledgement even
@@ -426,7 +427,7 @@ class UsbSettingsController(QObject):
         for job in previous[start:]:
             if not matches(job):break
             renewed.append({**job,'device':str(snapshot.target),'token':snapshot.mount_token,
-                 'mount_epoch':captured['mount'].mount_epoch,'repository_generation':scope[2],'error':''})
+                 'mount_epoch':captured['mount'].mount_epoch,'error':''})
         if not self._guard(renewed[0],captured,check_paths=False):return False
         def committed():
             self._renewing = None

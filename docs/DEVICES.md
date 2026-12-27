@@ -187,14 +187,9 @@ fails after initialization, a verified empty library can remain for retry.
 Unexpected files are preserved. First export does not format the volume or
 replace the Apple control files.
 
-### USB mode and catalog status
-
-The iPod overview reports Apple, Rockbox or Unknown from the current USB
-observation. An Apple connection alone cannot distinguish firmware USB
-from Disk Mode. The music database row reports signature status separately.
-A missing identity can require connection through Apple USB. A failed
-signature check blocks export. A destination I/O error during export
-requires checking the connection and preserving any recovery files.
+Local diagnostics record the observed USB mode separately from the database
+signature check. An Apple USB observation alone cannot distinguish firmware
+USB from Disk Mode. Neither observation grants permission to write.
 
 ### Hardware identity
 
@@ -459,7 +454,19 @@ that record is scoped to the original mount identity. A missing proof leaves
 the occupant protected. New playlist rows bind ownership to the published
 file. A different file at the same path remains protected even with identical
 contents. If final readback detects a substitution, SoundBox withdraws that
-claim only while the same manifest generation is still present.
+claim only while the same manifest generation is still present. A later
+export can recreate a missing playlist exclusively. An occupant at a
+disputed path still blocks export.
+
+For a standalone Rockbox replacement, SoundBox checks the prior file against
+its manifest entry and moves it to a reserved `.previous` name before installing
+the flushed playlist. Older entries require the saved size and digest. Both
+moves require exclusive rename support. If installation fails, restoration
+requires a healthy attachment, the original file and a free playlist name.
+A retry can locate the previous file directly and must prove ownership again.
+If an installation acknowledgement is lost, both files can remain. SoundBox
+preserves an unverified occupant for review. A destination I/O failure during
+cleanup also stops further publication and leaves evidence for recovery.
 
 Explicit Cancel stops new song admission and finalizes fully verified/reusable
 requested songs in authored occurrence order. A replacement publishes this usable

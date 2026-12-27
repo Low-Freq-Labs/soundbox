@@ -1437,7 +1437,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if prepared is not None and (prepared.get('bpm'), bool(prepared.get('bpm_estimated'))) != (
                 after.get('bpm'), after['bpm_estimated']):
             self._schedule_artists_refresh([track.track_id])
-        displayed = next((row for row in self.model._all_rows if row.get('id') == track.track_id), None)
+        displayed = self.model.first_track_row(track.track_id)
         if displayed is not None and (displayed.get('bpm'), bool(displayed.get('bpm_estimated'))) != (
                 after.get('bpm'), after['bpm_estimated']):
             self._refresh_analysis_row(track.track_id)
@@ -4396,7 +4396,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 if getattr(self,'_display_input_generation',None)==self._cache_gen
                 and getattr(self,'_browser_cache_inputs',None) is getattr(self,'_display_inputs',None)
                 else None)
-        rows = {tid: dict(row) for tid, row in self._row_cache.items()}
+        # Without a key or current fingerprint inputs the helper can only
+        # publish the library. Avoid copying and transmitting unusable rows.
+        rows = {}
+        if key is not None or inputs is not None:
+            rows = {tid: dict(row) for tid, row in self._row_cache.items()}
         if presentation is not None and presentation.handles(lib):
             presentation.request(lib,inputs,rows,key=key)
             return
@@ -11449,6 +11453,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                          if self._art_fill_current(worker) else None)
         w.profile_changed.connect(lambda tid, worker=w: self._on_auto_art_changed(worker, tid))
         w.cover_changed.connect(lambda tid, worker=w: self._on_auto_art_changed(worker, tid))
+        w.miss_recorded.connect(lambda worker=w: self._flush_art_status()
+                                if self._art_fill_current(worker) else None)
         w.finished.connect(lambda ww=w: self._on_art_finished(ww))
         w.start()
 
@@ -11765,9 +11771,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 self._set_status_text("Ready")
 
     def _on_art_progress(self, done, total):
-        if not self.player_bar.is_playing():
-            self._refresh_model_art()
-        else:
+        # Cover and miss notifications already refresh accepted cache changes.
+        if self.player_bar.is_playing():
             self._art_status_timer.start()
         if self._background_status_available() and not self._preparing_library:
             # A device op (export/sync/delete) owns the status bar; don't fight it.
