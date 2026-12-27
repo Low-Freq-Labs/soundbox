@@ -115,6 +115,34 @@ class GridInterface(unittest.TestCase):
             time.sleep(.002)
         self.assertTrue(condition())
 
+    def test_nudge_release_after_deck_replacement_cannot_edit_new_load(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from desktop.prep_grid import grid_edit_buttons
+        buttons = grid_edit_buttons()
+        for control in buttons:
+            self.addCleanup(control.deleteLater)
+        button = buttons[1]
+        owner = object()
+        button.capture = lambda: owner
+        button.setEnabled(True)
+        button.show()
+        clicks = []
+        button.clicked.connect(lambda: clicks.append(time.monotonic()))
+        QTest.mouseClick(button, Qt.LeftButton)
+        self.assertEqual(len(clicks), 1)
+        QTest.mousePress(button, Qt.LeftButton)
+        owner = object()
+        QTest.mouseRelease(button, Qt.LeftButton)
+        self.assertEqual(len(clicks), 1)
+        QTest.mousePress(button, Qt.LeftButton)
+        button.cancel_hold()
+        QTest.mouseRelease(button, Qt.LeftButton)
+        self.assertEqual(len(clicks), 1)
+        QTest.mouseClick(button, Qt.LeftButton)
+        self.assertEqual(len(clicks), 2)
+        button.close()
+
     def test_nudges_paint_immediately_and_group_before_background_confirmation(self):
         self.release.clear()
         self.assertTrue(self.grid.request('7', 'shift', 1))
