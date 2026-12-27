@@ -26,6 +26,19 @@ def _rows():
 
 
 class SparseRows(unittest.TestCase):
+    def test_first_track_row_follows_authored_order_across_filter_and_replacement(self):
+        from soundbox.browser_views import ViewProjection
+        rows = _rows()
+        rows.append({**rows[0], 'title': 'Alternate'})
+        model = TrackModel()
+        model.set_projection(ViewProjection(rows))
+        model.set_filter('Alternate')
+        self.assertIs(model.first_track_row('1'), rows[0])
+        self.assertIsNone(model.first_track_row('absent'))
+        model.set_rows(rows[::-1])
+        self.assertIs(model.first_track_row('1'), rows[-1])
+        self.assertIsNone(model.first_track_row('absent'))
+
     def test_local_refilter_does_not_restore_selection_with_old_query_positions(self):
         from soundbox.browser_views import ProjectedRows, ViewProjection
         for change in ('analysis', 'row'):
@@ -290,6 +303,31 @@ class DisplayRoles(unittest.TestCase):
 
 
 class AnalysisUpdates(unittest.TestCase):
+    def test_prepared_analysis_updates_only_matching_occurrences(self):
+        from soundbox.browser_views import ViewProjection
+
+        class Rows(list):
+            def __iter__(self):
+                if self.locked:
+                    raise AssertionError('Scanned prepared playlist')
+                return super().__iter__()
+
+        rows = Rows(_rows())
+        rows.locked = False
+        rows.append(dict(rows[1]))
+        model = TrackModel()
+        model.set_projection(ViewProjection(rows))
+        changed = []
+        model.dataChanged.connect(lambda first, *_: changed.append(first.row()))
+        rows.locked = True
+        self.assertFalse(model.update_analysis('2', bpm='121.00', key='3A'))
+        self.assertFalse(model.update_analysis('missing', bpm='119.00'))
+        self.assertEqual(changed, [1, 4])
+        for index in changed:
+            self.assertEqual(rows[index]['bpm'], '121.00')
+            self.assertEqual(rows[index]['key'], '3A')
+        self.assertEqual(rows[0]['bpm'], '140.00')
+
     def test_sorted_analysis_change_without_order_change_keeps_selection_and_updates_cell(self):
         from PySide6.QtCore import QItemSelectionModel
         model=TrackModel(_rows());model.sort(_col('bpm'))
