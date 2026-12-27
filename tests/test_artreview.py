@@ -477,6 +477,55 @@ class ReviewUI(unittest.TestCase):
         self.assertEqual(self.cache.cover_snapshot("1"), self.before)
         self.assertFalse(self.cache.has_review_undo("1"))
 
+    def test_refused_initial_suggested_cover_reveals_failure_and_allows_reselection(self):
+        from desktop.artreview import ArtReviewDialog, _ReviewCover
+
+        self.dialog.shutdown()
+        dialog = ArtReviewDialog(self.cache, [("1", "Artist", "Song", "Manual")],
+                                 provider=self.provider)
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.shutdown)
+        self.assertEqual(dialog.tabs.currentIndex(), 0)
+        self.assertIs(dialog._views.currentWidget(), dialog._loading_page)
+        with patch.object(_ReviewCover, "start", side_effect=RuntimeError("launch refused")) as start:
+            self.wait_idle(dialog)
+            self.assertTrue(start.called)
+        self.assertIn("1", dialog._suggested)
+        self.assertIs(dialog._views.currentWidget(), dialog._review_page)
+        self.assertTrue(dialog.status.isVisibleTo(dialog))
+        self.assertFalse(dialog._loading_spinner._timer.isActive())
+        self.assertIn("Could not start", dialog.status.text())
+        self.assertFalse(dialog.use.isEnabled())
+        dialog.filter.setText("no such track")
+        dialog.filter.clear()
+        self.wait_idle(dialog)
+        self.assertEqual(dialog._snapshot, self.before)
+        self.assertTrue(dialog.use.isEnabled())
+        self.assertEqual(self.cache.cover_snapshot("1"), self.before)
+
+    def test_refused_refresh_preserves_selected_suggestion_and_preview(self):
+        from desktop.artreview import _CandidateSearch
+
+        dialog = self.dialog
+        self.wait_idle()
+        dialog._search()
+        self.wait_idle()
+        selected = dialog.candidates.currentItem()
+        self.assertIsNotNone(selected)
+        self.assertTrue(dialog.use.isEnabled())
+        preview = dialog.proposed.pixmap().cacheKey()
+        evidence = dialog.evidence.text()
+        self.refuse_launch(_CandidateSearch, dialog._refresh_action.trigger)
+        self.assertIs(dialog.candidates.currentItem(), selected)
+        self.assertEqual(dialog.proposed.pixmap().cacheKey(), preview)
+        self.assertEqual(dialog.evidence.text(), evidence)
+        self.assertTrue(dialog.use.isEnabled())
+        self.assertTrue(dialog._refresh_action.isEnabled())
+        dialog._refresh_action.trigger()
+        self.wait_idle()
+        self.assertEqual(dialog.candidates.count(), 1)
+        self.assertTrue(dialog.use.isEnabled())
+
     def test_refused_cover_and_scan_preserve_completed_work_and_allow_retry(self):
         from desktop.artreview import _ReviewCover, _ReviewScan
         dialog = self.dialog

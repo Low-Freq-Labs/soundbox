@@ -858,8 +858,7 @@ class ArtReviewDialog(QDialog):
         self.current.setText("Artwork unavailable")
         self.status.setText(message)
         self._controls()
-        if self.tabs.currentIndex() == 1:
-            self._reveal()
+        self._reveal()
 
     def _cover_retired(self, worker):
         self._cover_worker = None
@@ -1008,12 +1007,6 @@ class ArtReviewDialog(QDialog):
         except (OSError, ValueError) as exc:
             self.status.setText(str(exc))
             return
-        self._default_preview = None
-        self.candidates.clear()
-        self._candidate_items.clear()
-        self.options.clear()
-        self.options.hide()
-        self.proposed.setText("—")
         self._busy = True
         self._controls()
         self.status.setText("Finding suggestions… Your current cover stays unchanged.")
@@ -1023,7 +1016,14 @@ class ArtReviewDialog(QDialog):
         token = self._generation
         worker.found.connect(lambda cand, data, t=token, c=comparison: self._found(cand, data, t, comparison=c))
         self._worker = worker
-        self._tasks.start(worker, lambda w: self._search_retired(w, token, comparison=comparison))
+        if not self._tasks.start(worker, lambda w: self._search_retired(w, token, comparison=comparison)):
+            return
+        self._default_preview = None
+        self.candidates.clear()
+        self._candidate_items.clear()
+        self.options.clear()
+        self.options.hide()
+        self.proposed.setText("—")
 
     def _selected_comparison(self):
         return _CoverSelection(self._cover_generation, self._row, self.cache,
