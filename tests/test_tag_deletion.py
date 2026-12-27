@@ -117,6 +117,13 @@ class DeleteAdmission(unittest.TestCase):
         lib.source_playlist_catalog['nodes'][0]['SmartList'] = smart_tag_rule('123', ['42'])
         self.assertEqual(tag_deletion_effects(lib, TAG), (0, (), False))
 
+    def test_deletion_preview_reports_unknown_for_rules_with_document_types(self):
+        lib = library()
+        rule = '<!DOCTYPE NODE>' + smart_tag_rule('123', [TAG.tag_id])
+        lib.source_playlist_catalog['nodes'] = [dict(ID='123', Name='Smart', Attribute=4,
+            rb_local_deleted=0, SmartList=rule)]
+        self.assertEqual(tag_deletion_effects(lib, TAG), (0, (), True))
+
     def test_missing_or_malformed_rules_remain_unknown_and_blank_constructor_is_safe(self):
         lib = library()
         lib.source_playlist_catalog = {}
