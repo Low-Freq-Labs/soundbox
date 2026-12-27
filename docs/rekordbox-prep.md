@@ -237,7 +237,7 @@ source authority and never replaces the writer's fresh checks.
 
 When an older version saved a prepared Double or manual BPM request with
 `Unverified grid/audio end bounds`, reopening preserves it. Right-click the footer
-and choose **Retry tempo save** for that track. The retained request releases
+or focus it with Tab and press Shift+F10. Choose **Retry tempo save** for that track. The retained request releases
 the shared lane only after a worker checks recovery and proves the unchanged
 predecessor. Uncertain outcomes continue to reserve the lane. The next accepted
 grid or cue gesture can resume that exact request before the new operation.

@@ -190,7 +190,7 @@ from PySide6.QtCore import (
     QTimer, QItemSelectionModel, QItemSelection,
 )
 from PySide6.QtGui import (
-    QKeyEvent, QKeySequence, QCursor,
+    QKeyEvent, QKeySequence, QCursor, QShortcut,
     QColor, QFontDatabase, QIcon, QPainter, QPixmap, QPolygonF,
 )
 from PySide6.QtWidgets import (
@@ -2880,6 +2880,12 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         outer.addWidget(self.body_stack, 1)
 
         outer.addWidget(self._bottom_bar())
+        self.status_label.setFocusPolicy(Qt.TabFocus)
+        self.status_label.setAccessibleName('Save status and actions')
+        self.status_label.setAccessibleDescription('Press Shift+F10 for available save actions')
+        retry_menu = QShortcut(QKeySequence('Shift+F10'), self.status_label)
+        retry_menu.setContext(Qt.WidgetShortcut)
+        retry_menu.activated.connect(lambda: self._save_retry_menu(self.status_label.rect().center()))
         self.status_label.setContextMenuPolicy(Qt.CustomContextMenu)
         self.status_label.customContextMenuRequested.connect(self._save_retry_menu)
 

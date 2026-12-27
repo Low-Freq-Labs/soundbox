@@ -80,7 +80,7 @@ class SaveStatus:
                     title = track.name if track and track.source_uuid == job.get('source_uuid') else 'Original track'
                     reason = f'Prep needs attention — {title}: {failure} · check source before retry'
                     if prep.endpoint_retry_owner(job) is not None:
-                        reason += ' · right-click here to retry tempo save'
+                        reason += ' · right-click here or focus and press Shift+F10 to retry tempo save'
                     break
             if pending and pending[0]['error'] and not reason:
                 targets = pending[0]['request']['tracks']
@@ -108,8 +108,6 @@ class SaveStatus:
                 previous = [message.replace('queue full', 'queue was full') for message in refused]
                 reason = ' · '.join(filter(None, [reason, *previous, 'Change rejected — repeat the edit']))
             return reason
-        if refused:
-            reason = ' · '.join(filter(None, [reason, *refused, 'Change rejected — repeat the edit when space is available']))
         now = monotonic()
         if self.started is None:
             self.started = now
@@ -130,7 +128,10 @@ class SaveStatus:
             if age >= 60 and not reason.startswith('No progress'):
                 reason += ' · No confirmed progress yet'
         parts = [reason]
-        if warning and not refused:
+        if refused:
+            parts.extend(refused)
+            parts.append('Change rejected — repeat the edit when space is available')
+        elif warning:
             parts.append(warning)
         if counts:
             parts.append('Local queue: ' + ', '.join(f'{name} {n}' for name, n in counts.items()))

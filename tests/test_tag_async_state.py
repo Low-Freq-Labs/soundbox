@@ -216,6 +216,21 @@ class TagAsyncState(unittest.TestCase):
         self.assertEqual(self.writes, [])
         self.assertEqual(self.saved, [])
 
+    def test_refusal_preserves_live_status_and_stall_warning(self):
+        self.request_durable_only()
+        monitor = self.tags.save_status
+        monitor.reject('My Tags', 'My Tags queue full (256 assignments)')
+        with mock.patch.object(self.tags, '_tag_waiting', True):
+            self.assertIn('quit rekordbox', self.tags.footer_status_text)
+        with mock.patch.object(self.tags, 'busy', True), mock.patch.object(self.tags, '_busy_kind', 'tags'):
+            monitor.started = time.monotonic() - 65
+            text = self.tags.footer_status_text
+            self.assertIn('Writing My Tags', text)
+            self.assertIn('No confirmed progress', text)
+            self.assertIn('Change rejected', text)
+        self.tags._pump_tag_intent()
+        self.settled()
+
     def test_refusal_outlives_drain_without_reporting_wait_or_running_a_timer(self):
         self.w._sync_edit_status = lambda: self.tags.footer_status_text
         monitor = self.tags.save_status

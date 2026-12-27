@@ -659,7 +659,17 @@ class PrepEditController(QObject):
         owner = self._source_job_owner(job)
         return owner if owner is not None and self._source_job_current(owner) else None
 
+    def _retry_queue_valid(self):
+        try:
+            if self._owned_queue_capture() is None:
+                edits.validate(self.pending)
+        except (ValueError, TypeError, KeyError, OverflowError):
+            return False
+        return True
+
     def retry_endpoint(self, owner, prepared):
+        if not self._retry_queue_valid():
+            return False
         job = self.job(owner.track_id)
         if (not job or job['id'] != owner.job_id or job['prepared'] != prepared
                 or not self._source_job_current(owner) or self.endpoint_retry_owner(job) is None):
@@ -667,6 +677,8 @@ class PrepEditController(QObject):
         return self._retry_targets({owner.track_id})
 
     def add_retry_actions(self, menu):
+        if not self._retry_queue_valid():
+            return
         for job in self.pending:
             owner = self.endpoint_retry_owner(job)
             if owner is None:

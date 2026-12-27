@@ -308,6 +308,41 @@ class NativePrepJourneys(unittest.TestCase):
         self.assertIn('Reconciliation required', w.tag_controller.footer_status_text)
         self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [job])
 
+    def test_retry_menu_refuses_malformed_queue_at_open_and_trigger(self):
+        from desktop.choices import Menu
+        self._restore_double()
+        w = self.window
+        prep = w.prep_controller
+        menu = Menu(w)
+        prep.add_retry_actions(menu)
+        action, = menu.actions()
+        with mock.patch.dict(w.settings, {prep_edits.KEY: [{}]}):
+            invalid = Menu(w)
+            prep.add_retry_actions(invalid)
+            self.assertFalse(invalid.actions())
+            with mock.patch.object(prep, '_retry_targets') as retry:
+                action.trigger()
+                retry.assert_not_called()
+            self.assertEqual(w.settings[prep_edits.KEY], [{}])
+            self.assertIn('attention', w.tag_controller.footer_status_text)
+
+    def test_retry_menu_keyboard_only(self):
+        self._restore_double()
+        w = self.window
+        label = w.status_label
+        self.assertTrue(label.focusPolicy() & Qt.TabFocus)
+        w.activateWindow()
+        label.setFocus(Qt.TabFocusReason)
+        self.wait(label.hasFocus)
+        with mock.patch('desktop.app.exec_transient_menu') as execute:
+            QTest.keyClick(label, Qt.Key_F10, Qt.ShiftModifier)
+            execute.assert_called_once()
+            menu, point = execute.call_args.args
+            self.assertTrue(label.rect().contains(label.mapFromGlobal(point)))
+            action, = menu.actions()
+            self.assertIn('Retry tempo save', action.text())
+            menu.deleteLater()
+
     def test_retained_failure_remains_visible_after_transient_status_and_restart(self):
         self._restore_double()
         for attempt in range(2):
