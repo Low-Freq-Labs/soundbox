@@ -274,9 +274,9 @@ class MetadataController(QObject):
         return ''
 
     @staticmethod
-    def _receipt_failure(error):
-        # Empty text is the success sentinel in the durable retirement ledger.
-        return str(error).strip() or 'Metadata receipt retirement failed'
+    def _worker_failure(error, operation):
+        # Empty text means success or eligibility to resume a saved plan.
+        return str(error).strip() or f'{operation} failed'
 
     def _resume_receipt_retirement(self):
         w=self.window;ledger=w.settings.get(ACKS,[])
@@ -298,7 +298,7 @@ class MetadataController(QObject):
         if self._retirement_ack is not None:
             captured,result=self._retirement_ack;self._retirement_ack=None
             if ledger[0]!=captured:return
-            error = self._receipt_failure(result) if isinstance(result, Exception) else ''
+            error = self._worker_failure(result, 'Metadata receipt retirement') if isinstance(result, Exception) else ''
             updated=[{**captured,'error':error},*ledger[1:]] if error else ledger[1:]
             before=w.settings;w.settings={**before,ACKS:updated}
             def committed():
@@ -323,13 +323,13 @@ class MetadataController(QObject):
                 for index,row in enumerate(captured):
                     try:save_jobs.retire_receipt(self,row['entry'],index)
                     except Exception as exc:
-                        return count, self._receipt_failure(exc)
+                        return count, self._worker_failure(exc, 'Metadata receipt retirement')
                     count+=1
                 return count,''
             worker=OneShotTask(retire,log_label='Acknowledged metadata group receipt retirement')
             def completed(task):
                 if self._truth_epoch()!=epoch or w.settings.get(ACKS,[])[:len(captured)]!=captured:return
-                count, error = ((0, self._receipt_failure(task.result))
+                count, error = ((0, self._worker_failure(task.result, 'Metadata receipt retirement'))
                                 if isinstance(task.result, Exception) else task.result)
                 self._retirement_group_ack=(captured,count,error)
                 if self._background_state_busy() or getattr(w,'_state_publication',False):self.schedule()
@@ -577,7 +577,10 @@ class MetadataController(QObject):
             if (self.closing or w._shutting_down or not w.lib or source_truth.scope(w.lib)!=scope
                     or getattr(w,'_state_publication',False)):return
             if self.background_paused:self.status(BACKGROUND_PAUSED_STATUS);return
-            if isinstance(task.result,Exception):self.status(str(task.result),attention=True);self.timer.start(2000);return
+            if isinstance(task.result, Exception):
+                self.status(self._worker_failure(task.result, 'Metadata derivation'), attention=True)
+                self.timer.start(2000)
+                return
             if w.settings.get(alias_intents.NEXT) is not None:self.schedule();return
             if (self._derived_context is not context_owner or
                     policy!=(tuple(w.settings.get('title_rules_off',())),tuple(w.settings.get('title_words',())),
@@ -829,7 +832,7 @@ class MetadataController(QObject):
         self.tasks.start(worker, completed)
         return False
 
-    def _migration_error(self,*,force_truth=False):
+    def _migration_error(self):
         pause_error=self._pause_error()
         if pause_error:return pause_error
         try:
@@ -950,7 +953,11 @@ class MetadataController(QObject):
             if self.background_paused:self.status(BACKGROUND_PAUSED_STATUS);return
             if self._migration_error():self.status(self._migration_error(),attention=True);return
             if isinstance(task.result,Exception):
-                w.settings[source_truth.MIGRATION]={**current,'error':str(task.result)};w._save_state();self.status(str(task.result),attention=True);return
+                message = self._worker_failure(task.result, 'Frozen metadata plan')
+                w.settings[source_truth.MIGRATION] = {**current, 'error': message}
+                w._save_state()
+                self.status(message, attention=True)
+                return
             descriptor,targets,origins=task.result
             for row in targets.values():
                 edits=current.get('edits',{}).get(row['local_id'])
@@ -1251,7 +1258,11 @@ class MetadataController(QObject):
             if self.background_paused:self.status(BACKGROUND_PAUSED_STATUS);return
             if self._migration_error():self.status(self._migration_error(),attention=True);return
             if isinstance(task.result,Exception):
-                w.settings[alias_intents.NEXT]={**current,'error':str(task.result)};w._save_state();self.status(str(task.result),attention=True);return
+                message = self._worker_failure(task.result, 'Artist alias plan')
+                w.settings[alias_intents.NEXT] = {**current, 'error': message}
+                w._save_state()
+                self.status(message, attention=True)
+                return
             descriptor,targets,origins=task.result
             alias_intents.apply_edits(descriptor,targets,current['edits'])
             before=w.settings
@@ -1295,7 +1306,7 @@ class MetadataController(QObject):
         if descriptor is None:return False
         if not self._ensure_truth_validation():return True
         descriptor=w.settings.get(source_truth.MIGRATION)
-        error=self._migration_error(force_truth=True)
+        error=self._migration_error()
         if error:self.status(error,attention=True);return True
         if descriptor.get('format')==_BUILDING:
             if self.background_paused:self.status(BACKGROUND_PAUSED_STATUS)
