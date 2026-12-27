@@ -308,9 +308,60 @@ class NativePrepJourneys(unittest.TestCase):
         self.assertIn('Reconciliation required', w.tag_controller.footer_status_text)
         self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [job])
 
+    def _observe_endpoint(self):
+        prep = self.window.prep_controller
+        prep._native_owner_not_before = 0
+        prep.schedule()
+        self.wait(lambda: not prep.busy and prep._parked(prep.pending[0]))
+
+    def test_footer_retry_requires_current_observation_at_open_and_activation(self):
+        from desktop.choices import Menu
+        job = self._restore_double()
+        w = self.window
+        prep = w.prep_controller
+        before = Menu(w)
+        prep.add_retry_actions(before)
+        self.assertFalse(before.actions())
+        self.assertNotIn('right-click', w.tag_controller.footer_status_text)
+        self.assertFalse(prep.retry_endpoint(prep._source_job_owner(job), job['prepared']))
+        self._observe_endpoint()
+        after = Menu(w)
+        prep.add_retry_actions(after)
+        action, = after.actions()
+        self.assertIn('right-click', w.tag_controller.footer_status_text)
+        prep._parked_endpoints.clear()
+        with mock.patch.object(prep, '_retry_targets') as retry:
+            action.trigger()
+            retry.assert_not_called()
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [job])
+
+    def test_footer_reports_invalid_prep_operation_until_queue_replaced(self):
+        from copy import deepcopy
+        job = self._restore_double()
+        w = self.window
+        tags = w.tag_controller
+        invalid = deepcopy(job)
+        invalid.update(prepared=None, error='')
+        invalid['operations'][0]['kind'] = 'unknown'
+        before = deepcopy(invalid)
+        self.assertIn('BPM 1', tags.footer_status_text)
+        self.assertTrue(tags.save_status.timer.isActive())
+        with mock.patch.dict(w.settings, {prep_edits.KEY: [invalid]}):
+            w.prep_controller.pump()
+            with mock.patch.object(prep_edits, 'validate', side_effect=AssertionError('footer revalidated queue')):
+                status = tags.footer_status_text
+            self.assertIn('Invalid pending prep operation', status)
+            self.assertIn('attention', status)
+            self.assertFalse(tags.save_status.timer.isActive())
+            self.assertEqual(w.settings[prep_edits.KEY], [before])
+        self.assertIn('BPM 1', tags.footer_status_text)
+        self.assertTrue(tags.save_status.timer.isActive())
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [job])
+
     def test_retry_menu_refuses_malformed_queue_at_open_and_trigger(self):
         from desktop.choices import Menu
         self._restore_double()
+        self._observe_endpoint()
         w = self.window
         prep = w.prep_controller
         menu = Menu(w)
@@ -349,6 +400,7 @@ class NativePrepJourneys(unittest.TestCase):
 
     def test_retry_menu_keyboard_only(self):
         self._restore_double()
+        self._observe_endpoint()
         w = self.window
         label = w.status_label
         self.assertTrue(label.focusPolicy() & Qt.TabFocus)

@@ -197,8 +197,9 @@ does not clear the error or grant a write. If permission verification refuses
 a request prepared in this session before its first native attempt, another
 prep track can reach its own checks. Other writer domains remain excluded.
 A restored request has no such proof. Later gestures on the same track
-retain their ordered predecessor. Right-clicking the footer offers a scoped
-retry with fresh worker checks. Restart requires a new observation. Quit verifies the complete ordered
+retain their ordered predecessor. The footer checks the observation both
+when offering a retry and when the action fires. Restart requires a new observation.
+The worker still verifies the request before writing. Quit verifies the complete ordered
 queues against the current repository on a worker and rechecks source ownership,
 runtime values and active writers before closing. Unregistered metadata also
 requires a matching import and unchanged track and binding evidence. Verification

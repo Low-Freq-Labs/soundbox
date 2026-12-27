@@ -115,6 +115,9 @@ assignments. Order composes bounded adjacent leaf swaps within a category.
 Unsupported synced siblings, association states and category changes remain
 refused. A create/delete grant does not imply ordering or rename permission.
 
+The tag deletion preview reports an incomplete count when an intelligent
+playlist rule contains a document type or entity declaration.
+
 Intelligent playlists use exact My Tag ANY/OR rules. Ordinary, smart, normalized
 constructors, ordering, moves and deletion each retain their own bounds.
 [Native playlist organization](native-playlist-order.md) describes them.
@@ -236,7 +239,8 @@ persisting the resolved operation. A captured UI eligibility reason grants no
 source authority and never replaces the writer's fresh checks.
 
 When an older version saved a prepared Double or manual BPM request with
-`Unverified grid/audio end bounds`, reopening preserves it. Right-click the footer
+`Unverified grid/audio end bounds`, reopening preserves it. The footer offers a retry
+only after the worker verifies the unchanged source. Right-click the footer
 or focus it with Tab and press Shift+F10. Choose **Retry tempo save** for that track. Only this tempo-endpoint
 refusal releases the shared lane, and only after a worker checks recovery and
 matches the exact native predecessor and grid digest. This observation expires

@@ -66,6 +66,28 @@ class CacheDesktopLifetime(unittest.TestCase):
         self.assertEqual(host._cache_tasks.pending, 0)
         self.assertEqual(host._oneshots, [])
 
+    def test_only_publishable_browser_rows_are_captured_with_library(self):
+        for keyed, current in ((False, False), (True, False), (False, True)):
+            with self.subTest(keyed=keyed, current=current):
+                host = self.host()
+                if not keyed:
+                    host._browser_cache_key = None
+                if not current:
+                    host._cache_gen += 1
+                publishable = keyed or current
+                if not publishable:
+                    host._row_cache = mock.Mock()
+                    host._row_cache.items.side_effect = AssertionError('Unusable rows traversed')
+                write = mock.Mock()
+                host._cache_process = SimpleNamespace(available=True, write=write)
+                host._cache_library()
+                self.wait_for(lambda: host._libcache_worker is None)
+                write.assert_called_once_with(
+                    host.lib, host._display_inputs if current else None,
+                    host._row_cache if publishable else {}, key=host._browser_cache_key)
+                if publishable:
+                    self.assertIsNot(write.call_args.args[2]['one'], host._row_cache['one'])
+
     def test_unavailable_helper_never_uses_parent_cache_writer(self):
         host = self.host();host._cache_process = SimpleNamespace(available=False)
         with mock.patch('desktop.app.libcache.dump', side_effect=AssertionError('No GUI fallback')):

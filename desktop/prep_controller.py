@@ -55,11 +55,8 @@ class PrepEditController(QObject):
         self.quit_requested = False
         self._native_owner_not_before=0.0
         self._cue_stores=OrderedDict()
-        try:
-            if self._owned_queue_capture() is None:
-                edits.validate(self.pending)
-            self.tags.prep_priority=any(j['prepared'] is not None for j in self.pending)
-        except ValueError:self.tags.prep_priority=True
+        self.tags.prep_priority = not self._queue_valid() or any(
+            job['prepared'] is not None for job in self.pending)
         self.timer=QTimer(self); self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.pump)
         self.tags.idle.connect(self.schedule)
@@ -669,21 +666,29 @@ class PrepEditController(QObject):
         if (self.busy or self.admission_pending or self.state_lane.failed
                 or self.closing or self.quit_requested or self.window._shutting_down
                 or self.window._state_maintenance or self.needs_reconciliation()
-                or not self._endpoint_bound(job)):
+                or not self._parked(job)):
             return None
         owner = self._source_job_owner(job)
         return owner if owner is not None and self._source_job_current(owner) else None
 
-    def _retry_queue_valid(self):
+    def _queue_valid(self):
+        queue = self.pending
         try:
             if self._owned_queue_capture() is None:
-                edits.validate(self.pending)
-        except (ValueError, TypeError, KeyError, OverflowError):
+                edits.validate(queue)
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            self._invalid_queue = (queue, str(exc) or 'Invalid pending prep queue')
             return False
+        self._invalid_queue = None
         return True
 
+    def validation_error(self, queue):
+        # The footer can display a refusal without walking captured grid rows.
+        failure = self._invalid_queue
+        return failure[1] if failure is not None and failure[0] is queue else ''
+
     def retry_endpoint(self, owner, prepared):
-        if not self._retry_queue_valid():
+        if not self._queue_valid():
             return False
         job = self.job(owner.track_id)
         if (not job or job['id'] != owner.job_id or job['prepared'] != prepared
@@ -692,7 +697,7 @@ class PrepEditController(QObject):
         return self._retry_targets({owner.track_id})
 
     def add_retry_actions(self, menu):
-        if not self._retry_queue_valid():
+        if not self._queue_valid():
             return
         for job in self.pending:
             owner = self.endpoint_retry_owner(job)
@@ -895,11 +900,10 @@ class PrepEditController(QObject):
         if self.state_lane.pending:
             self.state_lane.pump();return
         if self.closing or self.quit_requested or w._shutting_down or self.busy:return
-        try:
-            if self._owned_queue_capture() is None:
-                edits.validate(self.pending)
-        except ValueError as exc:
-            self.tags.prep_priority=True;self._status(str(exc));return
+        if not self._queue_valid():
+            self.tags.prep_priority = True
+            self._status(self.validation_error(self.pending))
+            return
         self._refresh_priority()
         if not self.pending:
             if self.admission_error:

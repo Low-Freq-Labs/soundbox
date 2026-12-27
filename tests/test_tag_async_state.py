@@ -255,7 +255,7 @@ class TagAsyncState(unittest.TestCase):
         self.request_durable_only()
         self.assertTrue(self.tags.footer_status_text)
         self.assertTrue(self.tags.save_status.timer.isActive())
-        for invalid in ([{}], [{'error': ''}]):
+        for invalid in ([{}], [{'error': ''}], {}, '', 0, False, None):
             with self.subTest(invalid=invalid), mock.patch.dict(self.w.settings, {KEY: invalid}):
                 self.assertIn('attention', self.tags.footer_status_text)
                 self.assertFalse(self.tags.save_status.timer.isActive())
