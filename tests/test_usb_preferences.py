@@ -273,6 +273,26 @@ class PreferenceUiTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
         cls.app=QApplication.instance() or QApplication([])
 
+    def test_failed_settings_build_cannot_keep_requesting_preparation(self):
+        from unittest import mock
+        from desktop.usb_preferences import MySettingsEditor
+
+        editor = MySettingsEditor(deferred=True, auto_apply=True)
+        self.addCleanup(editor.deleteLater)
+        applied = []
+        editor.auto_apply_requested.connect(applied.append)
+        self.assertFalse(editor.prepare_step(0))
+        with mock.patch.object(my_settings, 'catalogue', side_effect=OSError('catalogue unavailable')):
+            with self.assertRaisesRegex(OSError, 'catalogue unavailable'):
+                editor.prepare_step()
+        # Check a single advance before any public read can enter the finish loop.
+        with self.assertRaisesRegex(RuntimeError, 'incomplete'):
+            editor.prepare_step()
+        with self.assertRaisesRegex(RuntimeError, 'incomplete'):
+            editor.current()
+        self.assertFalse(editor.prepared)
+        self.assertEqual(applied, [])
+
     def test_deferred_device_profile_is_complete_on_demand_and_only_user_activation_applies(self):
         from copy import deepcopy
         from unittest import mock
