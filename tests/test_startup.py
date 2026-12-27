@@ -114,6 +114,7 @@ timer.start(20)
 QTimer.singleShot(25000, app.quit)
 startup.start()
 app.exec()
+assert startup.window._shutdown_complete
 assert report.get('rows') == 3740, report
 assert report['settings'] == 6 and report['artwork'] and report['prepared_released'], report
 assert report['splash_closed'] and report['ticks'] >= 2, report
@@ -267,9 +268,11 @@ original = _Preparation.start
 gui = threading.get_ident()
 for launched in (False, True):
     calls, ticks = [], []
+    completed = threading.Event()
     def close():
         calls.append(threading.get_ident())
         time.sleep(.05)
+        completed.set()
     def refuse(worker):
         if launched:
             original(worker)
@@ -279,6 +282,7 @@ for launched in (False, True):
     timer.start(2)
     with patch.object(_Preparation, 'start', refuse):
         join_cleanup(app, close)
+        assert completed.is_set()
     timer.stop()
     assert len(calls) == 1 and calls[0] != gui, calls
     assert len(ticks) > 1, ticks

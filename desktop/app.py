@@ -12694,7 +12694,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if (getattr(self, "_shutdown_waiting", False)
                 or getattr(self, '_shutdown_complete', False)):
             return
-        if vars(self).get('_pending_helper_closes'):
+        if '_pending_helper_closes' in vars(self):
             self._shutdown_waiting = True
             return MainWindow._finish_shutdown(self)
         committer = getattr(self, '_state_committer', None)
@@ -12877,15 +12877,34 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         return MainWindow._finish_shutdown(self)
 
     def _finish_shutdown(self):
-        retry = bool(vars(self).get('_pending_helper_closes'))
+        retry = '_pending_helper_closes' in vars(self)
         joined = MainWindow._close_library_processes(self)
         if not retry:
             MainWindow._finish_window_resources(self)
+        elif not MainWindow._retry_shutdown_preferences(self):
+            # An empty list means only the preference retry remains.
+            vars(self).setdefault('_pending_helper_closes', [])
+            self._shutdown_waiting = False
+            self._set_status_text('Preferences NOT saved — check space/permissions and retry', force=True)
+            return False
         self._shutdown_waiting = False
         if not joined:
             self._set_status_text('Library helper shutdown failed. Close again to retry.', force=True)
             return False
         self._shutdown_complete = True
+
+    def _retry_shutdown_preferences(self):
+        # Retry the previous batch before admitting changes made while the
+        # window stayed open. Admission can replace a stale preference epoch.
+        committer = getattr(self, '_state_committer', None)
+        if committer is not None and committer.preferences_pending:
+            if not committer.flush_preferences(retry=True):
+                return False
+        if not getattr(self, '_settings_dirty_keys', None):
+            return True
+        if not MainWindow._flush_settings_preferences(self):
+            return False
+        return self._state_committer.flush_preferences() and not self._settings_dirty_keys
 
     def _finish_window_resources(self):
         MainWindow._flush_settings_preferences(self)

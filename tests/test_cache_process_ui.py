@@ -187,10 +187,28 @@ class CacheDesktopLifetime(unittest.TestCase):
                     host._state_committer.flush_preferences.assert_called_once()
                     host._save_state.assert_called_once()
                     host.player_bar.shutdown.assert_called_once()
+                    host.settings = {}
+                    host._settings_dirty_keys = set()
+                    host._schedule_settings_save = MainWindow._schedule_settings_save.__get__(host)
+                    host._browser_split = mock.Mock()
+                    host._browser_split.sizes.return_value = [321, 800]
+                    MainWindow._save_sidebar_width(host)
+                    host._state_committer.preferences_pending = False
+                    host._state_committer.flush_preferences.side_effect = [False, True]
+                    self.assertIs(MainWindow.shutdown(host), False)
+                    host._state_committer.queue_preferences.assert_called_once_with({'sidebar_width': 321}, set())
+                    self.assertFalse(host._shutdown_waiting)
+                    self.assertFalse(getattr(host, '_shutdown_complete', False))
+                    self.assertFalse(host._settings_dirty_keys)
+                    host._browser_split.sizes.return_value = [337, 784]
+                    MainWindow._save_sidebar_width(host)
                     MainWindow.shutdown(host)
+                    host._state_committer.queue_preferences.assert_called_with({'sidebar_width': 337}, set())
+                    self.assertFalse(host._settings_dirty_keys)
                 self.assertTrue(host._shutdown_complete)
                 self.assertFalse(host._shutdown_waiting)
                 host._cache_process.close.assert_called_once()
                 self.assertEqual(host.native_reader.close.call_count, 2)
-                host._state_committer.flush_preferences.assert_called_once()
+                self.assertEqual(host._state_committer.flush_preferences.call_count, 3)
+                host._save_state.assert_called_once()
                 host.player_bar.shutdown.assert_called_once()
