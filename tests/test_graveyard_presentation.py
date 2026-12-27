@@ -113,6 +113,23 @@ class AutomaticGraveyardSnapshots(unittest.TestCase):
         self.assertEqual(graveyard.disposed_ids(cold,read_state(w._state_repository.path)['settings'],
             {'local'},imported={}),{'local'})
 
+    def test_invalidated_browser_skips_checkpoint_but_preserves_cold_pair(self):
+        w = self.window
+        self.incoming()
+        w._cache_gen += 1
+        w._browser_cache_key = None
+        with mock.patch.object(w._cache_process, 'write_browser') as checkpoint:
+            w._cache_library()
+            self.wait(self.settled)
+            checkpoint.assert_not_called()
+        cold = libcache.load(self.root / 'libcache.json')
+        saved = read_state(w._state_repository.path)
+        self.assertIn('3', cold.tracks_by_id)
+        self.assertEqual(graveyard.disposed_ids(
+            cold, saved['settings'], {'local'}, imported={}), {'local'})
+        self.assertEqual(w.settings[graveyard.PRESENTATION_KEY],
+                         saved['settings'][graveyard.PRESENTATION_KEY])
+
     def test_metadata_only_ack_retains_snapshot_without_helper_encoding(self):
         w=self.window;before=(self.root/'libcache.json').read_bytes();done=mock.Mock();failed=mock.Mock()
         library=deepcopy(w.lib);library.tracks_by_id['2'].name='New musical title'
