@@ -148,3 +148,49 @@ class CacheDesktopLifetime(unittest.TestCase):
         self.assertEqual(len(threads), 2)
         self.assertTrue(all(identity != gui for identity in threads))
         self.assertGreater(len(ticks), 1)
+
+    def test_shutdown_preserves_final_saves_and_retries_only_unjoined_helpers(self):
+        from desktop.startup import _Preparation
+
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                host = self.host()
+                host._stock_view_pending = {}
+                host._dual_sync_queue = []
+                host._artists_refresh = mock.Mock()
+                host._device_coordinator = mock.Mock()
+                host._save_columns = mock.Mock()
+                host._set_status_text = mock.Mock()
+                host._save_state = mock.Mock(return_value=True)
+                host._state_committer = mock.Mock(deferred_save=True)
+                host.tag_controller = mock.Mock()
+                host.grid_controller = mock.Mock()
+                host.usb_setup_controller = mock.Mock()
+                host.player_bar = mock.Mock()
+                host._cache_process = mock.Mock()
+                host.native_reader = mock.Mock()
+                host.native_reader.close.side_effect = [ValueError('close failed'), None]
+                start = _Preparation.start
+
+                def launch(worker):
+                    if refused:
+                        raise RuntimeError('launch refused')
+                    start(worker)
+
+                with mock.patch.object(_Preparation, 'start', launch):
+                    with self.assertLogs('soundbox', level='ERROR'):
+                        self.assertIs(MainWindow.shutdown(host), False)
+                    self.assertFalse(host._shutdown_waiting)
+                    self.assertFalse(getattr(host, '_shutdown_complete', False))
+                    host._set_status_text.assert_called_once()
+                    self.assertIn('failed', host._set_status_text.call_args.args[0])
+                    host._state_committer.flush_preferences.assert_called_once()
+                    host._save_state.assert_called_once()
+                    host.player_bar.shutdown.assert_called_once()
+                    MainWindow.shutdown(host)
+                self.assertTrue(host._shutdown_complete)
+                self.assertFalse(host._shutdown_waiting)
+                host._cache_process.close.assert_called_once()
+                self.assertEqual(host.native_reader.close.call_count, 2)
+                host._state_committer.flush_preferences.assert_called_once()
+                host.player_bar.shutdown.assert_called_once()

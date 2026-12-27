@@ -146,8 +146,12 @@ class MySettingsEditor(QWidget):
         """
         deadline=perf_counter()+max(0,budget_ms)/1000
         while not self.prepared:
-            try:next(self._building)
-            except StopIteration:break
+            try:
+                next(self._building)
+            except StopIteration:
+                if not self.prepared:
+                    raise RuntimeError('USB settings preparation is incomplete') from None
+                break
             if perf_counter()>=deadline:break
         return self.prepared
 

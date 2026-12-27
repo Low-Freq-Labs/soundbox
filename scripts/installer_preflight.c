@@ -6,6 +6,7 @@
 #include <sys/sysctl.h>
 #include <sys/proc.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,30 +25,52 @@ static int refuse(const char *message) {
     return 1;
 }
 
+/* Inspect only the opened bundle's own metadata. A path check followed by
+ * reopening the plist could read a different file from the one we bounded. */
+static CFPropertyListRef bundle_plist(const char *bundle) {
+    const int directory = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int app = open(bundle, directory);
+    if (app < 0) return NULL;
+    int contents = openat(app, "Contents", directory);
+    close(app);
+    if (contents < 0) return NULL;
+    int fd = openat(contents, "Info.plist", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    close(contents);
+    if (fd < 0) return NULL;
+
+    struct stat info;
+    CFPropertyListRef plist = NULL;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode)
+            && info.st_size > 0 && info.st_size <= 1024 * 1024) {
+        CFIndex length = (CFIndex)info.st_size;
+        CFMutableDataRef data = CFDataCreateMutable(NULL, length);
+        if (data) {
+            CFDataSetLength(data, length);
+            UInt8 *bytes = CFDataGetMutableBytePtr(data);
+            UInt8 extra;
+            if (bytes && read(fd, bytes, (size_t)length) == length && read(fd, &extra, 1) == 0)
+                plist = CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL);
+            CFRelease(data);
+        }
+    }
+    close(fd);
+    return plist;
+}
+
 /* Return 1 only for the exact signed-bundle identifier, 0 for another bundle,
  * and -1 for an unreadable/invalid plist. Reading never opens the application. */
 static int bundle_identity(const char *bundle) {
-    char path[PROC_PIDPATHINFO_MAXSIZE];
-    if (snprintf(path, sizeof(path), "%s/Contents/Info.plist", bundle) >= (int)sizeof(path)) return -1;
-    struct stat value_stat;
-    if (lstat(path, &value_stat) || !S_ISREG(value_stat.st_mode)
-            || value_stat.st_size <= 0 || value_stat.st_size > 1024 * 1024) return -1;
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), false);
-    if (!url) return -1;
-    CFReadStreamRef stream = CFReadStreamCreateWithFile(NULL, url);
-    CFRelease(url);
-    if (!stream) return -1;
-    if (!CFReadStreamOpen(stream)) { CFRelease(stream); return -1; }
-    CFPropertyListRef value = CFPropertyListCreateWithStream(NULL, stream, 0, kCFPropertyListImmutable, NULL, NULL);
-    CFReadStreamClose(stream); CFRelease(stream);
+    CFPropertyListRef value = bundle_plist(bundle);
     if (!value) return -1;
     int result = -1;
     if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
         CFTypeRef identifier = CFDictionaryGetValue(value, CFSTR("CFBundleIdentifier"));
         if (identifier && CFGetTypeID(identifier) == CFStringGetTypeID()) {
             CFStringRef expected = CFStringCreateWithCString(NULL, SOUNDBOX_BUNDLE_ID, kCFStringEncodingUTF8);
-            result = CFEqual(identifier, expected) ? 1 : 0;
-            CFRelease(expected);
+            if (expected) {
+                result = CFEqual(identifier, expected) ? 1 : 0;
+                CFRelease(expected);
+            }
         }
     }
     CFRelease(value); return result;
@@ -59,18 +82,17 @@ static int app_path_running(const char *executable) {
     /* Inspect each ancestor app, including a native helper under Frameworks or
      * nested app bundles. A renamed Soundbox bundle keeps the same identifier. */
     char *cursor = path;
-    const char *leaf = strrchr(executable, '/'); leaf = leaf ? leaf + 1 : executable;
-    int known_helper = !strcmp(leaf, "Soundbox") || !strcmp(leaf, "soundbox-cdj")
-                       || !strcmp(leaf, "soundbox-ipod-identity");
+    int result = 0;
     while ((cursor = strstr(cursor, ".app/Contents/"))) {
         char *end = cursor + 4; char saved = *end; *end = '\0';
         int identity = bundle_identity(path);
-        int named = !strcmp(strrchr(path, '/') ? strrchr(path, '/') + 1 : path, "Soundbox.app");
         *end = saved;
-        if (identity == 1 || (identity < 0 && (named || known_helper))) return identity == 1 ? 1 : -1;
+        if (identity == 1) return 1;
+        /* A foreign helper cannot rule out an unreadable enclosing app. */
+        if (identity < 0) result = -1;
         cursor = end + 1;
     }
-    return 0;
+    return result;
 }
 
 static int processes_closed(void) {
@@ -100,10 +122,12 @@ static int processes_closed(void) {
                     && kernel_info.kp_proc.p_pid == pid
                     && kernel_info.kp_proc.p_stat == SZOMB) continue;
             if (kill(pid, 0) == -1 && errno == ESRCH) continue;
-            result = -1; break;
+            result = -1;
+            continue;
         }
         int running = app_path_running(path);
-        if (running) { result = running; break; }
+        if (running == 1) { result = 1; break; }
+        if (running < 0) result = -1;
     }
     free(pids); return result;
 }
@@ -122,6 +146,9 @@ int main(void) {
     } else if (errno != ENOENT) return refuse("The installation path could not be checked.");
     int running = processes_closed();
     if (running == 1) return refuse("Quit Soundbox normally and wait for its background work to finish, then run the installer again.");
-    if (running < 0) return refuse("Could not prove Soundbox and its helpers are closed. Quit Soundbox normally, then retry.");
+    if (running < 0)
+        return refuse("Could not prove Soundbox and its helpers are closed. "
+                      "Some process information or app metadata was unavailable. "
+                      "This can include another app. Save your work, quit open apps normally, then retry.");
     return 0;
 }

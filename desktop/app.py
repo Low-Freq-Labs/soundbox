@@ -1472,7 +1472,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._browser_views_retained = None
         observations = vars(self).get('_browser_observations')
         if observations is not None:
-            observations.schedule()
+            if track_ids is None:
+                observations.schedule()
+            else:
+                observations.rows_changed()
         if track_ids is None:
             self._row_cache.clear()
         else:
@@ -4361,13 +4364,30 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         """Join every helper off the GUI while Qt remains alive for teardown."""
         from .startup import join_cleanup
         from .startup_preparation import close_helpers
-        services = [getattr(self, name, None) for name in ('_cache_process', 'native_reader')]
-        services = [service for service in services if service is not None]
-        queries = vars(self).get('_browser_queries')
-        if queries is not None:
-            services.append(queries.service)
-        if services:
-            join_cleanup(self, lambda: close_helpers(services))
+        services = vars(self).get('_pending_helper_closes')
+        if services is None:
+            services = [getattr(self, name, None) for name in ('_cache_process', 'native_reader')]
+            services = [service for service in services if service is not None]
+            queries = vars(self).get('_browser_queries')
+            if queries is not None:
+                services.append(queries.service)
+        if not services:
+            return True
+
+        def close_remaining():
+            while services:
+                close_helpers((services[0],))
+                services.pop(0)
+
+        try:
+            join_cleanup(self, close_remaining)
+        except Exception:
+            # The worker has retired, but the failing helper still belongs to us.
+            self._pending_helper_closes = services
+            LOG.exception('Library helper shutdown failed. Close again to retry.')
+            return False
+        vars(self).pop('_pending_helper_closes', None)
+        return True
 
     def _start_library_cache(self, lib):
         if getattr(self, "_state_maintenance", False) or getattr(self, '_shutting_down', False):
@@ -12674,6 +12694,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if (getattr(self, "_shutdown_waiting", False)
                 or getattr(self, '_shutdown_complete', False)):
             return
+        if vars(self).get('_pending_helper_closes'):
+            self._shutdown_waiting = True
+            return MainWindow._finish_shutdown(self)
         committer = getattr(self, '_state_committer', None)
         if committer is not None and not committer.local.flush():
             self._flash_status('Local playlist intentions need attention; SoundBox remains open', 20)
@@ -12851,7 +12874,20 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         native = vars(self).get('_ipod_exports')
         if native is not None:
             native.drain()
-        MainWindow._close_library_processes(self)
+        return MainWindow._finish_shutdown(self)
+
+    def _finish_shutdown(self):
+        retry = bool(vars(self).get('_pending_helper_closes'))
+        joined = MainWindow._close_library_processes(self)
+        if not retry:
+            MainWindow._finish_window_resources(self)
+        self._shutdown_waiting = False
+        if not joined:
+            self._set_status_text('Library helper shutdown failed. Close again to retry.', force=True)
+            return False
+        self._shutdown_complete = True
+
+    def _finish_window_resources(self):
         MainWindow._flush_settings_preferences(self)
         committer=getattr(self,'_state_committer',None)
         if committer is not None and not committer.flush_preferences():
@@ -12868,8 +12904,6 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             loop = QEventLoop()
             p.finished.connect(loop.quit)
             loop.exec()
-        self._shutdown_complete = True
-        self._shutdown_waiting = False
 
     def _pending_save_reason(self, *, retained=()):
         """Quit admission only: ordinary editing and source pumps stay open."""
