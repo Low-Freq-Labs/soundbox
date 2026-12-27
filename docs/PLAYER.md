@@ -212,8 +212,9 @@ letter. Memory ordering and equal-time identity/color information stay exact.
   amounts follow zoom and are captured as exact integer deltas before queueing.
   Keyboard nudges step on press. Mouse clicks step on release, with held
   repeats starting after 300 ms and repeating at 80 ms intervals. Keyboard
-  holds use the same intervals and ignore system auto-repeat. Leaving the
-  mouse control cancels its hold. Deck replacement retires the old input.
+  holds use the same intervals and ignore system auto-repeat. Moving out
+  and back within the same load follows native button behavior. Deck
+  replacement, deactivation and popups retire the old input.
   Nudging a regular constant-tempo grid continues its count back to 0:00.
   Earlier beats can reappear as 2–3–4–1, 3–4–1 or 4–1 without resetting beat 1.
   Only Set bar start relabels the bar during placement. Variable-tempo grids

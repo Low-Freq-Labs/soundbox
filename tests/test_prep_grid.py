@@ -23,6 +23,47 @@ from tests import test_rekordbox_grid as grid_fixture
 from tests.test_rekordbox_cues import snapshot, plan, advance, STAMP
 
 
+class NudgeDragTests(unittest.TestCase):
+    def test_native_reentry_requires_the_original_load(self):
+        from PySide6.QtCore import QEvent, QPoint, Qt
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QToolButton
+        from desktop.prep_grid import NudgeButton
+
+        app = QApplication.instance() or QApplication([])
+
+        def drag(button, reenter, replace_load=False):
+            button.setFixedSize(44, 28)
+            button.setAutoRepeat(True)
+            button.setAutoRepeatDelay(300)
+            button.setAutoRepeatInterval(80)
+            clicks = []
+            button.clicked.connect(lambda: clicks.append(True))
+            owner = 1
+            if isinstance(button, NudgeButton):
+                button.capture = lambda: owner
+            center = button.rect().center()
+            outside = QPoint(-5, -5)
+            QTest.mousePress(button, Qt.LeftButton, pos=center)
+            for point in ([outside, center] if reenter else [outside]):
+                owner = 2 if replace_load and point == outside else 1
+                app.sendEvent(button, QMouseEvent(
+                    QEvent.MouseMove, point.toPointF(), button.mapToGlobal(point).toPointF(),
+                    Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+            QTest.mouseRelease(button, Qt.LeftButton, pos=center if reenter else outside)
+            result = len(clicks)
+            QTest.mouseClick(button, Qt.LeftButton, pos=center)
+            self.assertEqual(len(clicks), result + 1)
+            return result
+
+        for reenter in (False, True):
+            expected = drag(QToolButton(), reenter)
+            self.assertEqual(expected, int(reenter))
+            self.assertEqual(drag(NudgeButton(None), reenter), expected)
+        self.assertEqual(drag(NudgeButton(None), True, replace_load=True), 0)
+
+
 class GridInterface(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

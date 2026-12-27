@@ -310,10 +310,18 @@ class NativePrepJourneys(unittest.TestCase):
             self.assertEqual(cues[0]['position_ms'], 0)
 
     def test_grid_hold_cannot_resume_after_popup_or_source_departure(self):
-        from PySide6.QtCore import QEvent
+        from PySide6.QtCore import QEvent, QObject
         from PySide6.QtGui import QKeyEvent
         from PySide6.QtWidgets import QMenu
         from desktop.keyboard import Keymap
+
+        class RepeatTicks(QObject):
+            count = 0
+
+            def eventFilter(self, watched, event):
+                if event.type() == QEvent.Timer:
+                    self.count += 1
+                return False
 
         w = self.window
         router = w._keyboard_router
@@ -332,13 +340,24 @@ class NativePrepJourneys(unittest.TestCase):
                 menu.close()
                 QTest.mouseRelease(button, Qt.LeftButton)
             self.assertEqual(edit.call_count, 1)
+            ticks = RepeatTicks(button)
+            button.installEventFilter(ticks)
             QTest.mousePress(button, Qt.LeftButton)
-            with mock.patch.object(w, '_prep_source_occurrence', return_value=object()):
-                QTest.qWait(420)
+            try:
+                self.wait(lambda: edit.call_count >= 2)
+                self.assertTrue(button.isDown())
+                count = edit.call_count
+                delivered = ticks.count
+                with mock.patch.object(w, '_prep_source_occurrence', return_value=object()):
+                    self.wait(lambda: ticks.count > delivered)
+                    self.assertEqual(edit.call_count, count)
+                    self.assertFalse(button.isDown())
+            finally:
                 QTest.mouseRelease(button, Qt.LeftButton)
-            self.assertEqual(edit.call_count, 1)
+                button.removeEventFilter(ticks)
+            self.assertEqual(edit.call_count, count)
             QTest.mouseClick(button, Qt.LeftButton)
-            self.assertEqual(edit.call_count, 2)
+            self.assertEqual(edit.call_count, count + 1)
 
     def test_grid_input_cancellation_and_aliases_admit_only_live_gestures(self):
         from PySide6.QtCore import QEvent, QPoint
@@ -359,7 +378,7 @@ class NativePrepJourneys(unittest.TestCase):
         move = QMouseEvent(QEvent.MouseMove, outside.toPointF(), button.mapToGlobal(outside).toPointF(),
                            Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
         QApplication.sendEvent(button, move)
-        QTest.mouseRelease(button, Qt.LeftButton)
+        QTest.mouseRelease(button, Qt.LeftButton, pos=outside)
         key(QEvent.KeyPress, Qt.Key_F6)
         key(QEvent.KeyRelease, Qt.Key_F6, True)
         key(QEvent.KeyPress, Qt.Key_F6, True)

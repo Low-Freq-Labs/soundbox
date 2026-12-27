@@ -159,7 +159,7 @@ class NudgeButton(QToolButton):
             self.setDown(False)
 
     def mouseMoveEvent(self, event):
-        if self._pressed_load is not None and not self.rect().contains(event.position().toPoint()):
+        if self._pressed_load is not None and self._pressed_load != self.capture():
             self.cancel_hold()
         if not self._cancelled:
             super().mouseMoveEvent(event)
