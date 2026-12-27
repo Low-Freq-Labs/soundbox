@@ -452,10 +452,12 @@ plan with completed copies recorded on this Mac and the original stock database
 digest. It checks each candidate's file identity and verifies every byte before
 publication. It rechecks adopted files before publishing the catalogs and
 verifies the bytes again at final readback. Standalone Rockbox can reuse an
-earlier new playlist from the
-interrupted batch when the volume, prior manifest, playlist identity, file
-identity and fresh contents agree with its local record. Without a volume UUID,
-that record is scoped to the original mount identity. A missing proof leaves
+earlier new playlist from the interrupted batch when the volume, prior
+manifest, playlist identity, file identity and fresh contents agree with
+its local record. A volume UUID lets SoundBox find a new playlist receipt
+after the same device returns at a different mount path. Older receipts
+require the original path. Without a UUID, the original path and mount
+identity must both match. A missing proof leaves
 the occupant protected. New playlist rows bind ownership to the published
 file. A different file at the same path remains protected even with identical
 contents. If final readback detects a substitution, SoundBox withdraws that

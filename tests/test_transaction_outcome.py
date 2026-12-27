@@ -13,6 +13,63 @@ from soundbox.sync import DeviceSession
 from soundbox import transaction_outcome as outcome
 
 
+class PlaylistObservations(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.cache = root / 'cache'
+        self.target = root / 'USB'
+        self.target.mkdir()
+        self.recovery = Path('rockbox-playlists-' + hashlib.sha256(b'volume and predecessor').hexdigest())
+        self.session = DeviceSession(self.target, [], create=False)
+        self.legacy = {'/Playlists/A.m3u8': ['A', 'old', 8, 'digest']}
+        outcome.record_outcome(self.session, self.recovery, 'recovery required',
+                               local_only=True, local_root=self.cache, published_playlists=self.legacy)
+
+    def lookup(self, target):
+        return outcome.interrupted_observations(self.cache, target, self.recovery, playlist_volume_uuid='A')
+
+    def test_legacy_receipt_requires_original_path_and_recovery(self):
+        self.assertEqual(self.lookup(self.target)['published_playlists'], self.legacy)
+        self.assertEqual(self.lookup(self.target.with_name('USB 1')), {})
+        self.assertEqual(outcome.interrupted_observations(self.cache, self.target, Path('other'),
+                                                         playlist_volume_uuid='A'), {})
+
+    def test_invalid_uuid_receipt_cannot_fall_back_to_valid_legacy_receipt(self):
+        import errno
+        current = {'/Playlists/A.m3u8': ['A', 'current', 8, 'digest']}
+        outcome.record_outcome(self.session, self.recovery, 'recovery required', local_only=True,
+                               local_root=self.cache, published_playlists=current, playlist_volume_uuid='A')
+        self.assertEqual(self.lookup(self.target)['published_playlists'], current)
+        path = outcome._outcome_path(self.cache, self.target, self.recovery, playlist_volume_uuid='A')
+        row = json.loads(path.read_bytes())
+        for data in (b'{', json.dumps(dict(row, playlist_volume_uuid='B')).encode(),
+                     json.dumps(dict(row, recovery='other')).encode(), json.dumps(dict(row, published_playlists=[])).encode()):
+            with self.subTest(data=data):
+                path.write_bytes(data)
+                self.assertEqual(self.lookup(self.target), {})
+
+        path.write_bytes(json.dumps(row).encode())
+        real_open = os.open
+        for code in (errno.EACCES, errno.EIO):
+            def fail_current(candidate, *args, **kwargs):
+                if candidate == path:
+                    raise OSError(code, 'receipt unavailable')
+                return real_open(candidate, *args, **kwargs)
+
+            with self.subTest(code=code), mock.patch.object(os, 'open', fail_current):
+                self.assertEqual(self.lookup(self.target), {})
+
+    def test_non_playlist_recovery_cannot_change_scope(self):
+        with self.assertRaises(ValueError):
+            outcome.record_outcome(self.session, self.recovery, 'recovery required', local_only=True,
+                                   local_root=self.cache, playlist_volume_uuid='A',
+                                   verified_files=(('a', 1, 'digest'),))
+        with self.assertRaises(ValueError):
+            outcome.record_outcome(self.session, self.recovery, 'recovery required', local_only=True,
+                                   local_root=self.cache, playlist_volume_uuid='A', published_playlists=self.legacy,
+                                   verified_files=(('a', 1, 'digest'),))
+
+
 class RecoveryPayloadRetirement(unittest.TestCase):
     def setUp(self):
         self.root=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

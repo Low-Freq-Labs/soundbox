@@ -491,16 +491,30 @@ def resume_completed_payload_retirement(session: Any, family: str) -> tuple[str,
     return tuple(failures)
 
 
-def _outcome_path(root: Path, target: Path, recovery: Path) -> Path:
-    key = hashlib.sha256((str(target) + str(recovery)).encode()).hexdigest()
+def _outcome_path(root: Path, target: Path, recovery: Path, *, playlist_volume_uuid: str = '') -> Path:
+    # Preserve the path-bound namespace for all non-playlist and older records.
+    binding = (json.dumps(['rockbox-playlists', playlist_volume_uuid, str(recovery)])
+               if playlist_volume_uuid else str(target) + str(recovery))
+    key = hashlib.sha256(binding.encode()).hexdigest()
     return root / 'transaction-outcomes-v1' / f'{key}.json'
 
 
-def interrupted_observations(root: Path, target: Path, recovery: Path) -> dict:
+def interrupted_observations(root: Path, target: Path, recovery: Path, *,
+                             playlist_volume_uuid: str = '') -> dict:
     """Bounded local hints only. The caller still needs device and fresh byte proofs."""
-    path = _outcome_path(root, target, recovery)
+    path = _outcome_path(root, target, recovery, playlist_volume_uuid=playlist_volume_uuid)
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        # Old playlist keys already bind the UUID and exact predecessor in
+        # recovery. They can only be found at the original resolved target.
+        if playlist_volume_uuid:
+            legacy = interrupted_observations(root, target, recovery)
+            return legacy if isinstance(legacy.get("published_playlists"), dict) else {}
+        return {}
+    except OSError:
+        return {}
+    try:
         with os.fdopen(descriptor, 'rb') as handle:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 16 * 1024**2:
@@ -508,20 +522,28 @@ def interrupted_observations(root: Path, target: Path, recovery: Path) -> dict:
             row = json.loads(handle.read(info.st_size + 1).decode('utf-8'))
     except (OSError, ValueError, RecursionError):
         return {}
-    if (isinstance(row, dict) and row.get('target') == str(target)
-            and row.get('recovery') == str(recovery)
-            and row.get('transaction_state') == 'recovery required'):
-        return row
-    return {}
+    if (not isinstance(row, dict) or row.get('recovery') != str(recovery)
+            or row.get('transaction_state') != 'recovery required'):
+        return {}
+    if playlist_volume_uuid:
+        if (row.get('playlist_volume_uuid') != playlist_volume_uuid
+                or not isinstance(row.get('published_playlists'), dict)):
+            return {}
+    elif 'playlist_volume_uuid' in row or row.get('target') != str(target):
+        return {}
+    return row
 
 
 def record_outcome(session: Any, recovery: Path, state: str, *,
                    error: str = "", local_root: Path | None = None,
                    local_only: bool = False,
                    published_playlists: dict | None = None,
+                   playlist_volume_uuid: str = '',
                    verified_entities: dict[str, tuple[int, ...]] | None = None,
                    identity_key: str = "",
                    verified_files: tuple[tuple[str, int, str], ...] = ()) -> None:
+    if playlist_volume_uuid and (not published_playlists or verified_files or verified_entities or identity_key):
+        raise ValueError('Only interrupted playlist observations can follow a volume')
     if (verified_files or verified_entities or identity_key or published_playlists) and not local_only:
         raise ValueError('Interrupted file observations must stay local')
     if local_only and (state != "recovery required" or local_root is None):
@@ -534,13 +556,15 @@ def record_outcome(session: Any, recovery: Path, state: str, *,
         row["verified_before_failure"] = verified_files
     if published_playlists:
         row["published_playlists"] = published_playlists
+        if playlist_volume_uuid:
+            row["playlist_volume_uuid"] = playlist_volume_uuid
     if verified_entities:
         row["published_entities"] = verified_entities
         row["identity_key"] = identity_key
     # A local record survives an unplug and never authorizes automatic writes.
     if local_root is not None:
         try:
-            path = _outcome_path(local_root, session.target, recovery)
+            path = _outcome_path(local_root, session.target, recovery, playlist_volume_uuid=playlist_volume_uuid)
             atomic_bytes(path, json.dumps(row, sort_keys=True).encode())
         except OSError as exc:
             LOG.warning("Could not persist local transaction outcome: %s", exc)

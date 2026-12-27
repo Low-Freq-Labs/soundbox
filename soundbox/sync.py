@@ -1700,7 +1700,7 @@ def run(
             recovery, prior = prior_publications()
             record_outcome(session, recovery, 'recovery required',
                            local_root=rockbox_media_cache.root, local_only=True,
-                           published_playlists={**prior, **published_new})
+                           published_playlists={**prior, **published_new}, playlist_volume_uuid=volume_uuid)
         report.cancelled = cancelled
         report.written_dirs = written_dirs
         report.playlists = [PlaylistReport(name=plist.display_path,
@@ -1731,7 +1731,8 @@ def run(
                         else hashlib.sha256(manifest_predecessor_payload).hexdigest())
             binding = json.dumps([volume_uuid or session.mount_identity, baseline]).encode()
             recovery = Path('rockbox-playlists-' + hashlib.sha256(binding).hexdigest())
-            row = interrupted_observations(rockbox_media_cache.root, session.target, recovery)
+            row = interrupted_observations(rockbox_media_cache.root, session.target, recovery,
+                                           playlist_volume_uuid=volume_uuid)
             prior = row.get('published_playlists')
             playlist_proof = recovery, prior if isinstance(prior, dict) else {}
         return playlist_proof

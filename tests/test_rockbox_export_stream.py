@@ -150,6 +150,79 @@ class RockboxStreamWriterTests(unittest.TestCase):
         self.assertEqual(first.read_bytes(), installed_bytes)
         self.assert_playlist('First', 2)
 
+    def _move_interrupted_volume(self, volume_uuid):
+        first = self._interrupt_after_first_playlist(volume_uuid=volume_uuid)
+        relative = first.relative_to(self.target)
+        self.target = self.target.rename(self.root / 'USB 1')
+        return self.target / relative
+
+    def test_retry_reads_legacy_uuid_receipt_at_original_path(self):
+        from soundbox import transaction_outcome
+        record = transaction_outcome.record_outcome
+
+        def previous_writer(*args, **kwargs):
+            kwargs.pop('playlist_volume_uuid', None)
+            record(*args, **kwargs)
+
+        with mock.patch.object(transaction_outcome, 'record_outcome', previous_writer):
+            first = self._interrupt_after_first_playlist(volume_uuid='A')
+        original = first.read_bytes(), first.stat().st_ino
+        result = self.run_writer(RockboxExportStream(), selected=[self.first, self.second], volume_uuid='A')
+        self.assertTrue(result.publication_complete, result.playlists)
+        self.assertEqual((first.read_bytes(), first.stat().st_ino), original)
+
+    def test_volume_uuid_finds_installed_sibling_after_mount_path_change(self):
+        first = self._move_interrupted_volume('A')
+        original = first.read_bytes(), first.stat().st_ino
+        write = sync.DeviceSession.atomic_write
+
+        def guard(session, path, data, **kwargs):
+            self.assertNotEqual(path.name, first.name, 'Verified sibling must not be rewritten')
+            return write(session, path, data, **kwargs)
+
+        with mock.patch.object(sync.DeviceSession, 'atomic_write', guard):
+            result = self.run_writer(RockboxExportStream(), selected=[self.first, self.second], volume_uuid='A')
+        self.assertTrue(result.publication_complete, result.playlists)
+        self.assertEqual((first.read_bytes(), first.stat().st_ino), original)
+        self.assertTrue(manifest.load(self.target)['files']['/Playlists/First.m3u8']['owned'])
+        self.assert_playlist('Second', 3)
+
+    def _assert_moved_sibling_refused(self, first, volume_uuid):
+        original = first.read_bytes(), first.stat().st_ino
+        result = self.run_writer(RockboxExportStream(), selected=[self.first, self.second], volume_uuid=volume_uuid)
+        self.assertFalse(result.publication_complete)
+        self.assertTrue(result.playlists[0].errors)
+        self.assertEqual((first.read_bytes(), first.stat().st_ino), original)
+        self.assertNotIn('/Playlists/First.m3u8', manifest.load(self.target)['files'])
+
+    def test_moved_sibling_without_uuid_cannot_use_mount_identity_alone(self):
+        self._assert_moved_sibling_refused(self._move_interrupted_volume(''), '')
+
+    def test_moved_sibling_requires_same_uuid(self):
+        self._assert_moved_sibling_refused(self._move_interrupted_volume('A'), 'B')
+
+    def test_moved_sibling_requires_exact_manifest_predecessor(self):
+        first = self._move_interrupted_volume('A')
+        manifest.save(self.target, manifest._empty())
+        self._assert_moved_sibling_refused(first, 'A')
+
+    def test_moved_sibling_requires_original_entity_even_for_identical_bytes(self):
+        first = self._move_interrupted_volume('A')
+        replacement = first.with_suffix('.other')
+        replacement.write_bytes(first.read_bytes())
+        replacement.replace(first)
+        self._assert_moved_sibling_refused(first, 'A')
+
+    def test_moved_sibling_requires_fresh_bytes_with_restored_timestamp(self):
+        import os
+        first = self._move_interrupted_volume('A')
+        info = first.stat()
+        with first.open('r+b') as writer:
+            writer.write(b'x' * info.st_size)
+        os.utime(first, ns=(info.st_atime_ns, info.st_mtime_ns))
+        self.assertEqual(manifest.playlist_entity(info), manifest.playlist_entity(first.stat()))
+        self._assert_moved_sibling_refused(first, 'A')
+
     def test_retry_refuses_changed_predecessor_even_with_matching_playlist(self):
         first = self._interrupt_after_first_playlist(volume_uuid='A')
         original = first.stat()
