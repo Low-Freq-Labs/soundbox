@@ -11444,6 +11444,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                          if self._art_fill_current(worker) else None)
         w.profile_changed.connect(lambda tid, worker=w: self._on_auto_art_changed(worker, tid))
         w.cover_changed.connect(lambda tid, worker=w: self._on_auto_art_changed(worker, tid))
+        w.miss_recorded.connect(lambda worker=w: self._flush_art_status()
+                                if self._art_fill_current(worker) else None)
         w.finished.connect(lambda ww=w: self._on_art_finished(ww))
         w.start()
 
@@ -11760,9 +11762,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 self._set_status_text("Ready")
 
     def _on_art_progress(self, done, total):
-        if not self.player_bar.is_playing():
-            self._refresh_model_art()
-        else:
+        # Cover and miss notifications already refresh accepted cache changes.
+        if self.player_bar.is_playing():
             self._art_status_timer.start()
         if self._background_status_available() and not self._preparing_library:
             # A device op (export/sync/delete) owns the status bar; don't fight it.

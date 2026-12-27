@@ -485,12 +485,17 @@ class ReviewUI(unittest.TestCase):
         self.addCleanup(other.shutdown)
         self.wait_idle(other)
         self.assertFalse(other._suggested)
-        other.tabs.setCurrentIndex(1)
-        self.wait_idle(other)
+        from desktop.artreview import read_image
+        with patch("desktop.artreview.read_image", wraps=read_image) as decode:
+            other.tabs.setCurrentIndex(1)
+            self.wait_idle(other)
+        decode.assert_not_called()
         self.assertTrue(other.undo.isEnabled())
         self.assertFalse(other.undo.isHidden())
-        other.undo.click()
-        self.wait_idle(other)
+        with patch("desktop.artreview.read_image", wraps=read_image) as decode:
+            other.undo.click()
+            self.wait_idle(other)
+        decode.assert_any_call(self.before.data)
         self.assertEqual(restarted.cover_snapshot("1"), self.before)
         self.assertFalse(restarted.has_review_undo("1"))
         self.assertIsNone(restarted.default_image_path("1"))
