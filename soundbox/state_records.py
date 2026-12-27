@@ -135,8 +135,6 @@ def expand(path: Path, physical: dict) -> tuple[dict, dict[str, tuple], dict]:
                 # settings' map/list. Retain the cost so save-time size checks
                 # never reserialize untouched beat arrays.
                 epochs[digest] = (*epoch, len(raw) + 6 * raw.count(b'\n'))
-            else:
-                raw = encode(cache[digest])
             total += entry_cost(specification['kind'], key, epochs[digest][5])
             if total > MAX_BYTES:
                 raise ValueError('Library state exceeds the 64 MiB safety limit')

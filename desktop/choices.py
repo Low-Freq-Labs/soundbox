@@ -15,15 +15,13 @@ from . import theme
 _COMBO_POPUP_HINTS = (QStyle.SH_ComboBox_UseNativePopup, QStyle.SH_ComboBox_Popup)
 
 
-def exec_transient_menu(menu: BaseMenu, *args, populate=None) -> None:
+def exec_transient_menu(menu: BaseMenu, *args) -> None:
     """Run signal-driven one-use actions, then retire their parented menu tree.
 
     Persistent button menus keep normal Qt ownership. A nested action may
     destroy its parent; never touch an already-deleted menu during cleanup.
     """
     try:
-        if populate is not None:
-            populate(menu)
         if not menu.isEmpty():
             menu.exec(*args)
     finally:

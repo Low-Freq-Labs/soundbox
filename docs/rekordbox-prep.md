@@ -239,9 +239,7 @@ persisting the resolved operation. A captured UI eligibility reason grants no
 source authority and never replaces the writer's fresh checks.
 
 When an older version saved a prepared Double or manual BPM request with
-`Unverified grid/audio end bounds`, reopening preserves it. The footer offers a retry
-only after the worker verifies the unchanged source. Right-click the footer
-or focus it with Tab and press Shift+F10. Choose **Retry tempo save** for that track. Only this tempo-endpoint
+`Unverified grid/audio end bounds`, reopening preserves it. Only this tempo-endpoint
 refusal releases the shared lane, and only after a worker checks recovery and
 matches the exact native predecessor and grid digest. This observation expires
 on restart. Uncertain outcomes continue to reserve the lane. The next accepted

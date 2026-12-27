@@ -190,7 +190,7 @@ from PySide6.QtCore import (
     QTimer, QItemSelectionModel, QItemSelection,
 )
 from PySide6.QtGui import (
-    QKeyEvent, QKeySequence, QCursor, QShortcut,
+    QKeyEvent, QKeySequence, QCursor,
     QColor, QFontDatabase, QIcon, QPainter, QPixmap, QPolygonF,
 )
 from PySide6.QtWidgets import (
@@ -2880,14 +2880,6 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         outer.addWidget(self.body_stack, 1)
 
         outer.addWidget(self._bottom_bar())
-        self.status_label.setFocusPolicy(Qt.TabFocus)
-        self.status_label.setAccessibleName('Save status and actions')
-        self.status_label.setAccessibleDescription('When a tempo retry is available, press Shift+F10 for save actions')
-        retry_menu = QShortcut(QKeySequence('Shift+F10'), self.status_label)
-        retry_menu.setContext(Qt.WidgetShortcut)
-        retry_menu.activated.connect(lambda: self._save_retry_menu(self.status_label.rect().center()))
-        self.status_label.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.status_label.customContextMenuRequested.connect(self._save_retry_menu)
 
     def _browser_body(self):
         """Resize the shared playlist/device column without collapsing either pane."""
@@ -3292,10 +3284,6 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                                assignment_reasons={tag.tag_id:self.tag_definition_controller.assignment_reason(
                                    tag.tag_id,tag.source_uuid) for tag in tags})
         self._sync_edit_status()
-
-    def _save_retry_menu(self, point):
-        position = self.status_label.mapToGlobal(point)
-        exec_transient_menu(QMenu(self), position, populate=self.prep_controller.add_retry_actions)
 
     def _sync_edit_status(self):
         if not hasattr(self, 'status_label'):

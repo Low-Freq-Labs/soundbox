@@ -30,6 +30,8 @@ Those records and the manifest are inseparable.
   or installation. Backups materialize complete logical state.
 - Enforce the 64 MiB logical-state limit before replacing canonical bytes.
   Preserve legacy readable formats and existing record/digest semantics.
+  On load, validate each distinct record once. Count every reference toward
+  the logical limit and give each entry an independent copy.
 - Ordinary saves compare the actual canonical owner, generation, revision and
   selected values. Another completed writer cannot be adopted onto stale RAM.
 - Publish a worker's committed leaves into current state; unrelated preferences
@@ -197,8 +199,7 @@ does not clear the error or grant a write. If permission verification refuses
 a request prepared in this session before its first native attempt, another
 prep track can reach its own checks. Other writer domains remain excluded.
 A restored request has no such proof. Later gestures on the same track
-retain their ordered predecessor. The footer checks the observation both
-when offering a retry and when the action fires. Restart requires a new observation.
+retain their ordered predecessor. Restart requires a new observation.
 The worker still verifies the request before writing. Quit verifies the complete ordered
 queues against the current repository on a worker and rechecks source ownership,
 runtime values and active writers before closing. Unregistered metadata also

@@ -138,9 +138,6 @@ class TagEditController(TagAssignmentIntents, QObject):
         self._state_commit_token = None
         self._source_ack_tokens=set()
         self.foreground_waiting = False
-        from .save_status import SaveStatus
-        self.save_status = SaveStatus(self)
-        self.saved.connect(self.save_status.acknowledged)
         self._init_tag_intents(intent_owner if intent_owner is not None else
             parent if parent is not None and hasattr(parent, 'settings') and hasattr(parent, '_save_state') else None)
 
@@ -187,9 +184,25 @@ class TagEditController(TagAssignmentIntents, QObject):
     @property
     def footer_status_text(self):
         """Routine metadata and canonical checkpoints stay in background controls."""
-        return self.save_status.text() or self._update_status_text(include_metadata=False)
+        return self._update_status_text(include_metadata=False)
 
     def _update_status_text(self, *, include_metadata):
+        if self.tag_state_lane.error:
+            return 'My Tags need attention — ' + self.tag_state_lane.error
+        invalid = self.queue_error(presentation=True)
+        if invalid:
+            return invalid
+        if self.pending and self.pending[0]['error']:
+            return 'My Tags need attention — ' + self.pending[0]['error']
+        if self._tag_ack_conflict and self._probe_error:
+            return self._probe_error
+        prep = getattr(self._tag_intent_owner, 'prep_controller', None)
+        if prep is not None and hasattr(prep, 'save_error'):
+            error = prep.save_error()
+            if error:
+                return 'Prep edits need attention: ' + error
+        if self.prep_update_status.startswith('Prep edits need attention:'):
+            return self.prep_update_status
         if include_metadata and self.state_commit_owned:return 'Saving song details…'
         if self.busy and self._busy_kind == 'analysis':
             return 'Updating song…'
@@ -203,13 +216,10 @@ class TagEditController(TagAssignmentIntents, QObject):
             return 'Updating song details…'
         if self.busy and self._busy_kind == 'tags':
             return 'Updating My Tags…'
-        if self.tag_state_lane.error:
-            return 'My Tags need attention — ' + self.tag_state_lane.error
         if self.tag_state_lane.pending:
             return 'Saving My Tags…'
-        if self.pending and not self.queue_error():
-            return ('My Tags need attention — ' + self.pending[0]['error'] if self.pending[0]['error']
-                    else 'My Tags pending — quit rekordbox to save' if self._tag_waiting else 'Updating My Tags…')
+        if self.pending:
+            return 'My Tags pending — quit rekordbox to save' if self._tag_waiting else 'Updating My Tags…'
         if self.busy and self._busy_kind == 'tag-definitions':
             return self.definition_update_status or 'Updating tags…'
         if self.busy and self._busy_kind == 'registration':
@@ -786,6 +796,8 @@ class TagEditController(TagAssignmentIntents, QObject):
         if self.tag_state_lane.error:return 'My Tag save needs attention — ' + self.tag_state_lane.error
         if self.pending and (not asynchronous or self.pending[0]['error'] or self._tag_ack_conflict):
             return self.pending[0]['error'] or self._probe_error or 'Updating My Tags…'
+        if asynchronous and self.tag_state_lane.full:
+            return 'Wait for pending tag changes to finish'
         if not asynchronous and self._analysis_blocks_source():return 'Analyzing audio before database updates…'
         if not asynchronous and self.prep_priority:return 'Confirming cue/grid saves…'
         if self.admission_paused or not asynchronous and self.state_commit_owned:return 'Finishing a library save…'
