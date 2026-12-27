@@ -579,7 +579,7 @@ class AliasController(unittest.TestCase):
     def test_late_worker_after_source_change_cannot_project_into_the_new_library(self):
         self.assertTrue(self.c.change_alias('Alpha','Beta'));callbacks=[]
         self.w._invalidate_rows.reset_mock()
-        self.c.tasks=SimpleNamespace(pending=0,adopt=lambda worker,callback:callbacks.append((worker,callback)),drain=lambda:None)
+        self.c.tasks=SimpleNamespace(pending=0,start=lambda worker,callback:callbacks.append((worker,callback)),drain=lambda:None)
         with mock.patch('desktop.metadata_controller.OneShotTask') as worker_type:
             self.c._resume_alias_build();captured=deepcopy(self.w.settings)
             descriptor=captured[alias.NEXT]
@@ -597,7 +597,7 @@ class AliasController(unittest.TestCase):
                 self.w.lib=replace(original,artist_registry=None,tracks_by_id={'local-song':replace(track)})
                 self.w.settings={};self.w.aliases={};self.w.titles={}
                 self.assertTrue(self.c.change_alias('Alpha','Beta'));callbacks=[]
-                self.c.tasks=SimpleNamespace(pending=0,adopt=lambda worker,callback:callbacks.append((worker,callback)),drain=lambda:None)
+                self.c.tasks=SimpleNamespace(pending=0,start=lambda worker,callback:callbacks.append((worker,callback)),drain=lambda:None)
                 with mock.patch('desktop.metadata_controller.OneShotTask') as worker_type:
                     self.c._resume_alias_build();descriptor=self.w.settings[alias.NEXT]
                     raw=truth._encode(self.w.settings[alias.TARGETS]['inputs:'+descriptor['id']]['raw'])

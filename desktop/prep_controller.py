@@ -144,8 +144,7 @@ class PrepEditController(QObject):
                     and grid_admission.selection_owners_current(result, current)):
                 self._grid_selections.clear()
                 self._grid_selections[tid] = result
-        self._grid_capture_tasks.adopt(worker, completed)
-        worker.start()
+        self._grid_capture_tasks.start(worker, completed)
 
     def prepared_grid_selection(self, tid):
         selection = self._grid_selections.get(tid)

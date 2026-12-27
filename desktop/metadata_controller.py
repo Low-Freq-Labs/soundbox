@@ -273,6 +273,11 @@ class MetadataController(QObject):
         except (ValueError,TypeError,KeyError,WriteProofError):return 'Saved metadata receipt retirements need attention'
         return ''
 
+    @staticmethod
+    def _receipt_failure(error):
+        # Empty text is the success sentinel in the durable retirement ledger.
+        return str(error).strip() or 'Metadata receipt retirement failed'
+
     def _resume_receipt_retirement(self):
         w=self.window;ledger=w.settings.get(ACKS,[])
         if (self.closing or w._shutting_down or w._state_maintenance or getattr(w,'_state_publication',False)
@@ -293,7 +298,7 @@ class MetadataController(QObject):
         if self._retirement_ack is not None:
             captured,result=self._retirement_ack;self._retirement_ack=None
             if ledger[0]!=captured:return
-            error=str(result) if isinstance(result,Exception) else ''
+            error = self._receipt_failure(result) if isinstance(result, Exception) else ''
             updated=[{**captured,'error':error},*ledger[1:]] if error else ledger[1:]
             before=w.settings;w.settings={**before,ACKS:updated}
             def committed():
@@ -317,17 +322,20 @@ class MetadataController(QObject):
                 count=0
                 for index,row in enumerate(captured):
                     try:save_jobs.retire_receipt(self,row['entry'],index)
-                    except Exception as exc:return count,str(exc)
+                    except Exception as exc:
+                        return count, self._receipt_failure(exc)
                     count+=1
                 return count,''
             worker=OneShotTask(retire,log_label='Acknowledged metadata group receipt retirement')
             def completed(task):
                 if self._truth_epoch()!=epoch or w.settings.get(ACKS,[])[:len(captured)]!=captured:return
-                count,error=(0,str(task.result)) if isinstance(task.result,Exception) else task.result
+                count, error = ((0, self._receipt_failure(task.result))
+                                if isinstance(task.result, Exception) else task.result)
                 self._retirement_group_ack=(captured,count,error)
                 if self._background_state_busy() or getattr(w,'_state_publication',False):self.schedule()
                 else:self._resume_receipt_retirement()
-            self.tasks.adopt(worker,completed);worker.start();return
+            self.tasks.start(worker, completed)
+            return
         captured=deepcopy(ledger[0]);entry=captured['entry']
         worker=OneShotTask(lambda:save_jobs.retire_receipt(self,entry,0),
                            log_label='Acknowledged metadata receipt retirement')
@@ -337,7 +345,7 @@ class MetadataController(QObject):
             self._retirement_ack=(captured,task.result)
             if self._background_state_busy() or getattr(w,'_state_publication',False):self.schedule()
             else:self._resume_receipt_retirement()
-        self.tasks.adopt(worker,completed);worker.start()
+        self.tasks.start(worker, completed)
 
     def _background_state_busy(self):
         w=self.window
@@ -625,7 +633,8 @@ class MetadataController(QObject):
                 self.status('')
             self.schedule()
         worker=OneShotTask(build,log_label='Changed native metadata derivation')
-        self.tasks.adopt(worker,completed);worker.start();return True
+        self.tasks.start(worker, completed)
+        return True
 
     def bulk_in_progress(self):
         """Cheap interaction hint only. Never used for save admission."""
@@ -817,7 +826,8 @@ class MetadataController(QObject):
                 self._truth_observed_epoch=epoch;self._truth_error_epoch=None;self._truth_error_progress=None
                 self._truth_observed_progress=progress
             self.schedule()
-        self.tasks.adopt(worker,completed);worker.start();return False
+        self.tasks.start(worker, completed)
+        return False
 
     def _migration_error(self,*,force_truth=False):
         pause_error=self._pause_error()
@@ -976,7 +986,7 @@ class MetadataController(QObject):
             self._commit_background_state({'settings':before},
                 {('settings',key):value for key,value in plan.items()},
                 committed=saved,failed=failed,message=message)
-        self.tasks.adopt(worker,completed);worker.start()
+        self.tasks.start(worker, completed)
 
     @property
     def admission_pending(self):
@@ -1263,7 +1273,7 @@ class MetadataController(QObject):
             reload=getattr(w,'_reload_current_view',None)
             if reload:reload()
             self.schedule()
-        self.tasks.adopt(worker,completed);worker.start()
+        self.tasks.start(worker, completed)
 
     def _promote_alias(self):
         w=self.window;next_plan=w.settings.get(alias_intents.NEXT)
