@@ -76,6 +76,44 @@ class PreparedViews(unittest.TestCase):
         self.assertIn('zed',updated.custom['Only'].filtered)
         self.assertEqual(updated.custom['Only'].revision,0)
 
+    def test_sparse_patch_invalidates_only_projections_containing_a_changed_song(self):
+        views = BrowserViews(self.library, 1, self.rows, ['2', '1'],
+                             {'Only': ['2'], 'Repeats': ['1', '1']}, sort_keys={})
+        only = views.custom['Only']
+        affected = (views.collection, views.native['p'], views.custom['Repeats'])
+        model = TrackModel()
+        key = ('alpha', ('title', False))
+        for projection in (*affected, only):
+            projection.filtered[key] = projection.rows
+            projection.filtered_positions[key] = projection.seats
+            projection.filtered_objects[key] = projection.objects
+        views.patch_rows({})
+        with self.assertRaises(ValueError):
+            views.patch_rows({'1': dict(self.rows['1'], title='Rejected'), 'other': {}})
+        self.assertEqual(views.rows_by_id['1']['title'], 'Zed')
+        for projection in (*affected, only):
+            self.assertEqual(projection.revision, 0)
+        views.patch_rows({'1': dict(self.rows['1'], title='Alpha')})
+        for projection in affected:
+            self.assertEqual(projection.revision, 1)
+            self.assertFalse(projection.filtered)
+            self.assertFalse(projection.filtered_positions)
+            self.assertFalse(projection.filtered_objects)
+        self.assertEqual(only.revision, 0)
+        self.assertIs(only.filtered[key], only.rows)
+        self.assertIs(only.filtered_positions[key], only.seats)
+        self.assertIs(only.filtered_objects[key], only.objects)
+        model.set_projection(views.native['p'])
+        model.set_filter('alpha')
+        model.sort(0)
+        self.assertEqual(len(model._rows), 3)
+        model.query_request = mock.Mock(return_value=True)
+        model.set_projection(only)
+        model.query_request.assert_not_called()
+        self.assertEqual([row['id'] for row in model._rows], ['2'])
+        views.patch_rows(self.rows)
+        self.assertFalse(only.filtered)
+
     def test_native_duplicates_keep_distinct_pins_and_share_only_display_cells(self):
         before = deepcopy(self.library.source_playlist_catalog)
         views = self.prepare()
