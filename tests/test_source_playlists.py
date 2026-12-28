@@ -1,5 +1,6 @@
 """Native playlist source transactions over encrypted synthetic TEMP catalogs."""
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -277,6 +278,37 @@ class SourcePlaylists(unittest.TestCase):
         before=self.database.read_bytes(),writer.xml.read_bytes()
         with self.assertRaises(Exception):writer.apply(request)
         self.assertEqual((self.database.read_bytes(),writer.xml.read_bytes()),before)
+
+    def test_unreadable_archived_xml_preserves_interrupted_playlist_and_evidence(self):
+        request = self.request('rename', identity='1000', name='New')
+
+        def interrupt(phase):
+            if phase == 'xml-published':
+                raise RuntimeError('interrupt')
+
+        with mock.patch.object(store, '_fault', side_effect=interrupt):
+            with self.assertRaisesRegex(RuntimeError, 'interrupt'):
+                self.writer.apply(request)
+
+        journal = self.writer.journal
+        record = json.loads(journal.read_bytes())
+        archive = self.recovery / record['archive']
+        # Reach semantic validation instead of stopping at a digest mismatch.
+        original = archive / 'before.xml'
+        payload = original.read_bytes().replace(b'UTF-8', b'unknown-example')
+        original.write_bytes(payload)
+        record['payload_sha256']['before.xml'] = hashlib.sha256(payload).hexdigest()
+        for path in (journal, archive / 'operation.json'):
+            path.write_text(json.dumps(record), encoding='utf-8')
+
+        files = [self.database, self.writer.xml, journal, *archive.iterdir()]
+        before = {path: path.read_bytes() for path in files}
+        with mock.patch.object(self.writer.lease, '_connect') as connection:
+            with self.assertRaises(RecoveryRequired) as failure:
+                self.writer.recover()
+            connection.assert_not_called()
+        self.assertIsInstance(failure.exception.__cause__, ValueError)
+        self.assertEqual({path: path.read_bytes() for path in files}, before)
 
     def test_corrupt_payload_unknown_xml_and_pilot_scope_block_recovery_before_sql(self):
         request=self.request('rename',identity='1000',name='New')

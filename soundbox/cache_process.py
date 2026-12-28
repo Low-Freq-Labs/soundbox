@@ -152,7 +152,7 @@ class CacheProcess:
                 return None
             except CacheError:
                 raise  # The server retired this failed job; the next nonce is usable.
-            except (EncodingError, TypeError, ValueError, RuntimeError) as exc:
+            except (TypeError, ValueError, RuntimeError) as exc:
                 if isinstance(exc, ProtocolError) and not isinstance(exc, EncodingError):
                     # A failed receive can leave a body/fragment sequence unread.
                     # Never parse an abort reply on that no-longer-aligned pipe.
