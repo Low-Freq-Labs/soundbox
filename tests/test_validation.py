@@ -16,6 +16,22 @@ from scripts.validation_sensitivity import FAULTS, check_detection, mutated_sour
 
 
 class ActualExecutionEvidence(unittest.TestCase):
+    def test_renderer_child_has_private_profile_paths(self):
+        from scripts import check_tests
+        from soundbox import cdj_usb
+
+        with tempfile.TemporaryDirectory() as area:
+            home = Path(area) / 'renderer'
+            probe = Path(area) / 'probe.py'
+            probe.write_text("import json, os\nprint(json.dumps([os.environ[k] for k in "
+                             "('HOME', 'CFFIXED_USER_HOME', 'XDG_CONFIG_HOME', 'SOUNDBOX_CDJ_REFERENCE')]))")
+            with (mock.patch.dict(os.environ, HOME=area, SOUNDBOX_CDJ_REFERENCE=area),
+                  mock.patch.object(cdj_usb, 'renderer_path', return_value=Path(sys.executable)),
+                  mock.patch.object(cdj_usb, 'subprocess', check_tests._renderer_processes(home))):
+                self.assertEqual(cdj_usb.run_renderer(str(probe), area),
+                                 [str(home), str(home), str(home / '.config'), area])
+                self.assertEqual(os.environ['HOME'], area)
+
     def test_worker_identifies_failed_subtest_before_suite_finishes(self):
         import io
         from scripts import check_tests

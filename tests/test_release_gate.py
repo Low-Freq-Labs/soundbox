@@ -120,6 +120,14 @@ class CocoaTestLaunchPolicy(unittest.TestCase):
         execute.assert_not_called()
 
 
+def _copy_renderer_dependencies(source, root):
+    """Keep the real renderer isolation boundary in miniature runner fixtures."""
+    import shutil
+    (root / 'soundbox').mkdir()
+    for name in ('__init__.py', 'cdj_usb.py', 'operation_control.py'):
+        shutil.copyfile(source / 'soundbox' / name, root / 'soundbox' / name)
+
+
 class ParallelRunner(unittest.TestCase):
     def test_real_workers_overlap_with_private_qt_state_and_a_failure_cannot_reuse_green_reports(self):
         import json
@@ -133,6 +141,7 @@ class ParallelRunner(unittest.TestCase):
         source=Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory(prefix='soundbox-runner-contract-') as area:
             root=Path(area);(root/'scripts').mkdir();(root/'tests').mkdir();(root/'ready').mkdir()
+            _copy_renderer_dependencies(source, root)
             for name in ('check_tests.py','test_suites.py','validation_inputs.py','verify_test_reports.py','test-module-costs.json'):
                 shutil.copyfile(source/'scripts'/name,root/'scripts'/name)
             template='''from pathlib import Path
@@ -284,6 +293,7 @@ class FocusedRunner(unittest.TestCase):
         self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
         (self.root/'scripts').mkdir();(self.root/'tests').mkdir()
         source=Path(__file__).resolve().parents[1]
+        _copy_renderer_dependencies(source, self.root)
         shutil.copy2(source/'scripts/check_tests.py',self.root/'scripts/check_tests.py')
         shutil.copy2(source/'scripts/test_suites.py',self.root/'scripts/test_suites.py')
         shutil.copy2(source/'scripts/validation_inputs.py',self.root/'scripts/validation_inputs.py')
