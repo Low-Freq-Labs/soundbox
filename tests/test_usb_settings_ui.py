@@ -106,6 +106,30 @@ class UsbSettingsUI(unittest.TestCase):
         return next((pair,control) for pair,control in self.pages.my_settings.controls.items()
                     if control.isEnabled() and control.count()>1)
 
+    def test_failed_cdj_baseline_blocks_queued_settings(self):
+        import errno
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from desktop.cdj import suspend_cdj_failure
+        from soundbox import cdj_transaction as tx
+
+        mount = self.w._device_coordinator.mounts[self.dev]
+        self.name('Queued')
+        self.assertTrue(self.controller.pending)
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / 'catalog').write_bytes(b'old')
+            session = tx.CdjSession(root, [], token=root.stat().st_dev, volume_uuid='device-uuid')
+            with mock.patch.object(tx, '_hash_file', side_effect=OSError(errno.EIO, 'lost catalog')):
+                with self.assertRaises(OSError) as caught:
+                    tx._check_baseline(session, tx.Change('catalog', tx.digest(b'old'), None))
+        suspend_cdj_failure(self.w, mount, caught.exception)
+        self.controller._not_before = 0
+        self.controller.pump()
+        self.wait(lambda: bool(self.started or any(job['error'] for job in self.controller.pending)))
+        self.assertEqual(self.started, [])
+        self.assertIn('USB mount', self.controller.pending[0]['error'])
+
     def test_first_open_during_profile_replacement_keeps_current_options_and_drafts(self):
         from desktop.usb_preferences import MySettingsEditor
         editor = MySettingsEditor(deferred=True, auto_apply=True)

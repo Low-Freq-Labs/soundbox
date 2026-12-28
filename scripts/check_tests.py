@@ -15,6 +15,7 @@ import time
 import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor,as_completed
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -416,6 +417,18 @@ def main():
     return 0 if ok else 1
 
 
+def _renderer_processes(home: Path):
+    """Isolate implicit CDJ profile lookup without redirecting the test process."""
+    home.mkdir()
+
+    def launch(*args, **kwargs):
+        env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home),
+                   XDG_CONFIG_HOME=str(home / '.config'))
+        return subprocess.Popen(*args, env=env, **kwargs)
+
+    return SimpleNamespace(Popen=launch, TimeoutExpired=subprocess.TimeoutExpired)
+
+
 if __name__ == '__main__':
     require_assertions_enabled()
     _bootstrap_cocoa_test_process()
@@ -431,5 +444,10 @@ if __name__ == '__main__':
         private={kind:str(Path(area)/name) for kind,name in (
             (QStandardPaths.AppDataLocation,'data'),(QStandardPaths.AppLocalDataLocation,'data'),
             (QStandardPaths.CacheLocation,'cache'),(QStandardPaths.AppConfigLocation,'config'))}
-        with mock.patch.object(QStandardPaths,'writableLocation',side_effect=lambda kind:private.get(kind) or original(kind)):
+        from soundbox import cdj_usb
+        with (
+            mock.patch.object(QStandardPaths, 'writableLocation',
+                              side_effect=lambda kind: private.get(kind) or original(kind)),
+            mock.patch.object(cdj_usb, 'subprocess', _renderer_processes(Path(area) / 'cdj-home')),
+        ):
             raise SystemExit(main())

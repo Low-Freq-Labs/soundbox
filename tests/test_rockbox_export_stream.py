@@ -32,6 +32,83 @@ class _ManifestValidator:
 
 
 class RockboxStreamWriterTests(unittest.TestCase):
+    def test_preflight_identity_failure_returns_interruption(self):
+        import errno
+        session = sync.DeviceSession(self.target, [], create=False)
+        error = sync.DestinationWriteError(errno.EIO, 'lost mount')
+        with mock.patch.object(session, 'revalidate', side_effect=error):
+            result = sync.run(self.library, [self.first], self.target, dry_run=False, _session=session)
+        self.assertTrue(result.device_write_interrupted)
+        self.assertFalse(result.publication_complete)
+        self.assertIn('lost mount', result.playlists[0].errors[0])
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_inventory_and_artwork_revalidation_failures_stop(self):
+        import errno
+        original = sync.DeviceSession.revalidate
+        for stage in ('plan', 'artwork', 'resync'):
+            armed = []
+            def revalidate(session):
+                if armed:
+                    raise sync.DestinationWriteError(errno.EIO, 'lost after ' + stage)
+                original(session)
+            owner, name = ((sync.rockbox_config, 'theme_album_art_sides')
+                           if stage == 'artwork' else (sync, 'plan'))
+            operation = getattr(owner, name)
+            def arm(*args, **kwargs):
+                result = operation(*args, **kwargs)
+                armed.append(True)
+                return result
+            with self.subTest(stage=stage), mock.patch.object(owner, name, arm), mock.patch.object(
+                    sync.DeviceSession, 'revalidate', revalidate):
+                if stage == 'resync':
+                    result = sync.resync(self.library, self.target)
+                else:
+                    result = self.run_writer(RockboxExportStream())
+                self.assertTrue(result.device_write_interrupted)
+                self.assertIn('lost after ' + stage, result.playlists[0].errors[0])
+                self.assertFalse(result.publication_complete)
+                self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_copy_failure_survives_cache_discard_failure(self):
+        import errno
+        error = sync.DestinationWriteError(errno.EIO, 'copy offline')
+        with (
+            mock.patch.object(sync.DeviceSession, 'atomic_copy', side_effect=error) as copy,
+            mock.patch.object(self.cache, 'discard', side_effect=sync.RockboxMediaError('discard failed')),
+            mock.patch.object(sync.DeviceSession, 'atomic_write') as write,
+        ):
+            result = self.run_writer(RockboxExportStream(), selected=[self.first, self.second])
+        self.assertTrue(result.device_write_interrupted)
+        self.assertFalse(result.publication_complete)
+        self.assertIn('copy offline', result.playlists[0].errors[0])
+        self.assertTrue(any('discard failed' in e for e in result.playlists[0].errors))
+        copy.assert_called_once()
+        write.assert_not_called()
+
+    def test_manifest_refusal_preserves_other_install(self):
+        first = self.target / 'Playlists/First.m3u8'
+        second = self.target / 'Playlists/Second.m3u8'
+        self._replace_during_manifest_flush(first)
+        installed = second.stat().st_ino, second.read_bytes()
+        first.rename(self.root / 'disputed')
+        retry = self.run_writer(RockboxExportStream(), selected=[self.first, self.second])
+        self.assertTrue(retry.publication_complete, retry.playlists)
+        self.assertEqual((second.stat().st_ino, second.read_bytes()), installed)
+
+    def test_manifest_refusal_does_not_authorize_swapped_name(self):
+        first = self.target / 'Playlists/First.m3u8'
+        second = self.target / 'Playlists/Second.m3u8'
+        self._replace_during_manifest_flush(first)
+        installed = second.stat().st_ino, second.read_bytes()
+        foreign = first.stat().st_ino
+        retry = self.run_writer(RockboxExportStream(), selected=[self.first, self.second])
+        self.assertFalse(retry.publication_complete)
+        self.assertEqual(first.stat().st_ino, foreign)
+        self.assertTrue(any('unowned playlist' in e for e in retry.playlists[0].errors))
+        self.assertTrue(manifest.load(self.target)['files']['/Playlists/Second.m3u8']['owned'])
+        self.assertEqual((second.stat().st_ino, second.read_bytes()), installed)
+
     def test_playlist_arrival_during_flush_survives_and_blocks_success(self):
         import os
         destination = self.target / 'Playlists' / 'First.m3u8'

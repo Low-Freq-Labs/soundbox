@@ -33,6 +33,39 @@ class TestResync(unittest.TestCase):
     def _music(self):
         return sorted(p.name for p in (self.dev / "Music").glob("*/*") if p.is_dir())
 
+    def test_cleanup_manifest_read_failure_retains_new_copy_and_stops_prune(self):
+        from soundbox import sync
+        removed = Playlist('Removed', [], ['a'], pid='1')
+        kept = Playlist('Kept', [], ['b'], pid='2')
+        engine.export_playlists(self._lib(removed, kept), [removed, kept], self.dev, dry_run=False)
+        kept.keys.append('c')
+        load, run = manifest.load, sync.run
+        published = []
+        def publish(*args, **kwargs):
+            report = run(*args, **kwargs)
+            self.assertTrue(report.publication_complete)
+            published.append(report.completed_media)
+            return report
+        def inspect(*args, **kwargs):
+            if published:
+                raise OSError(errno.EIO, 'cleanup manifest unavailable')
+            return load(*args, **kwargs)
+        with (
+            mock.patch.object(manifest, 'load', inspect),
+            mock.patch.object(sync, 'run', publish),
+            mock.patch.object(sync, '_prune_manifest_owned') as prune,
+            mock.patch.object(sync, 'clean_applefiles') as clean,
+        ):
+            report = engine.resync_device(self._lib(kept), self.dev)
+        self.assertTrue(report.device_write_interrupted)
+        self.assertFalse(report.publication_complete)
+        self.assertTrue(report.completed_media)
+        self.assertEqual(published, [report.completed_media])
+        self.assertIn('cleanup manifest unavailable', report.playlists[0].errors[0])
+        prune.assert_not_called()
+        clean.assert_not_called()
+        self.assertIn('1', manifest.load(self.dev)['playlists'])
+
     def _export_orphan(self):
         playlist = Playlist('Removed', [], ['a'], pid='1')
         engine.export_playlists(self._lib(playlist), [playlist], self.dev, dry_run=False)

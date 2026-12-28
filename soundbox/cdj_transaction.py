@@ -6,6 +6,7 @@ recovery is retired after durable commit. Manifest publication is last.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import json
 import io
@@ -20,8 +21,8 @@ import unicodedata
 import uuid
 
 from .cdj_usb import DATABASE_FILES, PROFILE_FILES, CdjReadSession, assert_no_database_journals, _identity,digest
-from .sync import DeviceSession
-from .device_staging import destination_io, destination_write_failed, staged_output
+from .sync import DeviceSession, _destination_stat
+from .device_staging import claim_descriptor, destination_io, destination_write_failed, staged_output
 from .operation_control import (CommittedOperationError, OperationCancelled,
                                 cancellation_disabled, checkpoint, measure_io, phase_progress, record_metric)
 
@@ -68,7 +69,9 @@ class CdjSession(DeviceSession):
             raise ValueError('A verified USB volume identity is required')
         if target_role != 'generic_usb':
             raise ValueError('Unknown CDJ export target role')
-        super().__init__(Path(target), list(sources), create=False, allow_external_roots=True)
+        guard_paths = list(sources)
+        with destination_io(Path(target), 'identity'):
+            super().__init__(Path(target), guard_paths, create=False, allow_external_roots=True)
         if self.mount_identity[0] != token:
             raise ValueError('USB was remounted; prepare the export again')
         self.volume_uuid = volume_uuid
@@ -77,6 +80,7 @@ class CdjSession(DeviceSession):
         self._directory_cache = {}
         self._validate_layout()
 
+    @destination_io(None, 'identity')
     def _validate_layout(self):
         root=self.target.stat()
         root_identity=(root.st_dev,root.st_ino,root.st_mtime_ns,root.st_ctime_ns)
@@ -145,6 +149,7 @@ class CdjSession(DeviceSession):
             parent = actual
         return tuple(result)
 
+    @destination_io(None, 'identity')
     def guard(self, path):
         self.revalidate()
         candidate=Path(path)
@@ -343,11 +348,23 @@ class CdjPlan:
             self.workspace = None
 
 
+def _baseline_hash(path, cancel):
+    with destination_io(path, 'baseline'):
+        return _hash_file(path, cancel)
+
+
+def _free_space(target):
+    with destination_io(target, 'space'):
+        return shutil.disk_usage(target).free
+
+
 def _hash_file(path, cancel=lambda: False, *, stage='cdj_baseline'):
     import hashlib
     digest_value = hashlib.sha256()
     _check_cancel(cancel)
-    with measure_io(stage), path.open('rb') as stream:
+    # Mark a failed destination read before closing the stream can mask it.
+    read = nullcontext() if stage == 'cdj_candidate' else destination_io(path, 'readback')
+    with measure_io(stage), path.open('rb') as stream, read:
         while True:
             _check_cancel(cancel)
             block = stream.read(1024*1024)
@@ -430,8 +447,7 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
         old = None
         if deferred_baseline is not None:
             old=owner['sha256'] if owner else None
-        elif destination.exists():
-            info = destination.lstat()
+        elif (info := _destination_stat(destination)) is not None:
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError('CDJ destination is not a regular file')
             # Hash the affected destination before approval; never infer ownership
@@ -443,7 +459,7 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
             else:
                 # Interrupted, unowned payloads require fresh exact bytes.
                 # FAT/exFAT can preserve the entire stat tuple across writes.
-                old = _hash_file(destination, should_cancel)
+                old = _baseline_hash(destination, should_cancel)
         profile_path = path in ('PIONEER/' + n for n in PROFILE_FILES)
         if path in expected_profile_hashes and old != expected_profile_hashes[path]:
             raise ValueError('USB settings changed during preparation; retry to preserve the current profile')
@@ -470,8 +486,11 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
             continue
         # Removed managed media participates in this same reviewed rollback set.
         destination = session.guard(session.target/path)
-        if deferred_baseline is None and (not destination.is_file() or _hash_file(destination, should_cancel) != owner['sha256']):
-            raise ValueError(f'Removed owned CDJ file changed: {path}')
+        if deferred_baseline is None:
+            info = _destination_stat(destination)
+            if (info is None or not stat.S_ISREG(info.st_mode)
+                    or _baseline_hash(destination, should_cancel) != owner['sha256']):
+                raise ValueError(f'Removed owned CDJ file changed: {path}')
         changes.append(Change(path, owner['sha256'], None))
     last_report = time.monotonic()
     for index, path in enumerate(sorted(removed_files), 1):
@@ -483,10 +502,10 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
                 changes.append(Change(path,owner['sha256'],None,retire=True))
             continue
         destination=session.guard(session.target/path)
-        if destination.exists():
-            if not stat.S_ISREG(destination.lstat().st_mode):
+        if (info := _destination_stat(destination)) is not None:
+            if not stat.S_ISREG(info.st_mode):
                 raise ValueError('Removed CDJ asset is not a regular file')
-            changes.append(Change(path,_hash_file(destination,should_cancel),None,retire=True))
+            changes.append(Change(path,_baseline_hash(destination,should_cancel),None,retire=True))
         now = time.monotonic()
         if now - last_report >= 0.1 or index == len(removed_files):
             phase_progress('CDJ checking removals', index, len(removed_files), path)
@@ -494,7 +513,7 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
     if not source_contracts.keys() <= inventory.keys():
         raise ValueError('Captured CDJ audio is missing from the candidate')
     required = sum(c.size for c in changes if c.new_sha256)
-    if deferred_baseline is None and required + 16*1024*1024 > shutil.disk_usage(session.target).free:
+    if deferred_baseline is None and required + 16*1024*1024 > _free_space(session.target):
         raise ValueError('Insufficient USB free space for the recoverable generation')
     manifest = dict(schema=1, volume_uuid=session.volume_uuid, generation=uuid.uuid4().hex,
                     db_id=db_id, selection=selection, files=inventory, view=view,
@@ -513,10 +532,11 @@ def _json(value):
 
 def _check_baseline(session, change, should_cancel=lambda:False):
     path = session.guard(session.target/change.path)
+    info = _destination_stat(path)
     if change.old_sha256 is None:
-        if path.exists():
+        if info is not None:
             raise ValueError('USB changed after approval; a new destination is occupied')
-    elif not path.is_file() or _hash_file(path,should_cancel) != change.old_sha256:
+    elif info is None or not stat.S_ISREG(info.st_mode) or _baseline_hash(path, should_cancel) != change.old_sha256:
         raise ValueError('USB changed after approval; prepare the export again')
 
 
@@ -547,7 +567,7 @@ def _verify_published(session, relative, expected):
     import hashlib
     with measure_io('cdj_readback'), session.parent_fd(session.target/relative) as (parent, name):
         descriptor=os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        try:
+        with claim_descriptor(descriptor):
             before=os.fstat(descriptor)
             if not stat.S_ISREG(before.st_mode) or before.st_size!=expected['size']:
                 raise ValueError('Published CDJ asset size/type failed readback: '+relative)
@@ -568,8 +588,6 @@ def _verify_published(session, relative, expected):
                     or checksum.hexdigest()!=expected['sha256']):
                 raise ValueError('Published CDJ asset failed readback: '+relative)
             record_metric('cdj_readback_bytes',before.st_size)
-        finally:
-            os.close(descriptor)
 
 
 def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=()):
@@ -587,9 +605,10 @@ def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=(
         raise ValueError('USB manifest changed after approval')
     if plan.deferred_predecessor:
         required=sum(change.size for change in plan.changes if change.new_sha256)
-        if required+16*1024*1024>shutil.disk_usage(session.target).free:
+        if required+16*1024*1024>_free_space(session.target):
             raise ValueError('Insufficient USB free space for the admitted export addition')
-    assert_no_database_journals(session.target,session.mount_identity[0])
+    with destination_io(session.target, 'baseline'):
+        assert_no_database_journals(session.target,session.mount_identity[0])
     for path,expected in plan.setup_profile_hashes:
         if path not in {'PIONEER/'+name for name in PROFILE_FILES}:
             raise ValueError('Invalid setup-only player profile precondition')
@@ -610,19 +629,22 @@ def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=(
         if now-checked_at>=0.1 or index+1==len(plan.changes):
             phase_progress('CDJ checking',index+1,len(plan.changes),change.path)
             checked_at=now
-    if not plan.requires_commit:
+    # A partial receipt names a specific generation. Even a byte-identical
+    # subset must verify its assets and publish that generation before ACK.
+    if not plan.requires_commit and not verify_assets:
         record_metric('cdj_preflight_elapsed_ns',time.perf_counter_ns()-preflight_started)
         return plan.manifest
     for path in DATABASE_FILES:
         if path in plan.manifest['files'] and not any(c.path==path for c in plan.changes):
-            if _hash_file(session.guard(session.target/path),should_cancel)!=plan.manifest['files'][path]['sha256']:
+            if _baseline_hash(session.guard(session.target/path),should_cancel)!=plan.manifest['files'][path]['sha256']:
                 raise ValueError('USB library changed during preparation; retry the update')
     record_metric('cdj_preflight_elapsed_ns',time.perf_counter_ns()-preflight_started)
     verify_assets=set(verify_assets)
     changed_assets={change.path for change in plan.changes if change.new_sha256}
     for path in sorted(verify_assets-changed_assets):
         _check_cancel(should_cancel, 'CDJ retained media readback cancelled')
-        _verify_published(session,path,plan.manifest['files'][path])
+        with destination_io(session.target / path, 'asset_readback'):
+            _verify_published(session,path,plan.manifest['files'][path])
     transaction = '.soundbox-cdj/transactions/'+plan.manifest['generation']
     journal = dict(schema=1, volume_uuid=plan.volume_uuid, mount_identity=list(plan.mount_identity),
                    transaction=transaction, state='executing',
@@ -911,10 +933,15 @@ def reusable_proof(session,recovery_root):
     if raw is None or recovery_root is None:return {}
     try:
         proof=json.loads(raw)
-        if proof.get('schema')!=1 or proof.get('volume_uuid')!=session.volume_uuid:return {}
+        if not isinstance(proof, dict) or proof.get('schema')!=1 or proof.get('volume_uuid')!=session.volume_uuid:
+            return {}
         receipt=_receipt_path(recovery_root,session.volume_uuid,proof['generation'])
         if json.loads(receipt.with_suffix('.reusable.json').read_bytes())!=proof:return {}
-        old=session.read_optional(MANIFEST,limit=8*1024*1024)
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    # Local proof is optional. Failure to read the live predecessor is terminal.
+    old = session.read_optional(MANIFEST, limit=8*1024*1024)
+    try:
         if proof['old_manifest'] != (old.decode() if old else None):
             if not old:
                 return {}

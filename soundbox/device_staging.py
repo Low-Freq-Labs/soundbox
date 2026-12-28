@@ -19,8 +19,10 @@ from .operation_control import cancellation_enabled, checkpoint, measure_io, rec
 @contextmanager
 def open_parent(
     root: Path, identity: tuple[int, int], relative: Path, *, create: bool = False,
+    observe: Callable[[Path, str], ContextManager[None]] | None = None,
 ) -> Iterator[tuple[int, str]]:
     """Walk only real directories on the pinned filesystem, without path reopens."""
+    observe = observe or destination_io
     if relative.is_absolute() or not relative.parts or '..' in relative.parts:
         raise RuntimeError('Invalid device publication path')
     fd = os.open(root, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
@@ -39,13 +41,13 @@ def open_parent(
                 dir_fd=fd)
             # A failed close can still release the number for another thread.
             previous, fd = fd, child
-            with destination_io(root, 'close'):
+            with observe(root, 'close'):
                 os.close(previous)
             if os.fstat(fd).st_dev != identity[0]:
                 raise RuntimeError('Device publication crosses the mount boundary')
         yield fd, relative.name
     finally:
-        with destination_io(root, 'close'):
+        with observe(root, 'close'):
             os.close(fd)
 
 

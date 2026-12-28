@@ -28,7 +28,7 @@ from contextlib import ExitStack, contextmanager
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, TypedDict, cast
+from typing import Callable, ContextManager, Iterator, TypedDict, cast
 
 from . import artencode
 from . import playlists as pl_mod
@@ -243,11 +243,16 @@ class DeviceSession:
         if create:
             assert_target_safe(requested, sources)
             requested.mkdir(parents=True, exist_ok=True)
-        elif not requested.is_dir():
+        # This session also pins local recovery directories. Only callers
+        # admitting a mounted destination may classify these reads as USB I/O.
+        try:
+            self.target = requested.resolve(strict=True)
+            assert_target_safe(self.target, sources)
+            stat = self.target.stat()
+        except FileNotFoundError as error:
+            raise RuntimeError(f"Device target is no longer mounted: {requested}") from error
+        if not stat_mod.S_ISDIR(stat.st_mode):
             raise RuntimeError(f"Device target is no longer mounted: {requested}")
-        self.target = requested.resolve(strict=True)
-        assert_target_safe(self.target, sources)
-        stat = self.target.stat()
         self._device = stat.st_dev
         self._inode = stat.st_ino
 
@@ -256,14 +261,18 @@ class DeviceSession:
         """Pinned filesystem/inode identity used across plan/confirm/commit."""
         return self._device, self._inode
 
-    @destination_io(None, 'identity')
+    @staticmethod
+    def _observe(path: Path, stage: str) -> ContextManager[None]:
+        return destination_io(path, stage)
+
     def revalidate(self) -> None:
-        current = self.target.resolve(strict=True)
-        stat = current.stat()
-        if (current != self.target or stat.st_dev != self._device
-                or stat.st_ino != self._inode):
-            raise RuntimeError(
-                f"Device target changed or was remounted: {self.target}")
+        with self._observe(self.target, 'identity'):
+            current = self.target.resolve(strict=True)
+            stat = current.stat()
+            if (current != self.target or stat.st_dev != self._device
+                    or stat.st_ino != self._inode):
+                raise RuntimeError(
+                    f"Device target changed or was remounted: {self.target}")
 
     def guard(self, path: Path) -> Path:
         self.revalidate()
@@ -283,7 +292,7 @@ class DeviceSession:
                 f"{candidate}")
         # New leaves and parents can be absent. All other lookup failures
         # must reach the transaction before it attempts another device write.
-        with destination_io(candidate, 'identity'):
+        with self._observe(candidate, 'identity'):
             effective_candidate = Path(os.path.realpath(candidate, strict=os.path.ALLOW_MISSING))
         if not effective_candidate.is_relative_to(self.target):
             raise RuntimeError(
@@ -302,7 +311,7 @@ class DeviceSession:
     def parent_fd(self, path: Path, *, create: bool = False) -> Iterator[tuple[int, str]]:
         target = self.guard(path)
         relative = target.relative_to(self.target)
-        with open_parent(self.target, self.mount_identity, relative, create=create) as parent:
+        with open_parent(self.target, self.mount_identity, relative, create=create, observe=self._observe) as parent:
             self.revalidate()
             yield parent
 
@@ -1276,43 +1285,45 @@ def run(
             if not concise_playlists and target_present:
                 marker = _destination_stat(target / '.rockbox')
                 concise_playlists = marker is not None and stat_mod.S_ISDIR(marker.st_mode)
+        resume = _extension_stream.resume_snapshot() if _extension_stream is not None else None
+        if concise_playlists:
+            from .playlist_names import unique_playlist_names
+            unique_playlist_names(playlist.name for playlist in selected)
+        guard_paths = list(source_paths(lib))
+        assert_target_safe(target, guard_paths)
+        session = _session
+        if session is not None:
+            session.revalidate()
+            if target != session.target:
+                raise RuntimeError("Export target differs from the captured device")
+        elif target_present:
+            with destination_io(target, 'identity'):
+                session = DeviceSession(target, guard_paths, create=False)
+        with destination_io(target, 'manifest'):
+            if session is not None and manifest.has_composite_ownership(target, session=session):
+                raise RuntimeError(
+                    "This device uses SoundBox composite dual-library ownership; "
+                    "the Rockbox-only exporter is disabled for it.")
+
+            # A missing explicit export folder has no prior device metadata. Never
+            # adopt a root that appears while this source-only plan is being built.
+            if resume is not None:
+                expected_manifest_payload = resume.manifest_payload
+                expected_manifest_absent = False
+            if _extension_stream is not None and expected_manifest_payload is None and not expected_manifest_absent:
+                expected_manifest_payload = manifest.read_device_manifest(target, session=session) if session is not None else None
+                expected_manifest_absent = expected_manifest_payload is None
+            if expected_manifest_payload is not None or expected_manifest_absent:
+                manifest_predecessor_payload = expected_manifest_payload
+                previous_manifest = _captured_export_manifest(target, session,
+                    expected_payload=expected_manifest_payload, expected_absent=expected_manifest_absent)
+            else:
+                manifest_predecessor_payload = (manifest.read_device_manifest(target, session=session)
+                                                if session is not None else None)
+                previous_manifest = manifest.parse(manifest_predecessor_payload)
     except DestinationWriteError as error:
         report.interrupt_device(error, 'preflight')
         return report
-    resume = _extension_stream.resume_snapshot() if _extension_stream is not None else None
-    if concise_playlists:
-        from .playlist_names import unique_playlist_names
-        unique_playlist_names(playlist.name for playlist in selected)
-    guard_paths = list(source_paths(lib))
-    assert_target_safe(target, guard_paths)
-    session = _session
-    if session is not None:
-        session.revalidate()
-        if target != session.target:
-            raise RuntimeError("Export target differs from the captured device")
-    elif target_present:
-        session = DeviceSession(target, guard_paths, create=False)
-    if session is not None and manifest.has_composite_ownership(target, session=session):
-        raise RuntimeError(
-            "This device uses SoundBox composite dual-library ownership; "
-            "the Rockbox-only exporter is disabled for it.")
-
-    # A missing explicit export folder has no prior device metadata. Never
-    # adopt a root that appears while this source-only plan is being built.
-    if resume is not None:
-        expected_manifest_payload = resume.manifest_payload
-        expected_manifest_absent = False
-    if _extension_stream is not None and expected_manifest_payload is None and not expected_manifest_absent:
-        expected_manifest_payload = manifest.read_device_manifest(target, session=session) if session is not None else None
-        expected_manifest_absent = expected_manifest_payload is None
-    if expected_manifest_payload is not None or expected_manifest_absent:
-        manifest_predecessor_payload = expected_manifest_payload
-        previous_manifest = _captured_export_manifest(target, session,
-            expected_payload=expected_manifest_payload, expected_absent=expected_manifest_absent)
-    else:
-        manifest_predecessor_payload = (manifest.read_device_manifest(target, session=session)
-                                        if session is not None else None)
-        previous_manifest = manifest.parse(manifest_predecessor_payload)
     manifest_precondition: _ManifestPrecondition = (dict(expected_payload=manifest_predecessor_payload)
                              if _extension_stream is not None else {})
 
@@ -1345,33 +1356,33 @@ def run(
         artwork_validators = dict(resume.artwork_validators)
         input_validators = list(resume.input_validators)
     assert_target_safe(target, [pf.canonical_source for pf in files.values()])
-    if session is not None:
-        session.revalidate()
-    elif not dry_run:
-        if validate_inputs is not None:
-            validate_inputs()
-        try:
+    try:
+        if session is not None:
+            session.revalidate()
+        elif not dry_run:
+            if validate_inputs is not None:
+                validate_inputs()
             if _destination_stat(target) is not None:
                 raise RuntimeError(f"Device target appeared during export planning: {target}")
-        except DestinationWriteError as error:
-            report.interrupt_device(error, 'preflight')
-            return report
-        session = DeviceSession(
-            requested_target,
-            [*guard_paths, *[path for pf in files.values()
-             for path in (pf.canonical_source, pf.source)]],
-            require_absent=True, expected_target=target)
-        validate_inputs = None  # The one admission check preceded root creation.
-    managed_files = {
-        str(path): dict(row)
-        for path, row in (previous_manifest.get("files") or {}).items()
-        if isinstance(row, dict)
-    }
-    retained_art_sides = _artwork_sides(managed_files)
-    if session is not None:
-        retained_art_sides.update(
-            rockbox_config.theme_album_art_sides(target, session=session))
-        session.revalidate()
+            session = DeviceSession(
+                requested_target,
+                [*guard_paths, *[path for pf in files.values()
+                 for path in (pf.canonical_source, pf.source)]],
+                require_absent=True, expected_target=target)
+            validate_inputs = None  # The one admission check preceded root creation.
+        managed_files = {
+            str(path): dict(row)
+            for path, row in (previous_manifest.get("files") or {}).items()
+            if isinstance(row, dict)
+        }
+        retained_art_sides = _artwork_sides(managed_files)
+        if session is not None:
+            retained_art_sides.update(
+                rockbox_config.theme_album_art_sides(target, session=session))
+            session.revalidate()
+    except DestinationWriteError as error:
+        report.interrupt_device(error, 'preflight')
+        return report
     exact_art_sides = tuple(sorted(retained_art_sides, reverse=True))
     selected_keys = {manifest.playlist_key(pl) for pl in selected}
     requested_keys = set(selected_keys) if resume is None else set()
@@ -1709,8 +1720,13 @@ def run(
             # Preserve completed files, but stop work and suppress cleanup.
             break
         finally:
-            staged.close()
             pf.source = original_source
+            try:
+                staged.close()
+            except (OSError, RockboxMediaError) as cleanup_error:
+                if not destination_failed:
+                    raise
+                global_errors[-1] += f"; local staging cleanup failed: {cleanup_error}"
         if not dry_run and device_path not in conflicts:
             try:
                 directory = _destination_stat(tgt.parent)
@@ -1744,7 +1760,7 @@ def run(
             str(managed_files[path]['sha256']), str(managed_files[path]['source']))
             for path in sorted(copied_paths | already) if path in managed_files)
 
-    def stopped_report() -> SyncReport:
+    def remember_installations() -> None:
         # A later claim conflict can stop the batch after a sibling installed.
         if published_new and session is not None and rockbox_media_cache is not None:
             from .transaction_outcome import record_outcome
@@ -1752,6 +1768,9 @@ def run(
             record_outcome(session, recovery, 'recovery required',
                            local_root=rockbox_media_cache.root, local_only=True,
                            published_playlists={**prior, **published_new}, playlist_volume_uuid=volume_uuid)
+
+    def stopped_report() -> SyncReport:
+        remember_installations()
         report.cancelled = cancelled
         report.written_dirs = written_dirs
         report.playlists = [PlaylistReport(name=plist.display_path,
@@ -2068,6 +2087,7 @@ def run(
         except (OSError, manifest.ManifestPublicationConflict) as exc:
             if destination_write_failed(exc):
                 return interrupted_report(exc)
+            remember_installations()
             if report.playlists:
                 report.playlists[0].errors.append(
                     f"ERROR writing SoundBox manifest: {exc}")
@@ -2290,18 +2310,26 @@ def resync(
 
     NOTE: this trusts the manifest — it won't re-copy a file you manually deleted off
     the device (all rekordbox-driven edits are handled). Full re-verify isn't the goal."""
-    target = Path(target).expanduser().resolve()
+    requested = Path(target).expanduser()
     sources = list(source_paths(lib))
-    assert_target_safe(target, sources)
-    session = DeviceSession(target, sources, create=False)
-    if manifest.has_composite_ownership(target, session=session):
-        raise RuntimeError(
-            "This device uses SoundBox composite dual-library ownership; "
-            "the Rockbox-only exporter is disabled for it.")
-    m = (_captured_export_manifest(target, session,
-        expected_payload=expected_manifest_payload, expected_absent=expected_manifest_absent)
-        if expected_manifest_payload is not None or expected_manifest_absent else
-        manifest.load(target, session=session))
+    try:
+        with destination_io(requested, 'identity'):
+            target = Path(os.path.realpath(requested, strict=os.path.ALLOW_MISSING))
+        assert_target_safe(target, sources)
+        with destination_io(target, 'manifest'):
+            session = DeviceSession(target, sources, create=False)
+            if manifest.has_composite_ownership(target, session=session):
+                raise RuntimeError(
+                    "This device uses SoundBox composite dual-library ownership; "
+                    "the Rockbox-only exporter is disabled for it.")
+            m = (_captured_export_manifest(target, session,
+                expected_payload=expected_manifest_payload, expected_absent=expected_manifest_absent)
+                if expected_manifest_payload is not None or expected_manifest_absent else
+                manifest.load(target, session=session))
+    except DestinationWriteError as error:
+        report = SyncReport(dry_run=False)
+        report.interrupt_device(error, 'preflight')
+        return report
     prev = m.get("playlists", {})
     by_key = manifest.current_playlists_by_key(lib, extra)
 
@@ -2361,12 +2389,12 @@ def resync(
         if key in drifted_keys:
             changed_folders.update(path.rsplit('/', 1)[0] for path in desired_paths)
     to_export = [p for p in wanted if manifest.playlist_key(p) in drifted_keys]
-    session.revalidate()
     # The writer may resume an exact replacement. All other rows, including
     # removals, need clear claims before a changed sibling can publish.
     replacing = {manifest.playlist_key(playlist) for playlist in to_export}
     retained = [Path(path.lstrip('/')) for path, key in prior_playlists.items() if key not in replacing]
     try:
+        session.revalidate()
         require_clear_claims(session, retained, replacement_claim, retirement_claim)
         require_sync_inventory(session, prior_files, {manifest.playlist_key(p) for p in wanted},
                                replacing, files.keys(), changed_folders)
@@ -2418,20 +2446,20 @@ def resync(
 
     # 4) Forget playlists that no longer exist in rekordbox.
     if not stopped:
-        mm = manifest.load(target, session=session)
-        for k in removed_keys:
-            mm["playlists"].pop(k, None)
-        for row in (mm.get("files") or {}).values():
-            row["playlists"] = [
-                key for key in (row.get("playlists") or [])
-                if key not in removed_keys
-            ]
-        rows = mm.setdefault("files", {})
-        media_prune = media_prune or any(
-            not row.get("playlists") and row.get("kind") in {"track", "artwork"}
-            for row in rows.values())
         try:
             with destination_io(target, 'retirement'):
+                mm = manifest.load(target, session=session)
+                for k in removed_keys:
+                    mm["playlists"].pop(k, None)
+                for row in (mm.get("files") or {}).values():
+                    row["playlists"] = [
+                        key for key in (row.get("playlists") or [])
+                        if key not in removed_keys
+                    ]
+                rows = mm.setdefault("files", {})
+                media_prune = media_prune or any(
+                    not row.get("playlists") and row.get("kind") in {"track", "artwork"}
+                    for row in rows.values())
                 _prune_manifest_owned(session, rows, media=media_prune)
                 session.revalidate()
                 manifest.save(target, mm, session=session)

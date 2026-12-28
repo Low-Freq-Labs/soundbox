@@ -115,6 +115,10 @@ Transactions retain an affected-file journal on the USB and a matching compact
 Mac receipt. The manifest publishes last. Recovery restores only owned affected
 objects or preserves ambiguity; it cannot roll back over a later coherent native
 export. Unknown journals and changed baselines stop writes.
+A device I/O failure while checking the CDJ baseline suspends queued settings
+writes on that attachment. Local candidate failures leave the attachment usable.
+Partial exports verify retained assets and publish the generation named in
+the receipt even when the selected subset has identical content.
 
 USB tabs expose Overview, Playlists, Category, Sort, Column, Color and My Settings.
 Opening the USB browser starts preparing My Settings in short GUI turns.
@@ -461,7 +465,9 @@ requires an unused name. For an owned repair, the writer checks the prior
 file through the pinned parent immediately before replacement. Another
 writer can still change that name between the check and the rename.
 
-SoundBox can reuse an earlier new playlist from the interrupted batch when the volume, prior
+If the final ownership check rejects a manifest, SoundBox keeps local evidence
+of installations when a media cache is configured. A disputed file remains
+protected. SoundBox can reuse an unaffected playlist when the volume, prior
 manifest, playlist identity, file identity and fresh contents agree with
 its local record. A volume UUID lets SoundBox find a new playlist receipt
 after the same device returns at a different mount path. Older receipts
