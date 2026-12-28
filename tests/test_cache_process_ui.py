@@ -163,7 +163,7 @@ class CacheDesktopLifetime(unittest.TestCase):
                 host._set_status_text = mock.Mock()
                 host._save_state = mock.Mock(return_value=True)
                 host._state_committer = mock.Mock(deferred_save=True)
-                host.tag_controller = mock.Mock()
+                host.tag_controller = mock.Mock(busy=False, checking=False, state_commit_owned=False)
                 host.grid_controller = mock.Mock()
                 host.usb_setup_controller = mock.Mock()
                 host.player_bar = mock.Mock()

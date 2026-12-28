@@ -511,6 +511,70 @@ class QtStateCommits(unittest.TestCase):
         self.assertEqual(saved['columns_state'], 'Retired')
         return w
 
+    def test_preference_changed_while_joining_helper_is_saved_before_completion(self):
+        from PySide6.QtCore import QObject, Signal
+
+        class Resize(QObject):
+            changed = Signal()
+
+        w = self.window
+        w._shutting_down = w._shutdown_waiting = True
+        w._state_committer = self.committer
+        w._settings_dirty_keys = set()
+        w._set_status_text = mock.Mock()
+        resize = Resize()
+        observed = threading.Event()
+
+        def update():
+            w.settings['sidebar_width'] = 337
+            MainWindow._schedule_settings_save(w, 'sidebar_width')
+            observed.set()
+
+        def close():
+            resize.changed.emit()
+            if not observed.wait(2):
+                raise ValueError('GUI delivery stopped')
+
+        resize.changed.connect(update, Qt.QueuedConnection)
+        w._cache_process = mock.Mock()
+        w._cache_process.close.side_effect = close
+        MainWindow._finish_shutdown(w)
+        self.assertTrue(observed.is_set())
+        self.assertTrue(w._shutdown_complete)
+        self.assertFalse(w._settings_dirty_keys)
+        self.assertEqual(read_state(w._state_repository.path)['settings']['sidebar_width'], 337)
+
+    def test_helper_retry_requires_deferred_full_save_before_completion(self):
+        w = self.window
+        w._shutting_down = w._shutdown_waiting = True
+        w._state_committer = self.committer
+        w._set_status_text = mock.Mock()
+        w._cache_process = mock.Mock()
+        w._cache_process.close.side_effect = [ValueError('close failed'), None]
+        w.player_bar = mock.Mock()
+        w.titles['song'] = 'Unsaved edit'
+        self.committer.defer_save()
+        with mock.patch.object(w, '_save_state', return_value=False) as save:
+            self.assertIs(MainWindow._finish_shutdown(w), False)
+            self.assertIs(MainWindow.shutdown(w), False)
+            self.assertEqual(save.call_count, 2)
+            w._cache_process.close.assert_not_called()
+            self.assertIn('NOT saved', w._set_status_text.call_args.args[0])
+        self.assertTrue(self.committer.deferred_save)
+        self.assertFalse(w._shutdown_waiting)
+        self.assertFalse(getattr(w, '_shutdown_complete', False))
+        with self.assertLogs('soundbox', level='ERROR'):
+            self.assertIs(MainWindow.shutdown(w), False)
+        self.assertFalse(getattr(w, '_shutdown_complete', False))
+        self.assertEqual(w._cache_process.close.call_count, 1)
+        MainWindow.shutdown(w)
+        self.assertTrue(w._shutdown_complete)
+        self.assertFalse(self.committer.deferred_save)
+        saved = read_state(w._state_repository.path)
+        self.assertEqual(saved['title_overrides']['song'], 'Unsaved edit')
+        self.assertEqual(w._cache_process.close.call_count, 2)
+        w.player_bar.shutdown.assert_called_once()
+
     def test_helper_retry_flushes_failed_preferences_without_another_gesture(self):
         w = self.fail_helper_and_preference_shutdown()
         error = self.committer.preferences_error
@@ -518,6 +582,10 @@ class QtStateCommits(unittest.TestCase):
             self.assertIs(MainWindow.shutdown(w), False)
         self.assertIs(self.committer.preferences_error, error)
         self.assertTrue(self.committer.preferences_pending)
+        with self.assertLogs('soundbox', level='ERROR'):
+            self.assertIs(MainWindow.shutdown(w), False)
+        self.assertFalse(getattr(w, '_shutdown_complete', False))
+        self.assertEqual(w._cache_process.close.call_count, 1)
         MainWindow.shutdown(w)
         self.assertTrue(w._shutdown_complete)
         self.assertFalse(self.committer.preferences_pending)
@@ -532,6 +600,10 @@ class QtStateCommits(unittest.TestCase):
         w = self.fail_helper_and_preference_shutdown()
         w.settings['sidebar_width'] = 337
         w._settings_dirty_keys.add('sidebar_width')
+        with self.assertLogs('soundbox', level='ERROR'):
+            self.assertIs(MainWindow.shutdown(w), False)
+        self.assertFalse(getattr(w, '_shutdown_complete', False))
+        self.assertEqual(w._cache_process.close.call_count, 1)
         MainWindow.shutdown(w)
         self.assertTrue(w._shutdown_complete)
         self.assertFalse(self.committer.preferences_pending)

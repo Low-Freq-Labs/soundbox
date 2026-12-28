@@ -255,6 +255,57 @@ startup.prepared.close.assert_called_once_with()
 assert startup.window is None
 """)
 
+    def test_hidden_quit_waits_for_saves_and_requires_helper_retirement(self):
+        with tempfile.TemporaryDirectory(prefix='soundbox-hidden-quit-') as area:
+            self.probe("""
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+from PySide6.QtCore import QStandardPaths
+from PySide6.QtWidgets import QApplication
+QStandardPaths.setTestModeEnabled(True)
+from desktop.startup import Startup
+from scripts.benchmark_startup import prepare
+root = Path(sys.argv[1])
+prepare(root, None, 40)
+app = QApplication([])
+events = []
+
+def quit_before_restore(self):
+    w = self.window
+    assert not w._window_preparation_complete and not w.isVisible()
+    close = w._cache_process.close
+    def attempt_close():
+        events.append('helper')
+        if events.count('helper') < 3:
+            raise ValueError('helper refused')
+        close()
+    w._cache_process.close = attempt_close
+    w.player_bar.shutdown = Mock(wraps=w.player_bar.shutdown)
+    app.aboutToQuit.connect(lambda: events.append('quit'))
+    events.append('pending')
+    w._state_maintenance = True
+    app.quit()
+    w._state_maintenance = w._quit_after_maintenance = False
+    for n in range(3):
+        events.append(n)
+        app.quit()
+
+Startup._restore_library = quit_before_restore
+startup = Startup(app, isolated_dir=root)
+startup.start()
+app.exec()
+w = startup.window
+observed = list(events)
+if not getattr(w, '_shutdown_complete', False):
+    for _ in range(3):
+        w.shutdown()
+assert observed == ['pending', 0, 'helper', 1, 'helper', 2, 'helper', 'quit'], observed
+assert w._shutdown_complete and not w._window_preparation_complete and not w.isVisible()
+w.player_bar.shutdown.assert_called_once()
+assert w._cache_process.process.poll() is not None
+""", area)
+
     def test_required_join_runs_once_off_gui_for_refusal_before_or_after_launch(self):
         self.probe("""
 import threading, time
@@ -269,12 +320,16 @@ gui = threading.get_ident()
 for launched in (False, True):
     calls, ticks = [], []
     completed = threading.Event()
+    threads = []
     def close():
         calls.append(threading.get_ident())
+        if not launched:
+            threads.append(threading.current_thread())
         time.sleep(.05)
         completed.set()
     def refuse(worker):
         if launched:
+            threads.append(worker)
             original(worker)
         raise RuntimeError('launch refused')
     timer = QTimer()
@@ -283,6 +338,12 @@ for launched in (False, True):
     with patch.object(_Preparation, 'start', refuse):
         join_cleanup(app, close)
         assert completed.is_set()
+        thread, = threads
+        if launched:
+            from shiboken6 import isValid
+            assert not isValid(thread) or thread.wait(0)
+        else:
+            assert not thread.is_alive()
     timer.stop()
     assert len(calls) == 1 and calls[0] != gui, calls
     assert len(ticks) > 1, ticks

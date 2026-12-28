@@ -796,13 +796,16 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._finish_window_preparation()
         if startup is not None:
             startup.claim(data_dir)
+        # Hidden startup can receive Quit before either queued preparation phase.
+        self._application_event_filter_app = QApplication.instance()
+        self._application_event_filter_app.installEventFilter(self)
 
     def _finish_window_preparation(self):
         """Complete hidden controls before Startup reveals the window."""
         if self._window_preparation_complete or self._shutting_down:
             return
         # Settings must be ready before the first visible frame. Construct its
-        # controls before installing the application-wide input filter too.
+        # controls before enabling application-wide input routing too.
         self._ensure_settings_page()
         if (not self._isolated and not QStandardPaths.isTestModeEnabled()
                 and self.providers.connections is not None):
@@ -814,11 +817,6 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         # filesystem walk. Legacy records use one strict indexed migration.
         QTimer.singleShot(0, self._repair_import_locations)
         self.table.setFocus()  # open browsing (transport keys, arrows), not typing
-        # Startup geometry/style restoration emits thousands of child events.
-        # Input routing begins once construction is complete; the native host's
-        # own geometry filter remains active throughout initialization.
-        self._application_event_filter_app = QApplication.instance()
-        self._application_event_filter_app.installEventFilter(self)
         self._window_preparation_complete = True
 
     # Export caches read their indexes only when a detected target needs them.
@@ -1854,6 +1852,21 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         # constructing a page. Only input, browser geometry and quit belong here.
         if event_type not in _WINDOW_EVENT_TYPES:
             return super().eventFilter(obj, ev)
+        if event_type == QEvent.Quit and obj is QApplication.instance():
+            if getattr(self, '_shutdown_waiting', False) or self._defer_quit_for_saves(auto_close=True):
+                ev.ignore()
+                return True
+            # Qt normally asks visible windows to close. Hidden startup windows
+            # have no closeEvent, and aboutToQuit is too late to veto exit.
+            owns_quit = obj is vars(self).get('_application_event_filter_app')
+            if owns_quit and not self.isVisible() and self.shutdown() is False:
+                ev.ignore()
+                return True
+            return super().eventFilter(obj, ev)
+        # Keep only quit admission active while shutdown dispatches callbacks.
+        if (not getattr(self, '_window_preparation_complete', True)
+                or getattr(self, '_shutdown_waiting', False) or getattr(self, '_shutting_down', False)):
+            return super().eventFilter(obj, ev)
         if event_type in (QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.MouseButtonDblClick,
                           QEvent.Wheel, QEvent.ApplicationDeactivate, QEvent.ApplicationActivate):
             if vars(self).get('_typed_search') is not None and (
@@ -1873,10 +1886,6 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 tags_button.dismiss_outside(ev.globalPosition().toPoint())
             elif event_type == QEvent.ApplicationDeactivate:
                 tags_button.popup.close()
-        if obj is QApplication.instance() and event_type == QEvent.Quit:
-            if getattr(self,'_shutdown_waiting',False) or self._defer_quit_for_saves(auto_close=True):
-                ev.ignore()
-                return True
         usb_pages = vars(self).get('usb_device_pages')
         if (event_type in (QEvent.Resize, QEvent.Show)
                 and getattr(self, '_browser_columns_shown', False)
@@ -12726,12 +12735,6 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._shutdown_waiting = True
         if hasattr(self, 'my_tags'):
             self.my_tags.popup.close()
-        # Shutdown dispatches events while workers drain. Stop observing the
-        # entire application before child widgets or their wrappers retire;
-        # deleteLater may otherwise leave this stopped window installed.
-        application = vars(self).pop('_application_event_filter_app', None)
-        if application is not None:
-            application.removeEventFilter(self)
         usb_pages = vars(self).get('usb_device_pages')
         if usb_pages is not None:
             usb_pages._remember_view()
@@ -12878,41 +12881,56 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
 
     def _finish_shutdown(self):
         retry = '_pending_helper_closes' in vars(self)
-        joined = MainWindow._close_library_processes(self)
+        # A deferred verified checkpoint may need the cache helper to rebuild
+        # the paired presentation. Closing that helper disables preparation.
+        saved = MainWindow._flush_shutdown_saves(self, retry=retry)
+        joined = saved and MainWindow._close_library_processes(self)
         if not retry:
             MainWindow._finish_window_resources(self)
-        elif not MainWindow._retry_shutdown_preferences(self):
-            # An empty list means only the preference retry remains.
-            vars(self).setdefault('_pending_helper_closes', [])
-            self._shutdown_waiting = False
-            self._set_status_text('Preferences NOT saved — check space/permissions and retry', force=True)
-            return False
+        # Joining workers dispatches queued GUI callbacks after the initial flush.
+        if joined and getattr(self, '_settings_dirty_keys', None):
+            saved = MainWindow._flush_shutdown_saves(self, retry=True)
+            if not saved:
+                self._pending_helper_closes = []
         self._shutdown_waiting = False
+        if not saved:
+            # None leaves the full set of helpers available for the retry.
+            vars(self).setdefault('_pending_helper_closes', None)
+            self._set_status_text('Library NOT saved — check available space/permissions and retry', force=True)
+            return False
         if not joined:
             self._set_status_text('Library helper shutdown failed. Close again to retry.', force=True)
             return False
         self._shutdown_complete = True
+        application = vars(self).pop('_application_event_filter_app', None)
+        if application is not None:
+            application.removeEventFilter(self)
 
-    def _retry_shutdown_preferences(self):
-        # Retry the previous batch before admitting changes made while the
-        # window stayed open. Admission can replace a stale preference epoch.
+    def _flush_shutdown_saves(self, *, retry):
+        # Resolve retained leaves before fresh admission can replace their epoch.
         committer = getattr(self, '_state_committer', None)
-        if committer is not None and committer.preferences_pending:
+        if retry and committer is not None and committer.preferences_pending:
             if not committer.flush_preferences(retry=True):
                 return False
-        if not getattr(self, '_settings_dirty_keys', None):
-            return True
-        if not MainWindow._flush_settings_preferences(self):
-            return False
-        return self._state_committer.flush_preferences() and not self._settings_dirty_keys
+        if not retry or getattr(self, '_settings_dirty_keys', None):
+            if not MainWindow._flush_settings_preferences(self):
+                return False
+            committer = getattr(self, '_state_committer', None)
+            if committer is not None and not committer.flush_preferences():
+                LOG.error('Preferences remain unsaved during shutdown: %s', committer.preferences_error)
+                return False
+        if committer is not None and committer.deferred_save:
+            # A previous paired checkpoint releases its lease on the next GUI
+            # turn. Never let an immediate retry fall back to an unpaired save.
+            tags = getattr(self, 'tag_controller', None)
+            if tags is not None and (tags.busy or tags.checking or tags.state_commit_owned):
+                return False
+            if not self._save_state():
+                return False
+            committer.deferred_save = False
+        return not getattr(self, '_settings_dirty_keys', None)
 
     def _finish_window_resources(self):
-        MainWindow._flush_settings_preferences(self)
-        committer=getattr(self,'_state_committer',None)
-        if committer is not None and not committer.flush_preferences():
-            LOG.error('Preferences remain unsaved during shutdown: %s',committer.preferences_error)
-        if committer is not None and committer.deferred_save and self._save_state():
-            committer.deferred_save=False
         pb = getattr(self, "player_bar", None)
         if pb is not None:
             pb.stop()

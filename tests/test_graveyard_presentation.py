@@ -220,6 +220,34 @@ class AutomaticGraveyardSnapshots(unittest.TestCase):
         self.assertIs(w.settings,settings);self.assertEqual(w.titles,{})
         self.assertFalse(w.tag_controller.state_commit_owned)
 
+    def test_shutdown_keeps_cache_available_until_deferred_verified_save_succeeds(self):
+        w = self.window
+        self.incoming()
+        w._state_committer = StateCommitter(w)
+        w._state_committer.defer_save()
+        w._shutting_down = w._shutdown_waiting = True
+        w._set_status_text = mock.Mock()
+        w.titles['3'] = 'Deferred edit'
+        with mock.patch.object(self.service, 'prepare', side_effect=OSError('snapshot failed')) as prepare:
+            self.assertIs(MainWindow._finish_shutdown(w), False)
+            prepare.assert_called_once()
+        self.assertTrue(w._state_committer.deferred_save)
+        self.assertTrue(self.service.available)
+        self.assertNotIn('3', libcache.load(self.root / 'libcache.json').tracks_by_id)
+        self.assertTrue(w.tag_controller.state_commit_owned)
+        self.assertIs(MainWindow.shutdown(w), False)
+        self.assertNotIn('3', read_state(w._state_repository.path).get('title_overrides', {}))
+        self.wait(lambda: not w.tag_controller.state_commit_owned)
+        MainWindow.shutdown(w)
+        self.assertTrue(w._shutdown_complete)
+        self.assertFalse(self.service.available)
+        self.assertFalse(w._state_committer.deferred_save)
+        cold = libcache.load(self.root / 'libcache.json')
+        saved = read_state(w._state_repository.path)
+        self.assertIn('3', cold.tracks_by_id)
+        self.assertEqual(saved['title_overrides']['3'], 'Deferred edit')
+        self.assertEqual(graveyard.disposed_ids(cold, saved['settings'], {'local'}, imported={}), {'local'})
+
     def test_verified_full_save_pairs_incoming_model_before_current_library_changes(self):
         w=self.window;library=self.incoming();w.lib=self.base;w.imported={'new':{'path':'/canonical/import.wav'}}
         threads=[];prepare=self.service.prepare
