@@ -90,6 +90,10 @@ selected complete dialog and artwork outside its opening gesture. During bulk
 metadata changes the hidden editor waits for the navigation burst to settle.
 An explicit open requests preparation immediately. Browser missing
 file hints are background observations and do not authorize filesystem mutations.
+Editing display values keeps the existing library scan schedule. If a save
+invalidates import hints, the worker checks those imports without advancing
+the full scan. Source changes, replaced imports and full row invalidations
+still request a fresh inventory check.
 
 Removal review preserves earlier accepted metadata/prep saves and their durable
 ACKs before preparing Delete. Waiting for a selected predecessor uses the existing
