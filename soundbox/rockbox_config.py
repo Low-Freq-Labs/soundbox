@@ -76,7 +76,7 @@ def theme_album_art_sides(
         session.guard(config)
         values = _setting_values(_bounded_read(config))
         rockbox_resolved = rockbox.resolve(strict=True)
-    except (OSError, UnicodeError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError):
         return ()
     sides: set[int] = set()
     for key in _THEME_KEYS:
@@ -92,7 +92,7 @@ def theme_album_art_sides(
             if not resolved.is_file() or resolved.stat().st_size > _MAX_THEME_BYTES:
                 continue
             text = _bounded_read(resolved).decode("utf-8")
-        except (OSError, UnicodeError, ValueError, RuntimeError):
+        except (OSError, ValueError, RuntimeError):
             continue
         for width_text, height_text in _ALBUM_ART.findall(text):
             width, height = int(width_text), int(height_text)
@@ -107,7 +107,7 @@ def database_auto_update_enabled(root: str | Path) -> bool:
         session = _device_session(root)
         config = session.guard(session.target / CONFIG_RELATIVE)
         values = _setting_values(_bounded_read(config))
-    except (OSError, UnicodeError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError):
         return False
     return values.get("tagcache_autoupdate", "off").casefold() == "on"
 
