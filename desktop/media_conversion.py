@@ -405,6 +405,9 @@ class MediaConversionController(QObject):
                 self.fail(blocked,'Audio conversion overlaps another library’s saved work; intentions retained for review')
         job=next((j for j in self.selected_pending if not j['error']),None)
         if job is None:return
+        prep = getattr(w, 'prep_controller', None)
+        if prep is not None and prep.reserves_conversion(job):
+            return
         job = deepcopy(job)
         hidden=set(w.hidden)|{tid for bag in w.removals.values() for tid in bag}
         resume_only=compatibility.COLLECTION_RECOVERY_ONLY or not any(
