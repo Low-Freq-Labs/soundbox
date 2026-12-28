@@ -1073,7 +1073,7 @@ class CdjDeviceMixin:
                 if digest(session.read_optional(cdj_transaction.JOURNAL,limit=8*1024*1024)) != result['journal_sha256']:
                     raise ValueError('USB recovery journal changed after review')
                 require_current()
-                cdj_transaction.recover(session,root)
+                cdj_transaction.recover(session, root, retain_new=True)
             current = CdjWorker(apply)
             self._cdj_worker = current
             current.finished.connect(lambda w=current:self._finish_device_result_worker(

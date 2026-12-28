@@ -78,7 +78,7 @@ def read_usb_identity(
         if not isinstance(value, dict) or _guid(value.get('FireWireGUID')) != serial:
             return None
         return parse_stock_identity(result.stdout, 'USB extended SysInfo')
-    except (OSError, RuntimeError, ValueError, TypeError, RecursionError, OverflowError,
+    except (OSError, RuntimeError, ValueError, TypeError, OverflowError,
             subprocess.TimeoutExpired):
         LOG.debug('No complete USB iPod identity observation for %s', device_identifier)
         return None

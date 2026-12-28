@@ -201,7 +201,7 @@ def parse_composite(payload: bytes) -> dict:
     """Pure parsing only; captured bytes confer no publication authority."""
     try:
         data = json.loads(payload.decode('utf-8'))
-    except (UnicodeError,ValueError) as exc:
+    except ValueError as exc:
         raise ValueError("Composite SoundBox manifest is unreadable") from exc
     return _composite_model(data)
 

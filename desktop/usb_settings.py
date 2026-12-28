@@ -66,6 +66,52 @@ def _merge(before,after):
     return result
 
 
+def _settings_owner(job):
+    return job['uuid'], job['role'], (job['source'], job['source_kind'], job['library_id'])
+
+
+def _volume_heads(queue):
+    """Generation counters reset on restart. Only FIFO position establishes recency."""
+    heads = {}
+    fenced = set()
+    for index, job in enumerate(queue):
+        volume = job['uuid']
+        if volume in fenced:
+            continue
+        head = queue[heads.setdefault(volume, index)]
+        if _settings_owner(head) != _settings_owner(job):
+            # A different library cannot supersede this library's edits.
+            fenced.add(volume)
+        elif head['repository_generation'] != job['repository_generation']:
+            heads[volume] = index
+    return heads
+
+
+def _remaining_changes(previous, verified):
+    """Subtract verified leaves only. Ordered lists are one preference."""
+    remaining = {}
+    for key, value in previous.items():
+        if key not in verified:
+            remaining[key] = value
+        elif isinstance(value, dict):
+            fields = _remaining_changes(value, verified[key])
+            if fields:
+                remaining[key] = fields
+    return remaining
+
+
+def _acknowledged_prefix(prefix, owner, verified):
+    retained = []
+    for row in prefix:
+        if not row['error'] or _settings_owner(row) != owner:
+            retained.append(row)
+            continue
+        changes = _remaining_changes(row['changes'], verified)
+        if changes:
+            retained.append({**row, 'changes': validate_changes(changes)})
+    return retained
+
+
 def _verified(snapshot,job,changes):
     if (not isinstance(snapshot,UsbSnapshot) or snapshot.error or snapshot.notice or snapshot.native is None
             or str(snapshot.target)!=job['device'] or snapshot.mount_token!=job['token']
@@ -265,17 +311,23 @@ class UsbSettingsController(QObject):
             delay=0 if self._completed is not None else max(0,round((self._not_before-monotonic())*1000))
             self.timer.start(delay)
 
+    def _current_scope(self, job):
+        scope = self._scope()
+        return (_settings_owner(job)[2] == scope[0]
+                and job['repository_generation'] == scope[2])
+
     def _next_job(self, queue, *, present=False):
-        """Keep per-volume order while a failed volume awaits explicit retry."""
-        blocked = set()
+        heads = _volume_heads(queue)
         for index, job in enumerate(queue):
-            if job['error']:
-                if present and job['uuid'] not in blocked:
-                    self._attention(job['error'], self._binding(job))
-                blocked.add(job['uuid'])
-            elif job['uuid'] not in blocked:
-                return index
-        return len(queue)
+            active = heads[job['uuid']]
+            if index > active:
+                continue
+            if not job['error']:
+                # Unfinished predecessors must record failure before advancing.
+                return index, index < active
+            if present and index == active and self._current_scope(job):
+                self._attention(job['error'], self._binding(job))
+        return len(queue), False
 
     def pump(self):
         w=self.window
@@ -288,7 +340,11 @@ class UsbSettingsController(QObject):
             self._acknowledge();return
         if not self.pending:return
         queue = deepcopy(w.settings.get(QUEUE, []))
-        queue = queue[self._next_job(queue, present=True):]
+        start, stale = self._next_job(queue, present=True)
+        if stale:
+            self._fail(queue[start:start + 1], 'USB mount or library session changed; use Retry on the original USB')
+            return
+        queue = queue[start:]
         if not queue:
             return
         head = queue[0]
@@ -355,23 +411,31 @@ class UsbSettingsController(QObject):
         error=str(result) if isinstance(result,Exception) else ''
         if not error and (not self._guard(batch[0],captured) or not _verified(result,batch[0],changes)):
             error='USB settings completed in an older session; refresh and retry the original USB'
-        self._completed=(batch,None if error else result,error,captured)
+        self._completed = (batch, None if error else result, error, captured, changes)
         self.schedule()
 
     def _fail(self,batch,message):
         captured=self._captures.get(batch[0]['operation_id'])
-        self._completed=(batch,None,str(message)[:4096],captured)
+        self._completed = (batch, None, str(message), captured, {})
         self._acknowledge()
 
     def _acknowledge(self):
-        batch,result,error,captured=self._completed;w=self.window
+        batch, result, error, captured, changes = self._completed
+        w = self.window
+        # Only a joined, verified snapshot authorizes retirement. Exceptions
+        # from construction or startup can have an empty message.
+        if result is None:
+            error = error.strip()[:4096] or 'USB settings could not be saved'
         previous=deepcopy(w.settings.get(QUEUE,[]))
-        start = self._next_job(previous)
+        start, _ = self._next_job(previous)
         end = start + len(batch)
         if previous[start:end] != batch:
             self._attention('USB settings queue changed; saved intentions need review',self._binding(batch[0]));return
         retained = [{**job, 'error': error} for job in batch] if error else []
-        desired = previous[:start] + retained + previous[end:]
+        prefix = previous[:start]
+        if result is not None and prefix:
+            prefix = _acknowledged_prefix(prefix, _settings_owner(batch[0]), changes)
+        desired = prefix + retained + previous[end:]
         original_scope=self._scope()
         def current():
             # The joined worker already verified its original USB readback.
@@ -389,7 +453,9 @@ class UsbSettingsController(QObject):
                         if getattr(w,'_current_device_path','')==batch[0]['device'] and role==batch[0]['role']:
                             w._present_usb_device(batch[0]['device'])
                         self._attention('',(result,batch[0]['role']))
-                    for job in batch:self._captures.pop(job['operation_id'],None)
+                    for job in previous[:end]:
+                        if _settings_owner(job) == _settings_owner(batch[0]):
+                            self._captures.pop(job['operation_id'], None)
             finally:self._actions_changed();self.schedule()
         def failed(failure):self._attention('USB settings acknowledgement needs retry — '+str(failure),self._binding(batch[0]))
         self.ack.start(previous,desired,committed,failed,current=current)
@@ -400,13 +466,11 @@ class UsbSettingsController(QObject):
         captured=self._capture(binding)
         if captured is None:return False
         snapshot, role = binding
-        scope = captured['scope']
         volume = snapshot.facts.volume_uuid
 
         def matches(job):
             return (job['uuid'] == volume and job['role'] == role
-                    and job['repository_generation'] == scope[2]
-                    and (job['source'], job['source_kind'], job['library_id']) == scope[0])
+                    and self._current_scope(job))
 
         # A joined result or renewal owns its local acknowledgement even
         # when an unrelated volume has an earlier failed intention.
@@ -419,8 +483,10 @@ class UsbSettingsController(QObject):
             return any(matches(row) for row in self.admission.rows) and self.admission.retry()
 
         previous = deepcopy(self.window.settings.get(QUEUE, []))
-        start = next((i for i, row in enumerate(previous) if row['uuid'] == volume), None)
+        start = _volume_heads(previous).get(volume)
         if start is None or not matches(previous[start]):
+            return False
+        if any(row['uuid'] == volume and not row['error'] for row in previous[:start]):
             return False
         head = previous[start]
         renewed=[]

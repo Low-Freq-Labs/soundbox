@@ -125,6 +125,10 @@ moving an original or reading back a published catalog, SoundBox leaves
 the journal and local receipt for fresh verification. Eject normally and
 check the connection before reconnecting. Recovery checks the actual journal
 decision and affected bytes before restoring originals or finishing cleanup.
+Both explicit recovery and export retry keep verified new audio and analysis
+from an interrupted export. Reuse requires matching local and USB receipts
+and fresh verification of the files. Catalogs and player settings revert to
+their prior state when rolling back an uncommitted generation.
 A local candidate failure still runs normal recovery on a healthy target.
 
 `CommittedCleanupPending` means output was committed but affected-object retirement
@@ -142,6 +146,15 @@ and order their native lists while keeping mandatory entries. Column selects the
 native default column; Color edits eight comment titles. Preference gestures use
 the shared durable queue, retain failed drafts for Retry/Discard and prevent an
 older ACK from overwriting a newer edit. Playlist sorting changes the view only.
+
+A failed settings request holds later requests for the same USB in its library
+generation until Retry. Restore can change that generation. For the same USB,
+role and source, the queue uses admission order to identify the latest group
+because generation numbers can repeat after restart. Retry never transfers
+older edits into another generation. Only after verified USB readback does
+the local acknowledgement also clear superseded fields in older failed
+requests. Unrelated fields stay pending. Color comments and player settings
+are independent fields, while each browse order is a single preference.
 
 My Settings edits 44 player/mixer fields. Global settings seed once from a
 recognized USB. Save to Global promotes a saved USB profile; Load Global
