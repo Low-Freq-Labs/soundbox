@@ -171,6 +171,12 @@ as passing evidence.
 - `SOUNDBOX_CDJ_REFERENCE`: immutable CDJ integration capture.
 - `SOUNDBOX_RUST_KIT`: pinned Rust kit root.
 
+The Python test runner gives CDJ renderer children a disposable home. Both
+Cargo test commands in `build_cdj.sh --test` also use a disposable home.
+This isolates implicit player profile lookup while preserving the runner's
+home and explicit fixture paths. Profile-dependent cases supply generated
+settings. Run CDJ tests through these entry points for isolation.
+
 Tracked manifests pin waveform/CDJ bytes. The release receipt also fingerprints
 every consumed iPod iTunes/artwork/device file and directory membership, refusing
 redirects or changes during hashing. Never regenerate/rebaseline inputs for green. Live device roots and redirects remain forbidden.

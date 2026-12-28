@@ -15,7 +15,9 @@ class CdjNoop(unittest.TestCase):
         self.fixture=fixtures.CdjIntegrationTests()
         self.fixture.setUpClass();self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
-        first=self.fixture.plan();cdj_transaction.commit(first);first.close()
+        first = self.fixture.plan(global_profile={'MYSETTING.DAT': {'tempo_range': 'ten'}})
+        cdj_transaction.commit(first)
+        first.close()
 
     def plan(self, captures=None):
         case=self.fixture

@@ -20,6 +20,10 @@ export CARGO_BUILD_JOBS=2
 "$CDJ_KIT/install/bin/cargo" build --release --locked --manifest-path native/cdj/Cargo.toml
 
 if [ "${1:-}" = "--test" ]; then
+  # Cargo already has an explicit kit. Keep exporter profile lookup disposable.
+  test_home="$(mktemp -d "${TMPDIR:-/tmp}/soundbox-cdj-tests.XXXXXXXX")"
+  trap 'rm -rf -- "$test_home"' EXIT
+  export HOME="$test_home" CFFIXED_USER_HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config"
   "$CDJ_KIT/install/bin/cargo" test --release --locked --manifest-path native/cdj/Cargo.toml
   "$CDJ_KIT/install/bin/cargo" test --locked --manifest-path research/cdj_export/rbxport_adapter/Cargo.toml
 fi
