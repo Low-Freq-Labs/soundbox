@@ -862,8 +862,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         section = getattr(self, '_soundcloud_section', None)
         if section is not None:
             section.attach_startup(worker)
-        self._connection_tasks.adopt(worker, retired)
-        worker.start()
+        self._connection_tasks.start(worker, retired)
 
     @cached_property
     def stock_ipod_pages(self):

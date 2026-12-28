@@ -64,6 +64,38 @@ class ConnectionsUI(unittest.TestCase):
             time.sleep(0.001)
         self.assertEqual(self.section._tasks.pending, 0)
 
+    def test_refused_connection_launch_retires_without_disclosing_error_and_allows_retry(self):
+        completed = []
+        def release_refused_job():
+            # A broken launch guard must fail the test without hanging drain.
+            worker = self.section._worker
+            if worker is not None and not worker.isRunning() and not worker.isFinished():
+                worker.error = 'Test cleanup'
+                self.section._tasks._retire_worker(worker)
+        self.addCleanup(release_refused_job)
+        with patch('desktop.connections._ConnectionJob.start', side_effect=RuntimeError('private detail')):
+            self.section._run(lambda *_: 'unreachable', completed.append)
+        self.wait_idle()
+        self.assertEqual(completed, [])
+        self.assertIsNone(self.section._worker)
+        self.assertTrue(self.section.connect_button.isEnabled())
+        self.assertEqual(self.section.status.text(), 'Could not complete the SoundCloud connection. Try again.')
+        self.section._run(lambda *_: 'retried', completed.append)
+        self.wait_idle()
+        self.assertEqual(completed, ['retried'])
+
+    def test_provider_failure_never_calls_success_with_an_empty_result(self):
+        for message in ('', '   ', 'Service offline'):
+            with self.subTest(message=message):
+                completed = []
+                def refused(*_):
+                    raise ConnectionFailure(message)
+                self.section._run(refused, completed.append)
+                self.wait_idle()
+                self.assertEqual(completed, [])
+                self.assertEqual(self.section.status.text(),
+                                 message.strip() or 'Could not complete the SoundCloud connection. Try again.')
+
     def test_initial_refresh_uses_shared_once_hook_but_manual_refresh_stays_explicit(self):
         calls = []
         self.service.refresh_initial = lambda stop, progress: calls.append('initial')
@@ -118,6 +150,7 @@ class ConnectionsUI(unittest.TestCase):
     def test_completed_window_attempt_does_not_repeat_and_keeps_safe_failure_for_settings(self):
         self.service.state.update(connected=True, count=1)
         for result, message in ((ConnectionFailure('Safe offline error'), 'Safe offline error'),
+                                (ConnectionFailure('  '), 'Could not complete the SoundCloud connection. Try again.'),
                                 (ValueError('private unexpected contents'),
                                  'Could not complete the SoundCloud connection. Try again.'),
                                 (None, 'Connected as SoundCloud · 1 liked tracks')):
