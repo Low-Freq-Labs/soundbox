@@ -37,6 +37,14 @@ def _id(value):
     return int(value)
 
 
+def _element(payload):
+    """Use the same validation error for the document and isolated node tokens."""
+    try:
+        return ET.fromstring(payload)
+    except (ET.ParseError, LookupError) as exc:
+        raise ValueError('Invalid playlist XML') from exc
+
+
 def _parse(payload):
     if type(payload) is not bytes:raise ValueError('Unverified playlist XML framing')
     cache=_PARSE_SESSION.get()
@@ -54,10 +62,7 @@ def _parse_uncached(payload):
     if (type(payload) is not bytes or len(payload) > 4*1024*1024
             or re.search(rb'<!\s*(?:DOCTYPE|ENTITY)\b', payload, re.I)):
         raise ValueError('Unverified playlist XML framing')
-    try:
-        root = ET.fromstring(payload)
-    except ET.ParseError as exc:
-        raise ValueError('Invalid playlist XML') from exc
+    root = _element(payload)
     lists = root.findall('PLAYLISTS')
     if (root.tag != 'MASTER_PLAYLIST' or root.get('Version') != '3.0.0'
             or root.get('AutomaticSync') != '0' or len(lists) != 1
@@ -78,7 +83,7 @@ def _parse_uncached(payload):
             raise ValueError('Ambiguous XML playlist identity')
         # A token appearing inside an opaque field/comment must not be mistaken
         # for the parsed node. Independently parse each lexical token.
-        if ET.fromstring(token.group()).attrib != node.attrib:
+        if _element(token.group()).attrib != node.attrib:
             raise ValueError('XML lexical/semantic node mismatch')
         rows[identity] = (MappingProxyType(dict(node.attrib)), token.span())
     return MappingProxyType(rows), closes[0]
