@@ -132,8 +132,9 @@ class ArtworkRequests(TaskOwner):
                         and any(self.latest.get(r.track_id) is r.token for r in settled)):
                     window._flash_status('Artwork target changed; choose the image again', 8)
             finally:
-                self.requests.pop(finished, None)
-                for request in settled:
+                # A modal failure can dispatch a cache handoff during publication.
+                # Release this worker's current tokens, leaving newer choices intact.
+                for request in self.requests.pop(finished, ()):
                     request.cache.release_manual(request.track_id, request.token)
                     if self.latest.get(request.track_id) is request.token:
                         self.latest.pop(request.track_id)

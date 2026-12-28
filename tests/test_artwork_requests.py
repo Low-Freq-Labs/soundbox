@@ -127,6 +127,50 @@ class ArtworkRequestOwnership(unittest.TestCase):
         self.assertEqual(w.art_cache.cover_snapshot('chosen').data, self.old)
         self.assertIsNone(w.art_cache.canonical_image_path('other'))
 
+    def refresh_unrelated_library(self):
+        w = self.window
+        previous = w.art_cache
+        added = Track('added', 'New', 'Artist', 'file:///synthetic/added.wav')
+        w.lib = replace(w.lib, tracks_by_id={**w.lib.tracks_by_id, 'added': added})
+        current = previous.for_library(w.lib)
+        w._art_requests.handoff_cache(previous, current)
+        previous.retire()
+        w.art_cache = current
+
+    def test_refused_local_image_releases_handed_off_cache_for_auto_fill(self):
+        w = self.window
+        w.art_cache = w.art_cache.for_library(w.lib)
+        with mock.patch('desktop.app.QMessageBox.warning',
+                        side_effect=lambda *_: self.refresh_unrelated_library()) as warning:
+            self.refuse_request(lambda: w._run_oneshot('other', mock.Mock(), local=True))
+            self.settle()
+        warning.assert_called_once()
+        self.assertTrue(w.art_cache.store_auto_if_unfetched('other', picture('green')))
+        self.assert_released()
+
+    def test_refused_catalog_handoff_releases_only_its_own_reservations(self):
+        w = self.window
+        w.art_cache = w.art_cache.for_library(w.lib)
+        action = dict(kind='file', artist='Artist', tids=['chosen', 'other'], path=str(self.root / 'unused.png'))
+        done = mock.Mock()
+
+        def warning(*_):
+            self.refresh_unrelated_library()
+            self.held(tid='chosen')
+
+        with mock.patch('desktop.app.QMessageBox.warning', side_effect=warning) as report:
+            self.refuse_request(lambda: w._apply_catalog_action(action, done))
+            QCoreApplication.processEvents()
+            report.assert_called_once()
+            done.assert_called_once_with(False, None)
+            self.assertTrue(w.art_cache._manual_reserved('chosen'))
+            self.assertFalse(w.art_cache.store_auto_if_unfetched('chosen', picture('green')))
+            self.assertTrue(w.art_cache.store_auto_if_unfetched('other', picture('green')))
+            self.release.set()
+            self.settle()
+        self.assert_released()
+        self.assertEqual(w.art_cache.cover_snapshot('chosen').data, artencode.ensure_device_safe(picture('blue').data))
+
     def test_refused_request_cannot_release_newer_selection(self):
         w = self.window
         with mock.patch('desktop.app.QMessageBox.warning') as warning:
