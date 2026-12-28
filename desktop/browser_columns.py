@@ -50,7 +50,7 @@ def _decode(blob,keys):
             if hidden:header.showSection(logical)  # Unshown decoder only; retain Qt's saved hidden width.
             rows.append((keys[logical],header.sectionSize(logical),hidden))
         return tuple(rows)
-    except (ValueError,UnicodeError,RuntimeError):return None
+    except (ValueError,RuntimeError):return None
     finally:header.deleteLater()
 
 

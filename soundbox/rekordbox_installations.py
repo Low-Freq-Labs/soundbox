@@ -48,7 +48,7 @@ def installed_rekordbox(*, application_roots=None) -> tuple[RekordboxInstallatio
                 version = data.get('CFBundleShortVersionString')
                 if type(version) is str and version and len(version) <= 128:
                     found.append(RekordboxInstallation(bundle, version))
-            except (OSError, ValueError, TypeError, AttributeError, plistlib.InvalidFileException):
+            except (OSError, ValueError, TypeError, AttributeError):
                 continue
     return tuple(found)
 
