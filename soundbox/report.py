@@ -57,7 +57,8 @@ class SyncReport:
         self.device_write_interrupted = True
         self.publication_complete = False
         if not self.playlists:
-            self.playlists.append(PlaylistReport(name=f'Rockbox {stage}'))
+            name = 'Rockbox cleanup' if stage == 'cleanup' else f'Device {stage}'
+            self.playlists.append(PlaylistReport(name=name))
         self.playlists[0].errors.append(
             f'Device {stage} failed: {error}. Eject normally and reconnect before retrying.')
 

@@ -58,6 +58,27 @@ class TestSyncEndToEnd(unittest.TestCase):
         self.assertEqual(result.completed_media, ())
         self.assertEqual({path: path.read_bytes() for path in self.target.rglob('*') if path.is_file()}, before)
 
+    def test_generic_cli_preflight_failure_is_device_neutral(self):
+        import errno
+        from contextlib import redirect_stdout
+        from soundbox import cli
+
+        self.target.mkdir()
+        output = io.StringIO()
+        failure = OSError(errno.EIO, 'destination space unavailable')
+        with (
+            mock.patch.object(os, 'statvfs', side_effect=failure),
+            mock.patch.object(sync_mod, 'clean_applefiles') as cleanup,
+            redirect_stdout(output),
+        ):
+            status = cli.main(['sync', '--xml', str(self.xml), '--target', str(self.target)])
+        self.assertEqual(status, 1)
+        cleanup.assert_not_called()
+        self.assertIn('Device preflight', output.getvalue())
+        self.assertIn('destination space unavailable', output.getvalue())
+        self.assertNotIn('Rockbox preflight', output.getvalue())
+        self.assertEqual(list(self.target.iterdir()), [])
+
     def test_device_root_observation_eio_prevents_creation(self):
         self._destination_probe_failure('root')
 
