@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from soundbox import rekordbox_playlist_xml as runtime_xml
 from soundbox.rekordbox_write import _connect, _rows, _state, ConflictError, RecoveryRequired, WriteProofError
 from soundbox.state_io import atomic_bytes
 from research.cdj_export import playlist_lifecycle as lifecycle, playlist_xml as xml
@@ -85,6 +86,25 @@ def planned(workspace, *, rename=False, huge=False):
 
 
 class NativePlaylistXml(unittest.TestCase):
+    def test_invalid_document_and_unreadable_node_use_playlist_validation_errors(self):
+        latin = _XML.replace(b'UTF-8', b'ISO-8859-1')
+        # The full document can decode this value. The standalone token
+        # has no encoding declaration and cannot independently verify it.
+        for codec in (runtime_xml, xml):
+            for payload in (_XML.replace(b'UTF-8', b'unknown-example'),
+                            latin.replace(b'Opaque="keep"', b'Opaque="caf\xe9"')):
+                with self.subTest(codec=codec.__name__, header=payload.splitlines()[0]):
+                    with self.assertRaisesRegex(ValueError, 'Invalid playlist XML'):
+                        codec.identities(payload)
+
+    def test_verified_tokens_preserve_declared_and_undeclared_bytes(self):
+        for codec in (runtime_xml, xml):
+            for payload in (_XML.replace(b'UTF-8', b'ISO-8859-1'),
+                            _XML.split(b'\n', 1)[1].replace(b'keep', 'café'.encode())):
+                with self.subTest(codec=codec.__name__, header=payload.splitlines()[0]):
+                    self.assertEqual(codec.touch(payload, '1000', 123001),
+                                     payload.replace(b'Timestamp="123000"', b'Timestamp="123001"'))
+
     def test_only_selected_timestamp_changes_and_creation_preserves_opaque_64bit_node(self):
         changed = xml.touch(_XML,'1000',123001)
         self.assertEqual(changed,_XML.replace(b'Timestamp="123000"',b'Timestamp="123001"'))

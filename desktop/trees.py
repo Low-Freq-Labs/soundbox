@@ -1234,7 +1234,7 @@ class UnifiedPlaylistTree(SoundBoxTree):
                 if any(captured[key]!=binding[key] for key in ('source','library_id','id','uuid')):
                     return identity,None
             elif binding is not None:return identity,None
-        except (UnicodeError,ValueError,TypeError):return '',None
+        except (ValueError,TypeError):return '',None
         return identity,self._native_drop_destination(event.position().toPoint(),identity)
 
     def dragMoveEvent(self,event):
@@ -1394,7 +1394,7 @@ class DeviceTree(NoTypeAhead, QTreeWidget):
                 roots=json.loads(raw)
                 if not isinstance(roots,list) or not 1<=len(roots)<=4096:raise ValueError('Invalid folder roots')
                 items.append(('folder-roots',json.dumps(roots,ensure_ascii=False)))
-            except (ValueError,TypeError,UnicodeError):e.ignore();return
+            except (ValueError,TypeError):e.ignore();return
         typed=e.mimeData().hasFormat(NATIVE_PLAYLIST_MIME)
         if typed:
             try:
@@ -1405,7 +1405,7 @@ class DeviceTree(NoTypeAhead, QTreeWidget):
                 for value in values:
                     binding=native_playlist_binding(value)
                     items.append(('rbid',json.dumps(binding,ensure_ascii=False)))
-            except (ValueError,TypeError,UnicodeError):e.ignore();return
+            except (ValueError,TypeError):e.ignore();return
         text=e.mimeData().text()
         if typed:
             try:
@@ -1413,7 +1413,7 @@ class DeviceTree(NoTypeAhead, QTreeWidget):
                 if len(raw)>4*1024**2:raise ValueError('Unbounded local selection')
                 text=json.loads(raw) if raw else ''
                 if not isinstance(text,str):raise ValueError('Invalid local selection')
-            except (ValueError,TypeError,UnicodeError):e.ignore();return
+            except (ValueError,TypeError):e.ignore();return
         for line in text.split("\n"):
             kind, _, val = line.partition("\t")
             if kind in (("cust","sbview") if typed else ("rb", "cust", "sbview")) and val:
