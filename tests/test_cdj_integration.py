@@ -48,12 +48,12 @@ class CdjIntegrationTests(unittest.TestCase):
         self.plans = []
         self.addCleanup(lambda:[p.close() for p in self.plans])
 
-    def plan(self):
+    def plan(self, *, global_profile=None):
         # This explicit DTO replaces the source-read boundary only. The real
         # acquisition, Rust renderer, independent readers and transaction run.
         with mock.patch('soundbox.cdj_source.capture_metadata',side_effect=lambda *_a,**_k:deepcopy(self.request)):
             plan = cdj_export.plan_export(self.lib,[self.playlist],self.target,token=self.token,
-                     volume_uuid=self.volume,recovery_root=self.recovery)
+                     volume_uuid=self.volume,recovery_root=self.recovery,global_profile=global_profile)
         self.plans.append(plan)
         return plan
 
@@ -976,6 +976,9 @@ class CdjIntegrationTests(unittest.TestCase):
         self.assertEqual((plan.tracks,plan.playlists),(1,1))
         self.assertEqual(len(plan.manifest['view']['playlists'][-1]['entries']),2)
         output = plan.candidate
+        # A blank target with no requested profile gets only display defaults.
+        self.assertEqual({name for name in PROFILE_FILES if (output/'PIONEER'/name).is_file()},
+                         {'DEVSETTING.DAT'})
         rows = sql_rows(output/DATABASE_FILES[2],KEY_SOURCE)['tables']
         self.assertEqual(len(rows['content']),1)
         self.assertEqual(len(rows['playlist_content']),2)

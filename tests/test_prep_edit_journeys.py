@@ -435,6 +435,95 @@ class NativePrepJourneys(unittest.TestCase):
             cues = self.window.player_bar.cue_panel._cues[page]
             self.assertEqual(cues[0]['position_ms'], 0)
 
+    def test_grid_hold_cannot_resume_after_popup_or_source_departure(self):
+        from PySide6.QtCore import QEvent, QObject
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtWidgets import QMenu
+        from desktop.keyboard import Keymap
+
+        class RepeatTicks(QObject):
+            count = 0
+
+            def eventFilter(self, watched, event):
+                if event.type() == QEvent.Timer:
+                    self.count += 1
+                return False
+
+        w = self.window
+        router = w._keyboard_router
+        router.keymap = Keymap({'bindings': {'grid.right': ['F6']}})
+        button = w.grid_edit_buttons[2]
+        menu = QMenu(w)
+        menu.addAction('Temporary action')
+        with mock.patch.object(w, '_edit_grid', return_value=True) as edit:
+            self.assertTrue(router.handle(QKeyEvent(QEvent.KeyPress, Qt.Key_F6, Qt.NoModifier), True))
+            QTest.mousePress(button, Qt.LeftButton)
+            try:
+                menu.popup(button.mapToGlobal(button.rect().center()))
+                self.assertTrue(menu.isVisible())
+                self.assertFalse(router.held)
+            finally:
+                menu.close()
+                QTest.mouseRelease(button, Qt.LeftButton)
+            self.assertEqual(edit.call_count, 1)
+            ticks = RepeatTicks(button)
+            button.installEventFilter(ticks)
+            QTest.mousePress(button, Qt.LeftButton)
+            try:
+                self.wait(lambda: edit.call_count >= 2)
+                self.assertTrue(button.isDown())
+                count = edit.call_count
+                delivered = ticks.count
+                with mock.patch.object(w, '_prep_source_occurrence', return_value=object()):
+                    self.wait(lambda: ticks.count > delivered)
+                    self.assertEqual(edit.call_count, count)
+                    self.assertFalse(button.isDown())
+            finally:
+                QTest.mouseRelease(button, Qt.LeftButton)
+                button.removeEventFilter(ticks)
+            self.assertEqual(edit.call_count, count)
+            QTest.mouseClick(button, Qt.LeftButton)
+            self.assertEqual(edit.call_count, count + 1)
+
+    def test_grid_input_cancellation_and_aliases_admit_only_live_gestures(self):
+        from PySide6.QtCore import QEvent, QPoint
+        from PySide6.QtGui import QKeyEvent, QMouseEvent
+        from desktop.keyboard import Keymap
+
+        w = self.window
+        router = w._keyboard_router
+        router.keymap = Keymap({'bindings': {'grid.right': ['F6', 'F7']}})
+        def key(kind, code, repeat=False):
+            event = QKeyEvent(kind, code, Qt.NoModifier, '', repeat)
+            self.assertTrue(router.handle(event, True))
+
+        button = w.grid_edit_buttons[2]
+        QTest.mouseClick(button, Qt.LeftButton)
+        QTest.mousePress(button, Qt.LeftButton)
+        outside = QPoint(-5, -5)
+        move = QMouseEvent(QEvent.MouseMove, outside.toPointF(), button.mapToGlobal(outside).toPointF(),
+                           Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+        QApplication.sendEvent(button, move)
+        QTest.mouseRelease(button, Qt.LeftButton, pos=outside)
+        key(QEvent.KeyPress, Qt.Key_F6)
+        key(QEvent.KeyRelease, Qt.Key_F6, True)
+        key(QEvent.KeyPress, Qt.Key_F6, True)
+        key(QEvent.KeyPress, Qt.Key_F7)
+        key(QEvent.KeyRelease, Qt.Key_F6)
+        self.assertEqual(len(router.held), 1)
+        # A release delivered after a busy GUI turn cancels the overdue timer.
+        time.sleep(.33)
+        key(QEvent.KeyRelease, Qt.Key_F7)
+        key(QEvent.KeyPress, Qt.Key_F6)
+        w.eventFilter(w, QEvent(QEvent.WindowDeactivate))
+        self.assertFalse(router.held)
+        QTest.qWait(400)
+        self.wait(lambda: not w.prep_controller.admission_pending)
+        job, = read_state(self.repository.path)['settings'][prep_edits.KEY]
+        self.assertEqual([op['value'] for op in job['operations']], [w.player_bar.grid_nudge_ms()] * 3)
+        self.assertEqual(len({op['id'] for op in job['operations']}), 3)
+        self.assertEqual(w.player_bar.wave._beat_times, [row[1] for row in job['grid']])
+
     def test_restored_tempo_error_then_hot_cue_keyboard_nudge_and_bar_start(self):
         job = self._restore_double()
         w = self.window
