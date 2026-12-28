@@ -562,6 +562,10 @@ def commit(plan, *, should_cancel=lambda:False, on_progress=lambda *_:None):
         record_metric('cdj_commit_elapsed_ns',time.perf_counter_ns()-started)
 
 
+class _ReadbackMismatch(ValueError):
+    """The destination was readable but did not match the approved payload."""
+
+
 def _verify_published(session, relative, expected):
     """Hash the pinned destination, retaining exact before/after entity epochs."""
     import hashlib
@@ -570,24 +574,25 @@ def _verify_published(session, relative, expected):
         with claim_descriptor(descriptor):
             before=os.fstat(descriptor)
             if not stat.S_ISREG(before.st_mode) or before.st_size!=expected['size']:
-                raise ValueError('Published CDJ asset size/type failed readback: '+relative)
+                raise _ReadbackMismatch('Published CDJ asset size/type failed readback: '+relative)
             checksum=hashlib.sha256()
             remaining=before.st_size
             while remaining:
                 block=os.read(descriptor,min(1024*1024,remaining))
                 if not block:
-                    raise ValueError('Published CDJ asset ended during readback: '+relative)
+                    raise _ReadbackMismatch('Published CDJ asset ended during readback: '+relative)
                 checksum.update(block)
                 remaining-=len(block)
             if os.read(descriptor,1):
-                raise ValueError('Published CDJ asset grew during readback: '+relative)
+                raise _ReadbackMismatch('Published CDJ asset grew during readback: '+relative)
             after=os.fstat(descriptor)
-            current=os.stat(name,dir_fd=parent,follow_symlinks=False)
             session.revalidate()
+            current=os.stat(name,dir_fd=parent,follow_symlinks=False)
             if (_identity(before)!=_identity(after) or _identity(after)!=_identity(current)
                     or checksum.hexdigest()!=expected['sha256']):
-                raise ValueError('Published CDJ asset failed readback: '+relative)
+                raise _ReadbackMismatch('Published CDJ asset failed readback: '+relative)
             record_metric('cdj_readback_bytes',before.st_size)
+            return _identity(after)
 
 
 def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=()):
@@ -817,6 +822,28 @@ def _recovery_digest(path):
         return _hash_file(path, stage='cdj_recovery')
 
 
+def _retained_assets(session, recovery_root, journal):
+    """Reconcile prior paired evidence only for unchanged, approved retry assets."""
+    prior = reusable_proof(session, recovery_root).get('files', {})
+    inventory = journal['new_manifest']['files']
+    changed = {entry['path'] for entry in journal['changes']}
+    for name, checksum in prior.items():
+        contract = inventory.get(name)
+        if (name in changed or not contract or not contract['owned']
+                or contract['sha256'] != checksum
+                or not name.startswith(('Contents/', 'PIONEER/USBANLZ/', 'PIONEER/Artwork/'))):
+            continue
+        with destination_io(session.target / name, 'recovery'):
+            try:
+                identity = _verify_published(session, _relative(name), contract)
+            except (FileNotFoundError, _ReadbackMismatch) as error:
+                if destination_write_failed(error):
+                    raise
+                # A missing or disputed optional asset grants no ownership.
+                continue
+        yield name, checksum, list(identity)
+
+
 def _recover(session, recovery_root, *, dry_run=False, retain_new=False):
     with destination_io(session.target, 'recovery'):
         assert_no_database_journals(session.target,session.mount_identity[0])
@@ -907,7 +934,8 @@ def _recover(session, recovery_root, *, dry_run=False, retain_new=False):
             elif change['old'] is None and live == change['new']:
                 if retain_new and change['path'] not in DATABASE_FILES and change['path'] not in {'PIONEER/'+name for name in PROFILE_FILES}:
                     reusable[change['path']]=live
-                    observations[change['path']]=list(_identity(path.stat()))
+                    with destination_io(path, 'recovery'):
+                        observations[change['path']] = list(_identity(path.lstat()))
                 else:session.unlink(path)
         old = value['old_manifest']
         if old is None:
@@ -915,6 +943,10 @@ def _recover(session, recovery_root, *, dry_run=False, retain_new=False):
         else:
             session.atomic_write(session.target/MANIFEST, old.encode())
         if retain_new:
+            # The predecessor must be restored before matching the prior receipt.
+            for name, checksum, identity in _retained_assets(session, recovery_root, value):
+                reusable[name] = checksum
+                observations[name] = identity
             proof=dict(schema=1,volume_uuid=session.volume_uuid,generation=value['new_manifest']['generation'],
                 old_manifest=old,files=reusable,observations=observations,
                 selection=value['new_manifest']['selection'],db_id=value['new_manifest']['db_id'],

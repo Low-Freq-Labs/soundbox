@@ -113,6 +113,21 @@ class CdjInitializeUI(unittest.TestCase):
         for name in assets:
             self.assertTrue(retry.manifest['files'][name]['owned'])
 
+        # The retry has no asset changes. A second rollback must still
+        # preserve the paired evidence for the original verified copies.
+        with (mock.patch.object(tx, '_verify_published', side_effect=OSError(errno.EIO, 'offline')),
+              self.assertRaises(OSError)):
+            tx._commit(retry, should_cancel=lambda: False, on_progress=lambda *_: None)
+        with mock.patch('desktop.cdj.QMessageBox.question', return_value=QMessageBox.Yes):
+            host._recover_cdj(host.dev)
+            self.assertEqual(self.deliver(host).result['state'], 'executing')
+            self.assertIsNone(self.deliver(host).result)
+        self.warning.assert_not_called()
+        repeated = plan()
+        for name in assets:
+            self.assertTrue(repeated.manifest['files'][name]['owned'])
+            self.assertEqual((target / name).stat().st_ino, inodes[name])
+
     def test_recovery_confirmation_cannot_authorize_a_failed_or_replaced_mount(self):
         for failed in (True, False):
             with self.subTest(failed=failed):

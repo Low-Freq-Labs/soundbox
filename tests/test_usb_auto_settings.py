@@ -177,6 +177,39 @@ class UsbAutoSettings(unittest.TestCase):
         self.assertEqual(controller.pending, before)
         self.assertFalse(self.written)
 
+    def test_foreign_library_barrier_explains_wait_only_on_blocked_usb(self):
+        controller = self.controller
+        old = self._failed_settings({'device_name': 'A'}, 'private source A error')
+        w = self.window
+        w.lib = replace(w.lib, source=str(self.root / 'source-B.xml'))
+        fresh = self.attach('remounted', 'uuid-A', 9)
+        w.usb_device_pages.settings_binding = fresh
+        attention = w.usb_device_pages.set_settings_error
+        attention.reset_mock()
+        controller.pump()
+        attention.assert_not_called()
+        self.assertTrue(controller.enqueue(fresh, {'device_name': 'B'}))
+        self.wait(self.settled)
+        attention.reset_mock()
+        controller.pump()
+        attention.assert_called_once()
+        message, binding = attention.call_args.args
+        self.assertIn('waiting', message)
+        self.assertNotIn(old['error'], message)
+        self.assertEqual(binding, fresh)
+        self.assertFalse(controller.retry(fresh))
+        self.assertFalse(self.written)
+        pending = controller.pending
+        self.assertEqual(pending[0], old)
+        self.assertEqual(len(pending), 2)
+        other = self.attach('USB-B', 'uuid-B', 10)
+        w.usb_device_pages.settings_binding = other
+        attention.reset_mock()
+        self.assertTrue(controller.enqueue(other, {'device_name': 'Independent'}))
+        self.wait(lambda: self.settled() and self.written and controller.pending == pending)
+        self.assertEqual(self.written, [{'device_name': 'Independent'}])
+        self.assertFalse(any(call.args[0] for call in attention.call_args_list))
+
     def _reload_settings(self, generation):
         """Reopen the canonical queue without any live mount captures."""
         w = self.window

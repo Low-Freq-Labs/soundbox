@@ -543,6 +543,113 @@ class CdjTransactionTests(unittest.TestCase):
             tx.commit(plan,should_cancel=lambda:bool(cancelled),on_progress=lambda *_:cancelled.append(True))
         self.assert_old_generation(reusable=True)
 
+    def _interrupt_retry(self):
+        first = 'Contents/Artist/track.wav'
+        second = 'Contents/Artist/next.wav'
+        recovery = self.root / 'receipts'
+        with self.assertRaises(SimulatedCrash):
+            tx.commit(self.plan(), on_progress=mock.Mock(side_effect=SimulatedCrash))
+        tx.recover(self.session, recovery, retain_new=True)
+        self.put(self.candidate / second, b'next audio')
+        retry = self.plan()
+        self.assertTrue(retry.manifest['files'][first]['owned'])
+        self.assertNotIn(first, [entry.path for entry in retry.changes])
+        with self.assertRaises(SimulatedCrash):
+            tx.commit(retry, on_progress=mock.Mock(side_effect=SimulatedCrash))
+        self.assertEqual((self.target / second).read_bytes(), b'next audio')
+        return first, second, recovery
+
+    def test_repeated_recovery_keeps_previous_and_new_landed_assets(self):
+        first, second, recovery = self._interrupt_retry()
+        tx.recover(self.session, recovery, retain_new=True)
+        proof = tx.reusable_proof(self.session, recovery)
+        self.assertEqual(set(proof['files']), {first, second})
+        self.assertEqual(set(proof['observations']), {first, second})
+        retry = self.plan()
+        for name in (first, second):
+            self.assertTrue(retry.manifest['files'][name]['owned'])
+            self.assertNotIn(name, [entry.path for entry in retry.changes])
+
+    def test_repeated_recovery_requires_matching_local_proof(self):
+        first, second, recovery = self._interrupt_retry()
+        prior = tx.reusable_proof(self.session, recovery)
+        local = tx._receipt_path(recovery, self.volume, prior['generation']).with_suffix('.reusable.json')
+        local.unlink()
+        tx.recover(self.session, recovery, retain_new=True)
+        self.assertEqual(set(tx.reusable_proof(self.session, recovery)['files']), {second})
+        self.assertFalse(self.plan().manifest['files'][first]['owned'])
+
+    def test_repeated_recovery_requires_matching_predecessor(self):
+        first, second, recovery = self._interrupt_retry()
+        prior = tx.reusable_proof(self.session, recovery)
+        local = tx._receipt_path(recovery, self.volume, prior['generation']).with_suffix('.reusable.json')
+        stale = tx._json({**prior, 'old_manifest': 'different'})
+        local.write_bytes(stale)
+        (self.target / '.soundbox-cdj/reusable.json').write_bytes(stale)
+        tx.recover(self.session, recovery, retain_new=True)
+        self.assertEqual(set(tx.reusable_proof(self.session, recovery)['files']), {second})
+        self.assertFalse(self.plan().manifest['files'][first]['owned'])
+
+    def test_repeated_recovery_does_not_carry_missing_asset(self):
+        first, second, recovery = self._interrupt_retry()
+        (self.target / first).unlink()
+        tx.recover(self.session, recovery, retain_new=True)
+        self.assertEqual(set(tx.reusable_proof(self.session, recovery)['files']), {second})
+        self.assertFalse((self.target / first).exists())
+
+    def test_repeated_recovery_does_not_adopt_changed_same_size_bytes(self):
+        first, second, recovery = self._interrupt_retry()
+        path = self.target / first
+        raw = b'x' * path.stat().st_size
+        path.write_bytes(raw)
+        tx.recover(self.session, recovery, retain_new=True)
+        self.assertEqual(set(tx.reusable_proof(self.session, recovery)['files']), {second})
+        self.assertEqual(path.read_bytes(), raw)
+        with self.assertRaisesRegex(ValueError, 'Unowned CDJ file conflicts'):
+            self.plan()
+
+    def test_repeated_recovery_rejects_name_swap_after_descriptor_read(self):
+        import os
+        first, second, recovery = self._interrupt_retry()
+        path = self.target / first
+        original = os.read
+        replaced = []
+
+        def read(fd, count):
+            block = original(fd, count)
+            if not block and not replaced and os.path.samestat(os.fstat(fd), path.stat()):
+                substitute = self.target / 'substitute'
+                substitute.write_bytes(path.read_bytes())
+                substitute.replace(path)
+                replaced.append(path.stat().st_ino)
+            return block
+
+        with mock.patch.object(os, 'read', read):
+            tx.recover(self.session, recovery, retain_new=True)
+        self.assertEqual(replaced, [path.stat().st_ino])
+        self.assertEqual(set(tx.reusable_proof(self.session, recovery)['files']), {second})
+        self.assertFalse(self.plan().manifest['files'][first]['owned'])
+
+    def test_repeated_recovery_read_error_preserves_journal_and_prior_proof(self):
+        import errno
+        first, second, recovery = self._interrupt_retry()
+        journal = self.target / tx.JOURNAL
+        proof = self.target / '.soundbox-cdj/reusable.json'
+        before = journal.read_bytes(), proof.read_bytes()
+        original = tx._verify_published
+
+        def fail(session, relative, expected):
+            if relative == first:
+                raise OSError(errno.EIO, 'lost retained asset')
+            return original(session, relative, expected)
+
+        with mock.patch.object(tx, '_verify_published', fail), self.assertRaises(OSError) as fault:
+            tx.recover(self.session, recovery, retain_new=True)
+        self.assertTrue(tx.destination_write_failed(fault.exception))
+        self.assertEqual((journal.read_bytes(), proof.read_bytes()), before)
+        tx.recover(self.session, recovery, retain_new=True)
+        self.assertEqual(set(tx.reusable_proof(self.session, recovery)['files']), {first, second})
+
     def test_recovery_stat_failure_cannot_be_treated_as_absent_media(self):
         import errno
         plan = self.plan()

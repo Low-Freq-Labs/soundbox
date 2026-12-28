@@ -499,6 +499,10 @@ class UsbDevicePages(QWidget):
         if snapshot is not self._snapshot or target_changed:
             self._view_restore_generation += 1
         if target_changed:
+            if self._settings_error_binding is not None and not self._unadmitted_settings:
+                self.settings_error.clear()
+                self.settings_attention.hide()
+                self._settings_error_binding = None
             for control in self.findChildren(QComboBox):control.hidePopup()
         self._presentation_attachment=attachment
         self._delete_profile=profile
@@ -1029,6 +1033,8 @@ class UsbDevicePages(QWidget):
         self.set_settings_error('USB changes could not be saved. Retry or discard the pending changes.',binding)
 
     def retry_unadmitted_settings(self,binding,scope):
+        if not self._unadmitted_settings:
+            return
         pending=self._unadmitted_settings;self._unadmitted_settings=[]
         for original,changes,captured in pending:
             if (captured!=scope or original[1]!=binding[1]

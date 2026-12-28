@@ -127,7 +127,9 @@ check the connection before reconnecting. Recovery checks the actual journal
 decision and affected bytes before restoring originals or finishing cleanup.
 Both explicit recovery and export retry keep verified new audio and analysis
 from an interrupted export. Reuse requires matching local and USB receipts
-and fresh verification of the files. Catalogs and player settings revert to
+and fresh verification of the files. On repeated rollback, only unchanged
+assets approved by both the prior receipt and the interrupted plan can
+carry forward after a fresh read through a pinned descriptor. Catalogs and player settings revert to
 their prior state when rolling back an uncommitted generation.
 A local candidate failure still runs normal recovery on a healthy target.
 
@@ -155,6 +157,9 @@ older edits into another generation. Only after verified USB readback does
 the local acknowledgement also clear superseded fields in older failed
 requests. Unrelated fields stay pending. Color comments and player settings
 are independent fields, while each browse order is a single preference.
+If another library's failed save blocks this USB, its waiting library sees
+the reason in the existing settings error area without private error details.
+Only the original library can retry that save.
 
 My Settings edits 44 player/mixer fields. Global settings seed once from a
 recognized USB. Save to Global promotes a saved USB profile; Load Global
