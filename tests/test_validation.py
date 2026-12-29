@@ -16,6 +16,29 @@ from scripts.validation_sensitivity import FAULTS, check_detection, mutated_sour
 
 
 class ActualExecutionEvidence(unittest.TestCase):
+    def test_wrong_patch_refused_before_release_work_or_receipt_changes(self):
+        with tempfile.TemporaryDirectory() as area:
+            directory = Path(area) / 'check'
+            receipt = directory / 'release.json'
+            with mock.patch.object(validation, 'DIRECTORY', directory), \
+                    mock.patch.object(validation, 'RECEIPT', receipt), \
+                    mock.patch.object(sys, 'version_info', (3, 14, 4)), \
+                    mock.patch.object(sys, 'version', '3.14.4 (test)'), \
+                    mock.patch.object(validation, 'default_workers', side_effect=AssertionError), \
+                    mock.patch.object(validation.inputs, 'capture', side_effect=AssertionError):
+                for flags in (['--render'], ['--verify']):
+                    with self.subTest(flags=flags), mock.patch.object(sys, 'argv', ['validation', *flags]):
+                        with self.assertRaisesRegex(SystemExit, r'3\.14\.10.*3\.14\.4.*[.]venv.*requirements'):
+                            validation.main()
+                        self.assertFalse(directory.exists())
+                directory.mkdir()
+                receipt.write_bytes(b'preserved')
+                for action in (validation.verify_current, lambda: validation.release(SimpleNamespace(workers=1))):
+                    with self.assertRaisesRegex(SystemExit, 'Release requires Python'):
+                        action()
+                    self.assertEqual(receipt.read_bytes(), b'preserved')
+
+
     def test_renderer_child_has_private_profile_paths(self):
         from scripts import check_tests
         from soundbox import cdj_usb
