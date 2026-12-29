@@ -15,7 +15,6 @@ class RepositoryLayout(unittest.TestCase):
         subprocess.run(['git', 'init', '-q', str(self.root)], check=True)
         self.write('README.md', '# Project\n')
         self.write('AGENTS.md', 'Shared rules\n')
-        self.write('CLAUDE.md', 'Shared rules\n')
 
     def write(self, path, text):
         target = self.root / path
@@ -54,9 +53,12 @@ class RepositoryLayout(unittest.TestCase):
         self.write('soundbox/README.md', '# Engine\n[Parsers](parsers/)\n')
         self.assertEqual(check(self.root), [])
 
-    def test_instruction_files_must_match(self):
-        self.write('CLAUDE.md', 'Different rules\n')
-        self.assertIn('AGENTS.md and CLAUDE.md differ', check(self.root))
+    def test_repository_requires_agent_instructions(self):
+        self.assertEqual(check(self.root), [])
+        (self.root / 'AGENTS.md').unlink()
+        self.assertIn('AGENTS.md is missing or empty', check(self.root))
+        self.write('AGENTS.md', '  \n')
+        self.assertIn('AGENTS.md is missing or empty', check(self.root))
 
     def test_engine_is_qt_free_and_production_cannot_import_research_or_tests(self):
         paths = [self.write('soundbox/bad.py', 'from PySide6.QtCore import QObject\nimport desktop.app\n'),

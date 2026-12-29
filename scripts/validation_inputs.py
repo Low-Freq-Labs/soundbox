@@ -95,7 +95,7 @@ def same_software(previous, current):
             raise ValueError('No complete passing release receipt for these exact inputs')
         def documentation(name, row):
             path = Path(name)
-            if path.name in ('AGENTS.md', 'CLAUDE.md'):
+            if path.name == 'AGENTS.md':
                 return False
             return (row.get('kind') in ('file', 'deleted') and not row.get('executable')
                     and (path.name == 'README.md' or name == 'CONTRIBUTING.md'
