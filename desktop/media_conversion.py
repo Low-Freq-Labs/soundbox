@@ -1,4 +1,4 @@
-"""Read-only format inventory and recovery of earlier Collection conversions."""
+"""Read-only format inventory and legacy transition evidence."""
 from copy import deepcopy
 import json
 import hashlib
@@ -6,16 +6,11 @@ import logging
 import math
 from pathlib import Path
 import stat
-from uuid import uuid4
 
 from PySide6.QtCore import QObject,QTimer
 
-from soundbox import analysis,cdj_compatibility as compatibility,media_conversion_jobs as jobs,imports
-from soundbox.media_conversion_store import ConversionStore,load_authority
-from soundbox.rekordbox_write import assert_rekordbox_closed,WriteProofError
-from soundbox.state_repository import StateChangedError, VerificationChanged
+from soundbox import analysis,cdj_compatibility as compatibility,media_conversion_jobs as jobs
 from soundbox.state_io import atomic_bytes
-from .native_permissions import capture_attention, attention_reason
 from .task_owner import TaskOwner,DeferredCall
 from .workers import OneShotTask
 
@@ -30,20 +25,12 @@ class PathChangeOwnership:
     created transition evidence. Error text alone cannot release that owner.
     """
     def __init__(self,controller):
-        self.controller=controller;self.reserved={};self.observed=None;self.checking=False
+        self.controller=controller;self.observed=None;self.checking=False
 
     @staticmethod
     def _key(job):
         return (job['source'],job['library_id'],job['id'],job['path'],tuple(job['ids']),
                 tuple((ref['id'],ref['uuid']) for ref in job['native']))
-
-    def reserve(self,job):
-        if Path(job['path']).suffix.lower()!='.wav':
-            key=self._key(job);self.reserved[key]=job;self.observed=None
-
-    def settle(self,job,*,unresolved=False):
-        key=self._key(job)
-        if not unresolved:self.reserved.pop(key,None)
 
     def blocks(self,jobs,track_id=None,*,any_source=False,native_only=True):
         c=self.controller;w=c.window;lib=w.lib
@@ -51,9 +38,7 @@ class PathChangeOwnership:
         def relevant(job):
             return ((any_source or (job['source'],job['library_id'])==source)
                     and (not native_only or job['native']) and (track_id is None or track_id in job['ids']))
-        if any(relevant(job)
-               for job in self.reserved.values()):return True
-        selected=[job for job in jobs if Path(job['path']).suffix.lower()!='.wav']
+        selected = list(jobs)
         query={self._key(job) for job in selected if relevant(job)}
         if not query:return False
         repository=getattr(w,'_state_repository',None)
@@ -76,86 +61,16 @@ class PathChangeOwnership:
                 return frozenset(blocked)
             def finished(task):
                 self.checking=False
-                if task.error:return
                 now=getattr(w,'_state_repository',None)
                 current_epoch=(now,getattr(now,'generation',None),getattr(getattr(now,'area',None),'generation',None))
                 if current_epoch!=epoch or c.closing:return
-                self.observed=(epoch,stamp,task.result)
+                # A failed observer cannot release any reservation. Cache the
+                # refusal until the queue or repository changes, just like EIO.
+                blocked = frozenset(self._key(job) for job in captured) if task.error else task.result
+                self.observed=(epoch,stamp,blocked)
             self.checking=True
             if not c.tags.run_media_job(work,finished):self.checking=False
         return True
-
-
-def finish_conversion_locator(receipt,library,data_root,*,readback=None):
-    """Join the separately authorized locator save before any canonical ACK."""
-    if receipt.get('native') and receipt.get('target',receipt['path'])!=receipt['path']:
-        from soundbox.rekordbox_locator_store import LocatorStore,load_authority as locator_authority
-        authority=locator_authority(data_root/'rekordbox-media-locator-authority.json',library.source,library.source_library_id)
-        if authority is None:raise WriteProofError('Converted file is safe; its database update needs matching permission')
-        LocatorStore(authority,data_root).relocate_conversion(receipt)
-    if readback is not None and receipt.get('target',receipt['path'])!=receipt['path']:
-        fresh=readback(library)
-        if (fresh.source_kind!='rekordbox-db'
-                or (str(fresh.source),fresh.source_library_id)!=(str(library.source),library.source_library_id)):
-            raise WriteProofError('Converted file is safe; its library readback needs reconciliation')
-        refs={(row['id'],row['uuid']) for row in receipt.get('native',[])}
-        target=receipt['target']
-        for track in fresh.tracks_by_id.values():
-            if ((track.native_id,track.source_uuid) in refs and str(track.path)==target
-                    and (track.source_native_path or str(track.path))==target):
-                # Preserve the observed locator transition's explicit raw scalar
-                # even when the fresh DB-only reader uses an implicit equal path.
-                track.source_native_path=target
-        return {**receipt,'library':fresh}
-    return receipt
-
-
-def publish_conversion_paths(library,job,receipt):
-    """Present only exact selected native rows after locator and durable ACK."""
-    target=receipt.get('target',receipt['path'])
-    if target==receipt['path']:return
-    refs={(row['id'],row['uuid']) for row in receipt.get('native',[])}
-    paths=jobs.native_paths(receipt,{native:uuid for native,uuid in refs})
-    for local in job['ids']:
-        track=library.tracks_by_id.get(local)
-        if (track is not None and (track.native_id,track.source_uuid) in refs
-                and str(track.path) in (job['path'],target)
-                and (track.source_native_path or str(track.path)) in (paths[track.native_id],target)):
-            track.location_uri=Path(target).as_uri();track.source_native_path=target
-            track.size=receipt['size'];track.kind='WAV'
-
-
-def refresh_conversion_player(window,job,receipt):
-    """A later deck load retains its own source, native identity and path."""
-    pb=getattr(window,'player_bar',None);library=window.lib
-    if pb is None or library is None or (str(library.source),library.source_library_id)!=(job['source'],job['library_id']):return
-    local=pb.current_track();target=receipt.get('target',receipt['path'])
-    if local not in job['ids'] or getattr(pb,'_src_path','') not in (job['path'],target):return
-    current=library.tracks_by_id.get(local)
-    refs={(ref['id'],ref['uuid']) for ref in job['native']}
-    if (current is None or str(current.path)!=target or
-            ((current.native_id,current.source_uuid) not in refs if refs else current.source_uuid or not current.imported)):return
-    navigation=vars(window).get('_playback_navigation')
-    if navigation is not None:
-        cursor=navigation.committed
-        if cursor is None or cursor.entry.song[0]!=local or not cursor.order.valid(library,cursor.index):return
-    if target!=job['path']:pb._src_path=target
-    record=window.settings.get('analysis_results',{}).get(analysis.result_key(target))
-    if record:pb.detected_analysis=record;pb._analysis_parts.update(_detected_sha256=record['sha256'],_detected_epoch=record['epoch'])
-    pb.refresh_audio_detail(target)
-
-
-def rebind_conversion_playback(window,job,receipt,previous_tracks):
-    target=receipt.get('target',receipt['path'])
-    if target==job['path']:return
-    refs={ref['id']:ref['uuid'] for ref in receipt.get('native',[])}
-    paths=jobs.native_paths(receipt,refs)
-    for local,previous in previous_tracks.items():
-        pin=previous[1];native,uuid,raw=pin[1],pin[2],pin[5]
-        witness={}
-        if raw not in ('',job['path']) and refs.get(native)==uuid and paths.get(native)==raw:
-            witness['native_reference']=dict(id=native,uuid=uuid,path=raw)
-        window._rebind_playback_path(local,job['path'],target,previous=previous,**witness)
 
 
 def _media_context(library,hidden,removals):
@@ -228,27 +143,17 @@ def _save_format_cache(path,source,library_id,entries):
 class MediaConversionController(QObject):
     def __init__(self,window,*,factory=None):
         super().__init__(window);self.window=window;self.tags=window.tag_controller
-        self.factory=factory;self.closing=False;self.active=set();self.tasks=TaskOwner(self)
-        self._production_permission_admission = factory is None
-        self._permission_attention = None
+        self.factory=factory;self.closing=False;self.tasks=TaskOwner(self)
         self.cache={};self._cache_identity=None;self.scan_again=False
         self._facts_context=None;self._scan_context=None
         self.path_changes=PathChangeOwnership(self)
         self._path_observation=DeferredCall(self._prepare_path_observation,self)
         self.scan_timer=QTimer(self);self.scan_timer.setSingleShot(True);self.scan_timer.setInterval(500)
         self.scan_timer.timeout.connect(self.scan)
-        self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(1000);self.timer.timeout.connect(self.pump)
-        self.tags.idle.connect(self.schedule)
+        self.tags.idle.connect(self._path_observation.schedule)
 
     @property
     def pending(self):return self.window.settings.get(jobs.KEY,[])
-
-    @property
-    def selected_pending(self):
-        from .source_jobs import selected
-        return selected(self.pending,self.window.lib)
-
-    def converting(self,tid):return tid in self.active
 
     def path_change_pending(self,track_id=None):
         return self.path_changes.blocks(self.pending,track_id)
@@ -286,7 +191,7 @@ class MediaConversionController(QObject):
 
         This handoff deliberately does not traverse tracks or touch media. A
         worker still compares its complete captured scalar inventory once on
-        completion, and real conversion revalidates its own files/native rows.
+        completion. It never writes to a recording.
         """
         context=_media_context(incoming,self.window.hidden,self.window.removals)
         same_scope=(str(previous.source),previous.source_kind,previous.source_library_id)==context[:3]
@@ -296,25 +201,28 @@ class MediaConversionController(QObject):
             if compatible and self._facts_context==context else {})
         return compatible
 
-    def authority(self,lib):
-        return load_authority(self.tags.data_root/'rekordbox-media-conversion-authority.json',lib.source,lib.source_library_id)
+    def _inventory_allowed(self):
+        from .native_permissions import has_legacy_authority
+        w = self.window
+        if self.closing or not w.lib or w.lib.source_kind != 'rekordbox-db' or not self.tags.verified:
+            return False
+        return self.factory is not None or (
+            not getattr(w, '_isolated', True) and has_legacy_authority(self.tags, w.lib, 'conversion'))
 
     def discover(self):
-        w=self.window
-        if (self.closing or not w.lib or w.lib.source_kind!='rekordbox-db' or not self.tags.verified
-                or not self.factory and (getattr(w,'_isolated',True) or self.authority(w.lib) is None)):return
-        if (self._production_permission_admission and self.factory is None
-                and self.tags.native_permission_intent_required(w.lib, 'conversion')):
-            return  # A scoped import grant is not whole-Collection conversion consent.
-        self.scan_again=True;self.scan_timer.start()
-
-    def schedule(self):
-        if not self.closing:self._path_observation.schedule();self.timer.start()
+        if not self._inventory_allowed():
+            self.scan_again = False
+            return
+        self.scan_again = True
+        self.scan_timer.start()
 
     def scan(self):
         w=self.window
         if self.closing or w._shutting_down or not self.scan_again:return
-        if self.tasks.pending or self.active or w._refresh_worker is not None:self.scan_timer.start();return
+        if not self._inventory_allowed():
+            self.scan_again = False
+            return
+        if self.tasks.pending or w._refresh_worker is not None:self.scan_timer.start();return
         lib=w.lib;inventory,tracks=_media_inventory(lib,w.hidden,w.removals)
         self._scan_context=inventory[0]
         identity=(str(lib.source),lib.source_library_id)
@@ -345,198 +253,18 @@ class MediaConversionController(QObject):
         worker=OneShotTask(work,log_label='Audio format check')
         def finished(task):
             if self.closing or w._shutting_down:return
-            if w.lib is None or _media_inventory(w.lib,w.hidden,w.removals)[0]!=inventory:
+            if not self._inventory_allowed():return
+            if _media_inventory(w.lib,w.hidden,w.removals)[0]!=inventory:
                 self.discover();return
             if isinstance(task.result,Exception):w._flash_status('Audio format check needs attention — '+str(task.result),10);return
             self.cache=task.result;self._cache_identity=identity
             self._publish_facts()
-            if self._production_permission_admission and self.factory is None and (self.authority(w.lib) is None
-                    or self.tags.native_permission_intent_required(w.lib, 'conversion')):
-                return
-            queue=deepcopy(self.pending);jobs.validate(queue);known={j['path'] for j in queue}
-            from .source_jobs import foreign_conversion_paths,conversion_paths
-            try:foreign=foreign_conversion_paths(w.settings,identity)
-            except (ValueError,WriteProofError,KeyError,TypeError) as exc:
-                w._flash_status('Saved conversion ownership needs attention — '+str(exc),10);return
-            for job in queue:
-                if ((job['source'],job['library_id'])==identity and job['error']
-                        and self.cache.get(job['path'],{}).get('facts',{}).get('status')=='compatible'
-                        and (self.tags.data_root/'media-conversion-originals'/job['id']/'receipt.json').is_file()):
-                    job['error']=''
-            candidates=() if compatibility.COLLECTION_RECOVERY_ONLY else self.cache.items()
-            for path,entry in candidates:
-                if entry['facts']['status']!='convert' or path in known or conversion_paths(path)&foreign:continue
-                ids=[t['id'] for t in entry['tracks']];native=[t['native'] for t in entry['tracks'] if t['native']]
-                queue.append(dict(id=str(uuid4()),source=str(lib.source),library_id=lib.source_library_id,
-                                  path=path,ids=ids,native=native,error=''));known.add(path)
-            if queue!=self.pending:
-                previous=w.settings.get(jobs.KEY);w.settings[jobs.KEY]=queue
-                if not w._save_state():
-                    if previous is None:w.settings.pop(jobs.KEY,None)
-                    else:w.settings[jobs.KEY]=previous
-                    w._flash_status('Audio conversion was not started because its queue could not be saved',10);return
-            self.schedule()
-            if self.scan_again:self.scan_timer.start()
-        self.tasks.adopt(worker,finished);worker.start()
-
-    def pump(self):
-        w=self.window
-        if self.closing or w._shutting_down or not self.pending:return
-        attention = attention_reason(w, self._permission_attention)
-        if attention:
-            self.timer.stop()
-            w._flash_status(attention, 12)
-            return
-        try:jobs.validate(self.pending)
-        except ValueError as exc:w._flash_status(str(exc),10);return
-        if not self.selected_pending:return
-        lib=w.lib
-        if (not lib or not self.tags.verified or w._state_maintenance or w._refresh_worker is not None
-                or getattr(w,'_state_publication',False) or self.tags.state_commit_owned
-                or getattr(getattr(w,'_state_committer',None),'pending',False)
-                or self.tags.source_job_owned or getattr(w, '_device_blocks_source_drain', w._device_operation_owned)()):
-            self.schedule();return
-        from .source_jobs import foreign_conversion_paths,conversion_paths,scope
-        try:foreign=foreign_conversion_paths(w.settings,scope(w.lib))
-        except (ValueError,WriteProofError,KeyError,TypeError) as exc:
-            w._flash_status('Saved conversion ownership needs attention — '+str(exc),10);return
-        for blocked in self.selected_pending:
-            if not blocked['error'] and conversion_paths(blocked['path'])&foreign:
-                self.fail(blocked,'Audio conversion overlaps another library’s saved work; intentions retained for review')
-        job=next((j for j in self.selected_pending if not j['error']),None)
-        if job is None:return
-        job = deepcopy(job)
-        hidden=set(w.hidden)|{tid for bag in w.removals.values() for tid in bag}
-        resume_only=compatibility.COLLECTION_RECOVERY_ONLY or not any(
-            tid in lib.tracks_by_id and tid not in hidden for tid in job['ids'])
-        # Do not race completed detection/prep publication. New clicks still
-        # capture and save their RAM intents while this one source job runs.
-        if any((j.get('source'),j.get('library_id'))==(job['source'],job['library_id'])
-               and j.get('track_id') in job['ids'] and j.get('state')!='failed'
-               for j in w.settings.get('analysis_jobs',[])):
-            self.schedule();return
-        if Path(job['path']).suffix.lower()!='.wav':
-            try:
-                waiting=jobs.metadata_relocation_pending(w.settings,job)
-            except ValueError as exc:self.fail(job,str(exc));return
-            if waiting:
-                metadata=getattr(w,'metadata_controller',None)
-                if metadata:metadata.schedule()
-                self.schedule();return
-        transition=[False]
-        domains = []
-        if not resume_only and self._production_permission_admission and self.factory is None:
-            if self.tags.native_permission_intent_required(lib, 'conversion'):
-                domains.append('conversion')
-            if (job['native'] and Path(job['path']).suffix.lower() != '.wav'
-                    and self.tags.native_permission_intent_required(lib, 'locator')):
-                domains.append('locator')
-        permission = None
-        if domains:
-            index = next(index for index, row in enumerate(self.pending) if row['id'] == job['id'])
-            scope = dict(source=job['source'], library_id=job['library_id'], operation_id=job['id'],
-                         path=job['path'], target=str(Path(job['path']).with_suffix('.wav')), native=job['native'])
-            permission = self.tags.capture_native_permission_intent(
-                lib, tuple(domains), {('settings', jobs.KEY, index): job}, locator_scope=scope)
-        def work():
-            try:assert_rekordbox_closed()
-            except WriteProofError as exc:
-                if str(exc)=='Close rekordbox and its background agent before editing':return dict(waiting=True)
-                raise
-            if permission is not None:
-                try:
-                    permission()
-                except VerificationChanged:
-                    return dict(permission_recheck=True)
-                except StateChangedError as exc:
-                    return dict(permission_attention=str(exc))
-            try:
-                self.tags._recover_pending(lib)
-                if resume_only and self.factory is None:
-                    folder=self.tags.data_root/'media-conversion-originals'/job['id']
-                    if not folder.exists() and not folder.is_symlink():return dict(unstarted=True)
-                store=self.factory(lib) if self.factory else ConversionStore(self.authority(lib),self.tags.data_root)
-                for tid in job['ids']:w._prepare_grid_cache(tid)
-                try:result=store.convert(job['path'],job['id'],native=job['native'],resume_only=resume_only)
-                finally:
-                    folder=getattr(store,'_folder',lambda _op:None)(job['id'])
-                    transition[0]=bool(folder is not None and folder.exists())
-                if result.get('unstarted'):return result
-                return finish_conversion_locator(result,lib,self.tags.data_root,readback=self.tags.readback_library)
-            except WriteProofError as exc:
-                if str(exc)=='Close rekordbox and its background agent before editing':return dict(waiting=True)
-                raise
-        def finished(task):
-            self.active.clear()
-            if not task.error and task.result.get('permission_recheck'):
-                self.path_changes.settle(job)
-                self.schedule()
-                return
-            if not task.error and task.result.get('permission_attention'):
-                self.path_changes.settle(job)
-                self._permission_attention = capture_attention(w, task.result['permission_attention'])
-                self.timer.stop()
-                w._flash_status(task.result['permission_attention'], 12)
-                return
-            if task.error:
-                self.path_changes.settle(job,unresolved=transition[0])
-                self.fail(job,task.error);return
-            result=task.result
-            if result.get('waiting'):
-                self.path_changes.settle(job);self.schedule();return
-            previous=dict(w.settings);old_imported=w.imported
-            try:
-                updated,imported=(dict(w.settings),w.imported) if result.get('unstarted') else jobs.acknowledge(w.settings,w.imported,job,result)
-                updated[jobs.KEY]=[j for j in updated.get(jobs.KEY,[]) if j['id']!=job['id']]
-                w.settings.clear();w.settings.update(updated);w.imported=imported
-                from .state_commit import save_verified_state
-                if not save_verified_state(w,result.get('library')):raise OSError('Converted file is safe; its local receipt could not be saved. Retry to finish')
-            except (OSError,ValueError) as exc:
-                w.settings.clear();w.settings.update(previous);w.imported=old_imported;self.fail(job,str(exc));return
-            self.path_changes.settle(job)
-            if result.get('unstarted'):self.schedule();return
-            same_source=bool(w.lib and (str(w.lib.source),w.lib.source_library_id)==(job['source'],job['library_id']))
-            if not self.closing and not w._shutting_down and same_source:
-                target=result.get('target',job['path'])
-                ids=set(job['ids'])
-                if resume_only:
-                    from soundbox import shared_imports
-                    projected=shared_imports.project(w.lib,w.settings.get(shared_imports.BINDINGS,[]),unavailable={})
-                    publish=getattr(w,'_on_refresh_done',None)
-                    if publish:publish(projected,prepared_native_ids=())
-                    else:w.lib=projected
-                from .playback_navigation import song_pin,source_scope
-                playback_before={track.track_id:(source_scope(w.lib),song_pin(track))
-                    for track in w.lib.tracks_by_id.values()
-                    if track.track_id in ids and str(track.path)==job['path']}
-                publish_conversion_paths(w.lib,job,result)
-                if job['path'] in self.cache:
-                    entry=self.cache.pop(job['path']);entry.update(epoch=result['epoch'],facts=result['facts'])
-                    for track in entry['tracks']:track['path']=target
-                    self.cache[target]=entry
-                self._publish_facts()
-                if target!=job['path']:imports.inject(w.lib,w.imported,repair_missing=False)
-                rebind_conversion_playback(w,job,result,playback_before)
-                refresh_conversion_player(w,job,result)
-                if target!=job['path']:
-                    w._analysis_queue=[entry for entry in w._analysis_queue if entry[1].track_id not in ids]
-                    w._resume_analysis_jobs()
-                publish=getattr(w,'_on_refresh_done',None)
-                if 'library' in result and callable(publish):publish(result['library'],prepared_native_ids=())
-                self.schedule()
-        self.active=set(job['ids'])
-        self.path_changes.reserve(job)
-        if not self.tags.run_media_job(work,finished):
-            self.path_changes.settle(job);self.active.clear();self.schedule()
-
-    def fail(self,job,message):
-        queue=list(self.pending)
-        for index,current in enumerate(queue):
-            if current['id']==job['id']:queue[index]={**current,'error':message}
-        self.window.settings[jobs.KEY]=queue
-        self.window._save_state()
-        if not self.closing:self.window._flash_status('Audio conversion needs attention — '+message,12)
-        self.schedule()
+            if self.scan_again:
+                self.scan_timer.start()
+        self.tasks.start(worker, finished)
 
     def stop(self):
-        self.closing=True;self._path_observation.stop();self.timer.stop();self.scan_timer.stop();self.tasks.drain()
+        self.closing = True
+        self._path_observation.stop()
+        self.scan_timer.stop()
+        self.tasks.drain()

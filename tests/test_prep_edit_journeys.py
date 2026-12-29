@@ -211,6 +211,132 @@ class NativePrepJourneys(unittest.TestCase):
         self.open_window()
         return job
 
+    def test_prep_capacity_rejection_leaves_cue_and_keyboard_previews_unchanged(self):
+        w = self.window
+        panel = w.player_bar.cue_panel
+        before = list(w.player_bar.wave._beat_times)
+        lane = w.prep_controller.state_lane
+        with mock.patch.object(lane, 'capacity_reason', return_value='Wait for pending cue/grid edits to finish'), \
+                mock.patch.object(w, '_flash_status', wraps=w._flash_status) as flash:
+            release = w._dispatch_keyboard_action('grid.right')
+            release()
+            flash.assert_any_call('Wait for pending cue/grid edits to finish', 10)
+            self.assertEqual(w.player_bar.wave._beat_times, before)
+            self.assertIsNone(panel._cues['hot'][0])
+            self.assertTrue(panel.hot_slots[0].isEnabled())
+            QTest.mouseClick(panel.hot_slots[0], Qt.LeftButton)
+            self.assertIsNone(panel._cues['hot'][0])
+            self.assertFalse(lane.pending)
+            self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [])
+        QTest.mouseClick(panel.hot_slots[0], Qt.LeftButton)
+        self.settle()
+        self.assertIsNotNone(panel._cues['hot'][0])
+
+    def test_new_endpoint_refusal_requires_observation_before_yielding_without_restart(self):
+        from soundbox.rekordbox_write import WriteProofError
+        job = self._restore_double()
+        w = self.window
+        prep = w.prep_controller
+        self.assertTrue(prep.retry())
+        self.wait(lambda: not prep.busy and not prep.admission_pending)
+        before = self.dat_path.read_bytes()
+        with mock.patch.object(grid_store.PilotGridStore, 'apply',
+                               side_effect=WriteProofError(job['error'])) as apply:
+            prep._native_owner_not_before = 0
+            prep.schedule()
+            self.wait(lambda: apply.called and not prep.busy and not prep.admission_pending)
+            self.wait(lambda: not w.tag_controller.prep_priority and not prep.busy)
+            self.assertEqual(apply.call_count, 1)
+        self.assertEqual(self.dat_path.read_bytes(), before)
+        pending, = read_state(self.repository.path)['settings'][prep_edits.KEY]
+        self.assertEqual(pending['prepared'], job['prepared'])
+        self.assertEqual(pending['error'], job['error'])
+        self.assertTrue(prep._parked(prep.pending[0]))
+        self.assertTrue(prep.retry())
+        self.settle()
+        self.assertEqual(grid.read_grid(self.dat_path.read_bytes())[0].tempo, 18000)
+
+    def test_reconciliation_blocks_retry_and_departure_retires_only_observation(self):
+        from dataclasses import replace
+        job = self._restore_double()
+        w = self.window
+        prep = w.prep_controller
+        owner = prep._source_job_owner(job)
+        prep._native_owner_not_before = 0
+        prep.schedule()
+        self.wait(lambda: not w.tag_controller.prep_priority and not prep.busy)
+        self.assertTrue(prep._parked(prep.pending[0]))
+        with mock.patch.object(w.lib, 'source_binding_issues', {job['track_id']: 'ambiguous'}):
+            self.assertFalse(prep._parked(prep.pending[0]))
+        key = prep._attention_key(owner)
+        prep._source_attention[key] = (owner, None, 'unpublished')
+        self.assertTrue(prep.needs_reconciliation())
+        self.assertFalse(prep.retry())
+        self.assertIn('reconciliation', w.tag_controller.footer_status_text)
+        previous = w.lib
+        w.lib = replace(previous, source_library_id='another-library')
+        try:
+            prep._refresh_priority()
+            self.assertTrue(w.tag_controller.prep_priority)
+            self.assertFalse(prep._parked_endpoints)
+            self.assertFalse(prep.needs_reconciliation())
+            self.assertIn(key, prep._source_attention)
+        finally:
+            w.lib = previous
+        self.assertTrue(prep.needs_reconciliation())
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [job])
+
+    def test_footer_reports_invalid_prep_operation_until_queue_replaced(self):
+        from copy import deepcopy
+        job = self._restore_double()
+        w = self.window
+        tags = w.tag_controller
+        with mock.patch.object(w.prep_controller.state_lane, 'failed', [({}, OSError())]):
+            self.assertEqual(tags.footer_status_text, 'Prep edits need attention: OSError')
+        invalid = deepcopy(job)
+        invalid.update(prepared=None, error='')
+        invalid['operations'][0]['kind'] = 'unknown'
+        before = deepcopy(invalid)
+        self.assertIn(job['error'], tags.footer_status_text)
+        with mock.patch.dict(w.settings, {prep_edits.KEY: [invalid]}):
+            w.prep_controller.pump()
+            with mock.patch.object(prep_edits, 'validate', side_effect=AssertionError('footer revalidated queue')):
+                status = tags.footer_status_text
+            self.assertIn('Invalid pending prep operation', status)
+            self.assertIn('attention', status)
+            self.assertEqual(w.settings[prep_edits.KEY], [before])
+        self.assertIn(job['error'], tags.footer_status_text)
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [job])
+
+    def test_retained_failure_remains_visible_after_transient_status_and_restart(self):
+        self._restore_double()
+        for attempt in range(2):
+            if attempt:
+                self.close_window()
+                self.repository = StateRepository(self.root/'app/library.json')
+                self.open_window()
+            w = self.window
+            w._set_status_text('Ready')
+            self.assertEqual(w.status_label.focusPolicy(), Qt.NoFocus)
+            self.assertEqual(w.status_label.contextMenuPolicy(), Qt.DefaultContextMenu)
+            self.assertIn('Unverified grid/audio end bounds', w.status_label.text())
+            self.assertEqual(w.status_label.text(), 'Prep edits need attention: Unverified grid/audio end bounds')
+        prep = w.prep_controller
+        before = self.dat_path.read_bytes()
+        prep._native_owner_not_before = 0
+        prep.schedule()
+        self.wait(lambda: not w.tag_controller.prep_priority and not prep.busy)
+        self.assertEqual(self.dat_path.read_bytes(), before)
+        self.assertTrue(read_state(self.repository.path)['settings'][prep_edits.KEY][0]['error'])
+        completed = []
+        self.assertTrue(w.tag_controller.run_playlist_job(lambda: True, lambda worker: completed.append(worker.result)))
+        self.wait(lambda: completed == [True])
+        self.assertTrue(prep.retry())
+        self.settle()
+        self.assertEqual(grid.read_grid(self.dat_path.read_bytes())[0].tempo, 18000)
+        w._set_status_text('Ready')
+        self.assertNotIn('bounds', w.status_label.text())
+
     def test_cold_prepared_double_and_ready_assignment_drain_with_new_cues(self):
         from copy import deepcopy
         from threading import Event

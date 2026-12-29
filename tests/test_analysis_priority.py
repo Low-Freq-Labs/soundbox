@@ -289,10 +289,10 @@ class WaveformPriority(unittest.TestCase):
                  ('shared_import_controller','registration',tags.run_registration_job,'pump'),
                  ('native_analysis_controller','analysis',tags.run_analysis_job,'pump'),
                  ('removal_controller','removal',tags.run_removal_job,'pump'),
-                 ('media_controller','media',tags.run_media_job,'pump'))
+                 ('media_controller','media',tags.run_media_job,'pump'))  # Retired media pump must never run.
         for name,kind,admit,method in methods:
             setattr(host,name,SimpleNamespace(**{method:lambda k=kind,a=admit:pump(k,a)}))
-        expected=['cues','grid','prep','playlists','tag-definitions','metadata','registration','analysis','removal','media']*2
+        expected=['cues','grid','prep','playlists','tag-definitions','metadata','registration','analysis','removal']*2
         for count in range(len(expected)):
             AnalysisPriorityMixin._analysis_offer_source_turn(host,host.lib)
             end=time.monotonic()+3

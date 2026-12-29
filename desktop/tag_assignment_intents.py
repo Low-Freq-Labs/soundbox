@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QMessageBox
 
 from soundbox.rekordbox_tags import SelectedTagTrack, TagWriteRequest
 from soundbox import smart_playlist_order
+from soundbox.mutation_domain import ObservedList
 
 KEY = 'pending_tag_assignments'
 _DEPENDENCY_FIELDS={'source','library_id','operation_id','tag_id','tag_uuid','name','category_id','category_uuid'}
@@ -86,6 +87,7 @@ def verified_readback(library, source, request):
 class TagAssignmentIntents:
     def _init_tag_intents(self, intent_owner):
         self._tag_intent_owner = intent_owner
+        self._validated_assignments = None
         self._tag_waiting = False
         self._tag_recency_assignment = None
         self._tag_recency_assignments = {}
@@ -142,7 +144,13 @@ class TagAssignmentIntents:
         repository = getattr(self._tag_intent_owner, '_state_repository', None)
         return (repository, repository.generation, repository.area.generation) if repository is not None else None
 
-    def queue_error(self):
+    def queue_error(self, *, presentation=False):
+        queue = self.pending
+        revision = queue.revision if type(queue) is ObservedList else None
+        cached = self._validated_assignments
+        if (presentation and cached is not None and queue is cached[0]
+                and revision == cached[1] and not revision % 2):
+            return ''
         try:
             if not isinstance(self.pending, list) or len(self.pending) > 256:
                 raise ValueError('Invalid queue')
@@ -150,6 +158,10 @@ class TagAssignmentIntents:
                 validate_job(job)
         except (ValueError, KeyError, TypeError):
             return 'Saved My Tag assignment needs attention; intention preserved'
+        if revision is not None and not revision % 2 and queue.revision == revision:
+            self._validated_assignments = (queue, revision)
+        else:
+            self._validated_assignments = None
         return ''
 
     @property
@@ -157,7 +169,7 @@ class TagAssignmentIntents:
         if (self._closing or self.quit_requested or getattr(self._tag_intent_owner,'_state_maintenance',False)
                 or getattr(self._tag_intent_owner,'_shutting_down',False)):
             return False
-        return bool(self.lib and self.verified and not self.queue_error() and self.pending
+        return bool(self.lib and self.verified and not self.queue_error(presentation=True) and self.pending
                     and not self._tag_ack_conflict and not self.pending[0]['error'] and (str(self.lib.source), self.lib.source_library_id)
                     == (self.pending[0]['source'], self.pending[0]['library_id']))
 

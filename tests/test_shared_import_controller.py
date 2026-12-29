@@ -61,6 +61,7 @@ class SharedImports(unittest.TestCase):
             self.saves.append(deepcopy(w.settings))
             return self.save_hook(w.settings) if self.save_hook else True
         w._save_state=save;w._native_pending_changed=mock.Mock();w._native_reconcile_source=mock.Mock()
+        (self.root/'state').mkdir()
         w.tag_controller=TagEditController(self.root/'state',w,store_factory=lambda _:None)
         w.tag_controller._recover_pending=mock.Mock();w.tag_controller.configure(w.lib,True)
         self.metadata_refreshes=[]
@@ -325,7 +326,7 @@ class SharedImports(unittest.TestCase):
         later=self.admit(('later-conversion-failure',),native=False)[0]
         self.window.settings[jobs.KEY]=[head,deepcopy(self.controller.pending[0])]
         self.window._analysis_priority_pending=lambda:True
-        with mock.patch.object(self.registration,'convert_imports',side_effect=ValueError('Compatibility failed')):
+        with mock.patch('desktop.shared_imports.require_original_import',side_effect=ValueError('Compatibility failed')):
             self.controller.schedule()
             self.wait(lambda:bool(self.controller.pending[1]['error']) and not self.window.tag_controller.owned)
         self.assertFalse(self.controller.pending[0]['error'])
@@ -357,29 +358,34 @@ class SharedImports(unittest.TestCase):
     def test_media_receipt_pin_survives_ready_checkpoint_restart_without_detector_results(self):
         import hashlib
         from uuid import UUID,uuid5
-        from soundbox import media_conversion_jobs
+        from soundbox import analysis,media_conversion_jobs
         track=self.admit(('converted-byte-pin',),native=False)[0]
         job=self.controller.pending[0];job['media_ready']=True
         digest=hashlib.sha256(track.path.read_bytes()).hexdigest()
         self.window.settings[media_conversion_jobs.DONE]={str(track.path):dict(
-            operation_id=str(uuid5(UUID(job['id']),str(track.path))),target=str(track.path),after_sha256=digest)}
+            operation_id=str(uuid5(UUID(job['id']),str(track.path))),target=str(track.path),after_sha256=digest,
+            original=str(self.window.tag_controller.data_root/'media-conversion-originals'/
+                         str(uuid5(UUID(job['id']),str(track.path)))/'original.wav'),
+            before_sha256='a'*64,epoch=analysis.identity(track.path.stat()),facts={})}
         self.assertFalse(self.window.settings.get('analysis_results'))
         self.controller.stop();self.controller=self.controller_for_window()
         self.window.shared_import_controller=self.controller
-        with mock.patch.object(self.registration,'prepare',wraps=self.registration.prepare) as prepare, \
-                mock.patch.object(self.registration,'convert_imports',side_effect=AssertionError('Already prepared media')):
+        with mock.patch.object(self.registration,'prepare',wraps=self.registration.prepare) as prepare:
             self.controller.schedule();self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
         self.assertEqual(prepare.call_args.args[0],[dict(id=track.track_id,path=str(track.path),sha256=digest)])
 
     def test_changed_converted_bytes_after_readiness_cannot_register_without_detector_results(self):
         import hashlib
         from uuid import UUID,uuid5
-        from soundbox import media_conversion_jobs
+        from soundbox import analysis,media_conversion_jobs
         track=self.admit(('changed-converted-byte-pin',),native=False)[0]
         job=self.controller.pending[0];job['media_ready']=True
         digest=hashlib.sha256(track.path.read_bytes()).hexdigest()
         self.window.settings[media_conversion_jobs.DONE]={str(track.path):dict(
-            operation_id=str(uuid5(UUID(job['id']),str(track.path))),target=str(track.path),after_sha256=digest)}
+            operation_id=str(uuid5(UUID(job['id']),str(track.path))),target=str(track.path),after_sha256=digest,
+            original=str(self.window.tag_controller.data_root/'media-conversion-originals'/
+                         str(uuid5(UUID(job['id']),str(track.path)))/'original.wav'),
+            before_sha256='a'*64,epoch=analysis.identity(track.path.stat()),facts={})}
         raw=bytearray(track.path.read_bytes());raw[-1]^=1;track.path.write_bytes(raw)
         before=self.database.read_bytes()
         self.controller.schedule()
@@ -470,6 +476,41 @@ class SharedImports(unittest.TestCase):
         self.assertEqual(w.settings[analysis_jobs.KEY],detection)
         self.assertEqual(w.settings[media_conversion_jobs.KEY],[media])
         self.assertEqual(self.database.read_bytes(),before);self.assertEqual(track.path.read_bytes(),audio)
+
+    def test_foreign_import_alias_blocks_before_registration_without_consuming_evidence(self):
+        from soundbox.analysis import result_key
+        track = self.admit(('Song',), native=False)[0]
+        w = self.window
+        current = deepcopy(self.controller.pending[0])
+        audio = track.path.read_bytes()
+        before = self.database.read_bytes()
+        alias = track.path.with_name('SONG.wav')
+        if not alias.exists():
+            alias.hardlink_to(track.path)
+        self.assertTrue(alias.samefile(track.path))
+        foreign = dict(current, id=str(uuid4()), source=str(self.root/'other/master.db'),
+                       library_id='456', tracks=[dict(id='other', path=str(alias))])
+        folder = w.tag_controller.data_root/'wave-conversion-originals'/foreign['id']/result_key(alias)
+        folder.mkdir(parents=True)
+        evidence = folder/'original.wav'
+        evidence.write_bytes(audio)
+        w.settings[jobs.KEY] = [deepcopy(current), deepcopy(foreign)]
+        with mock.patch.object(self.registration, 'prepare', side_effect=ValueError('unexpected prepare')) as prepare:
+            self.controller.pump()
+            self.wait(lambda: not w.tag_controller.owned)
+            prepare.assert_not_called()
+        self.assertIn('overlaps another library', self.controller.pending[0]['error'])
+        self.assertEqual(self.controller.pending[1], foreign)
+        self.assertEqual(evidence.read_bytes(), audio)
+        self.assertEqual(track.path.read_bytes(), audio)
+        self.assertEqual(self.database.read_bytes(), before)
+        other = self.admit(('unrelated',), native=False)[0]
+        w.settings[jobs.KEY].append(deepcopy(foreign))
+        self.controller.pump()
+        self.wait(lambda: len(self.controller.pending) == 1 and not w.tag_controller.owned)
+        self.assertEqual(self.controller.pending, [foreign])
+        self.assertIn(other.track_id, {row['local_id'] for row in w.settings[jobs.BINDINGS]})
+        self.assertEqual(evidence.read_bytes(), audio)
 
     def test_foreign_original_or_output_owner_preserves_audio_and_import_without_native_admission(self):
         from soundbox import media_conversion_jobs
@@ -686,16 +727,27 @@ class SharedImports(unittest.TestCase):
         with mock.patch('desktop.shared_imports.QMessageBox.question',return_value=QMessageBox.No):
             self.controller.discard()
         self.assertEqual(self.controller.pending,previous)
+        real_pump=self.controller.pump
         def confirm_with_later_admission(*_args):
             self.assertTrue(self.window.tag_controller.admission_paused)
             self.assertFalse(self.window.tag_controller.run_playlist_job(lambda:None,lambda _worker:None))
-            self.controller.pump()  # the modal event loop cannot publish this queue
+            real_pump()  # the modal event loop cannot publish this queue
+            self.assertEqual(self.controller.pending,previous)
+            self.assertFalse(self.window.tag_controller.busy)
             self.window.settings[jobs.KEY]=jobs.admit(self.controller.pending,self.window.lib,
                 [self.window.lib.tracks_by_id['sb-unstarted']],dict(kind='collection'),dict(automatic=False))
             return QMessageBox.Yes
+        # Observe the durable cancellation boundary before the later admission
+        # gets its own independent turn on the source lane.
+        saved=[]
+        self.save_hook=lambda settings:saved.append(deepcopy(settings[jobs.KEY])) or True
         with mock.patch('desktop.shared_imports.QMessageBox.question',side_effect=confirm_with_later_admission), \
-                mock.patch.object(self.controller,'_registration',side_effect=AssertionError('Unstarted cancellation needs no source')):
+                mock.patch.object(self.controller,'_registration',side_effect=AssertionError('Unstarted cancellation needs no source')) as registration, \
+                mock.patch.object(self.controller,'pump'):
             self.controller.discard()
+            self.wait(lambda:not self.controller.cancelling and not self.window.tag_controller.owned)
+            registration.assert_not_called()
+        self.assertEqual(saved,[self.controller.pending])
         self.assertEqual(len(self.controller.pending),1)
         self.assertNotEqual(self.controller.pending[0]['id'],previous[0]['id'])
         self.assertFalse(self.window.tag_controller.admission_paused)
@@ -794,116 +846,108 @@ class SharedImports(unittest.TestCase):
         self.assertFalse(self.window.settings.get('wave_conversions'))
         self.assertFalse((self.root/'state/wave-conversion-originals').exists())
 
-    def test_float_import_converts_before_registration_and_preserves_saved_grid_and_key(self):
-        self.enterContext(mock.patch('soundbox.cdj_compatibility.COLLECTION_RECOVERY_ONLY',False))
-        import numpy as np
-        import soundfile as sf
-        import hashlib
-        from soundbox import analysis, wave_conversion
-        tracks=self.admit(('floating',));track=tracks[0]
-        sf.write(track.path,np.tile([[-.5,.5]],(44100*8,1)),44100,subtype='FLOAT')
-        before=track.path.read_bytes();self.window.imported[track.track_id]['size']=len(before)
-        record=dict(engine=analysis.ENGINE,path=str(track.path),sha256=hashlib.sha256(before).hexdigest(),
-            epoch=analysis.identity(track.path.stat()),size=len(before),duration=8.,bpm=120.,key='1A',
-            beats=[[i%4+1,i*500,120.] for i in range(16)],first_cue=None,source_context={})
-        self.window.settings['analysis_results']={analysis.result_key(track.path):record}
-        self.window._prepare_grid_cache=mock.Mock()
-        pb=self.window.player_bar=SimpleNamespace(current_track=lambda:track.track_id,
-            _analysis_parts={},refresh_audio_detail=mock.Mock())
-        self.controller.schedule();self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
-        rebound=self.window.settings['analysis_results'][analysis.result_key(track.path)]
-        self.assertEqual(rebound['beats'],record['beats']);self.assertEqual(rebound['key'],'1A')
-        self.assertEqual(sf.info(track.path).subtype,'PCM_24')
-        self.assertEqual(self.window.lib.playlists[0].keys,[track.track_id])
-        self.assertEqual(len(self.window.settings[wave_conversion.KEY]),1)
-        originals=list((self.root/'state/wave-conversion-originals').rglob('original.wav'))
-        self.assertEqual(len(originals),1);self.assertEqual(originals[0].read_bytes(),before)
-        conn=_connect(self.database,readonly=True)
-        try:row=next(r for r in _rows(conn,'djmdContent') if r['ID']!='1')
-        finally:conn.close()
-        self.assertEqual((row['FileType'],row['FileSize']),(11,track.path.stat().st_size))
-        self.window._prepare_grid_cache.assert_called_with(track.track_id)
-        pb.refresh_audio_detail.assert_called_once_with(str(track.path))
-        self.assertEqual(pb._analysis_parts['_detected_sha256'],rebound['sha256'])
-        self.assertFalse(self.controller.converting(track.track_id))
+    def test_unresolved_wave_blocks_import_retry_and_discard_without_losing_operation(self):
+        from PySide6.QtWidgets import QMessageBox
+        from soundbox import analysis
+        track=self.admit(('interrupted',),native=False)[0]
+        job=deepcopy(self.controller.pending[0])
+        folder=self.window.tag_controller.data_root/'wave-conversion-originals'/job['id']/analysis.result_key(track.path)
+        folder.mkdir(parents=True)
+        receipt=folder/'receipt.json'
+        receipt.write_bytes(b'unrecognized legacy evidence')
+        before={p:p.read_bytes() for p in (track.path,self.database,receipt)}
+        with mock.patch.object(self.registration,'prepare',side_effect=AssertionError('No admission')):
+            self.controller.schedule()
+            self.wait(lambda:bool(self.controller.pending[0]['error']) and not self.window.tag_controller.owned)
+            self.assertIn('legacy conversion evidence', self.controller.pending[0]['error'])
+            self.controller.retry()
+            self.wait(lambda:bool(self.controller.pending[0]['error']) and not self.window.tag_controller.owned)
+            with mock.patch('desktop.shared_imports.QMessageBox.question',return_value=QMessageBox.Yes):
+                self.controller.discard()
+            self.wait(lambda:not self.controller.cancelling and not self.window.tag_controller.owned)
+        self.assertEqual(self.controller.pending[0]['id'],job['id'])
+        self.assertEqual(self.controller.pending[0]['tracks'],job['tracks'])
+        self.assertFalse(self.controller.pending[0].get('media_ready'))
+        self.assertEqual({p:p.read_bytes() for p in before},before)
+        self.assertEqual(self.saves[-1][jobs.KEY],self.controller.pending)
 
-    def test_float_conversion_save_failure_replays_same_file_and_native_intention(self):
-        self.enterContext(mock.patch('soundbox.cdj_compatibility.COLLECTION_RECOVERY_ONLY',False))
-        import numpy as np
-        import soundfile as sf
-        from soundbox import wave_conversion
-        track=self.admit(('floating',))[0]
-        sf.write(track.path,np.zeros((44100*8,2)),44100,subtype='FLOAT')
-        self.window.imported[track.track_id]['size']=track.path.stat().st_size
-        originals=self.window.imported;opaque={'nested':['preserve alias']}
-        self.window.settings.update(future=opaque,alias=opaque)
-        before=deepcopy(self.controller.pending);failed=False
-        def fail_once(settings):
-            nonlocal failed
-            if settings.get(wave_conversion.KEY) and not failed:failed=True;return False
-            return True
-        self.save_hook=fail_once;self.controller.schedule()
-        self.wait(lambda:bool(self.controller.pending[0]['error']) and not self.window.tag_controller.owned)
-        self.assertEqual(len(self.load(self.database).tracks_by_id),1)
-        self.assertEqual(self.controller.pending[0]['id'],before[0]['id'])
-        self.assertFalse(self.window.settings.get(wave_conversion.KEY));inode=track.path.stat().st_ino
-        self.assertIs(self.window.imported,originals)
-        self.assertIs(self.window.settings['future'],opaque)
-        self.assertIs(self.window.settings['alias'],opaque)
-        self.controller.stop();self.controller=self.controller_for_window();self.window.shared_import_controller=self.controller
-        self.controller.retry();self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
-        self.assertEqual(track.path.stat().st_ino,inode)
-        self.assertEqual(len(self.load(self.database).tracks_by_id),2)
-        self.assertEqual(self.window.lib.playlists[0].keys,[track.track_id])
+    def test_unprepared_discard_refuses_journal_only_without_running_recovery(self):
+        from PySide6.QtWidgets import QMessageBox
+        self.admit(('journal',),native=False)
+        job=deepcopy(self.controller.pending[0])
+        tags=self.window.tag_controller
+        root=tags._write_root(self.window.lib)
+        root.mkdir(parents=True,exist_ok=True)
+        journal=root/'transaction.json'
+        journal.write_bytes(b'unknown shared transaction')
+        with mock.patch('desktop.shared_imports.QMessageBox.question',return_value=QMessageBox.Yes):
+            self.controller.discard()
+        self.wait(lambda:not self.controller.cancelling and not tags.owned)
+        self.assertEqual(self.controller.pending[0]['id'],job['id'])
+        self.assertTrue(self.controller.pending[0]['error'])
+        tags._recover_pending.assert_not_called()
+        self.assertEqual(journal.read_bytes(),b'unknown shared transaction')
 
-    def test_float_overs_use_peak_safe_gain_and_registered_float_is_never_converted(self):
-        self.enterContext(mock.patch('soundbox.cdj_compatibility.COLLECTION_RECOVERY_ONLY',False))
-        import numpy as np
-        import soundfile as sf
-        track=self.admit(('overs',))[0]
-        sf.write(track.path,np.tile([[-1.33,1.2]],(44100*8,1)),44100,subtype='FLOAT')
-        before=track.path.read_bytes();self.window.imported[track.track_id]['size']=len(before)
-        self.window.settings[jobs.KEY][0]['error']='Only integer PCM WAVE is supported'
-        self.controller.schedule()
+    def test_discard_cannot_choose_between_conflicting_completed_receipts(self):
+        from PySide6.QtWidgets import QMessageBox
+        from soundbox import media_conversion_jobs,wave_conversion
+        from test_wave_conversion import historical_receipt
+        from uuid import UUID,uuid5
+        track=self.admit(('conflict',),native=False)[0]
+        job=self.controller.pending[0]
+        w=self.window
+        receipt=historical_receipt(track.path,job['id'],track.track_id)
+        w.settings[wave_conversion.KEY]=[receipt]
+        identity=str(uuid5(UUID(job['id']),str(track.path)))
+        backup=w.tag_controller.data_root/'media-conversion-originals'/identity/'original.wav'
+        w.settings[media_conversion_jobs.DONE]={str(track.path):dict(operation_id=identity,
+            target=str(track.path),original=str(backup),before_sha256='a'*64,after_sha256='b'*64,
+            epoch=receipt['epoch'],facts={})}
+        with mock.patch('desktop.shared_imports.QMessageBox.question',return_value=QMessageBox.Yes):
+            self.controller.discard()
+        self.wait(lambda:not self.controller.cancelling and not w.tag_controller.owned)
+        self.assertEqual(self.controller.pending[0]['id'],job['id'])
+        self.assertIn('Conflicting historical', self.controller.pending[0]['error'])
+
+    def test_historical_wave_ack_allows_discard_without_touching_backup(self):
+        from PySide6.QtWidgets import QMessageBox
+        from soundbox import analysis,wave_conversion
+        from test_wave_conversion import historical_receipt
+        track=self.admit(('acknowledged',),native=False)[0]
+        job=self.controller.pending[0]
+        folder=self.window.tag_controller.data_root/'wave-conversion-originals'/job['id']/analysis.result_key(track.path)
+        folder.mkdir(parents=True)
+        original=folder/'original.wav'
+        original.write_bytes(b'original')
+        receipt=historical_receipt(track.path,job['id'],track.track_id)
+        self.window.settings[wave_conversion.KEY]=[receipt]
+        with mock.patch('desktop.shared_imports.QMessageBox.question',return_value=QMessageBox.Yes):
+            self.controller.discard()
         self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
-        self.assertEqual(sf.info(track.path).subtype,'PCM_24')
-        receipt=self.window.settings['wave_conversions'][0]
-        gain=(1-2**-23)/float(np.float32(1.33))
-        self.assertAlmostEqual(receipt['gain'],gain)
-        self.assertEqual(receipt['clipped_samples'],0)
-        samples,_=sf.read(track.path)
-        np.testing.assert_allclose(samples,np.tile([[-1.33,1.2]],(44100*8,1))*gain,atol=2**-23,rtol=0)
-        self.assertEqual(next((self.root/'state/wave-conversion-originals').rglob('original.wav')).read_bytes(),before)
-        # A pre-existing native float record has no conversion authority.
-        track=self.admit(('registered-float',))[0]
-        sf.write(track.path,np.tile([[-1.33,1.2]],(44100*8,1)),44100,subtype='FLOAT')
-        before=track.path.read_bytes()
-        conn=_connect(self.database)
-        try:conn.execute('UPDATE djmdContent SET FolderPath=? WHERE ID=\'1\'',(str(track.path),))
-        finally:conn.close()
-        self.assertEqual(self.registration.convert_imports(self.controller.pending[0]['tracks'],self.root/'recovery-audio',
-            self.controller.pending[0]['id'],reduce_gain=True),[])
-        self.assertEqual(track.path.read_bytes(),before)
+        self.assertEqual(original.read_bytes(),b'original')
+        self.assertEqual(self.window.settings[wave_conversion.KEY],[receipt])
 
-    def test_later_file_error_cannot_strand_an_already_converted_song_or_its_order(self):
-        self.enterContext(mock.patch('soundbox.cdj_compatibility.COLLECTION_RECOVERY_ONLY',False))
-        import numpy as np
-        import soundfile as sf
-        tracks=self.admit(('floating','broken'))
-        sf.write(tracks[0].path,np.zeros((44100,2)),44100,subtype='FLOAT')
-        sf.write(tracks[1].path,np.full((44100,2),np.nan),44100,subtype='FLOAT')
-        for track in tracks:self.window.imported[track.track_id]['size']=track.path.stat().st_size
-        self.controller.schedule()
+    def test_cold_retry_retains_historical_digest_after_external_replacement(self):
+        from soundbox import wave_conversion
+        from test_wave_conversion import historical_receipt
+        track=self.admit(('retry',),native=False)[0]
+        job=self.controller.pending[0]
+        job['request']=self.registration.prepare(job['tracks'],operation_id=job['id'])
+        job.update(media_ready=True,error='Interrupted')
+        receipt=historical_receipt(track.path,job['id'],track.track_id)
+        self.window.settings[wave_conversion.KEY]=[receipt]
+        self.assertTrue(self.window._save_state())
+        self.controller.stop()
+        self.window.settings=deepcopy(self.saves[-1])
+        self.controller=self.controller_for_window()
+        self.window.shared_import_controller=self.controller
+        before=self.database.read_bytes()
+        changed=bytearray(track.path.read_bytes())
+        changed[-1]^=1
+        track.path.write_bytes(changed)
+        self.controller.retry()
         self.wait(lambda:bool(self.controller.pending[0]['error']) and not self.window.tag_controller.owned)
-        self.assertIn('non-finite',self.controller.pending[0]['error'])
-        self.assertEqual(sf.info(tracks[0].path).subtype,'PCM_24')
-        self.assertEqual(self.window.imported[tracks[0].track_id]['size'],tracks[0].path.stat().st_size)
-        self.assertEqual(len(self.window.settings['wave_conversions']),1)
-        inode=tracks[0].path.stat().st_ino
-        wave(tracks[1].path)
-        self.controller.retry();self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
-        self.assertEqual(tracks[0].path.stat().st_ino,inode)
-        self.assertEqual(self.window.lib.playlists[0].keys,[t.track_id for t in tracks])
-
-
-if __name__=='__main__':unittest.main()
+        self.assertEqual(self.controller.pending[0]['request'],job['request'])
+        self.assertEqual(self.database.read_bytes(),before)
+        self.assertEqual(track.path.read_bytes(),changed)
+        self.assertEqual(self.window.settings[wave_conversion.KEY],[receipt])

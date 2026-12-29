@@ -31,7 +31,10 @@ class TagStateLane(QObject):
 
     @property
     def error(self):
-        return str(self.failed[0][1]) if self.failed else ''
+        if not self.failed:
+            return ''
+        error = self.failed[0][1]
+        return str(error).strip() or type(error).__name__
 
     def _bindings(self, ids, lib=None):
         lib = lib or self.controller.lib
@@ -61,8 +64,12 @@ class TagStateLane(QObject):
             and self._bindings(row['ids']) == row['bindings']
             and self._bindings(row['ids'], getattr(c._tag_intent_owner, 'lib', lib)) == row['bindings'])
 
+    @property
+    def full(self):
+        return len(self.queue) + len(self.controller.pending) >= 256
+
     def admit(self, job, request, assignment, ids):
-        if len(self.queue) + len(self.controller.pending) >= 256 or self.failed:
+        if self.full or self.failed:
             return False
         row = dict(job=job, request=request, assignment=assignment, ids=tuple(ids),
                    bindings=self._bindings(ids), epoch=self.controller._tag_state_epoch())
@@ -107,7 +114,7 @@ class TagStateLane(QObject):
             self.active = False
             self.failed.extend((row, error) for row in self.queue)
             self.queue.clear()
-            c.failed.emit('My Tag intentions could not be saved: ' + str(error))
+            c.failed.emit('My Tag intentions could not be saved: ' + self.error)
             c.changed.emit(); c.idle.emit()
         if not current():
             failed(StateChangedError('Library or selected tag/song identities changed before saving'))

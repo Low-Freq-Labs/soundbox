@@ -304,9 +304,39 @@ class PrepStateLane(QObject):
             and type(parts.get('beats')) is FrozenList and len(parts['beats']) >= _BULK_GRID_ROWS
             and type(epoch) is tuple and len(epoch) == 5 and all(type(value) is int for value in epoch))
 
+    def _bulk_full(self):
+        # Both local save and native ACK rows carry a committed callback.
+        return sum('committed' not in row for row in self.queue) >= _MAX_BULK_GESTURES
+
+    def capacity_reason(self, tid, *, bulk):
+        """Check durable and staged edits without counting ACKs as new input."""
+        if bulk and self._bulk_full():
+            return 'Wait for pending cue/grid edits to finish'
+        sizes = {}
+        for job in self.controller.pending:
+            # Cue admission can validate just its selected job. Do not assume
+            # unrelated headers are usable when accounting for capacity.
+            if (not isinstance(job, dict) or not isinstance(job.get('track_id'), str)
+                    or not isinstance(job.get('operations'), list) or job['track_id'] in sizes):
+                return 'Invalid pending prep identity'
+            sizes[job['track_id']] = len(job['operations'])
+        for row in self.queue:
+            kind = row['kind']
+            if kind == 'admit':
+                count = len(row['job']['operations']) - len(row['before'])
+            elif kind == 'bulk' or (kind == 'fast' and 'committed' not in row):
+                count = 1
+            else:
+                continue
+            track = row['tid']
+            sizes[track] = sizes.get(track, 0) + count
+        if (tid not in sizes and len(sizes) >= 256) or sizes.get(tid, 0) >= 2048:
+            return 'Wait for pending cue/grid edits to finish'
+        return ''
+
     def admit_preparation(self, track, kind, operation, value=0, **cue):
         """Capture scalar intent now; prepare complete long-grid results later."""
-        if len(self.queue) >= _MAX_BULK_GESTURES or self._bulk_owner.stopping:
+        if self._bulk_full() or self._bulk_owner.stopping:
             self.window._flash_status('Wait for pending cue/grid edits to finish', 10)
             return False
         gesture = PrepGesture(str(uuid4()), kind, operation, value,

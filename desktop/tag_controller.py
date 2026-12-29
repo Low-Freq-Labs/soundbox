@@ -187,26 +187,37 @@ class TagEditController(TagAssignmentIntents, QObject):
         return self._update_status_text(include_metadata=False)
 
     def _update_status_text(self, *, include_metadata):
+        if self.tag_state_lane.error:
+            return 'My Tags need attention — ' + self.tag_state_lane.error
+        invalid = self.queue_error(presentation=True)
+        if invalid:
+            return invalid
+        if self.pending and self.pending[0]['error']:
+            return 'My Tags need attention — ' + self.pending[0]['error']
+        if self._tag_ack_conflict and self._probe_error:
+            return self._probe_error
+        prep = getattr(self._tag_intent_owner, 'prep_controller', None)
+        if prep is not None and hasattr(prep, 'save_error'):
+            error = prep.save_error()
+            if error:
+                return 'Prep edits need attention: ' + error
+        if self.prep_update_status.startswith('Prep edits need attention:'):
+            return self.prep_update_status
         if include_metadata and self.state_commit_owned:return 'Saving song details…'
         if self.busy and self._busy_kind == 'analysis':
             return 'Updating song…'
         if self.busy and self._busy_kind == 'playlists':
             return 'Updating playlist…'
-        if self.busy and self._busy_kind == 'removal':
+        if self.busy and self._busy_kind in ('removal', 'media'):
             return 'Updating library…'
-        if self.busy and self._busy_kind == 'media':
-            return 'Converting audio…'
         if include_metadata and self.busy and self._busy_kind == 'metadata':
             return 'Updating song details…'
         if self.busy and self._busy_kind == 'tags':
             return 'Updating My Tags…'
-        if self.tag_state_lane.error:
-            return 'My Tags need attention — ' + self.tag_state_lane.error
         if self.tag_state_lane.pending:
             return 'Saving My Tags…'
-        if self.pending and not self.queue_error():
-            return ('My Tags need attention — ' + self.pending[0]['error'] if self.pending[0]['error']
-                    else 'My Tags pending — quit rekordbox to save' if self._tag_waiting else 'Updating My Tags…')
+        if self.pending:
+            return 'My Tags pending — quit rekordbox to save' if self._tag_waiting else 'Updating My Tags…'
         if self.busy and self._busy_kind == 'tag-definitions':
             return self.definition_update_status or 'Updating tags…'
         if self.busy and self._busy_kind == 'registration':
@@ -428,9 +439,9 @@ class TagEditController(TagAssignmentIntents, QObject):
         from .native_permissions import reason
         return reason(self, domain, capability)
 
-    def capture_native_permission_intent(self, lib, domains, selected_values, *, locator_scope=None):
+    def capture_native_permission_intent(self, lib, domains, selected_values):
         from .native_permissions import capture_intent
-        return capture_intent(self, lib, domains, selected_values, locator_scope=locator_scope)
+        return capture_intent(self, lib, domains, selected_values)
 
     def native_permission_intent_required(self, lib, domain):
         from .native_permissions import requires_intent
@@ -575,9 +586,13 @@ class TagEditController(TagAssignmentIntents, QObject):
     def _recover_pending(self, lib):
         root = self._write_root(lib)
         journal = root / 'transaction.json'
-        if not journal.exists() and not journal.is_symlink():
+        try:
+            journal.lstat()
+        except FileNotFoundError:
             payloads = root / 'grid-transaction'
-            if not payloads.exists() and not payloads.is_symlink():
+            try:
+                payloads.lstat()
+            except FileNotFoundError:
                 return
             # A crash can leave only verified private retirement after the
             # common journal was removed. The grid store owns that cleanup.
@@ -693,10 +708,7 @@ class TagEditController(TagAssignmentIntents, QObject):
             if authority is None:raise RuntimeError('Collection-deletion recovery has no accepted library permission')
             RemovalStore(authority,self.data_root).recover()
         elif record.get('format') == 'soundbox-native-media-conversion-v1':
-            from soundbox.media_conversion_store import ConversionStore,load_authority as media_authority
-            authority=media_authority(self.data_root/'rekordbox-media-conversion-authority.json',lib.source,lib.source_library_id)
-            if authority is None:raise RuntimeError('Media conversion recovery has no accepted library permission')
-            ConversionStore(authority,self.data_root).recover()
+            raise RuntimeError('Interrupted audio conversion needs attention; originals and journal preserved')
         elif record.get('format') == 'soundbox-native-media-locator-v1':
             from soundbox.rekordbox_locator_store import LocatorStore,load_authority as locator_authority
             authority=locator_authority(self.data_root/'rekordbox-media-locator-authority.json',lib.source,lib.source_library_id)
@@ -776,11 +788,15 @@ class TagEditController(TagAssignmentIntents, QObject):
             recovered.add(job['library_id'])
 
     def reason(self, selected_ids) -> str:
-        if self.queue_error():return self.queue_error()
+        invalid = self.queue_error(presentation=True)
+        if invalid:
+            return invalid
         asynchronous = self.tag_state_lane.enabled
         if self.tag_state_lane.error:return 'My Tag save needs attention — ' + self.tag_state_lane.error
         if self.pending and (not asynchronous or self.pending[0]['error'] or self._tag_ack_conflict):
             return self.pending[0]['error'] or self._probe_error or 'Updating My Tags…'
+        if asynchronous and self.tag_state_lane.full:
+            return 'Wait for pending tag changes to finish'
         if not asynchronous and self._analysis_blocks_source():return 'Analyzing audio before database updates…'
         if not asynchronous and self.prep_priority:return 'Confirming cue/grid saves…'
         if self.admission_paused or not asynchronous and self.state_commit_owned:return 'Finishing a library save…'
@@ -849,7 +865,7 @@ class TagEditController(TagAssignmentIntents, QObject):
         result = []
         requests = ([restore_request(job['request']) for job in self.pending
                      if self._tag_source_current(job)] if self._tag_intent_owner is not None
-                    and not self.queue_error() else [self._pending] if self._pending else [])
+                    and not self.queue_error(presentation=for_display) else [self._pending] if self._pending else [])
         requests.extend(self.tag_state_lane.requests())
         projected = {}
         for request in requests:

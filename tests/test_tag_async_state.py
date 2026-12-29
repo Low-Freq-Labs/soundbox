@@ -131,6 +131,121 @@ class TagAsyncState(unittest.TestCase):
         try:self.request()
         finally:self.tags.prep_priority=previous;self.tags._tag_timer.stop()
 
+    def test_presentation_validation_expires_on_nested_tag_request_mutation(self):
+        from desktop import tag_assignment_intents
+        self.tags.prep_priority = True
+        self.request()
+        with mock.patch.object(tag_assignment_intents, 'validate_job',
+                               wraps=tag_assignment_intents.validate_job) as validate:
+            self.assertFalse(self.tags.queue_error())
+            self.assertTrue(self.tags.assignment_reserved)
+            self.assertTrue(self.tags.assignment_reserved)
+            self.assertEqual(validate.call_count, 1)
+            self.assertFalse(self.tags.queue_error())
+            self.assertEqual(validate.call_count, 2)
+            self.tags.pending[0]['request']['tracks'][0]['expected_present'] = 1
+            self.assertFalse(self.tags.assignment_reserved)
+            self.assertTrue(self.tags.queue_error())
+            self.assertFalse(self.writes)
+
+    def test_prep_limits_distinguish_ready_tracks_staged_gestures_and_ack_rows(self):
+        from collections import deque
+        from PySide6.QtCore import QObject
+        from desktop.prep_state import PrepStateLane
+        from PySide6.QtWidgets import QFrame
+        window = QFrame()
+        self.addCleanup(window.deleteLater)
+        controller = QObject(window)
+        controller.window = window
+        controller.tags = self.tags
+        lane = PrepStateLane(controller)
+        for invalid in ({}, None, {'track_id': 'other', 'operations': None}):
+            controller.pending = [invalid]
+            self.assertEqual(lane.capacity_reason('new', bulk=False), 'Invalid pending prep identity')
+            self.assertEqual(controller.pending, [invalid])
+        controller.pending = [dict(track_id=str(i), operations=[{}]) for i in range(255)]
+        self.assertFalse(lane.capacity_reason('new', bulk=False))
+        lane.queue.append(dict(kind='fast', tid='other'))
+        self.assertIn('Wait for pending', lane.capacity_reason('new', bulk=False))
+        self.assertFalse(lane.capacity_reason('other', bulk=False))
+        controller.pending = [dict(track_id='other', operations=[{}] * 2046)]
+        lane.queue.append(dict(kind='fast', tid='other', committed=lambda: None))
+        self.assertFalse(lane.capacity_reason('other', bulk=False))
+        lane.queue.append(dict(kind='bulk', tid='other'))
+        self.assertIn('Wait for pending', lane.capacity_reason('other', bulk=False))
+        self.assertFalse(lane.capacity_reason('different', bulk=False))
+        controller.pending = []
+        lane.queue = deque(dict(kind='bulk', tid='other') for _ in range(127))
+        self.assertFalse(lane.capacity_reason('other', bulk=True))
+        lane.queue.append(dict(kind='save', tid='other', committed=lambda: None))
+        lane.queue.append(dict(kind='fast', tid='other', committed=lambda: None))
+        self.assertFalse(lane.capacity_reason('other', bulk=True))
+        lane.queue.append(dict(kind='bulk', tid='other'))
+        self.assertIn('Wait for pending', lane.capacity_reason('other', bulk=True))
+        self.assertFalse(lane.capacity_reason('other', bulk=False))
+        lane.queue.clear()
+
+    def test_tag_capacity_includes_durable_and_staged_assignments(self):
+        self.tags.prep_priority = True
+        self.request()
+        first = self.tags.pending[0]
+        jobs = []
+        for number in range(255):
+            job = deepcopy(first)
+            job['request']['operation_id'] = f'{number:032x}'
+            jobs.append(job)
+        self.w.settings[KEY] = jobs
+        self.w._save_state()
+        self.assertEqual(self.tags.footer_status_text, 'Updating My Tags…')
+        self.assertTrue(self.tags.request(['one'], '11', False))
+        self.assertFalse(self.tags.request(['one'], '11', True))
+        self.assertEqual(self.tags.selected_tags(['one']), [set()])
+        self.assertIn('Wait for pending tag changes', self.tags.reason(['one']))
+        self.wait(lambda: not self.tags.tag_state_lane.pending)
+        self.assertEqual(len(self.tags.pending), 256)
+        self.assertFalse(self.tags.request(['one'], '11', True))
+        self.assertIn('Wait for pending tag changes', self.tags.reason(['one']))
+        saved = read_state(self.w._state_repository.path)['settings'][KEY]
+        self.assertEqual(saved[:-1], jobs)
+        self.assertFalse(saved[-1]['request']['present'])
+        self.assertEqual(self.writes, [])
+
+    def test_tag_failure_retains_native_target_with_a_different_logical_id(self):
+        track = self.w.lib.tracks_by_id['one']
+        track.source_native_id = '801'
+        with mock.patch.object(self.store, 'apply', side_effect=OSError('TEMP source refused')):
+            self.request()
+            self.settled()
+        self.assertEqual(self.tags.pending[0]['request']['tracks'][0]['track_id'], '801')
+        self.assertIn('TEMP source refused', self.tags.footer_status_text)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.saved, [])
+
+    def test_existing_status_prioritizes_real_failures_over_routine_assignment(self):
+        self.request_durable_only()
+        self.assertEqual(self.tags.footer_status_text, 'Updating My Tags…')
+        with mock.patch.object(self.tags.tag_state_lane, 'failed', [({}, OSError())]):
+            self.assertEqual(self.tags.footer_status_text, 'My Tags need attention — OSError')
+        self.tags.prep_update_status = 'Prep edits need attention: bounds'
+        self.assertEqual(self.tags.footer_status_text, self.tags.prep_update_status)
+        self.tags.prep_update_status = ''
+        self.tags._tag_waiting = True
+        self.assertEqual(self.tags.footer_status_text, 'My Tags pending — quit rekordbox to save')
+        self.tags._tag_waiting = False
+        self.tags._pump_tag_intent()
+        self.settled()
+        self.assertFalse(self.tags.footer_status_text)
+
+    def test_malformed_pending_status_preserves_the_original_setting(self):
+        self.request_durable_only()
+        for invalid in ([{}], [{'error': ''}], {}, '', 0, False, None):
+            with self.subTest(invalid=invalid), mock.patch.dict(self.w.settings, {KEY: invalid}):
+                self.assertIn('attention', self.tags.footer_status_text)
+                self.assertEqual(self.w.settings[KEY], invalid)
+            self.assertEqual(self.tags.footer_status_text, 'Updating My Tags…')
+        self.tags._pump_tag_intent()
+        self.settled()
+
     def test_assignment_alone_reserves_the_lane_against_ordinary_grid_and_prep(self):
         self.request_durable_only()
         self.assertFalse(self.tags.prep_priority)
