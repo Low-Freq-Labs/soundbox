@@ -657,6 +657,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.tag_controller.analysis_admission = self._analysis_source_priority
         self.tag_controller.source_admitted = self._analysis_source_admitted
         self.tag_controller.idle.connect(self._analysis_lane_released)
+        self._connect_library_turns()
         self.grid_controller = GridEditController(self.tag_controller, self,
                                                   cache_dir=self._track_analysis_dir,
                                                   prepare_cache=self._prepare_grid_cache,

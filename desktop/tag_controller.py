@@ -138,6 +138,7 @@ class TagEditController(TagAssignmentIntents, QObject):
         self._state_commit_token = None
         self._source_ack_tokens=set()
         self.foreground_waiting = False
+        self._ordinary_turn = False
         self._init_tag_intents(intent_owner if intent_owner is not None else
             parent if parent is not None and hasattr(parent, 'settings') and hasattr(parent, '_save_state') else None)
 
@@ -261,13 +262,15 @@ class TagEditController(TagAssignmentIntents, QObject):
         source controller's turn may pass deferred cue/grid logical holds;
         active work, recovery/prepared reservations and fresh guards remain.
         """
-        return (self.busy or self.checking or self.admission_paused or self.state_commit_owned or self.source_ack_pending or self.assignment_reserved or self.tag_ack_pending
-                or (bool(self._cue_queue) or self.grid_waiting) and not self._fair_source_turn())
+        if (self.busy or self.checking or self.admission_paused or self.state_commit_owned
+                or self.source_ack_pending or self.tag_ack_pending):
+            return True
+        return bool(self.assignment_reserved or self._cue_queue or self.grid_waiting) and not self._fair_source_turn()
 
     def _fair_source_turn(self, kind=None):
         selected=getattr(self,'_analysis_fair_kind','')
         return bool(selected and (kind is None or selected==kind) and not self.prep_priority
-                    and getattr(self,'analysis_priority',lambda:False)()
+                    and (self._ordinary_turn or getattr(self,'analysis_priority',lambda:False)())
                     and not self._analysis_blocks_source())
 
     def configure(self, lib, verified: bool):
@@ -826,7 +829,9 @@ class TagEditController(TagAssignmentIntents, QObject):
 
     def probe(self):
         if self._analysis_blocks_source():return
-        if (self.assignment_reserved or self.owner.stopping or self._closing or self.busy or self.checking or self.admission_paused or self.state_commit_owned or self.lib is None
+        if (self.source_ack_pending or self.assignment_reserved or self.owner.stopping
+                or self._closing or self.busy or self.checking or self.admission_paused
+                or self.state_commit_owned or self.lib is None
                 or not self.verified or self.lib.source_kind != 'rekordbox-db'
                 or (self._requires_authority and self._authority is None)):
             return
@@ -1039,9 +1044,16 @@ class TagEditController(TagAssignmentIntents, QObject):
             return False
         return self._run_source_job('playlists',callback,finished)
 
-    def run_analysis_job(self, callback, finished):
-        if (self.foreground_waiting or self.prep_priority
-                or (self._cue_queue or self.grid_waiting) and not self._fair_source_turn('analysis')):return False
+    def run_analysis_job(self, callback, finished, *, targets=()):
+        if self.prep_priority:
+            return False
+        if self.foreground_waiting or self._cue_queue or self.grid_waiting:
+            if not self._fair_source_turn('analysis'):
+                return False
+        if self.foreground_waiting:
+            removal = getattr(self._tag_intent_owner, 'removal_controller', None)
+            if not removal or not removal.independent_targets(targets):
+                return False
         return self._run_source_job('analysis',callback,finished)
 
     def removal_turn_ready(self,token):
@@ -1068,7 +1080,8 @@ class TagEditController(TagAssignmentIntents, QObject):
 
     def run_registration_job(self, callback, finished, *, cancelling=False) -> bool:
         if (not getattr(self, 'analysis_priority', lambda: False)()
-                and (self.prep_priority or self._cue_queue or self.grid_waiting)):
+                and (self.prep_priority or self._cue_queue or self.grid_waiting)
+                and not self._fair_source_turn('registration')):
             return False
         return self._run_source_job('registration-cancel' if cancelling else 'registration',callback,finished)
 
@@ -1084,7 +1097,8 @@ class TagEditController(TagAssignmentIntents, QObject):
             return False
         # The assignment pump itself yields to prepared prep. Its queue
         # reservation cannot also deny the turn that releases that wait.
-        if self.assignment_reserved and not (kind == 'prep' and self.prep_priority):
+        reserved_prep = kind == 'prep' and self.prep_priority
+        if self.assignment_reserved and not (reserved_prep or self._fair_source_turn(kind)):
             return False
         if self.source_ack_pending and not (metadata_turn or removal_turn):
             return False

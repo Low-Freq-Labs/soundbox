@@ -133,6 +133,16 @@ class SharedImports(unittest.TestCase):
         self.window.settings[jobs.KEY]=jobs.admit([],self.window.lib,tracks,dest,dict(automatic=False))
         return tracks
 
+    def test_collection_registration_does_not_wait_for_failed_native_playlist(self):
+        self.admit(('separate',), native=False)
+        retained = dict(error='Review original playlist')
+        self.window.playlist_controller.pending = [retained]
+        self.controller.schedule()
+        self.wait(lambda: not self.controller.pending and not self.window.tag_controller.owned)
+        self.assertEqual(self.window.playlist_controller.pending, [retained])
+        self.assertEqual(self.window.settings[jobs.BINDINGS][0]['local_id'], 'sb-separate')
+        self.assertEqual(self.load(self.database).playlists[0].keys, [])
+
     def test_native_drop_registers_before_membership_preserving_order_and_stable_logical_ids(self):
         tracks=self.admit();audio={t.path:t.path.read_bytes() for t in tracks}
         self.controller.schedule();self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)

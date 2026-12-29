@@ -211,6 +211,51 @@ class NativePrepJourneys(unittest.TestCase):
         self.open_window()
         return job
 
+    def test_cue_during_source_ack_survives_direct_shutdown_and_applies_once_on_restart(self):
+        from copy import deepcopy
+
+        w = self.window
+        prep = w.prep_controller
+        shared = w.tag_controller
+        shared.reserve_source_ack(object())
+        prep._native_owner_not_before = 0
+        applied = []
+        original = cue_store.PilotCueStore.apply
+
+        def apply(store, request):
+            applied.append(request)
+            return original(store, request)
+
+        with mock.patch.object(cue_store.PilotCueStore, 'apply', apply), \
+                mock.patch.object(shared, 'request_cue', wraps=shared.request_cue) as direct:
+            self.assertTrue(w._edit_cue('hot', 0, 'add'))
+            direct.assert_not_called()
+            self.assertFalse(shared._cue_queue)
+            accepted = deepcopy(prep.state_lane.job('logical-2')['operations'])
+            operation, = accepted
+            self.assertEqual((operation['kind'], operation['page'], operation['slot']), ('cue', 'hot', 0))
+            self.assertIsNot(w.shutdown(), False)
+            self.assertTrue(w._shutdown_complete)
+            self.assertTrue(shared.source_ack_pending)
+            saved, = read_state(self.repository.path)['settings'][prep_edits.KEY]
+            self.assertEqual(saved['operations'], accepted)
+            self.assertEqual(applied, [])
+            self.assert_unrelated_preserved(set())
+
+            self.close_window()
+            self.repository = StateRepository(self.root/'app/library.json')
+            self.open_window()
+            self.assertEqual(self.window.prep_controller.job('logical-2')['operations'], accepted)
+            self.settle()
+            request, = applied
+            self.assertEqual((request.track_id, request.page, request.slot), ('2', 'hot', 0))
+            conn = writer._connect(self.source, readonly=True)
+            try:
+                rows = conn.execute("SELECT Kind,InMsec FROM djmdCue WHERE ContentID='2'").fetchall()
+                self.assertEqual(rows, [(1, operation['position'])])
+            finally:
+                conn.close()
+
     def test_prep_capacity_rejection_leaves_cue_and_keyboard_previews_unchanged(self):
         w = self.window
         panel = w.player_bar.cue_panel

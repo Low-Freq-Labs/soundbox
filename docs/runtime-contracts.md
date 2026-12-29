@@ -90,6 +90,10 @@ with their own stores.
   before/after database pair, even with a legacy full-backup permission file.
   Keep operation receipts and XML. Explicit acceptance stores retain their own
   pairs. Never prune unknown, uncommitted or interrupted recovery by age.
+- Joined source releases offer waiting domains a rotating turn scoped to the
+  selected library, using the same cursor between analysis phases. An ineligible
+  head retains its place in its domain. Active transactions, outstanding ACKs
+  and unresolved prepared requests retain exclusive ownership.
 - Native SQL runs on owned workers with fresh closed-rekordbox/agent checks.
   A prepared UI badge or cached process result cannot grant source access.
 - Bind actual source path, physical identity, DBID, full schema, domain/profile,
