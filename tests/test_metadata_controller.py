@@ -458,7 +458,7 @@ class MetadataPhases(unittest.TestCase):
         self.assertFalse(self.controller.pending);self.pump();self.assertFalse(self.controller.pending)
 
     def test_old_build_completion_cannot_replace_new_generation(self):
-        callbacks=[];tasks=SimpleNamespace(pending=0,adopt=lambda worker,callback:callbacks.append((worker,callback)),drain=lambda:None)
+        callbacks=[];tasks=SimpleNamespace(pending=0,start=lambda worker,callback:callbacks.append((worker,callback)),drain=lambda:None)
         self.controller.tasks=tasks
         with mock.patch('desktop.metadata_controller.OneShotTask') as worker_type:
             worker=worker_type.return_value

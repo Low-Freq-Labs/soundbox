@@ -158,6 +158,9 @@ strings remain distinct through reader IPC, cache and canonical requests.
   equality cannot rebase an intention.
 - Receipt compaction requires a fresh exact canonical retirement proof. Failed
   local acknowledgement replays receipts rather than repeating native SQL.
+  A refused worker launch or compaction exception retains the unretired
+  entries with an explicit error, even when the exception has no message.
+  Only the verified prefix may leave the retirement ledger.
 
 Frozen title/artist cleanup can share a bounded transaction on the original
 metadata authority. The complete ordered requests must match canonical queue
