@@ -24,6 +24,10 @@ class DeferredCall(QObject):
         self._pending = False
         self.stopping = False
 
+    @property
+    def pending(self) -> bool:
+        return self._pending and not self.stopping
+
     def schedule(self) -> None:
         if self.stopping or self._pending:
             return

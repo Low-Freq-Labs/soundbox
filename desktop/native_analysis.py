@@ -537,7 +537,9 @@ class NativeAnalysisController(QObject):
             if not self.selected_pending and finish:finish(quiet=True)
             self.schedule()
         self.active=tid
-        if not self.tags.run_analysis_job(work,completed):self.active='';self.timer.start()
+        if not self.tags.run_analysis_job(work, completed, targets=(tid,)):
+            self.active = ''
+            self.timer.start()
         else:self.status('Verifying audio…' if job.get('ctime_rechecked') else 'Updating song…')
 
     def fail(self,message,job_id=None):

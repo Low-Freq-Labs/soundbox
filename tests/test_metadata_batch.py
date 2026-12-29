@@ -475,6 +475,42 @@ batch.apply(w,json.loads(sys.argv[3]))
         self.assertEqual(len(list((self.writer.root/'metadata-receipts').glob('*.json'))),1)
         self.assertFalse(self.tags.source_ack_pending)
 
+    def test_restored_prep_priority_yields_joined_group_and_reuses_first_receipt(self):
+        controller = self.controller
+        writes = self.enterContext(mock.patch.object(self.writer, '_before_apply', wraps=self.writer._before_apply))
+        original = controller._reserve_readback_group
+        captured = []
+        def retry(group):
+            original(group)
+            if not captured:
+                captured.append(group)
+                self.tags.prep_priority = True
+        with mock.patch.object(controller, '_reserve_readback_group', side_effect=retry):
+            controller.schedule()
+            self.wait(lambda: captured and not self.tags.busy and not self.tags.owner.pending)
+            controller.timer.stop()
+            group = captured[0]
+            self.assertEqual(len(group.applied), 1)
+            first = read_state(self.w._state_repository.path)['settings'][KEY][0]['request']
+            self.assertIsNotNone(self.writer.retirement_entry(first))
+            controller.pump()
+            self.assertFalse(self.tags.source_ack_pending)
+            self.assertIsNone(controller._readback_group)
+            self.assertEqual(self.controller.pending[0]['request'], first)
+            self.assertEqual(self.applies, 1)
+            self.tags.prep_priority = False
+            self.tags.idle.emit()
+            self.wait(self.done)
+        self.assertEqual(sum(call.args[1] == first for call in writes.call_args_list), 1)
+        self.assertEqual(writes.call_count, 6)
+        requests = [call.args[0] for call in self.writer.apply.call_args_list]
+        self.assertEqual([request for request in requests if request['operation_id'] == first['operation_id']],
+                         [first, first])
+        self.assertEqual(len(list((self.writer.root/'metadata-receipts').glob('*.json'))), 6)
+        self.assertFalse(self.tags.source_ack_pending)
+        for index, track in self.w.lib.tracks_by_id.items():
+            self.assertEqual((track.name, track.artist), (f'Song {index}', 'Artist'))
+
     def test_group_ack_owner_cannot_authorize_other_domain_or_borrowed_metadata_token(self):
         token=object();self.tags.reserve_source_ack(token)
         try:

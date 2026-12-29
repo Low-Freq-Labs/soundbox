@@ -78,9 +78,7 @@ class MediaTransitionTests(unittest.TestCase):
                 original = deepcopy(self.job)
                 with mock.patch.object(Path, 'open', side_effect=AssertionError('File payload opened')), \
                         mock.patch('soundbox.cdj_compatibility.inspect',
-                                   side_effect=AssertionError('CDJ policy reached iPod transition probe')), \
-                        mock.patch('soundbox.media_conversion_store.ConversionStore',
-                                   side_effect=AssertionError('Source writer instantiated')):
+                                   side_effect=AssertionError('CDJ policy reached iPod transition probe')):
                     proof = self.capture()
                     self.assertTrue(proof.require_current())
                 self.assertEqual(self.job, original)
@@ -239,6 +237,18 @@ class MediaTransitionTests(unittest.TestCase):
         self.assertTrue(moved.is_dir())
         self.assertTrue(self.data.is_dir())
 
+    def test_cancel_after_first_collision_stops_next_probe(self):
+        stop = threading.Event()
+        def cancel(*_):
+            stop.set()
+            return False
+        names = {'/synthetic/SONG.wav', '/synthetic/Song.wav'}
+        with operation_scope(stop), mock.patch.object(transition.os.path, 'samefile', side_effect=cancel) as probe:
+            with self.assertRaises(OperationCancelled):
+                transition.overlaps_audio(Path('/synthetic/song.wav'), names,
+                                          transition.audio_spellings(names), distinct=[])
+        probe.assert_called_once()
+
     def test_cancel_is_cooperative_and_never_creates_transition_evidence(self):
         stop = threading.Event()
         stop.set()
@@ -314,16 +324,11 @@ class MediaTransitionTests(unittest.TestCase):
         self.assertEqual((moved / 'music' / audio.name).read_bytes(),
                          b'Generated external source must remain untouched')
 
-    def test_source_converter_still_refuses_external_mutation_before_recovery_or_audio_access(self):
-        from soundbox.media_conversion_store import ConversionStore
-        from soundbox.rekordbox_write import WriteProofError
+
+    def test_external_transition_proof_never_opens_audio(self):
         _volume, audio, stage = self.external_source()
-        writer = object.__new__(ConversionStore)
-        writer.database, writer.data_root = self.database, self.data
-        with mock.patch.object(writer, '_folder', side_effect=AssertionError('Source recovery reached')), \
-                mock.patch.object(Path, 'open', side_effect=AssertionError('Source payload opened')):
-            with self.assertRaisesRegex(WriteProofError, 'supported desktop audio'):
-                writer.convert(self.job['path'], self.job['id'])
+        with mock.patch.object(Path, 'open', side_effect=AssertionError('Source payload opened')):
+            self.assertTrue(self.capture().require_current())
         self.assertEqual(audio.read_bytes(), b'Generated external source must remain untouched')
         self.assertFalse(stage.exists())
         self.assertFalse(self.folder.exists())

@@ -69,7 +69,7 @@
     },
     {
       "name": "Import and analysis",
-      "proves": "Import intentions, bounded analysis, component ownership, conversion and process loss; no general musical-accuracy claim.",
+      "proves": "Import intentions, bounded analysis, component ownership, historical conversion refusal and process loss. Musical accuracy requires separate evidence.",
       "selectors": [
         "test_import_analysis_flow",
         "test_initial_analysis_pilot",

@@ -464,67 +464,54 @@ class CueEditingInterface(unittest.TestCase):
         import json
         import subprocess
         import sys
-        from uuid import uuid4
         from desktop.workers import RefreshWorker
-        from soundbox import media_conversion_store as media, rekordbox_locator_store as locator
+        from soundbox import rekordbox_locator_store as locator
         from soundbox import rekordbox_cue_store as cues, rekordbox_tags as tags
         from soundbox.rekordbox_write import _connect, _state
         from tests.support.native_library import source_fixture
         from tests.support.audio import wave as pcm_wave
-        from test_wave_conversion import wave as float_wave
+        from soundbox.native_media import capture_media
 
         with tempfile.TemporaryDirectory() as td, ExitStack() as patches:
             root=Path(td).resolve();source=root/'source';source_fixture(source)
             data=root/'data';data.mkdir();database=source/'master.db';xml=source/'masterPlaylists6.xml'
             audio=root/'song.wav';original=root/'original.flac';original.write_bytes(b'owned original fixture')
-            (float_wave if kind=='conversion' else pcm_wave)(audio)
+            pcm_wave(audio)
             before_audio=audio.read_bytes();before_xml=xml.read_bytes()
             conn=_connect(database)
             try:
-                conn.execute("UPDATE djmdContent SET UUID='uuid-one',FolderPath=?,FileType=?,FileNameL=?,rb_local_synced=1,usn=NULL WHERE ID='1'",
-                             (str(audio) if kind=='conversion' else '/never/open.wav',11 if kind=='conversion' else 5,
-                              'song.wav' if kind=='conversion' else 'song.flac'))
+                conn.execute("UPDATE djmdContent SET UUID='uuid-one',Length=1,FolderPath=?,FileType=?,FileNameL=?,rb_local_synced=1,usn=NULL WHERE ID='1'",
+                             (str(root/'missing.wav'),11,
+                              'song.wav'))
                 schema=tags._schema(conn);before=_state(conn)
             finally:conn.close()
-            before_db=database.read_bytes()
             for obj,key in ((cues,'_closed'),(tags,'_assert_closed')):
                 patches.enter_context(mock.patch.object(obj,key,return_value=None))
             for obj in (cues,tags):
                 patches.enter_context(mock.patch.object(obj,'_installed_version',return_value=tags.NATIVE_VERSION))
-            if kind=='conversion':
-                authority=media.ConversionAuthority(str(database),'123',schema,'0'*64,True)
-                store=media.ConversionStore(authority,data)
-            else:
-                authority=locator.LocatorAuthority(str(database),'123',schema,'0'*64,('1',))
-                store=locator.LocatorStore(authority,data)
-            operation=str(uuid4())
-            payload=dict(kind=kind,authority=asdict(authority),data=str(data),phase=phase,mode=mode,
-                         audio=str(audio),operation=operation)
-            if kind=='locator':
-                payload['plan']=store.prepare([dict(id='1',uuid='uuid-one',before_path='/never/open.wav',
-                    target=str(audio),original=str(original),before_sha256=locator._sha(original),after_sha256=locator._sha(audio))])
+            authority=locator.LocatorAuthority(str(database),'123',schema,'0'*64,('1',))
+            store=locator.LocatorStore(authority,data)
+            captured=capture_media(audio,root)
+            payload=dict(authority=asdict(authority),data=str(data),phase=phase,mode=mode,
+                         plan=store.prepare([dict(id='1',uuid='uuid-one',before_path=str(root/'missing.wav'),
+                             target=str(audio),reconnect=asdict(captured),sample_rate=store._sample_rate(captured))]))
             (data/f'rekordbox-media-{kind}-authority.json').write_text(json.dumps(
                 dict(format=f'soundbox-media-{kind}-authority-v1',**asdict(authority))))
             child=root/'child.json';child.write_text(json.dumps(payload))
             code='''import json,os,sys
 from pathlib import Path
-from soundbox import media_conversion_store as m,rekordbox_locator_store as l
+from soundbox import rekordbox_locator_store as l
 from soundbox import rekordbox_cue_store as c,rekordbox_tags as t
 b=json.loads(Path(sys.argv[1]).read_bytes());c._closed=lambda:None;t._assert_closed=lambda:None
 c._installed_version=t._installed_version=lambda:t.NATIVE_VERSION
-if b['kind']=='conversion':
- w=m.ConversionStore(m.ConversionAuthority(**b['authority']),b['data'])
- m._fault=lambda p:os._exit(73) if p==b['phase'] else None
- w.convert(b['audio'],b['operation'],native=[dict(id='1',uuid='uuid-one')])
-else:
- a=b['authority'];a['track_ids']=tuple(a['track_ids']);w=l.LocatorStore(l.LocatorAuthority(**a),b['data'])
- old=w.lease._connect
- def connect():
-  conn=old()
-  if b['mode']=='wal':conn.execute('PRAGMA journal_mode=WAL')
-  return conn
- w.lease._connect=connect;l._fault=lambda p:os._exit(73) if p==b['phase'] else None
- w.apply(b['plan'])
+a=b['authority'];a['track_ids']=tuple(a['track_ids']);w=l.LocatorStore(l.LocatorAuthority(**a),b['data'])
+old=w.lease._connect
+def connect():
+ conn=old()
+ if b['mode']=='wal':conn.execute('PRAGMA journal_mode=WAL')
+ return conn
+w.lease._connect=connect;l._fault=lambda p:os._exit(73) if p==b['phase'] else None
+w.apply(b['plan'])
 '''
             crashed=subprocess.run([sys.executable,'-c',code,str(child)],capture_output=True,text=True)
             self.assertEqual(crashed.returncode,73,crashed.stderr);self.assertTrue(store.journal.exists())
@@ -541,14 +528,8 @@ else:
                     self.assertEqual(xml.read_bytes(),before_xml)
                     expected=payload['plan']['after'] if kind=='locator' and phase=='committed' else before
                     self.assertEqual(snapshot(),expected)
-                    if kind=='conversion':
-                        result=json.loads((store._folder(operation)/'receipt.json').read_bytes())
-                        self.assertEqual(Path(result['original']).read_bytes(),before_audio)
-                        self.assertEqual(media._sha(audio),result['after_sha256'])
-                        self.assertEqual(database.read_bytes(),before_db)
-                    else:
-                        self.assertEqual(audio.read_bytes(),before_audio)
-                        self.assertEqual(original.read_bytes(),b'owned original fixture')
+                    self.assertEqual(audio.read_bytes(),before_audio)
+                    self.assertEqual(original.read_bytes(),b'owned original fixture')
                     return library()
                 worker=RefreshWorker(database);worker.preflight=controller.recover_before_read
                 with mock.patch('desktop.workers.rekordbox_db.load_live',side_effect=reader) as load:
@@ -561,9 +542,24 @@ else:
                 self.assertEqual(inventory(),completed)
             finally:controller.shutdown()
 
-    def test_conversion_authority_alone_recovers_real_interruption_before_startup_reader(self):
-        for phase in ('journal','replaced'):
-            with self.subTest(phase=phase):self._check_media_startup_recovery('conversion',phase)
+
+    def test_conversion_journal_blocks_startup_without_mutating_original_or_evidence(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve()
+            lib=self.startup_scope(root)
+            controller=TagEditController(root)
+            self.addCleanup(controller.shutdown)
+            original=root/'original.wav'
+            original.write_bytes(b'generated original')
+            journal=controller._write_root(lib)/'transaction.json'
+            journal.parent.mkdir(parents=True,mode=0o700)
+            journal.write_text(json.dumps(self.routing_header(lib,'soundbox-native-media-conversion-v1')))
+            snapshot={p:p.read_bytes() for p in (original,journal,Path(lib.source))}
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError,'Interrupted audio conversion'):
+                    controller._recover_pending(lib)
+                self.assertEqual({p:p.read_bytes() for p in snapshot},snapshot)
 
     def test_locator_authority_alone_recovers_real_interruption_before_startup_reader_including_wal(self):
         for phase,mode in (('sql','delete'),('committed','delete'),('sql','wal'),('committed','wal')):

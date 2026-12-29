@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import stat
+from unicodedata import normalize
 
 from .media_conversion_jobs import validate
 from .operation_control import checkpoint
@@ -25,6 +26,34 @@ class MediaTransitionChanged(RuntimeError):
 
 class MediaTransitionPending(RuntimeError):
     """Recovery/staging exists and must finish before exporting this source."""
+
+
+def audio_spellings(paths):
+    """Index candidate spellings without touching media or changing saved path keys."""
+    result: dict[str, list[str]] = {}
+    for path in paths:
+        result.setdefault(normalize('NFD', os.path.normpath(path)).casefold(), []).append(path)
+    return result
+
+
+def overlaps_audio(original, paths, spellings, *, distinct=None):
+    """GUI callers keep candidates. Workers may prove two names are distinct."""
+    for candidate in dict.fromkeys((original, original.with_suffix('.wav'))):
+        if os.path.normpath(candidate) in paths:
+            return True
+        for selected in spellings.get(normalize('NFD', os.path.normpath(candidate)).casefold(), ()):
+            if distinct is None:
+                return True
+            checkpoint()
+            try:
+                if os.path.samefile(selected, candidate):
+                    return True
+            except FileNotFoundError:
+                return True  # A displaced file can leave only recovery evidence.
+            except OSError as exc:
+                raise MediaTransitionChanged('Cannot verify selected audio ownership') from exc
+            distinct.append((selected, candidate))
+    return False
 
 
 def _identity(value: os.stat_result) -> tuple[int, ...]:
@@ -58,8 +87,15 @@ class _Observation:
         self.flags = flags
 
     def close(self):
-        for descriptor in reversed(tuple(self.handles.values())):
-            os.close(descriptor)
+        failure = None
+        while self.handles:
+            _, descriptor = self.handles.popitem()
+            try:
+                os.close(descriptor)
+            except OSError as exc:
+                failure = failure or exc
+        if failure:
+            raise failure
 
     def directory(self, path: Path) -> int | None:
         if path in self.handles:
@@ -183,17 +219,91 @@ def capture_media_transitions(data_root: str | Path, source: str | Path,
         recovery = shared_root(root, database, library_id)
         observation.require_absent(recovery / 'transaction.json')
         observation.require_absent(recovery / 'grid-transaction')
+        stage_dirs: dict[str, tuple[int, ...]] = {}
+        stages = {}
         for job, path in zip(selected, audio):
             checkpoint()
             try:
                 observation.require_absent(root / 'media-conversion-originals' / job['id'])
-                observation.require_absent(path.parent / ('.soundbox-media-' + job['id'] + '.wav'))
+                parents, missing = _require_no_stage(path.parent / ('.soundbox-media-' + job['id'] + '.wav'))
+                for parent, identity in parents:
+                    if stage_dirs.setdefault(parent, identity) != identity:
+                        raise MediaTransitionChanged('Audio parent changed during capture')
+                stages.update(missing)
             except (MediaTransitionPending, MediaTransitionChanged) as exc:
                 raise type(exc)(path.name + ': ' + str(exc)) from exc
         directories, absent = observation.finish()
+        for parent, identity in directories:
+            if stage_dirs.setdefault(parent, identity) != identity:
+                raise MediaTransitionChanged('Audio ancestry changed during capture')
+        stages.update(absent)
+        directories, absent = tuple(sorted(stage_dirs.items())), tuple(sorted(stages.items()))
     except OSError as exc:
         raise MediaTransitionChanged('Conversion transition paths changed or could not be checked') from exc
     finally:
         if observation is not None:
             observation.close()
     return MediaTransitionProof(str(root), str(database), library_id, payload, directories, absent)
+
+
+def _require_no_stage(stage):
+    # A batch may span thousands of directories. Pin each parent only through
+    # its own final check. The shared recovery roots stay pinned across the batch.
+    observation = _Observation()
+    try:
+        observation.require_absent(stage)
+        return observation.finish()
+    finally:
+        observation.close()
+
+
+def require_original_import(data_root, job, legacy_jobs, *, wave_stages=None, media_paths=None, retiring=False):
+    """Observe legacy operations without replay, including unacknowledged WAVE backups."""
+    from uuid import UUID, uuid5
+    from .analysis import result_key
+    from .rekordbox_write import RecoveryRequired
+
+    try:
+        root = _absolute(data_root, 'AppData root')
+        wave_stages = wave_stages or {}
+        media_paths = media_paths or {}
+        validate(legacy_jobs)
+        operation = UUID(job['id'])
+        paths = set()
+        observation = _Observation()
+        try:
+            if observation.directory(root) is None:
+                raise MediaTransitionChanged('AppData root is unavailable')
+            if retiring:
+                recovery = shared_root(root, job['source'], job['library_id'])
+                observation.require_absent(recovery / 'transaction.json')
+                observation.require_absent(recovery / 'grid-transaction')
+            for item in job['tracks']:
+                path = _absolute(item['path'], 'Import audio')
+                paths.add(path)
+                prior_path = media_paths.get(item['id'])
+                if prior_path:
+                    paths.add(_absolute(prior_path, 'Historical import audio'))
+                for name in {item['path'], prior_path} - {None}:
+                    identity = str(uuid5(operation, name))
+                    if name != prior_path:
+                        observation.require_absent(root / 'media-conversion-originals' / identity)
+                    _require_no_stage(Path(name).parent / ('.soundbox-media-' + identity + '.wav'))
+                if item['id'] in wave_stages:
+                    _require_no_stage(_absolute(wave_stages[item['id']], 'Historical WAVE stage'))
+                elif path.suffix.lower() == '.wav':
+                    observation.require_absent(root / 'wave-conversion-originals' / str(operation) / result_key(path))
+            selected = {str(path) for path in paths}
+            spellings = audio_spellings(selected) if legacy_jobs else {}
+            for prior in legacy_jobs:
+                original = _absolute(prior['path'], 'Legacy audio')
+                # Retirement keeps every possible collision. Explicit relink can
+                # reach this check on the GUI and must never compare file identities.
+                if overlaps_audio(original, selected, spellings, distinct=None if retiring else []):
+                    observation.require_absent(root / 'media-conversion-originals' / prior['id'])
+                    _require_no_stage(original.parent / ('.soundbox-media-' + prior['id'] + '.wav'))
+            observation.finish()
+        finally:
+            observation.close()
+    except (OSError, ValueError, MediaTransitionChanged, MediaTransitionPending) as exc:
+        raise RecoveryRequired('Cannot verify original audio for import; legacy conversion evidence preserved') from exc

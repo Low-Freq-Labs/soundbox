@@ -1676,10 +1676,8 @@ class WaveformFillWorker(QThread):
         LOG.info("Library preparation ended: %d cached", done)
 
 
-class OneShotTask(QThread):
-    """Run one callable off the UI thread; emits its result — or the exception
-    (callers type-check). Used for backup zip/restore (193MB of art shouldn't
-    beachball the app)."""
+class _CallableTask(QThread):
+    """Share cancellation and device checks while retaining the joined task result."""
     done = Signal(object)
 
     phase_progress = Signal(str, object, object, str)
@@ -1700,12 +1698,15 @@ class OneShotTask(QThread):
             if Path(command.target.path).stat().st_dev != command.target.mount_token:
                 raise RuntimeError("Device mount changed before operation")
 
-    def run(self):
+    def _invoke(self):
+        return self.fn()
+
+    def _execute(self):
         try:
             with operation_scope(self.cancellation, self.phase_progress.emit):
                 checkpoint()
                 self._validate_command()
-                self.result = self.fn()
+                self.result = self._invoke()
                 command = getattr(self, "device_command", None)
                 if command is not None and command.intent in {"inspect", "verify", "import"}:
                     self._validate_command()
@@ -1715,50 +1716,28 @@ class OneShotTask(QThread):
             if self.log_label:
                 LOG.exception("%s failed", self.log_label)
             self.result = exc
+
+
+class OneShotTask(_CallableTask):
+    """Run a callable off the UI thread and emit its result or exception."""
+
+    def run(self):
+        self._execute()
         self.done.emit(self.result)
 
 
-class ProgressTask(QThread):
+class ProgressTask(_CallableTask):
     """Run one callable with a thread-safe, numeric progress callback."""
     progress = Signal(int, int, str)
-    done = Signal(object)
 
-    phase_progress = Signal(str, object, object, str)
-
-    def __init__(self, fn, *, log_label: str = ""):
-        super().__init__()
-        self.fn = fn
-        self.log_label = log_label
-        self.result = None
-        self.cancellation = threading.Event()
-
-    def cancel(self):
-        self.cancellation.set()
-
-    def _validate_command(self):
-        command = getattr(self, "device_command", None)
-        if command is not None and command.target.path and command.target.mount_token:
-            if Path(command.target.path).stat().st_dev != command.target.mount_token:
-                raise RuntimeError("Device mount changed before operation")
+    def _invoke(self):
+        return self.fn(self.progress.emit)
 
     def run(self):
         started = time.monotonic()
         if self.log_label:
             LOG.info("%s started", self.log_label)
-        try:
-            with operation_scope(self.cancellation, self.phase_progress.emit):
-                checkpoint()
-                self._validate_command()
-                self.result = self.fn(self.progress.emit)
-                command = getattr(self, "device_command", None)
-                if command is not None and command.intent in {"inspect", "verify", "import"}:
-                    self._validate_command()
-                if getattr(self, "cancel_after_result", False):
-                    checkpoint()
-        except Exception as exc:  # noqa: BLE001 — surfaced to the UI
-            if self.log_label:
-                LOG.exception("%s failed", self.log_label)
-            self.result = exc
+        self._execute()
         if self.log_label:
             LOG.info("%s %s in %.2fs", self.log_label,
                      "failed" if isinstance(self.result, Exception) else "completed",

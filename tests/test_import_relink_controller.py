@@ -218,15 +218,85 @@ class ManualRelinkController(unittest.TestCase):
         track=imports.make_track(self.tid,w.imported[self.tid]);w.lib.tracks_by_id[self.tid]=track
         queue=shared_imports.admit([],w.lib,[track],dict(kind='collection'),{})
         w.settings[shared_imports.KEY]=queue
-        receipt=wave_conversion.convert(old,self.root/'originals',queue[0]['id'],self.tid)
-        settings,records=wave_conversion.acknowledge(w.settings,w.imported,[receipt])
-        w.settings.clear();w.settings.update(settings);w.imported=records
-        w.lib.tracks_by_id[self.tid]=imports.make_track(self.tid,records[self.tid])
+        from tests.test_wave_conversion import historical_receipt
+        receipt=historical_receipt(old,queue[0]['id'],self.tid)
+        w.settings[wave_conversion.KEY]=[receipt]
+        w.imported[self.tid][imports.AUDIO_SHA256_KEY]=receipt['after_sha256']
         self.assertEqual(wave_conversion.acknowledged(w.settings,queue[0]),{self.tid:receipt['after_sha256']})
         self.assertTrue(w._save_state());old.rename(self.candidate);before=deepcopy(w.settings)
         with mock.patch.object(w,'_save_state') as save:self.locate().assert_not_called()
         save.assert_not_called();self.assertEqual(w.settings,before)
         self.assertIs(w.settings[shared_imports.KEY],queue);self.assert_not_published()
+
+
+    def test_historical_media_pin_cannot_be_detached_or_adopted_by_relink(self):
+        from uuid import UUID, uuid5
+        from soundbox import media_conversion_jobs
+        w=self.window
+        w.lib.source_library_id='123'
+        queue=shared_imports.admit([],w.lib,[w.lib.tracks_by_id[self.tid]],dict(kind='collection'),{})
+        w.settings[shared_imports.KEY]=queue
+        operation=UUID(queue[0]['id'])
+        def pin(source,target,owner):
+            identity=str(uuid5(owner,str(source)))
+            backup=w.tag_controller.data_root/'media-conversion-originals'/identity/('original'+source.suffix)
+            return {str(source):dict(operation_id=identity,target=str(target),original=str(backup),
+                before_sha256='a'*64,after_sha256=w.imported[self.tid][imports.AUDIO_SHA256_KEY],
+                epoch=analysis.identity(self.candidate.stat()),facts={})}
+        old=Path(self.old)
+        for source,target in ((old.with_suffix('.flac'),old),(old,old),
+                              (self.candidate.with_suffix('.flac'),self.candidate)):
+            with self.subTest(source=source):
+                w.settings[media_conversion_jobs.DONE]=pin(source,target,operation)
+                self.assertTrue(w._save_state())
+                before=deepcopy(w.settings)
+                with mock.patch.object(w,'_save_state',return_value=False) as save:
+                    self.locate().assert_not_called()
+                save.assert_not_called()
+                self.assertEqual(w.settings,before)
+                self.assert_not_published()
+        w.settings[media_conversion_jobs.DONE]=pin(old.with_suffix('.flac'),old,uuid4())
+        self.assertTrue(w._save_state())
+        self.locate().assert_not_called()
+        self.assertEqual(w.imported[self.tid]['path'],str(self.candidate))
+        self.assertEqual(w.settings[shared_imports.KEY][0]['tracks'][0]['path'],str(self.candidate))
+
+    def test_folded_overlap_keeps_original_key_without_gui_samefile(self):
+        from soundbox import media_conversion_jobs
+        w=self.window
+        w.lib.source_library_id='123'
+        queue=shared_imports.admit([],w.lib,[w.lib.tracks_by_id[self.tid]],dict(kind='collection'),{})
+        w.settings[shared_imports.KEY]=queue
+        legacy=dict(id=str(uuid4()),path=str(Path(self.old).with_name('SET.flac')),
+                    ids=['other'],native=[],source=str(w.lib.source),library_id='123',error='')
+        w.settings[media_conversion_jobs.KEY]=[legacy]
+        folder=w.tag_controller.data_root/'media-conversion-originals'/legacy['id']
+        folder.mkdir(parents=True)
+        self.assertTrue(w._save_state())
+        with mock.patch('soundbox.media_transition.os.path.samefile',side_effect=AssertionError('GUI file comparison')) as compare, \
+                mock.patch.object(w,'_save_state') as save:
+            self.locate().assert_not_called()
+        save.assert_not_called()
+        self.assertIs(w.settings[shared_imports.KEY],queue)
+        compare.assert_not_called()
+        self.assertTrue(folder.is_dir())
+        self.assert_not_published()
+
+    def test_pending_wave_backup_preserves_old_key_and_missing_location(self):
+        w=self.window
+        w.lib.source_library_id='123'
+        queue=shared_imports.admit([],w.lib,[w.lib.tracks_by_id[self.tid]],dict(kind='collection'),{})
+        w.settings[shared_imports.KEY]=queue
+        folder=w.tag_controller.data_root/'wave-conversion-originals'/queue[0]['id']/analysis.result_key(self.old)
+        folder.mkdir(parents=True)
+        backup=folder/'original.wav'
+        backup.write_bytes(b'generated original')
+        self.assertTrue(w._save_state())
+        with mock.patch.object(w,'_save_state') as save:self.locate().assert_not_called()
+        save.assert_not_called()
+        self.assertEqual(backup.read_bytes(),b'generated original')
+        self.assertEqual(queue[0]['tracks'][0]['path'],self.old)
+        self.assert_not_published()
 
     def test_relink_refuses_independent_destination_music_instead_of_overwriting_it(self):
         record=self.saved_music();w=self.window
