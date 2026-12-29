@@ -44,6 +44,27 @@ class Reencode(unittest.TestCase):
         out = artencode.to_baseline_jpeg(_img_bytes("PNG", mode="RGBA"))
         self.assertEqual(artencode.kind(out), "baseline")
 
+    def test_both_encoders_flatten_partial_transparency_on_white(self):
+        from PIL import Image
+
+        def png(image):
+            output = io.BytesIO()
+            image.save(output, "PNG")
+            return output.getvalue()
+
+        size = (32, 32)
+        palette = Image.new("P", size)
+        palette.putpalette([200, 40, 40])
+        palette.info["transparency"] = bytes([128])
+        rgba = Image.new("RGBA", size, (200, 40, 40, 128))
+        expected = png(Image.new("RGB", size, (227, 147, 147)))
+        for source in (palette, rgba):
+            for encode in (artencode.to_baseline_jpeg, artencode.to_rockbox_cover):
+                with self.subTest(mode=source.mode, encoder=encode.__name__):
+                    result = encode(png(source))
+                    self.assertIsNotNone(result)
+                    self.assertEqual(result, encode(expected))
+
     def test_oversize_capped(self):
         from PIL import Image
         out = artencode.to_baseline_jpeg(_img_bytes("JPEG", size=(1200, 800)))

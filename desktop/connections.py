@@ -155,6 +155,15 @@ class CredentialsDialog(QDialog):
                                          and self.profile.text().strip()))
 
 
+_CONNECTION_FAILURE = "Could not complete the SoundCloud connection. Try again."
+
+
+def _connection_error(error):
+    if isinstance(error, ConnectionFailure) and str(error).strip():
+        return str(error)
+    return _CONNECTION_FAILURE
+
+
 class _ConnectionJob(QThread):
     progress = Signal(str)
     browser = Signal(str)
@@ -172,10 +181,8 @@ class _ConnectionJob(QThread):
     def run(self):
         try:
             self.result = self.operation(self.cancelled, self.progress.emit, self.browser.emit)
-        except ConnectionFailure as exc:
-            self.error = str(exc)
-        except Exception:
-            self.error = "Could not complete the SoundCloud connection. Try again."
+        except Exception as exc:
+            self.error = _connection_error(exc)
 
 
 class SoundCloudSection(QWidget):
@@ -270,8 +277,7 @@ class SoundCloudSection(QWidget):
 
     def _show_startup_result(self, result):
         if isinstance(result, Exception):
-            self.status.setText(str(result) if isinstance(result, ConnectionFailure) else
-                                "Could not complete the SoundCloud connection. Try again.")
+            self.status.setText(_connection_error(result))
             self.connect_button.setText("Reconnect" if self.service.status().get("connected") else "Connect")
             self.connect_button.show()
 
@@ -296,10 +302,12 @@ class SoundCloudSection(QWidget):
             elif not captured.cancelled.is_set() and completed:
                 completed(captured.result)
 
-        self._tasks.adopt(worker, retired)
         self._sync()
         self.status.setText("Working…")
-        worker.start()
+        if not self._tasks.start(worker, retired):
+            # The owner delivers the refused launch on the next GUI turn.
+            worker.result = None
+            worker.error = _CONNECTION_FAILURE
 
     def _progress(self, message):
         if not self._tasks.stopping and self._worker and not self._worker.cancelled.is_set():
