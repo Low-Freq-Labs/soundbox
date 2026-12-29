@@ -519,6 +519,34 @@ class DeviceDemand(unittest.TestCase):
             win._prepare_connections()
         service.refresh_initial.assert_called_once()
 
+    def test_refused_initial_connection_launch_releases_settings_for_manual_refresh(self):
+        from soundbox.providers import Providers
+        service = SimpleNamespace(refresh_initial=mock.Mock(), refresh=mock.Mock(),
+                                  status=lambda: dict(connected=True, count=3))
+        win = self.window(providers=Providers('personal', actions=('connections.soundcloud',),
+            connections=SimpleNamespace(create=mock.Mock(return_value=service))))
+        win._open_settings()
+        section = win._soundcloud_section
+        def release_refused_job():
+            worker = getattr(win, '_connection_initial_worker', None)
+            if worker is not None and not worker.isRunning() and not worker.isFinished():
+                win._connection_tasks._retire_worker(worker)
+        self.addCleanup(release_refused_job)
+        with mock.patch('desktop.workers.OneShotTask.start', side_effect=RuntimeError('private detail')):
+            self.start_connection(win, service)
+        self.wait_for(lambda: win._connection_initial_worker is None)
+        self.assertEqual(win._connection_tasks.pending, 0)
+        self.assertTrue(win._connection_initial_complete)
+        self.assertIsNone(section._startup_worker)
+        self.assertEqual(section.status.text(), 'Could not complete the SoundCloud connection. Try again.')
+        self.assertTrue(section.refresh_button.isEnabled())
+        self.start_connection(win, service)
+        self.assertIsNone(win._connection_initial_worker)
+        service.refresh_initial.assert_not_called()
+        section.refresh()
+        self.wait_for(lambda: section._tasks.pending == 0)
+        service.refresh.assert_called_once()
+
     def test_connection_failure_before_settings_open_is_retained_without_retry(self):
         from soundbox.providers import ConnectionFailure, Providers
         service = SimpleNamespace(refresh_initial=mock.Mock(side_effect=ConnectionFailure('Offline fixture')),
