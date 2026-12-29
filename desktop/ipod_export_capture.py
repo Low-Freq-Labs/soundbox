@@ -14,7 +14,7 @@ from soundbox.operation_control import checkpoint
 from soundbox.stock_ipod_catalog import CATALOG_METADATA_FIELDS
 from .devices import device_facts
 from .ipod_export_fences import (capture_media_proofs, require_media_proofs, capture_fences,require_fences,refresh_physical_fences,
-                                 selected_media_jobs,SelectedExportError,SelectedExportWait)
+                                 SelectedExportError,SelectedExportWait)
 from .state_commit import StateCommitter
 from .export_wait import selected_artwork_pending
 
@@ -220,7 +220,9 @@ class IpodExportCapture:
             raise SelectedExportError('Selected artwork changed; review it before exporting')
         data=json.loads(self.fences);current=refresh_physical_fences(host,data)
         require_fences(current,canonical_paths=self.canonical_paths)
-        if selected_media_jobs(current,self.canonical_paths)!=selected_media_jobs(data,self.canonical_paths):
+        # A new historical row may alias any selection. Never probe file
+        # identities on the GUI or reuse a proof over a different inventory.
+        if current['media'] != data['media']:
             raise SelectedExportError('Selected source transition changed; choose the export again')
         return True
 

@@ -30,6 +30,7 @@ import json
 from math import cos, isfinite, pi, sin
 import os
 import random
+import stat
 import sys
 import time
 from dataclasses import dataclass, replace
@@ -5522,12 +5523,17 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         try:
             by_path={str(t.path):tid for tid,t in self.lib.tracks_by_id.items()}
             by_path.update({str(Path(rec['path']).resolve()):tid for tid,rec in self.imported.items()})
+            archives = file_locations.recovery_roots(self.tag_controller.data_root)
             for raw in paths:
                 p = Path(raw).expanduser().resolve()
-                if not imports.is_audio(p) or not p.is_file():
+                try:
+                    info = p.stat() if imports.is_audio(p) else None
+                except FileNotFoundError:
+                    info = None
+                if info is None or not stat.S_ISREG(info.st_mode):
                     skipped.append(p.name)
                     continue
-                if file_locations.recovery_audio(p, self.tag_controller.data_root):
+                if file_locations.recovery_audio(p, archives, info):
                     protected = True
                     skipped.append(p.name)
                     continue
@@ -5565,10 +5571,13 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                     if not admit():return
                     # The modal can outlive the selected files or their parents.
                     try:
+                        archives = file_locations.recovery_roots(self.tag_controller.data_root)
                         for tid, path in selected_paths.items():
                             record = self.imported.get(tid)
                             owner_path = Path(record['path']) if record else path
-                            if owner_path.resolve(strict=True) != path or not path.is_file():
+                            current = path.stat()
+                            if (owner_path.resolve(strict=True) != path or not stat.S_ISREG(current.st_mode)
+                                    or file_locations.recovery_audio(path, archives, current)):
                                 raise OSError('Import location changed during confirmation')
                     except (OSError, RuntimeError) as exc:
                         self._flash_status(str(exc), 15)
@@ -5620,7 +5629,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._refresh_custom()         # Collection count includes them now
             LOG.info("Imported %d audio files (%d skipped)", len(ids), len(skipped))
             if protected:
-                self._flash_status(f"Imported {len(ids)}. Skipped recovery audio.", 15)
+                self._flash_status(f"Imported {len(ids)}. Skipped files that may belong to recovery.", 15)
             else:
                 self._flash_status(f"Imported {len(ids)} ✓", 15)
             self.shared_import_controller.schedule()
@@ -5657,7 +5666,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         elif skipped:
             QMessageBox.warning(
                 self, "Nothing imported",
-                ("Recovery audio cannot be imported. Original files are preserved.\n\n" if protected else
+                ("Could not rule out recovery files. Originals are preserved.\n\n" if protected else
                  "None of the dropped files could be imported (not an audio file, or the file doesn't exist):\n\n")
                 + "\n".join(f"  •  {n}" for n in skipped[:8])
                 + (f"\n  …and {len(skipped) - 8} more" if len(skipped) > 8 else ""))

@@ -442,6 +442,39 @@ class PrepGridFastPath(unittest.TestCase):
         self.assertEqual(self.native.applied, [original['operations'][0]['id']])
         self.assertTrue(all(turn == ([metadata], [metadata], [self.jobs[1]]) for turn in turns))
 
+    def test_real_tempo_retry_releases_only_the_joined_group_between_fields(self):
+        from desktop.metadata_batch import MetadataReadbackGroup
+        from desktop.metadata_controller import KEY
+        from soundbox.rekordbox_metadata_store import request_for
+        title = self.title_job('8')
+        request = request_for(title['library_id'], title['native_id'], title['track_uuid'],
+                              title['path'], 'artist', 'Artist', '')
+        jobs = [title, dict(title, id=request['operation_id'], field='artist', value='Artist', request=request)]
+        original = self.restore_endpoint_failure(metadata_jobs=jobs)
+        w = self.window
+        controller = w.metadata_controller
+        with mock.patch.object(controller, '_dispatch_legacy_field') as dispatch:
+            self.ready_selection()
+            self.wait(lambda: not w.tag_controller.prep_priority, pump=True)
+            controller.timer.stop()
+            dispatch.reset_mock()
+            group = MetadataReadbackGroup(jobs, controller._truth_epoch(), controller._truth_source_context())
+            controller._readback_group = group
+            group.record(title, None)
+            controller._reserve_readback_group(group)
+            w.player_bar.wave._position_ms = next(row[1] for row in original['grid'] if row[0] == 1)
+            self.assertTrue(w._edit_grid('downbeat'))
+            self.wait(lambda: w.tag_controller.prep_priority and not w.prep_controller.busy)
+            self.assertFalse(read_state(self.repository.path)['settings'][prep_edits.KEY][0]['error'])
+            controller.pump()
+            self.assertFalse(w.tag_controller.source_ack_pending)
+            self.assertIsNone(controller._readback_group)
+            self.finish_selected()
+            self.wait(lambda: dispatch.called)
+        self.assertEqual(self.native.applied, [original['operations'][0]['id']])
+        self.assertEqual(controller.pending, jobs)
+        self.assertEqual(read_state(self.repository.path)['settings'][KEY], jobs)
+
     def test_parked_tempo_splits_deferred_metadata_group_without_losing_request(self):
         from desktop.metadata_batch import MetadataReadbackGroup
         from desktop.metadata_controller import KEY

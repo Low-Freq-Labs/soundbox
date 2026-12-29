@@ -97,6 +97,39 @@ def _recovery_detail(local, errors):
         raise
 
 
+@dataclass(frozen=True)
+class _LinkedRecordings:
+    paths: tuple
+    candidates: tuple
+    matches: frozenset
+
+    @staticmethod
+    def matching(paths, candidates):
+        # Only multiply linked selections can also have unrelated names.
+        # Probe each queued path at most once, never walk a music directory.
+        identities = {}
+        def identity(path):
+            if path not in identities:
+                checkpoint()
+                try:
+                    info = os.stat(path)
+                except FileNotFoundError:
+                    identities[path] = None
+                except OSError as exc:
+                    raise SelectedExportError('Cannot verify selected audio ownership') from exc
+                else:
+                    identities[path] = (info.st_dev, info.st_ino) if info.st_nlink > 1 else None
+            return identities[path]
+        links = {identity(path) for path in paths} - {None}
+        if not links:
+            return frozenset()
+        return frozenset(key for key, path in candidates if identity(path) in links)
+
+    def require_current(self):
+        if self.matching(self.paths, self.candidates) != self.matches:
+            raise SelectedExportError('Selected audio ownership changed before export')
+
+
 def capture_media_proofs(data, canonical_paths):
     """Only path overlap crosses libraries. A native journal may outlive every intent."""
     from soundbox.media_transition import capture_media_transitions
@@ -104,9 +137,18 @@ def capture_media_proofs(data, canonical_paths):
     scope = tuple(data['scope']) if data['native_source'] else None
     groups = {scope: []} if scope else {}
     distinct = []
-    for row in selected_media_jobs(data, canonical_paths, distinct=distinct):
-        groups.setdefault((row['source'], row['library_id']), []).append(row)
+    selected = {row['id'] for row in selected_media_jobs(data, canonical_paths, distinct=distinct)}
     proofs = []
+    if data['media']:
+        paths = tuple(set(data['paths']).union(canonical_paths))
+        candidates = tuple((row['id'], str(path)) for row in data['media']
+                           for path in (Path(row['path']), Path(row['path']).with_suffix('.wav')))
+        linked = _LinkedRecordings.matching(paths, candidates)
+        proofs.append((True, (), _LinkedRecordings(paths, candidates, linked)))
+        selected.update(linked)
+    for row in data['media']:
+        if row['id'] in selected:
+            groups.setdefault((row['source'], row['library_id']), []).append(row)
     for owner, rows in groups.items():
         local = owner == scope
         errors = tuple(f"{Path(row['path']).name}: {row['error']}" for row in rows if local and row['error'])

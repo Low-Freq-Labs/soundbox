@@ -1978,10 +1978,18 @@ class MetadataController(QObject):
         w = window
         if self.closing or w._shutting_down or self._state_commit_pending:
             return
+        group = self._readback_group
+        if (self.tags.prep_priority and group is not None and group.applied
+                and group.library is None and not group.staging and self._owns_group_source()
+                and not w._state_maintenance and not getattr(w, '_state_publication', False)):
+            # Prep cannot run while this group holds the ACK. At the joined
+            # boundary every applied field still has its exact request and
+            # receipt. Release only the RAM continuation before waking prep.
+            self._release_readback_group()
+            return
         if self.admission.pending:
             self.admission.schedule()
             return
-        group = self._readback_group
         if (group is not None
                 and not group.current(self.pending, self._truth_epoch(), self._truth_source_context())):
             self._release_readback_group()

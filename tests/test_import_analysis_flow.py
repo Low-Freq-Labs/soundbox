@@ -1412,6 +1412,55 @@ class ImportAnalysisFlow(unittest.TestCase):
             self.win.table.files_dropped.emit('Set',[str(path) for path in paths])
         if failures:raise failures[0]
 
+    def test_ordinary_hard_link_without_private_archives_is_importable(self):
+        w = self.win
+        w.settings['analysis'] = dict(automatic=False)
+        song = self.root / 'track.wav'
+        song.write_bytes(b'ordinary')
+        alias = self.root / 'existing link.wav'
+        alias.hardlink_to(song)
+        with mock.patch.object(w, '_probe_import_metadata'), mock.patch('desktop.app.QMessageBox.warning') as warning:
+            w._import_files([str(alias)])
+            warning.assert_not_called()
+        self.assertEqual([row['path'] for row in w.imported.values()], [str(alias)])
+        self.assertEqual(song.read_bytes(), b'ordinary')
+
+    def test_archived_link_is_excluded_before_local_import(self):
+        w = self.win
+        w.settings['analysis'] = dict(automatic=False)
+        private = w.tag_controller.data_root / 'media-conversion-originals' / 'op'
+        private.mkdir(parents=True)
+        original = private / 'original.wav'
+        original.write_bytes(b'protected')
+        alias = self.root / 'apparently-normal.wav'
+        alias.hardlink_to(original)
+        clean = self.root / 'ordinary.wav'
+        clean.write_bytes(b'ordinary')
+        with mock.patch.object(w, '_probe_import_metadata'), mock.patch.object(w, '_flash_status') as status:
+            w._import_files([str(alias), str(clean)])
+            self.assertIn('recovery', status.call_args.args[0].lower())
+        self.assertEqual([r['path'] for r in w.imported.values()], [str(clean)])
+        self.assertEqual(StateRepository(w._data_file).load()['imported'], w.imported)
+        self.assertEqual(original.read_bytes(), b'protected')
+        self.assertTrue(original.samefile(alias))
+
+    def test_redirected_archive_refuses_backup_before_publication(self):
+        w = self.win
+        archive = self.root / 'external'
+        archive.mkdir()
+        original = archive / 'saved.wav'
+        original.write_bytes(b'protected')
+        private = w.tag_controller.data_root / 'wave-conversion-originals'
+        private.symlink_to(archive, target_is_directory=True)
+        with mock.patch.object(w, '_probe_import_metadata') as probe, mock.patch.object(w, '_save_state') as save, \
+                mock.patch('desktop.app.QMessageBox.warning'), mock.patch.object(w, '_flash_status') as status:
+            w._import_files([str(original)])
+            save.assert_not_called()
+            probe.assert_not_called()
+            self.assertFalse(w.imported)
+            self.assertIn('recovery', status.call_args.args[0].lower())
+        self.assertEqual(original.read_bytes(), b'protected')
+
     def test_drop_excludes_private_stages_and_originals_but_keeps_hidden_music(self):
         from uuid import uuid4
         w = self.win

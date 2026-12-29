@@ -285,13 +285,35 @@ def _require_absent(path: Path) -> None:
     raise ValueError('Original audio location is occupied or uncertain')
 
 
-def recovery_audio(path: Path, data_root: Path) -> bool:
-    """Recognize private stages and original archives on a resolved path."""
+def recovery_roots(data_root: Path):
+    """Observe the two private archive directories once per admission pass."""
+    roots = set()
+    for name in ('media-conversion-originals', 'wave-conversion-originals'):
+        try:
+            info = (data_root / name).lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError('Audio recovery directory is unavailable or redirected')
+        roots.add((info.st_dev, info.st_ino))
+    return roots
+
+
+def recovery_audio(path: Path, roots, info: os.stat_result) -> bool:
+    """Check a resolved recording without walking the private archives."""
     name = path.name.casefold()
     if name.startswith(('.soundbox-media-', '.soundbox-wave-')) and name.endswith('.wav'):
         return True
-    return any(parent.name.casefold() in ('media-conversion-originals', 'wave-conversion-originals')
-               and parent.parent.samefile(data_root) for parent in path.parents)
+    if not roots:
+        return False
+    if info.st_nlink > 1 and any(dev == info.st_dev for dev, _ in roots):
+        return True  # Cannot disprove an archive alias on the same volume.
+    for parent in path.parents:
+        if parent.name.casefold() in ('media-conversion-originals', 'wave-conversion-originals'):
+            info = parent.stat()
+            if (info.st_dev, info.st_ino) in roots:
+                return True
+    return False
 
 
 def require_safe_move(old_path, new_path, data_root) -> None:
@@ -306,19 +328,8 @@ def require_safe_move(old_path, new_path, data_root) -> None:
             raise ValueError('Invalid replacement audio path')
         resolved = new.resolve(strict=True)
         root = Path(data_root).resolve(strict=True)
-        if recovery_audio(resolved, root):
+        if recovery_audio(resolved, recovery_roots(root), info):
             raise ValueError('Recovery audio cannot be used as a replacement')
-        for name in ('media-conversion-originals', 'wave-conversion-originals'):
-            private = root / name
-            try:
-                info = private.lstat()
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISDIR(info.st_mode):
-                raise ValueError('Recovery directory is unavailable or redirected')
-            if resolved.is_relative_to(private) or any(
-                    parent.name.casefold() == name and parent.samefile(private) for parent in resolved.parents):
-                raise ValueError('Recovery audio cannot be used as a replacement')
     except (OSError, RuntimeError) as exc:
         raise ValueError('Could not verify the original and replacement audio locations') from exc
 

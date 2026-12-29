@@ -181,6 +181,11 @@ or less. macOS Low Power Mode separately pauses bulk preparation on battery.
 and discovery. Conversion jobs and grants are historical evidence. No worker
 may resume them or enroll a conversion or conversion locator permission.
 Device export uses separate copies and preserves audio content.
+Import refuses private stages and archives. A redirected archive prevents
+admission. When an archive directory exists, a multiply linked file on its
+volume may be an original, so import leaves it untouched without scanning the
+archive. Export checks selected file identities against historical jobs on
+the worker and repeats the comparison before publication.
 
 Cue/grid intentions retain their exact source/song/UUID/path and original order.
 Immediate previews are pending presentation, not native success. A newer gesture

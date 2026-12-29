@@ -354,6 +354,60 @@ class IpodExportCaptureTests(unittest.TestCase):
             capture.verify_worker()
         self.assertEqual(stage.read_bytes(), b'unresolved')
 
+    def test_link_proof_stops_on_cancellation_and_preserves_stat_errors(self):
+        import os
+        from threading import Event
+        from desktop.ipod_export_fences import capture_media_proofs, require_media_proofs
+        from soundbox.operation_control import OperationCancelled, operation_scope
+        job = self.media_job(self.other, ['prior'])
+        data = dict(media=[job], ids=[], native=[], paths=[str(self.path)], native_source=False,
+                    media_root=self.w.tag_controller.data_root)
+        (self.root / 'alias.wav').hardlink_to(self.path)
+        proofs = capture_media_proofs(data, ())
+        cancel = Event()
+        stat = os.stat
+        calls = []
+        def observe(path, *args, **kwargs):
+            calls.append(str(path))
+            if str(path) == str(self.other):
+                raise OSError('unavailable private file')
+            if cancel_after_first:
+                cancel.set()
+            return stat(path, *args, **kwargs)
+        with mock.patch('desktop.ipod_export_fences.os.stat', side_effect=observe):
+            cancel_after_first = False
+            with self.assertRaisesRegex(RuntimeError, 'Cannot verify selected audio ownership'):
+                require_media_proofs(proofs)
+            calls.clear()
+            cancel_after_first = True
+            with operation_scope(cancel), self.assertRaises(OperationCancelled):
+                require_media_proofs(proofs)
+        self.assertEqual(calls, [str(self.path)])
+
+    def test_differently_named_link_cannot_hide_a_foreign_stage(self):
+        from desktop.ipod_export_fences import capture_media_proofs, require_media_proofs
+        original = self.root / 'Song.flac'
+        output = original.with_suffix('.wav')
+        job = self.media_job(original, ['prior'], 'private error')
+        data = dict(media=[job], ids=[], native=[], paths=[str(self.path)], native_source=False,
+                    media_root=self.w.tag_controller.data_root)
+        stage = self.root / ('.soundbox-media-' + job['id'] + '.wav')
+        stage.write_bytes(b'unresolved')
+        output.hardlink_to(self.other)
+        clean = capture_media_proofs(data, ())
+        require_media_proofs(clean)
+        (self.root / 'another.wav').hardlink_to(self.path)
+        unrelated = capture_media_proofs(data, ())
+        require_media_proofs(unrelated)
+        output.unlink()
+        output.hardlink_to(self.path)
+        with self.assertRaisesRegex(RuntimeError, 'another library'):
+            capture_media_proofs(data, ())
+        for prior in (clean, unrelated):
+            with self.assertRaisesRegex(RuntimeError, 'ownership changed'):
+                require_media_proofs(prior)
+        self.assertEqual(stage.read_bytes(), b'unresolved')
+
     def test_case_and_unicode_candidates_require_physical_distinction_until_publication(self):
         from desktop.ipod_export_fences import capture_media_proofs, require_media_proofs, selected_media_jobs
         job=self.media_job(self.path.with_name('Café.flac'),['prior'],'')
