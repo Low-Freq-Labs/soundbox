@@ -45,6 +45,9 @@ def _prepare_gui_publication(repository, commit, *, prepare_prep=False, prep_cap
     # A complete cleanup plan has one nested target per changed track. Build
     # revision tracking on this detached publication before waking the GUI.
     from soundbox import mutation_domain, source_truth
+    tag_path = ('settings', 'pending_tag_assignments')
+    if tag_path in replacements and isinstance(replacements[tag_path], list):
+        replacements[tag_path] = mutation_domain.observe(replacements[tag_path])
     targets = ('settings', source_truth.TARGETS)
     if ('settings', source_truth.MIGRATION) in replacements and targets in replacements:
         replacements[targets] = mutation_domain.observe(replacements[targets])

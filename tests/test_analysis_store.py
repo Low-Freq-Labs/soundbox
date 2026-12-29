@@ -29,20 +29,34 @@ class AnalysisPublication(unittest.TestCase):
             patch=mock.patch.object(obj,name,value);patch.start();self.addCleanup(patch.stop)
         self.source,self.authority,self.folder=self.prepare(self.root/'case')
 
+    def assert_historical_audio(self,path,expected):
+        import hashlib
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),expected)
+
     def prepare(self,root,*,extra=False,converted=False):
         source=root/'source';data=fixtures.fixture(source);(source/'share').mkdir(mode=0o700)
-        audio_path=root/'Actual saved grid.wav';wave(audio_path,seconds=32)
+        audio_path=root/'Actual saved grid.wav'
         conversion_receipt=None;original_identity=None
         if converted:
             import hashlib
             import numpy as np
             import soundfile as sf
             from soundbox import analysis,wave_conversion
-            sf.write(audio_path,np.tile([[-1.33,1.2]],(44100*32,1)),44100,subtype='FLOAT')
-            original_identity=dict(sha256=hashlib.sha256(audio_path.read_bytes()).hexdigest(),
-                size=audio_path.stat().st_size,epoch=analysis.identity(audio_path.stat()))
-            conversion_receipt=wave_conversion.convert(audio_path,root/'appdata/wave-originals',str(uuid4()),
-                'sb-converted',expected_sha256=original_identity['sha256'],clip_overs=True)
+            # Independently generated historical backup and published PCM24 file.
+            original=root/'original.wav'
+            frames=44100*32
+            sf.write(original,np.tile([[-1.25,1.25]],(frames,1)),44100,subtype='FLOAT')
+            sf.write(audio_path,np.tile([[-1.0,1.0]],(frames,1)),44100,subtype='PCM_24')
+            original_identity=dict(sha256=hashlib.sha256(original.read_bytes()).hexdigest(),
+                size=original.stat().st_size,epoch=analysis.identity(original.stat()))
+            conversion_receipt=dict(format=wave_conversion.FORMAT,operation_id=str(uuid4()),track_id='sb-converted',
+                path=str(audio_path),stage=str(root/'.soundbox-wave-historical'),before_sha256=original_identity['sha256'],
+                before_epoch=original_identity['epoch'],after_sha256=hashlib.sha256(audio_path.read_bytes()).hexdigest(),
+                epoch=analysis.identity(audio_path.stat()),size=audio_path.stat().st_size,frames=frames,
+                sample_rate=44100,channels=2,peak=1.25,gain=1.0,gain_db=0.0,max_error=2**-23,clipped_samples=2*frames)
+            self.addCleanup(self.assert_historical_audio,original,original_identity['sha256'])
+        else:
+            wave(audio_path,seconds=32)
         audio=capture_media(audio_path,root/'audio')
         conn=_connect(source/'master.db')
         try:
@@ -67,6 +81,8 @@ class AnalysisPublication(unittest.TestCase):
         if converted:
             from soundbox.wave_conversion import rebind
             result=rebind({**result,**original_identity},conversion_receipt)
+            self.assertEqual(result['conversion_origin'],original_identity)
+            self.assertEqual((result['sha256'],result['epoch']),(audio.sha256,list(audio.epoch)))
         op=str(uuid4());folder=root/'appdata/native-analysis-plans'/op
         store.prepare(authority,'123',data.track['UUID'],result,folder,data_root=root/'appdata',operation_id=op)
         return source,authority,folder

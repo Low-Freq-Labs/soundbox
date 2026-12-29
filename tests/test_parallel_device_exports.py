@@ -207,6 +207,9 @@ class ParallelManagerActualWriters(unittest.TestCase):
         host=LaneHost(case.cdj.root);controller=CdjExports(host)
         self.addCleanup(lambda:(controller.close(),controller.tasks.join(),host.close(),host.deleteLater(),self.app.processEvents()))
         host.lib=case.cdj.lib
+        host.lib.source = str(case.cdj.root / 'db' / 'master.db')
+        host.tag_controller.data_root = case.cdj.root / 'state'
+        host.tag_controller.data_root.mkdir(exist_ok=True)
         host.lib.source_playlist_catalog={'nodes':[{'ID':case.cdj.playlist.pid,
             'UUID':'generated-playlist-uuid','rb_local_deleted':0}]}
         host._device_coordinator=case.coordinator

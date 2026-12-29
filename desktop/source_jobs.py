@@ -35,8 +35,8 @@ def departure_reason(window):
     try:queues=validated(window.settings)
     except (ValueError,WriteProofError,KeyError,TypeError,AttributeError):
         return 'Saved analysis or conversion work needs attention before changing sources'
-    if any(selected(queues[key],window.lib) for key in KEYS[1:]):
-        return 'Finish pending analysis publication or audio conversion before leaving this library'
+    if selected(queues['native_analysis_jobs'],window.lib):
+        return 'Finish pending analysis publication before leaving this library'
     return ''
 
 
@@ -46,7 +46,7 @@ def retained_intentions(window, *, parking=False):
     try:queues=validated(window.settings)
     except (ValueError,WriteProofError,KeyError,TypeError,AttributeError):return {}
     return {key:queue for key,queue in queues.items() if queue
-            and (parking or not any(not row['error'] for row in selected(queue,window.lib)))}
+            and (key == media_conversion_jobs.KEY or parking or not any(not row['error'] for row in selected(queue,window.lib)))}
 
 
 def conversion_paths(path):

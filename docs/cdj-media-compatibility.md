@@ -23,48 +23,31 @@ layouts remain explicit. Native placeholders and Graveyard-only paths are not
 conversion targets. An extended PCM header alone does not establish a playback
 failure. Collection keeps these files as supplied.
 
-## Conversion recovery
+## Historical transactions
 
-Collection runs in recovery-only mode. A compatibility result describes the
-file and cannot authorize a new conversion. An old unstarted job retires
-without changing audio. A prepared plan, published receipt or unfinished
-journal must still reconcile its frozen identities and exact original bytes.
-Keep recovery evidence if those checks fail.
+Audio conversion is discontinued. A retained job records past intent. It cannot
+start a worker, publish staged audio, change a locator or acknowledge an edit.
+Keep original files, backups, stages, plans, journals and receipts together.
+A common conversion journal blocks source recovery. For a selected import or
+export, conflicting physical evidence or an uncertain observation stops the
+affected operation through existing failure reporting. Cancellation and repair
+must also preserve the identifiers that locate unresolved transactions.
 
-The copy renderer and transaction stores remain available for previously
-prepared work and isolated recovery tests. Neither background discovery
-nor the import fallback starts a new transaction. Recovery preserves the
-original file, revalidates content and ownership, and verifies the prepared
-output before acknowledgement. File recovery grants no source SQL authority.
+Completed import receipts still pin the original operation, target and expected
+digest. Registration rechecks the current bytes. The import readiness checkpoint
+orders analysis and registration without rendering a replacement file.
+Read-only inventory for previously admitted libraries can correct stale header
+facts in Track Info and export metadata. It never updates native technical columns.
 
-## Registered source locators
+Explicit reconnect of a missing recording uses its own identity proof, locator
+authority and journal. Its SQL recovery remains separate from historical
+conversion locators. Registration and analysis keep their own permissions.
 
-Registered lossless conversion needs the separate locator publisher. A locator
-request binds the actual frozen job, selected native IDs/UUIDs, raw old paths,
-replacement path and digest. File conversion permission alone cannot authorize
-native SQL, registration or analysis. The locator's admitted columns are the
-path/name/type linkage and its native revision/counter bookkeeping, preserving
-musical identity, BPM, key, cues, analysis references, playlists and XML.
+## Device copies
 
-Existing native technical caches can remain stale after a file-only replacement;
-SoundBox displays verified current header facts. This path does not provide a
-general rewrite of existing records' technical columns. Locator readback and the
-canonical operation receipt must complete before the queue retires the job.
-Unfinished source or media recovery blocks conflicting work.
-
-## Intent and lifecycle
-
-An existing global conversion grant allows format inspection and recovery.
-Neither a legacy grant nor a scoped permission enables new audio replacement.
-Registration and analysis retain their own permissions, source identities and
-durable checkpoints.
-
-Conversion, locator publication and native analysis have distinct permissions and
-shared source/device exclusions. Retry resumes the frozen operation under fresh
-guards rather than selecting a broader protocol. A later independent source edit
-is preserved; failure reporting must not overwrite newer canonical work.
-
-USB/device conversion uses separately prepared copies and cannot borrow permission
-to modify Collection originals. See [USB export](cdj-usb-export.md),
+Desktop originals stay byte-identical. Rockbox and dual-device copies retain
+the existing display tags and artwork handling. Verify the audio content, title,
+artist and cover matching independently. A device copy grants no permission
+to modify the source. See [USB export](cdj-usb-export.md),
 [rekordbox prep](rekordbox-prep.md), [runtime contracts](runtime-contracts.md) and
 [retention](PROJECT_LAYOUT.md). Current installed identity is in [HANDOFF](HANDOFF.md).

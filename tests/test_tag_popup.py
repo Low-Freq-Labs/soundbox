@@ -65,6 +65,45 @@ class TagPopupBrowsing(unittest.TestCase):
         rect = self.win.table.visualRect(self.win.model.index(2, 0))
         return self.win.table.viewport().mapTo(self.win, rect.center())
 
+    def test_full_queue_preserves_checked_selection_and_blocks_unadmittable_change(self):
+        from copy import deepcopy
+        from desktop.tag_assignment_intents import KEY
+        from soundbox.mutation_domain import observe
+
+        w = self.win
+        controller = w.tag_controller
+        controller._requires_authority = False
+        controller._ready = True
+        controller.prep_priority = True
+        controller._store_factory = mock.Mock(side_effect=AssertionError('unexpected tag write'))
+        track = replace(w.lib.tracks_by_id['0'], source_native_id='1', source_uuid='track-uuid', source_tag_ids=[])
+        w.lib = Library({'0': track}, [], Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()/'master.db',
+                        source_kind='rekordbox-db', source_library_id='fixture',
+                        source_tags=[LibraryTag('tag', 'Fixture tag', source_uuid='tag-uuid')])
+        controller.configure(w.lib, True)
+        controller.prep_priority = True
+        self.button.assignment_requested.disconnect(self.assign)
+        self.button.assignment_requested.connect(w._assign_tag)
+        self.assertTrue(controller.request(['0'], 'tag', True))
+        first = controller.tag_state_lane.queue[0]['job']
+        jobs = []
+        for index in range(255):
+            job = deepcopy(first)
+            job['request']['operation_id'] = f'{index:032x}'
+            jobs.append(job)
+        w.settings[KEY] = observe(jobs)
+        w._sync_tags()
+        self.button.popup.popup(self.button.mapToGlobal(QPoint(0, self.button.height())))
+        box = self.button.checkboxes['tag']
+        self.assertTrue(box.isChecked())
+        QTest.mouseClick(box, Qt.LeftButton, pos=QPoint(8, box.height() // 2))
+        self.assertTrue(self.button.checkboxes['tag'].isChecked())
+        self.assertFalse(box.isEnabled())
+        self.assertIn('Wait for pending tag changes', self.button.summary.toolTip())
+        self.assertEqual(len(controller.pending) + len(controller.tag_state_lane.queue), 256)
+        controller._store_factory.assert_not_called()
+        self.button.popup.close()
+
     def test_first_outside_press_dismisses_and_selects_the_clicked_song(self):
         self.open_and_assign()
         QTest.mouseClick(self.win.windowHandle(), Qt.LeftButton, pos=self.song_point())

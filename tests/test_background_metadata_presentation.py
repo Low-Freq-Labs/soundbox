@@ -97,7 +97,7 @@ class BackgroundMetadataPresentation(unittest.TestCase):
     def test_explicit_foreground_operations_keep_their_existing_status(self):
         self.tags.metadata_update_status = 'Background song updates paused'
         for kind, text in (('playlists', 'Updating playlist…'),
-                           ('media', 'Converting audio…'),
+                           ('media', 'Updating library…'),
                            ('registration', 'Adding songs…'),
                            ('tags', 'Updating My Tags…')):
             with self.subTest(kind=kind):

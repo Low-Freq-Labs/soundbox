@@ -7,8 +7,6 @@ from dataclasses import asdict, dataclass
 import hashlib
 from importlib import import_module
 import json
-from pathlib import Path
-from uuid import UUID
 
 from .metadata_protocol_catalog import APPLICATION_VERSION, PROPERTY_VERSION, SCHEMA_SHA256
 from .rekordbox_write import WriteProofError
@@ -33,7 +31,9 @@ _DOMAINS = {
     'metadata': ('rekordbox-metadata-authority.json', 'rekordbox_metadata_store', 'MetadataAuthority', 'internal'),
     'removal': ('rekordbox-removal-authority.json', 'rekordbox_removal_store', 'RemovalAuthority', 'external'),
 }
-DOMAINS = tuple(_DOMAINS)
+# Keep original wire definitions and qualification digests for historical
+# reads. Explicit reconnect can still use an existing locator authority.
+DOMAINS = tuple(domain for domain in _DOMAINS if domain not in ('conversion', 'locator'))
 
 # Literal release evidence only: no runtime dependency on logs/docs/tests.
 # Documented hashes are classified separately from directly verified receipt bytes.
@@ -241,6 +241,12 @@ def domain_definition(domain):
     return _DOMAINS[domain]
 
 
+def require_active_domain(domain):
+    domain_definition(domain)
+    if domain not in DOMAINS:
+        raise WriteProofError('This native permission has been retired')
+
+
 def _module(domain):
     return import_module('.' + domain_definition(domain)[1], __package__)
 
@@ -425,41 +431,9 @@ def authority_capabilities(domain, authority):
     return capabilities_for(domain)
 
 
-def locator_scope_digest(scope, facts):
-    """Bind enrollment to the existing detached, durable conversion intention."""
-    keys = {'source', 'library_id', 'operation_id', 'path', 'target', 'native'}
-    if (type(scope) is not dict or set(scope) != keys
-            or (scope['source'], scope['library_id']) != (facts.database, facts.library_id)
-            or type(scope['native']) is not list or not 1 <= len(scope['native']) <= 4096):
-        raise WriteProofError('Locator permission needs its exact existing conversion intention')
-    try:
-        if type(scope['operation_id']) is not str or str(UUID(scope['operation_id'])) != scope['operation_id']:
-            raise ValueError('Invalid operation')
-        for key in ('path', 'target'):
-            value = scope[key]
-            if (type(value) is not str or not value or len(value) > 4096 or '\0' in value
-                    or not Path(value).is_absolute() or '..' in Path(value).parts):
-                raise ValueError('Invalid locator path')
-        path, target = Path(scope['path']), Path(scope['target'])
-        if (path.suffix.lower() not in ('.aif', '.aiff', '.flac', '.m4a', '.mp3', '.aac')
-                or target != path.with_suffix('.wav')):
-            raise ValueError('Invalid conversion target')
-        identities = set()
-        for reference in scope['native']:
-            if (type(reference) is not dict or set(reference) != {'id', 'uuid'}
-                    or type(reference['id']) is not str or not reference['id'].isascii()
-                    or not reference['id'].isdecimal() or reference['id'] in identities
-                    or type(reference['uuid']) is not str
-                    or str(UUID(reference['uuid'])) != reference['uuid']):
-                raise ValueError('Invalid native locator reference')
-            identities.add(reference['id'])
-    except (ValueError, TypeError, AttributeError) as error:
-        raise WriteProofError('The frozen conversion intention has invalid locator identities') from error
-    return hashlib.sha256(_encode(scope)).hexdigest()
-
-
-def issue_authority(domain, facts, *, observed_version, locator_scope=None):
+def issue_authority(domain, facts, *, observed_version):
     """The publisher alone binds the closed released domain to actual facts."""
+    require_active_domain(domain)
     qualification = qualification_for(domain)
     if not qualification.available:
         raise WriteProofError('The released native domain needs its retained qualification witness')
@@ -500,12 +474,6 @@ def issue_authority(domain, facts, *, observed_version, locator_scope=None):
         return module.AnalysisAuthority(**common, accepted=True, accepted_reference_sha256=reference)
     if domain == 'cbr-analysis':
         return module.CBRAnalysisAuthority(**common, accepted=True, accepted_reference_sha256=reference)
-    if domain == 'conversion':
-        return module.ConversionAuthority(**common, accepted=True, accepted_reference_sha256=reference)
-    if domain == 'locator':
-        return module.LocatorAuthority(**common,
-            authorization_sha256=locator_scope_digest(locator_scope, facts),
-            native_reference_sha256=reference)
     if domain == 'metadata':
         return module.MetadataAuthority(**common, accepted=True, profile=module.ALBUM_PROFILE)
     if domain == 'removal':
