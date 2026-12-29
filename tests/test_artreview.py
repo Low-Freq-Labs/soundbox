@@ -477,7 +477,7 @@ class ReviewUI(unittest.TestCase):
         self.assertEqual(self.cache.cover_snapshot("1"), self.before)
         self.assertFalse(self.cache.has_review_undo("1"))
 
-    def test_refused_initial_suggested_cover_reveals_failure_and_allows_reselection(self):
+    def _refused_initial_suggested_cover(self):
         from desktop.artreview import ArtReviewDialog, _ReviewCover
 
         self.dialog.shutdown()
@@ -496,6 +496,72 @@ class ReviewUI(unittest.TestCase):
         self.assertFalse(dialog._loading_spinner._timer.isActive())
         self.assertIn("Could not start", dialog.status.text())
         self.assertFalse(dialog.use.isEnabled())
+        return dialog
+
+    def test_clicking_failed_current_suggestion_retries_only_the_missing_cover(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        dialog = self._refused_initial_suggested_cover()
+        dialog.show()
+        self.addCleanup(dialog.hide)
+        self.wait_idle(dialog)
+        tracks = dialog.tracks
+        item = tracks.currentItem()
+        self.assertIsNotNone(item)
+        self.assertIsNone(dialog._snapshot)
+        self.assertEqual(tracks.count(), 1)
+        point = tracks.visualItemRect(item).center()
+        self.assertIs(tracks.itemAt(point), item)
+        calls = list(self.calls)
+        QTest.mouseClick(tracks.viewport(), Qt.LeftButton, pos=point)
+        self.wait_idle(dialog)
+        self.assertIs(tracks.currentItem(), item)
+        self.assertEqual(dialog.tabs.currentIndex(), 0)
+        self.assertEqual(dialog.filter.text(), "")
+        self.assertEqual(dialog._snapshot, self.before)
+        self.assertTrue(dialog.use.isEnabled())
+        generation = dialog._cover_generation
+        QTest.mouseClick(tracks.viewport(), Qt.LeftButton, pos=point)
+        self.wait_idle(dialog)
+        self.assertEqual(dialog._cover_generation, generation)
+        self.assertEqual(self.calls, calls)
+        self.assertEqual(self.cache.cover_snapshot("1"), self.before)
+
+    def test_new_row_launch_refusal_does_not_retry_on_mouse_release(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from desktop.artreview import ArtReviewDialog, _ReviewCover
+
+        self.dialog.shutdown()
+        self.cache.store_ok("2", result("green"))
+        dialog = ArtReviewDialog(self.cache, [("1", "Artist", "First", "Manual"),
+                                              ("2", "Artist", "Second", "Manual")], provider=None)
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.shutdown)
+        dialog.tabs.setCurrentIndex(1)
+        dialog.show()
+        self.addCleanup(dialog.hide)
+        self.wait_idle(dialog)
+        tracks = dialog.tracks
+        self.assertIsNotNone(dialog._snapshot)
+        item = tracks.item(1 - tracks.currentRow())
+        point = tracks.visualItemRect(item).center()
+        self.assertIs(tracks.itemAt(point), item)
+        with patch.object(_ReviewCover, "start", side_effect=RuntimeError("launch refused")) as start:
+            QTest.mousePress(tracks.viewport(), Qt.LeftButton, pos=point)
+            try:
+                self.wait_idle(dialog)
+                self.assertIs(tracks.currentItem(), item)
+                self.assertIn("Could not start", dialog.status.text())
+            finally:
+                QTest.mouseRelease(tracks.viewport(), Qt.LeftButton, pos=point)
+            self.wait_idle(dialog)
+            start.assert_called_once()
+        self.assertIsNone(dialog._snapshot)
+
+    def test_refused_initial_suggested_cover_reveals_failure_and_allows_reselection(self):
+        dialog = self._refused_initial_suggested_cover()
         dialog.filter.setText("no such track")
         dialog.filter.clear()
         self.wait_idle(dialog)

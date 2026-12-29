@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from threading import Lock, Event
 
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon, QImage, QPixmap, QPainter, QColor
 from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -779,7 +779,18 @@ class ArtReviewDialog(QDialog):
                                  + (f"{self._failures:,} checks could not complete; resume to retry." if self._failures else
                                     "You can still browse every cover in All."))
 
+    def eventFilter(self, watched, event):
+        # Check before Qt selects a new row. A failure between press and
+        # release must not start a second attempt from the same gesture.
+        if (event.type() == QEvent.MouseButtonPress and watched is self.tracks.viewport()
+                and event.button() == Qt.LeftButton and not self._tasks.stopping and not self._busy):
+            item = self.tracks.itemAt(event.position().toPoint())
+            if item is not None and item is self.tracks.currentItem():
+                self._selected(item)
+        return super().eventFilter(watched, event)
+
     def _selected(self, item, _old=None):
+        self.tracks.viewport().removeEventFilter(self)
         row = tuple(item.data(Qt.UserRole)) if item else None
         if row == self._row:
             if self._cover_pending is not None:
@@ -851,6 +862,7 @@ class ArtReviewDialog(QDialog):
         self._tasks.start(worker, self._cover_retired)
 
     def _cover_failed(self, row, message):
+        self.tracks.viewport().installEventFilter(self)
         self._snapshot = None
         self._clear_comparison()
         self.title.setText(row[2])
