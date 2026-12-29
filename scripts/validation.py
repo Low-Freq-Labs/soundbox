@@ -23,10 +23,21 @@ from scripts.validation_sensitivity import FAULTS, run_faults
 from scripts.verify_test_reports import verify
 
 PYTHON = sys.executable
+RELEASE_PYTHON = (3, 14, 10)
 DIRECTORY = ROOT / 'build/check'
 RECEIPT = DIRECTORY / 'release.json'
 ARTIFACTS = ('build/native/libsoundbox_deck.dylib', 'build/native/libsoundbox_process_guard.dylib',
              'build/native/soundbox-ipod-identity', 'build/cdj/release/soundbox-cdj')
+
+
+def require_release_python():
+    actual = sys.version_info[:3]
+    if actual != RELEASE_PYTHON or sys.version_info.releaselevel != 'final':
+        expected = '.'.join(map(str, RELEASE_PYTHON))
+        raise SystemExit(
+            f'Release requires Python {expected}, found {sys.version.split()[0]}. '
+            f'Recreate .venv with Python {expected} and install -r requirements.txt '
+            '(see docs/getting-started.md).')
 
 
 def default_workers():
@@ -160,6 +171,7 @@ def verify_summary(record, reports):
 
 def verify_current():
     inputs.require_assertions_enabled()
+    require_release_python()
     record = json.loads(RECEIPT.read_text())
     current = inputs.capture()
     if (record.get('status') != 'passed' or record.get('version') != 1
@@ -209,6 +221,7 @@ def refresh_documentation(record, current):
 
 def release(args):
     inputs.require_assertions_enabled()
+    require_release_python()
     run_id = uuid.uuid4().hex
     started = time.monotonic()
     record = dict(version=1, run_id=run_id, status='running', render=True,
@@ -276,6 +289,7 @@ def release(args):
 
 def main():
     inputs.require_assertions_enabled()
+    require_release_python()
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         'Development: ./check.sh --focus SELECTOR... or --suite AREA... --level quick|integration|recovery. '
         'Use --list-suites and --plan to inspect focused coverage.'))
@@ -285,8 +299,6 @@ def main():
     parser.add_argument('--verify', action='store_true', help='Verify existing complete receipt against current inputs; runs no tests')
     parser.add_argument('--workers', type=int, default=default_workers(), choices=range(1, 7))
     args = parser.parse_args()
-    if sys.version_info[:2] != (3, 14):
-        parser.error('Use the pinned Python 3.14 .venv')
     DIRECTORY.mkdir(parents=True, exist_ok=True)
     with (DIRECTORY/'validation.lock').open('w') as lock:
         try:
