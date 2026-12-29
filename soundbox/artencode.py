@@ -11,6 +11,10 @@ the cache boundary rather than trusted.
 from __future__ import annotations
 
 import io
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 # Canonical curated images remain at the established 500px ceiling.  The active
 # iPod Video AdwaitaPod Dark Simplified theme requests exact 160x160 playback
@@ -56,9 +60,8 @@ def is_device_safe(data: bytes) -> bool:
     return kind(data) == "baseline"
 
 
-def to_baseline_jpeg(data: bytes) -> bytes | None:
-    """Re-encode any image bytes to baseline JPEG (RGB, alpha flattened to
-    white, capped at MAX_SIDE). None if the bytes can't be decoded."""
+def _decode_rgb(data: bytes) -> Image.Image | None:
+    """Load a cover and flatten transparency on white before format-specific resizing."""
     from PIL import Image
 
     try:
@@ -73,6 +76,15 @@ def to_baseline_jpeg(data: bytes) -> bytes | None:
         img = flat
     elif img.mode != "RGB":
         img = img.convert("RGB")
+    return img
+
+
+def to_baseline_jpeg(data: bytes) -> bytes | None:
+    """Re-encode any image bytes to baseline JPEG (RGB, alpha flattened to
+    white, capped at MAX_SIDE). None if the bytes can't be decoded."""
+    img = _decode_rgb(data)
+    if img is None:
+        return None
     if max(img.size) > MAX_SIDE:
         img.thumbnail((MAX_SIDE, MAX_SIDE))
     out = io.BytesIO()
@@ -107,18 +119,9 @@ def to_rockbox_cover(
 
     if not isinstance(side, int) or not 1 <= side <= 240:
         raise ValueError(f"Unsupported Rockbox cover side: {side}")
-    try:
-        img: Image.Image = Image.open(io.BytesIO(data))
-        img.load()
-    except Exception:
+    img = _decode_rgb(data)
+    if img is None:
         return None
-    if img.mode in ("RGBA", "LA", "P", "PA"):
-        rgba = img.convert("RGBA")
-        flat = Image.new("RGB", rgba.size, (255, 255, 255))
-        flat.paste(rgba, mask=rgba.getchannel("A"))
-        img = flat
-    elif img.mode != "RGB":
-        img = img.convert("RGB")
     img.thumbnail(
         (side, side), Image.Resampling.LANCZOS)
     img = ImageOps.pad(
