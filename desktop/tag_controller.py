@@ -208,10 +208,8 @@ class TagEditController(TagAssignmentIntents, QObject):
             return 'Updating song…'
         if self.busy and self._busy_kind == 'playlists':
             return 'Updating playlist…'
-        if self.busy and self._busy_kind == 'removal':
+        if self.busy and self._busy_kind in ('removal', 'media'):
             return 'Updating library…'
-        if self.busy and self._busy_kind == 'media':
-            return 'Converting audio…'
         if include_metadata and self.busy and self._busy_kind == 'metadata':
             return 'Updating song details…'
         if self.busy and self._busy_kind == 'tags':
@@ -441,9 +439,9 @@ class TagEditController(TagAssignmentIntents, QObject):
         from .native_permissions import reason
         return reason(self, domain, capability)
 
-    def capture_native_permission_intent(self, lib, domains, selected_values, *, locator_scope=None):
+    def capture_native_permission_intent(self, lib, domains, selected_values):
         from .native_permissions import capture_intent
-        return capture_intent(self, lib, domains, selected_values, locator_scope=locator_scope)
+        return capture_intent(self, lib, domains, selected_values)
 
     def native_permission_intent_required(self, lib, domain):
         from .native_permissions import requires_intent
@@ -588,9 +586,13 @@ class TagEditController(TagAssignmentIntents, QObject):
     def _recover_pending(self, lib):
         root = self._write_root(lib)
         journal = root / 'transaction.json'
-        if not journal.exists() and not journal.is_symlink():
+        try:
+            journal.lstat()
+        except FileNotFoundError:
             payloads = root / 'grid-transaction'
-            if not payloads.exists() and not payloads.is_symlink():
+            try:
+                payloads.lstat()
+            except FileNotFoundError:
                 return
             # A crash can leave only verified private retirement after the
             # common journal was removed. The grid store owns that cleanup.
@@ -706,10 +708,7 @@ class TagEditController(TagAssignmentIntents, QObject):
             if authority is None:raise RuntimeError('Collection-deletion recovery has no accepted library permission')
             RemovalStore(authority,self.data_root).recover()
         elif record.get('format') == 'soundbox-native-media-conversion-v1':
-            from soundbox.media_conversion_store import ConversionStore,load_authority as media_authority
-            authority=media_authority(self.data_root/'rekordbox-media-conversion-authority.json',lib.source,lib.source_library_id)
-            if authority is None:raise RuntimeError('Media conversion recovery has no accepted library permission')
-            ConversionStore(authority,self.data_root).recover()
+            raise RuntimeError('Interrupted audio conversion needs attention; originals and journal preserved')
         elif record.get('format') == 'soundbox-native-media-locator-v1':
             from soundbox.rekordbox_locator_store import LocatorStore,load_authority as locator_authority
             authority=locator_authority(self.data_root/'rekordbox-media-locator-authority.json',lib.source,lib.source_library_id)

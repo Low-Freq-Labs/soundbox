@@ -649,18 +649,6 @@ class PrepEditController(QObject):
         return any((owner.source, owner.library_id, owner.native_id) == (source, library_id, native_id)
                    for owner, _prepared in self._parked_endpoints.values())
 
-    def reserves_conversion(self, job):
-        """A parked request still needs its original audio and native locator."""
-        if not self._parked_endpoints:
-            return False
-        from .source_jobs import conversion_paths
-        paths = conversion_paths(job['path'])
-        native_ids = {ref['id'] for ref in job['native']}
-        return any((owner.source, owner.library_id) == (job['source'], job['library_id'])
-                   and (owner.track_id in job['ids'] or owner.native_id in native_ids
-                        or owner.path in paths or owner.native_path in paths)
-                   for owner, _prepared in self._parked_endpoints.values())
-
     def _permission_refused_before_apply(self, job):
         # Never infer an untouched request from an error string or a restart.
         proof = self._unapplied_preparations.get(job['track_id'])

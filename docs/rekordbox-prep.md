@@ -283,9 +283,9 @@ replacement are outside those profiles.
 Detection completion and accepted import ACK stage only their exact native jobs in
 the same canonical save. First-use analysis permission never cascades into unrelated
 saved results. Import and background scans leave original audio untouched.
-[Conversion recovery](cdj-media-compatibility.md#conversion-recovery) can finish
-previously prepared work. Locator updates use the saved selection and preserve
-musical state. Confirmed Collection/disk
+[Historical conversions](cdj-media-compatibility.md#historical-transactions)
+remain frozen. Preserve interrupted transactions and original backups. Explicit
+reconnect retains its separate locator checks. Confirmed Collection/disk
 Delete uses its separate reviewed plan and recoverable Trash transaction. The
 native-only Collection-removal mode remains disabled by its production feature
 flag; this does not disable the existing confirmed Collection/disk Graveyard path.

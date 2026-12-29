@@ -95,6 +95,8 @@ class ImportMetadataCancellation(unittest.TestCase):
         with mock.patch('desktop.shared_imports.QMessageBox.question',
                 side_effect=confirm if confirm else lambda *_:QMessageBox.Yes):
             self.w.shared_import_controller.discard()
+            self.wait_for(lambda: not self.w.shared_import_controller.cancelling
+                          and not self.w.tag_controller.owned)
 
     def test_discard_marks_only_dependent_metadata_and_quit_can_verify_its_retention(self):
         self.discard();saved=StateRepository(self.w._data_file).load()
@@ -149,7 +151,9 @@ class ImportMetadataCancellation(unittest.TestCase):
     def test_cancellation_save_failure_restores_exact_metadata_queue_and_curation(self):
         w=self.w;owner=w.settings[KEY];origins=w.settings[alias_intents.ORIGINS]
         before=w._data_file.read_bytes()
-        with mock.patch.object(w,'_save_state',return_value=False):self.discard()
+        with mock.patch.object(w,'_save_state',return_value=False) as save:
+            self.discard()
+            save.assert_called()
         self.assertIs(w.settings[KEY],owner);self.assertIs(w.settings[alias_intents.ORIGINS],origins)
         self.assertEqual(w._data_file.read_bytes(),before)
         self.assertTrue(w.shared_import_controller.pending)
@@ -208,7 +212,9 @@ class ImportMetadataCancellation(unittest.TestCase):
         self.discard();self.assertFalse(self.w.settings[KEY][0]['error'])
 
     def test_saved_binding_without_matching_verified_native_row_cannot_revive_retry(self):
-        self.discard();self.bind_native();owner=self.w.settings[KEY]
+        self.discard()
+        self.assertIn('Import this file again', self.w.settings[KEY][0]['error'])
+        self.bind_native();owner=self.w.settings[KEY]
         track=self.w.lib.tracks_by_id[self.track.track_id]
         for change in ('uuid','path','alias','imported','unverified','issue'):
             with self.subTest(change=change):
@@ -258,13 +264,13 @@ class ImportMetadataCancellation(unittest.TestCase):
         self.assertEqual(w.settings[KEY],before)
         self.assertEqual(w.settings[shared_imports.KEY],[])
 
-    def fail_registration(self,*,durable=True):
+    def fail_registration(self,*,durable=True,error='Generated registration failed before native admission'):
         w=self.w;producer=deepcopy(w.shared_import_controller.pending[0]);metadata_before=deepcopy(w.settings[KEY])
         with mock.patch.object(w,'_native_pending_changed'),mock.patch.object(w,'_native_reconcile_source'):
-            if durable:w.shared_import_controller.fail('Generated registration failed before native admission',producer['id'])
+            if durable:w.shared_import_controller.fail(error,producer['id'])
             else:
                 with mock.patch.object(w,'_save_state',return_value=False):
-                    w.shared_import_controller.fail('Generated registration failed before native admission',producer['id'])
+                    w.shared_import_controller.fail(error,producer['id'])
         self.assertTrue(w.shared_import_controller.pending[0]['error'])
         self.assertEqual(w.settings[KEY],metadata_before)
 
@@ -367,17 +373,33 @@ class ImportMetadataCancellation(unittest.TestCase):
         self.assertTrue(w.shared_import_controller.pending[0]['retry'])
         self.assertEqual(StateRepository(w._data_file).load()['settings'][KEY],metadata_before)
 
+    def test_historical_pcm_failure_is_retained_without_automatic_retry(self):
+        w = self.w
+        error = 'Only integer PCM WAVE is supported'
+        self.fail_registration(error=error)
+        saved = StateRepository(w._data_file).load()
+        self.assertEqual(saved['settings'][shared_imports.KEY][0]['error'], error)
+        self.assertEqual(saved['settings'][KEY], self.before['settings'][KEY])
+        with mock.patch.object(w.tag_controller, 'run_registration_job') as registration, \
+                mock.patch.object(w, 'close', return_value=True) as close:
+            w.shared_import_controller.pump()
+            self.assertIsNotNone(w.metadata_controller.import_failure_retention_capture())
+            self.assertTrue(w._defer_quit_for_saves(auto_close=True))
+            self.wait_for(lambda: close.called)
+            registration.assert_not_called()
+        self.assertTrue({KEY, shared_imports.KEY} <= set(w._quit_saves.retained()))
+        self.assertEqual(StateRepository(w._data_file).load(), saved)
+
     def test_failed_producer_and_metadata_classification_requires_every_exact_dependency(self):
         self.fail_registration();w=self.w;controller=w.metadata_controller
         imports=w.settings[shared_imports.KEY];pending=w.settings[KEY];before=w._data_file.read_bytes()
-        for change in ('source','library_id','local_id','path','runnable-exact','runnable-other','auto-recoverable-pcm'):
+        for change in ('source','library_id','local_id','path','runnable-exact','runnable-other'):
             with self.subTest(change=change):
                 rows=deepcopy(imports)
                 if change=='source':rows[0]['source']=str(self.root/'other.db')
                 elif change=='library_id':rows[0]['library_id']='456'
                 elif change=='local_id':rows[0]['tracks'][0]['id']='sb-other'
                 elif change=='path':rows[0]['tracks'][0]['path']=str(self.root/'other.wav')
-                elif change=='auto-recoverable-pcm':rows[0]['error']='Only integer PCM WAVE is supported'
                 else:
                     later={**deepcopy(rows[0]),'id':str(uuid4()),'error':''}
                     if change=='runnable-other':later['tracks'][0]['id']='sb-other'

@@ -142,8 +142,7 @@ class AnalysisPriorityMixin:
                    ('metadata', getattr(self, 'metadata_controller', None), 'pump'),
                    ('registration', getattr(self, 'shared_import_controller', None), 'pump'),
                    ('analysis', getattr(self, 'native_analysis_controller', None), 'pump'),
-                   ('removal', getattr(self, 'removal_controller', None), 'pump'),
-                   ('media', getattr(self, 'media_controller', None), 'pump'))
+                   ('removal', getattr(self, 'removal_controller', None), 'pump'))
         scope = self._analysis_source_turn
         cursor = (getattr(self, '_analysis_source_cursor', 0)
                   if getattr(self, '_analysis_source_cursor_scope', None) == scope else 0)

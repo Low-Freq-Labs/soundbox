@@ -91,19 +91,64 @@ def _cdj_progress(host, worker, state, stage, done, total, label):
     host.status_label.setToolTip(message)
 
 
+def _cdj_media_guard(host):
+    """Freeze legacy intents here. Inspect physical evidence on the planning worker."""
+    from soundbox.media_conversion_jobs import KEY
+    root = getattr(host.tag_controller, 'data_root', None)
+    pending = deepcopy(host.settings.get(KEY, []))
+
+    def prepare(inputs, planner, *args, predecessor=None, **kwargs):
+        from .ipod_export_fences import capture_media_proofs
+        library = inputs.library
+        tracks = {}
+        if pending:
+            tracks.update((track.track_id, track) for track in inputs.standalone)
+            for playlist in inputs.playlists:
+                tracks.update((track.track_id, track) for track in library.resolve(playlist))
+        paths = {path for track in tracks.values() for path in (track.path, track.native_path)}
+        data = dict(scope=(str(library.source), library.source_library_id), media_root=root,
+                    native_source=library.source_kind == 'rekordbox-db', media=pending,
+                    ids=list(tracks), paths=[str(path) for path in paths],
+                    native=[(t.native_id, t.source_uuid) for t in tracks.values() if t.source_uuid])
+        from soundbox.operation_control import checkpoint
+        canonical = {}
+        for path in paths:
+            checkpoint()
+            canonical[path] = str(path.resolve(strict=False))
+        proofs = capture_media_proofs(data, canonical.values())
+        plan = planner(*args, **kwargs)
+        try:
+            for path, value in canonical.items():
+                checkpoint()
+                if str(path.resolve(strict=False)) != value:
+                    raise ValueError('Selected audio location changed during CDJ preparation')
+        except (OSError, ValueError, RuntimeError):
+            plan.close()
+            raise
+        prior = getattr(predecessor, '_media_transitions', ())
+        if prior or proofs:
+            plan._media_transitions = prior + proofs
+        return plan
+
+    return prepare
+
+
+def _require_cdj_originals(plan):
+    from .ipod_export_fences import require_media_proofs
+    require_media_proofs(getattr(plan, '_media_transitions', ()))
+
+
 def _source_edits_pending(host):
     controller=getattr(host,'playlist_controller',None)
     imports=getattr(host,'shared_import_controller',None)
     analysis=getattr(host,'native_analysis_controller',None)
     prep=getattr(host,'prep_controller',None)
-    media=getattr(host,'media_controller',None)
     definitions=getattr(host,'tag_definition_controller',None)
     metadata=getattr(host,'metadata_controller',None)
     return bool(host.tag_controller.owned or controller and
                 (controller.pending or controller.queue_error()) or imports and
                 (imports.pending or imports.queue_error()) or analysis and analysis.pending or prep and
                 (prep.pending or getattr(prep,'admission_pending',False) or getattr(prep,'admission_error',''))
-                or media and (media.scan_again or media.tasks.pending or any(not j['error'] for j in media.pending))
                 or definitions and (definitions.pending or definitions.queue_error())
                 or metadata and (metadata.pending or metadata.queue_error() or getattr(metadata,'migration_pending',False))
                 or getattr(host.tag_controller,'pending',[])
@@ -563,9 +608,10 @@ class CdjDeviceMixin:
             # Additive publication touches only this explicit selection.
             all_playlists = ()
             global_profile = deepcopy(self.settings.get('cdj_my_settings',{}))
+            prepare_export = _cdj_media_guard(self)
             def operation(cancel, progress):
                 inputs = captured.materialize()
-                return cdj_export.plan_export(
+                return prepare_export(inputs, cdj_export.plan_export,
                     inputs.library, inputs.playlists, dev, token=token, volume_uuid=facts.volume_uuid,
                     all_playlists=all_playlists, titles=inputs.titles, artists=inputs.artists, art_cache=self.art_cache,
                     should_cancel=cancel, on_progress=progress, recovery_root=recovery, additive=True,
@@ -635,6 +681,7 @@ class CdjDeviceMixin:
             try:
                 if request_current is not None and not request_current():
                     raise OperationCancelled('USB, source or selected device role changed before publication')
+                _require_cdj_originals(plan)
                 return cdj_transaction.commit(plan, should_cancel=cancel, on_progress=progress)
             finally:
                 close_plan()

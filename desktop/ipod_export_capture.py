@@ -13,7 +13,7 @@ from soundbox.library import Playlist
 from soundbox.operation_control import checkpoint
 from soundbox.stock_ipod_catalog import CATALOG_METADATA_FIELDS
 from .devices import device_facts
-from .ipod_export_fences import (capture_fences,require_fences,refresh_physical_fences,
+from .ipod_export_fences import (capture_media_proofs, require_media_proofs, capture_fences,require_fences,refresh_physical_fences,
                                  selected_media_jobs,SelectedExportError,SelectedExportWait)
 from .state_commit import StateCommitter
 from .export_wait import selected_artwork_pending
@@ -178,20 +178,19 @@ class IpodExportCapture:
         paths=[]
         for path in data['paths']:
             checkpoint();paths.append(str(Path(path).resolve(strict=False)))
+        if self.media_transitions is not None and tuple(paths) != self.canonical_paths:
+            raise SelectedExportError('Selected audio location changed before export')
         require_fences(data,canonical_paths=paths)
-        from soundbox.media_transition import capture_media_transitions,MediaTransitionPending
-        jobs=selected_media_jobs(data,paths)
-        if self.source[1]!='rekordbox-db':
-            return replace(self,canonical_paths=tuple(paths))
+        from soundbox.media_transition import MediaTransitionPending
+        proof = self.media_transitions
         try:
-            if self.media_transitions is None:
-                proof=capture_media_transitions(data['media_root'],*data['scope'],jobs)
+            if proof is None:
+                proof = capture_media_proofs(data, paths)
             else:
-                self.media_transitions.require_current();proof=self.media_transitions
+                require_media_proofs(proof)
         except MediaTransitionPending as exc:
-            errors=[f"{Path(row['path']).name}: {row['error']}" for row in jobs if row['error']]
-            if errors:raise SelectedExportError('Source replacement or locator save needs attention — '+'; '.join(errors)) from exc
-            raise SelectedExportWait(str(exc)) from exc
+            # Dormant recovery has no worker that can settle a polling wait.
+            raise SelectedExportError('Source recovery needs attention — ' + str(exc)) from exc
         return replace(self,canonical_paths=tuple(paths),media_transitions=proof)
 
     def validate_artwork(self,art_cache,track_id):

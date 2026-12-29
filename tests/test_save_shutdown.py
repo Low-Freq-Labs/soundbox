@@ -361,8 +361,10 @@ class FailedSourceQuit(unittest.TestCase):
         saved['media_conversion_jobs'][0]['error'] = 'Conversion needs review'
         w.settings.update(deepcopy(saved))
         self.assertTrue(w._save_state())
+        # Explicit reconnect and evidence observation still own this shared lane.
+        self.enterContext(mock.patch.object(w.tag_controller, '_busy_kind', 'media'))
         for controller, field, busy in (
-                (w.media_controller, 'active', {'1'}),
+                (w.tag_controller, 'busy', True),
                 (w.native_analysis_controller, 'active', '1'),
                 (w.shared_import_controller, 'cancelling', True),
                 (w.shared_import_controller, 'conversion_tracks', {'1'}),

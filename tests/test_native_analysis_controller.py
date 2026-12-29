@@ -333,15 +333,16 @@ class NativeAnalysisQueue(unittest.TestCase):
         self.assertEqual(self.calls[0]['record'],self.record)
         self.assertEqual(repository.load()['settings'][KEY],[])
 
-    def converted_registered_flac(self):
-        """Actual file/Locator ACK; native analysis keeps its separate profile."""
+    def assert_audio_unchanged(self,path,expected):
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),expected)
+
+    def historical_registered_flac(self):
+        """Load historical locator state with an older, unstarted analysis intention."""
         from dataclasses import asdict
         from uuid import uuid4
         import numpy as np
         import soundfile as sf
         import test_analysis_workspace as fixtures
-        from desktop.media_conversion import MediaConversionController
-        from soundbox import media_conversion_store as conversion,rekordbox_locator_store as locator
         from soundbox import rekordbox_analysis_store as backend,rekordbox_cue_store as cues,rekordbox_tags as tags
         from soundbox.native_identity import Binding
         from soundbox.rekordbox_write import _connect,_LINK_COLUMNS
@@ -351,14 +352,17 @@ class NativeAnalysisQueue(unittest.TestCase):
         from sqlalchemy.schema import CreateTable
         root=Path(self.area.name).resolve();source=root/'source';fixture=fixtures.fixture(source)
         (source/'share').mkdir(mode=0o700);data=root/'appdata';data.mkdir()
-        path=root/'registered.flac';sf.write(path,np.zeros((44100*32,2)),44100,subtype='PCM_16')
+        path=root/'registered.flac'
+        target=path.with_suffix('.wav')
+        original=data/'original.flac'
+        for fixture_path in (original,target):
+            sf.write(fixture_path,np.zeros((44100*32,2)),44100,subtype='PCM_16')
+            self.addCleanup(self.assert_audio_unchanged,fixture_path,hashlib.sha256(fixture_path.read_bytes()).hexdigest())
         conn=_connect(source/'master.db')
         try:
             conn.execute('CREATE TABLE djmdSongMyTag ('+','.join('"'+c+'" TEXT' for c in _LINK_COLUMNS)+')')
             conn.execute('CREATE TABLE djmdMyTag(ID TEXT PRIMARY KEY,UUID TEXT,Attribute INTEGER,rb_local_deleted INTEGER)')
-            # The conversion's fresh production reader visits the full native
-            # schema. Extend this generated analysis DB before authority capture;
-            # preserve its adversarial/opaque rows and all actual readback guards.
+            # Keep the full native schema and opaque rows for real publication guards.
             for table in tables.Base.metadata.sorted_tables:
                 present={row[1] for row in conn.execute('PRAGMA table_info("'+table.name+'")')}
                 if not present:
@@ -368,8 +372,9 @@ class NativeAnalysisQueue(unittest.TestCase):
                         if column.name not in present:
                             conn.execute('ALTER TABLE "'+table.name+'" ADD COLUMN "'+column.name+'" '+str(column.type))
             conn.execute("UPDATE djmdPlaylist SET Attribute=0,Seq=1,ParentID='root',rb_local_deleted=0 WHERE ID='playlist'")
-            conn.execute('UPDATE djmdContent SET FolderPath=?,FileNameL=?,FileType=5,FileSize=?,rb_file_id=? WHERE ID=?',
-                (str(path),path.name,path.stat().st_size,str(path.stat().st_ino),'123'))
+            # Historical locator changed the path and type but retained FLAC size.
+            conn.execute('UPDATE djmdContent SET FolderPath=?,FileNameL=?,FileType=11,FileSize=?,rb_file_id=? WHERE ID=?',
+                (str(target),target.name,original.stat().st_size,str(target.stat().st_ino),'123'))
             schema=tags._schema(conn)
         finally:conn.close()
         for obj,name,value in ((cues,'_closed',None),(tags,'_assert_closed',None),
@@ -377,19 +382,18 @@ class NativeAnalysisQueue(unittest.TestCase):
             self.enterContext(mock.patch.object(obj,name,return_value=value))
         for obj in (cues,tags,backend):
             self.enterContext(mock.patch.object(obj,'_installed_version',return_value=tags.NATIVE_VERSION))
-        self.enterContext(mock.patch('desktop.media_conversion.assert_rekordbox_closed',return_value=None))
-        w=self.window;track=replace(w.lib.tracks_by_id['sb-one'],location_uri=path.as_uri(),size=path.stat().st_size,
+        w=self.window;track=replace(w.lib.tracks_by_id['sb-one'],location_uri=path.as_uri(),size=original.stat().st_size,
             source_uuid=fixture.track['UUID'])
         w.lib=Library({track.track_id:track},[],str(source/'master.db'),source_kind='rekordbox-db',source_library_id='456')
         w.tag_controller.data_root=data;w.tag_controller.lib=w.lib;w.tag_controller.verified=True
         w.hidden=set();w.removals={};w._isolated=True;w._analysis_queue=[]
         w._prepare_grid_cache=mock.Mock();w._resume_analysis_jobs=mock.Mock();w._rebind_playback_path=mock.Mock()
         w._native_reconcile_source=mock.Mock();w._native_pending_changed=mock.Mock();w._track_analysis_dir=data/'cache'
-        w.imported={track.track_id:dict(path=str(path),size=path.stat().st_size,added='keep')}
+        w.imported={track.track_id:dict(path=str(path),size=original.stat().st_size,added='keep')}
         binding=asdict(Binding(track.track_id,str(w.lib.source),'456','123',track.source_uuid,str(path)))
         w.settings['native_track_bindings']=[binding]
-        self.record={**self.record,'path':str(path),'size':path.stat().st_size,'epoch':native.analysis.identity(path.stat()),
-            'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
+        self.record={**self.record,'path':str(path),'size':original.stat().st_size,'epoch':native.analysis.identity(original.stat()),
+            'sha256':hashlib.sha256(original.read_bytes()).hexdigest()}
         w.settings['analysis_results']={result_key(path):deepcopy(self.record)}
         repository=StateRepository(data/'library.json');w._state_repository=repository;save=w._save_state
         def persist():
@@ -398,31 +402,38 @@ class NativeAnalysisQueue(unittest.TestCase):
         w._save_state=persist
         authority=backend.AnalysisAuthority(str(w.lib.source),'456',schema,'0'*64,True)
         (data/'rekordbox-analysis-authority.json').write_text(json.dumps(dict(format=backend.AUTHORITY_FORMAT,**asdict(authority))))
-        location=locator.LocatorAuthority(str(w.lib.source),'456',schema,'1'*64,('123',))
-        (data/'rekordbox-media-locator-authority.json').write_text(json.dumps(dict(format=locator.AUTHORITY_FORMAT,**asdict(location))))
-        writer=conversion.ConversionStore(conversion.ConversionAuthority(str(w.lib.source),'456',schema,'2'*64,True),data)
-        self.media=MediaConversionController(w,factory=lambda _lib:writer);w.media_controller=self.media;self.addCleanup(self.media.stop)
         factory=self.controller.factory;self.controller.stop()
         self.enterContext(mock.patch.object(NativeAnalysisController,'schedule'))
         self.enterContext(mock.patch.object(NativeAnalysisController,'schedule_discovery'))
         self.controller=NativeAnalysisController(w);w.native_analysis_controller=self.controller
         self.controller.discover();self.assertEqual(self.controller.pending,[])
-        # Reproduce a legacy conversion with an unstarted WAV-default intention.
         old=dict(id=str(uuid4()),source=str(w.lib.source),library_id='456',local_id=track.track_id,
             native_id='123',uuid=track.source_uuid,record=deepcopy(self.record),error='')
+        # Model an already acknowledged relocation. Only the analysis queue is stale.
+        track.location_uri=target.as_uri();track.source_native_path=str(target)
+        track.size=target.stat().st_size;track.kind='WAV'
+        w.imported[track.track_id].update(path=str(target),size=track.size)
+        w.settings['native_track_bindings']=[{**binding,'canonical':str(target)}]
+        after=hashlib.sha256(target.read_bytes()).hexdigest()
+        origin={key:self.record[key] for key in ('sha256','epoch','size','duration')}
+        self.record={**self.record,'path':str(target),'size':track.size,'sha256':after,
+            'epoch':native.analysis.identity(target.stat()),'conversion_origin':origin,
+            'media_conversion':dict(operation_id=str(uuid4()),original=str(original),
+                                    before_sha256=origin['sha256'],after_sha256=after)}
+        w.settings['analysis_results']={result_key(target):deepcopy(self.record)}
         w.settings[KEY]=[old];self.assertTrue(w._save_state())
-        with mock.patch('soundbox.cdj_compatibility.COLLECTION_RECOVERY_ONLY',False):
-            self.media.discover()
-            self.wait(lambda:not self.media.pending and not w.tag_controller.owned and path.with_suffix('.wav').is_file())
-        target=path.with_suffix('.wav');self.record=w.settings['analysis_results'][result_key(target)]
+        w.settings=repository.load()['settings']
         self.assertEqual(str(w.lib.tracks_by_id[track.track_id].path),str(target))
+        self.assertEqual(w.settings['analysis_results'][result_key(target)],self.record)
         self.assertEqual(self.controller.pending,[old]);self.controller.pump()
+        self.assertEqual(repository.load()['settings'][KEY],[{**old,'record':self.record}])
+        self.assertFalse(self.calls)
         self.assertEqual(self.controller.pending[0]['record'],self.record)
         self.assertEqual(self.controller.pending[0]['id'],old['id']);self.assertNotIn('profile',self.controller.pending[0])
         return old,target,repository,factory
 
-    def test_actual_conversion_ack_renews_existing_intent_before_backend_handoff(self):
-        old,target,repository,factory=self.converted_registered_flac()
+    def test_historical_relocation_renews_existing_intent_before_backend_handoff(self):
+        old,target,repository,factory=self.historical_registered_flac()
         self.controller.factory=factory;self.controller.pump()
         self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)
         self.assertEqual(len(self.calls),1);self.assertEqual(self.calls[0]['id'],old['id'])
@@ -431,7 +442,7 @@ class NativeAnalysisQueue(unittest.TestCase):
 
     def test_real_converted_stale_technical_row_remains_guarded_with_renewed_recovery_intent(self):
         from soundbox.rekordbox_write import _connect,_state
-        old,target,repository,_factory=self.converted_registered_flac();w=self.window
+        old,target,repository,_factory=self.historical_registered_flac();w=self.window
         conn=_connect(Path(w.lib.source),readonly=True)
         try:
             before=_state(conn);row=conn.execute('SELECT FolderPath,FileType,FileSize FROM djmdContent WHERE ID=?',('123',)).fetchone()

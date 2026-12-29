@@ -199,7 +199,8 @@ class RegistrationStore(unittest.TestCase):
                 dict(id='m4a',path=str(self.root/'not-opened.m4a'))]
         with (mock.patch.object(self.writer.lease,'_lock',side_effect=AssertionError('no conversion action')),
               mock.patch.object(store,'encrypted_backup',side_effect=AssertionError('no conversion snapshot'))):
-            self.assertEqual(self.writer.convert_imports(tracks,self.root/'originals',str(uuid4())),[])
+            from soundbox.media_transition import require_original_import
+            require_original_import(self.root,dict(id=str(uuid4()),tracks=tracks),[])
         self.assertEqual(_inventory(self.writer.database),before)
         self.assertFalse((self.root/'originals').exists())
 
@@ -208,7 +209,8 @@ class RegistrationStore(unittest.TestCase):
         tracks=[dict(id='new',path=str(self.audio))];before=self.audio.read_bytes()
         with (mock.patch.object(self.writer.lease,'_lock',side_effect=AssertionError('no conversion action')),
               mock.patch.object(store,'encrypted_backup',side_effect=AssertionError('no conversion snapshot'))):
-            self.assertEqual(self.writer.convert_imports(tracks,self.root/'originals',str(uuid4())),[])
+            from soundbox.media_transition import require_original_import
+            require_original_import(self.root,dict(id=str(uuid4()),tracks=tracks),[])
         self.assertEqual(self.audio.read_bytes(),before)
         self.assertFalse((self.root/'originals').exists())
         # A float replacement after the header-only no-op cannot inherit that
@@ -217,53 +219,6 @@ class RegistrationStore(unittest.TestCase):
         with mock.patch.object(self.writer,'_apply_sql',side_effect=AssertionError('no source SQL')):
             with self.assertRaisesRegex(ValueError,'Only integer PCM WAVE'):
                 self.writer.prepare(tracks)
-
-    def test_import_recovery_only_reads_existing_receipts_and_never_starts_a_float_conversion(self):
-        from test_wave_conversion import wave as float_wave
-        float_wave(self.audio)
-        before=self.audio.read_bytes()
-        tracks=[dict(id='new',path=str(self.audio))]
-        recovery=self.root/'originals'
-        operation=str(uuid4())
-        self.assertEqual(self.writer.convert_imports(tracks,recovery,operation,resume_only=True),[])
-        self.assertEqual(self.audio.read_bytes(),before)
-        self.assertFalse(recovery.exists())
-        receipt=self.writer.convert_imports(tracks,recovery,operation)
-        self.assertEqual(self.writer.convert_imports(tracks,recovery,operation,resume_only=True),receipt)
-
-    def test_integer_wave_with_conversion_receipt_still_reconciles_and_checks_original(self):
-        from test_wave_conversion import wave as float_wave
-        from soundbox import wave_conversion
-        float_wave(self.audio);original=self.audio.read_bytes();operation=str(uuid4())
-        tracks=[dict(id='new',path=str(self.audio))];recovery=self.root/'originals'
-        first=self.writer.convert_imports(tracks,recovery,operation)
-        self.assertEqual(len(first),1)
-        self.assertEqual(self.writer.convert_imports(tracks,recovery,operation),first)
-        saved=recovery/operation/wave_conversion.result_key(self.audio)/'original.wav'
-        self.assertEqual(saved.read_bytes(),original);saved.write_bytes(b'corrupt')
-        with self.assertRaisesRegex(ValueError,'Original WAVE recovery bytes changed'):
-            self.writer.convert_imports(tracks,recovery,operation)
-
-    def test_malformed_conversion_receipt_and_uncertain_header_keep_guarded_pipeline(self):
-        from soundbox import wave_conversion
-        operation=str(uuid4());recovery=self.root/'originals'
-        receipt=recovery/operation/wave_conversion.result_key(self.audio)/'receipt.json'
-        receipt.parent.mkdir(parents=True);receipt.write_text('{}')
-        tracks=[dict(id='new',path=str(self.audio))]
-        with self.assertRaisesRegex(ValueError,'Unknown WAVE conversion receipt'):
-            self.writer.convert_imports(tracks,recovery,operation)
-        receipt.unlink();receipt.symlink_to(self.root/'absent-receipt')
-        with mock.patch.object(self.writer.lease,'_lock',side_effect=WriteProofError('guard reached')):
-            with self.assertRaisesRegex(WriteProofError,'guard reached'):
-                self.writer.convert_imports(tracks,recovery,operation)
-        receipt.unlink();alias=self.root/'alias.wav';alias.symlink_to(self.audio)
-        with mock.patch.object(self.writer.lease,'_lock',side_effect=WriteProofError('guard reached')):
-            with self.assertRaisesRegex(WriteProofError,'guard reached'):
-                self.writer.convert_imports([dict(id='new',path=str(alias))],recovery,operation)
-        self.audio.write_bytes(b'unknown WAVE')
-        with mock.patch.object(self.writer.lease,'_lock',side_effect=WriteProofError('guard reached')):
-            with self.assertRaisesRegex(WriteProofError,'guard reached'):
-                self.writer.convert_imports(tracks,recovery,operation)
 
     def test_desktop_legacy_permission_preserves_registration_scope_and_enables_rotation(self):
         path=self.root/'rekordbox-registration-authority.json'

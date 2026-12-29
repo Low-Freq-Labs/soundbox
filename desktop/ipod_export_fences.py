@@ -1,4 +1,7 @@
 """Selected source transitions that must settle before an iPod export capture."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+from soundbox.operation_control import checkpoint
 from pathlib import Path
 import os
 
@@ -43,21 +46,82 @@ def capture_fences(host,playlists):
         native=[(t.native_id,t.source_uuid) for t in tracks.values() if t.native_id and t.source_uuid],
         playlist_ids=sorted(selected_nodes),playlist_names=[p.name for p in playlists],
         playlist_uuids={identity:str(nodes[identity].get('UUID','')) for identity in selected_nodes if identity in nodes},
-        media=jobs(media_conversion_jobs.KEY),imports=jobs(shared_imports.KEY),
+        media=host.settings.get(media_conversion_jobs.KEY, []), native_source=library.source_kind == 'rekordbox-db',
+        imports=jobs(shared_imports.KEY),
         structural=jobs('rekordbox_playlist_edits'),prep=admissions,
         active_media=list(getattr(media,'active',())))
 
 
-def selected_media_jobs(data,canonical_paths=()):
+@dataclass(frozen=True)
+class _DistinctRecordings:
+    pairs: tuple
+
+    def require_current(self):
+        for selected, candidate in self.pairs:
+            checkpoint()
+            try:
+                if os.path.samefile(selected, candidate):
+                    raise SelectedExportError('Selected audio ownership changed before export')
+            except OSError as exc:
+                raise SelectedExportError('Cannot verify selected audio ownership') from exc
+
+
+def selected_media_jobs(data,canonical_paths=(), *, distinct=None):
     """Select physical transition candidates; CDJ policy never decides eligibility."""
+    media_conversion_jobs.validate(data['media'])
     ids=set(data['ids']);paths=set(data['paths'])|set(canonical_paths)
+    from soundbox.media_transition import audio_spellings, overlaps_audio
+    spellings = audio_spellings(paths) if data['media'] else {}
     native={tuple(row) for row in data['native']}
     def selected(row):
-        if _path(row.get('path','')) in paths:return True
+        original = Path(row['path'])
+        if overlaps_audio(original, paths, spellings, distinct=distinct):
+            return True
+        if not data['native_source'] or (row['source'], row['library_id']) != tuple(data['scope']):return False
         refs=row.get('native',())
         if any((ref.get('id'),ref.get('uuid')) in native for ref in refs):return True
         return bool(set(row.get('ids',()))&ids and (not refs or not native))
     return [row for row in data['media'] if selected(row)]
+
+
+@contextmanager
+def _recovery_detail(local, errors):
+    from soundbox.media_transition import MediaTransitionChanged, MediaTransitionPending
+    try:
+        yield
+    except (MediaTransitionPending, MediaTransitionChanged) as exc:
+        if not local:
+            raise type(exc)('Selected audio has unresolved recovery in another library') from None
+        if errors and isinstance(exc, MediaTransitionPending):
+            raise MediaTransitionPending('; '.join(errors)) from exc
+        raise
+
+
+def capture_media_proofs(data, canonical_paths):
+    """Only path overlap crosses libraries. A native journal may outlive every intent."""
+    from soundbox.media_transition import capture_media_transitions
+
+    scope = tuple(data['scope']) if data['native_source'] else None
+    groups = {scope: []} if scope else {}
+    distinct = []
+    for row in selected_media_jobs(data, canonical_paths, distinct=distinct):
+        groups.setdefault((row['source'], row['library_id']), []).append(row)
+    proofs = []
+    for owner, rows in groups.items():
+        local = owner == scope
+        errors = tuple(f"{Path(row['path']).name}: {row['error']}" for row in rows if local and row['error'])
+        with _recovery_detail(local, errors):
+            proof = capture_media_transitions(data['media_root'], *owner, rows)
+        proofs.append((local, errors, proof))
+    if distinct:
+        proofs.append((True, (), _DistinctRecordings(tuple(distinct))))
+    return tuple(proofs)
+
+
+def require_media_proofs(proofs):
+    for local, errors, proof in proofs:
+        with _recovery_detail(local, errors):
+            proof.require_current()
 
 
 def require_fences(data,*,canonical=False,canonical_paths=()):
@@ -76,7 +140,8 @@ def require_fences(data,*,canonical=False,canonical_paths=()):
     # The checkpoint's worker proves absence of selected physical transition
     # evidence; active replacement/locator work still holds admission here.
     active=set(data['active_media'])
-    if active&ids or any(active&set(row['ids']) for row in selected_media_jobs(data,paths)):
+    if active and (active & ids or any(active & set(row['ids']) for row in selected_media_jobs(data, paths)
+                                    if (row['source'], row['library_id']) == tuple(data['scope']))):
         raise SelectedExportWait('Waiting for selected source replacement or locator save')
     for row in data['imports']:
         dest=row.get('destination',{})
@@ -97,8 +162,8 @@ def refresh_physical_fences(host,data):
     """Later metadata/membership edits do not cancel an accepted generation."""
     result={**data,'structural':[],'prep':[],'playlist_ids':[],'playlist_names':[]}
     scope=tuple(data['scope'])
-    for output,key in (('media',media_conversion_jobs.KEY),('imports',shared_imports.KEY)):
-        result[output]=[row for row in host.settings.get(key,()) if isinstance(row,dict)
-            and (row.get('source'),row.get('library_id'))==scope]
+    result['media'] = host.settings.get(media_conversion_jobs.KEY, [])
+    result['imports'] = [row for row in host.settings.get(shared_imports.KEY, []) if isinstance(row, dict)
+                         and (row.get('source'), row.get('library_id')) == scope]
     result['active_media']=list(getattr(getattr(host,'media_controller',None),'active',()))
     return result
