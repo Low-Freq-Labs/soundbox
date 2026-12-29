@@ -189,7 +189,7 @@ class ExactInputEvidence(unittest.TestCase):
         original = dict(environment={'python':'same'}, repository={name:dict(
             kind='file', executable=False, sha256='original') for name in (
                 'docs/HANDOFF.md', 'README.md', 'desktop/player.py', 'tests/test_player.py',
-                'scripts/release-coverage.json', 'AGENTS.md', 'docs/AGENTS.md', 'docs/CLAUDE.md',
+                'scripts/release-coverage.json', 'AGENTS.md', 'docs/AGENTS.md', 'docs/nested/AGENTS.md',
                 '.github/workflows/validation.yml')})
         for name in original['repository']:
             changed = deepcopy(original)

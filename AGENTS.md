@@ -40,8 +40,9 @@ Native macOS library/prep/player app bridging rekordbox to USB, stock iPod and R
   effective titles, artists and organization before source refresh or publication.
 - Discover actual per-user paths and source identities. Distribute no private
   credentials, curation, photos, device data or personal permission files.
-- Preserve original audio/conversions. Conversion and removal retain their separate
-  accepted scope; device exports do not grant source mutation permission.
+- Preserve original audio and historical recovery evidence. Audio conversion is
+  retired. Device exports may format metadata and artwork on device copies only.
+  Removal requires its own authorization.
 - Canonical library.json and referenced .state-records are inseparable. Use the
   state repository for consistent portable snapshots and durable publication.
 - Protect live curation, pending user edits, unfinished recovery and required
@@ -136,8 +137,8 @@ Describe current responsibilities, entry points, relationships and invariants.
 Keep folder READMEs within 25 lines and reachable from the root README. Update
 behavior guides with code. Keep only the current baseline in HANDOFF and session
 scope in NEXT_SESSION; do not create timelines, archives or speculative task lists.
-AGENTS.md and CLAUDE.md must remain byte-identical. Private acquisition workflows
-stay outside the repository.
+AGENTS.md is the authoritative repository instruction file. Keep private
+acquisition workflows outside the repository.
 
 ## Risk-based review
 
