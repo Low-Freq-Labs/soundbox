@@ -829,7 +829,9 @@ class TagEditController(TagAssignmentIntents, QObject):
 
     def probe(self):
         if self._analysis_blocks_source():return
-        if (self.assignment_reserved or self.owner.stopping or self._closing or self.busy or self.checking or self.admission_paused or self.state_commit_owned or self.lib is None
+        if (self.source_ack_pending or self.assignment_reserved or self.owner.stopping
+                or self._closing or self.busy or self.checking or self.admission_paused
+                or self.state_commit_owned or self.lib is None
                 or not self.verified or self.lib.source_kind != 'rekordbox-db'
                 or (self._requires_authority and self._authority is None)):
             return
