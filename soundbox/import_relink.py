@@ -1,6 +1,43 @@
-"""Transfer local saved music across a proved recording move, without source IO."""
+"""Transfer local saved music across a proved recording move, preserving recovery evidence."""
+from uuid import UUID, uuid5
+
 from . import analysis, analysis_jobs, prep_edits, shared_imports
 from .rekordbox_write import WriteProofError
+
+
+def check_originals(settings, moves, data_root):
+    """Keep the original operation key if a move would orphan recovery evidence."""
+    from . import media_conversion_jobs
+    from .media_transition import require_original_import
+
+    queue = settings.get(shared_imports.KEY, [])
+    try:
+        shared_imports.validate(queue)
+        for job in queue:
+            selected = [item for item in job['tracks'] if (item['id'], item['path']) in moves]
+            if selected:
+                # Old acknowledgements were indexed by the pre-conversion path,
+                # while the pending registration already points at the target.
+                # Never drop or inherit that digest by moving either endpoint.
+                endpoints = {name for item in selected for name in
+                             (item['path'], moves[item['id'], item['path']])}
+                saved = settings.get(media_conversion_jobs.DONE, {})
+                if not isinstance(saved, dict):
+                    raise ValueError('Saved media receipts need attention before repairing this location')
+                operation = UUID(job['id'])
+                for original, receipt in saved.items():
+                    if not isinstance(original, str) or not isinstance(receipt, dict):
+                        raise ValueError('Invalid saved media receipt')
+                    target = receipt.get('target')
+                    if not isinstance(target, str) or not isinstance(receipt.get('operation_id'), str):
+                        raise ValueError('Invalid saved media receipt identity')
+                    if original in endpoints or target in endpoints:
+                        if receipt['operation_id'] == str(uuid5(operation, original)):
+                            raise ValueError('Repair would detach an existing import from its audio proof')
+                require_original_import(data_root, dict(job, tracks=selected),
+                                        settings.get(media_conversion_jobs.KEY, []), retiring=True)
+    except WriteProofError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def prepare(settings, track_id, old_path, new_path, digest, epoch, scope, *, keep_old=False):

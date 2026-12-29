@@ -70,7 +70,7 @@ class SourceJobLifecycle(unittest.TestCase):
             if key==analysis_jobs.KEY:foreign['state']='failed'
             w.settings[key]=[foreign,*current[key]]
         self.assertTrue(w._save_state())
-        self.assertEqual(source_jobs.retained_intentions(w),{})
+        self.assertEqual(source_jobs.retained_intentions(w),{media_conversion_jobs.KEY:w.settings[media_conversion_jobs.KEY]})
         self.assertTrue(MainWindow._defer_quit_for_saves(w,auto_close=True))
         self.assertIsNone(w._quit_saves.checkpoint)
         self.assertFalse(self.closed.called)
@@ -133,7 +133,10 @@ class SourceJobLifecycle(unittest.TestCase):
             for error in ('','Generated failure'):
                 with self.subTest(key=key,error=error):
                     w.settings={key:[{**deepcopy(self.saved[key][0]),'error':error}]}
-                    self.assertIn('Finish pending',source_jobs.departure_reason(w))
+                    if key == NATIVE:
+                        self.assertIn('Finish pending',source_jobs.departure_reason(w))
+                    else:
+                        self.assertEqual(source_jobs.departure_reason(w),'')
                     w.lib=self.other;self.assertEqual(source_jobs.departure_reason(w),'');w.lib=self.first
         w.settings={analysis_jobs.KEY:self.saved[analysis_jobs.KEY]}
         self.assertEqual(source_jobs.departure_reason(w),'')
@@ -156,18 +159,11 @@ class SourceJobLifecycle(unittest.TestCase):
         self.assertEqual(source_jobs.retained_intentions(w),{})
         self.assertIn('attention',MainWindow._pending_save_reason(w))
 
-    def test_current_physical_conflict_can_quit_with_exact_saved_attention(self):
-        from desktop.media_conversion import MediaConversionController
+    def test_dormant_foreign_and_current_jobs_quit_only_with_exact_checkpoint(self):
         w=self.w;current=self.saved[media_conversion_jobs.KEY][0]
         current={**current,'path':'/synthetic/shared.aif'}
         foreign={**jobs(self.other)[media_conversion_jobs.KEY][0],'path':'/synthetic/shared.flac'}
         w.settings[media_conversion_jobs.KEY]=[foreign,current];self.assertTrue(w._save_state())
-        controller=MediaConversionController(w);self.addCleanup(controller.stop)
-        controller.pump()
-        self.assertEqual(w.settings[media_conversion_jobs.KEY][0],foreign)
-        failed=w.settings[media_conversion_jobs.KEY][1]
-        self.assertIn('overlaps another library',failed['error'])
-        self.assertEqual({**failed,'error':''},current)
         self.assertTrue(MainWindow._defer_quit_for_saves(w,auto_close=True))
         self.case.wait(lambda:self.closed.called)
-        self.assertEqual(read_state(w._state_repository.path)['settings'][media_conversion_jobs.KEY],[foreign,failed])
+        self.assertEqual(read_state(w._state_repository.path)['settings'][media_conversion_jobs.KEY],[foreign,current])

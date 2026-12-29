@@ -128,7 +128,7 @@ def _portable_record(raw: bytes) -> dict:
                 fields[key] = item
             return fields
         value = json.loads(raw, object_pairs_hook=unique_fields)
-    except (ValueError, UnicodeDecodeError, RecursionError):
+    except (ValueError, RecursionError):
         return {}
     if not isinstance(value, dict) or value.get('profile') != _IDENTITY_PROFILE:
         return {}

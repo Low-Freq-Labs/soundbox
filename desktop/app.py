@@ -30,6 +30,7 @@ import json
 from math import cos, isfinite, pi, sin
 import os
 import random
+import stat
 import sys
 import time
 from dataclasses import dataclass, replace
@@ -190,7 +191,7 @@ from PySide6.QtCore import (
     QTimer, QItemSelectionModel, QItemSelection,
 )
 from PySide6.QtGui import (
-    QKeyEvent, QKeySequence, QCursor, QShortcut,
+    QKeyEvent, QKeySequence, QCursor,
     QColor, QFontDatabase, QIcon, QPainter, QPixmap, QPolygonF,
 )
 from PySide6.QtWidgets import (
@@ -209,7 +210,7 @@ _WINDOW_EVENT_TYPES = frozenset((
     QEvent.Quit, QEvent.Resize, QEvent.Show, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick,
     QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.Wheel,
     QEvent.ApplicationActivate, QEvent.ApplicationDeactivate, QEvent.MouseMove,
-    QEvent.ShortcutOverride, QEvent.KeyRelease,
+    QEvent.ShortcutOverride, QEvent.KeyRelease, QEvent.WindowDeactivate,
 ))
 
 
@@ -656,9 +657,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self.tag_controller.analysis_admission = self._analysis_source_priority
         self.tag_controller.source_admitted = self._analysis_source_admitted
         self.tag_controller.idle.connect(self._analysis_lane_released)
-        # A canonical release can still be inside TaskOwner delivery. Let the
-        # owner retire and the controllers schedule their heads before pumping.
-        self.tag_controller.idle.connect(self._offer_idle_library_turn, Qt.QueuedConnection)
+        self._connect_library_turns()
         self.grid_controller = GridEditController(self.tag_controller, self,
                                                   cache_dir=self._track_analysis_dir,
                                                   prepare_cache=self._prepare_grid_cache,
@@ -716,8 +715,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             lambda *_: self._track_info_preparation.schedule())
         self.model.dataChanged.connect(lambda *_: self._track_info_preparation.schedule())
         self.player_bar.analysis_cache_admitted = lambda tid: (
-            not self.grid_controller.pending(tid) and not self.shared_import_controller.converting(tid)
-            and not self.media_controller.converting(tid))
+            not self.grid_controller.pending(tid) and not self.shared_import_controller.converting(tid))
         self.tag_controller.changed.connect(self._sync_tags)
         self.tag_controller.changed.connect(self._sync_cue_editing)
         self.tag_controller.changed.connect(self._sync_rekordbox_connection)
@@ -865,8 +863,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         section = getattr(self, '_soundcloud_section', None)
         if section is not None:
             section.attach_startup(worker)
-        self._connection_tasks.adopt(worker, retired)
-        worker.start()
+        self._connection_tasks.start(worker, retired)
 
     @cached_property
     def stock_ipod_pages(self):
@@ -1440,7 +1437,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if prepared is not None and (prepared.get('bpm'), bool(prepared.get('bpm_estimated'))) != (
                 after.get('bpm'), after['bpm_estimated']):
             self._schedule_artists_refresh([track.track_id])
-        displayed = next((row for row in self.model._all_rows if row.get('id') == track.track_id), None)
+        displayed = self.model.first_track_row(track.track_id)
         if displayed is not None and (displayed.get('bpm'), bool(displayed.get('bpm_estimated'))) != (
                 after.get('bpm'), after['bpm_estimated']):
             self._refresh_analysis_row(track.track_id)
@@ -1475,7 +1472,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._browser_views_retained = None
         observations = vars(self).get('_browser_observations')
         if observations is not None:
-            observations.schedule()
+            if track_ids is None:
+                observations.schedule()
+            else:
+                observations.rows_changed()
         if track_ids is None:
             self._row_cache.clear()
         else:
@@ -1928,6 +1928,14 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self.player_bar.resynchronize_transport()
             self.grid_controller.set_current(self.player_bar.current_track(), force=True)
             return super().eventFilter(obj, ev)
+        if (event_type == QEvent.ApplicationDeactivate
+                or (event_type == QEvent.WindowDeactivate and obj is self)
+                # Cocoa can deliver Show before registering the active popup.
+                or (event_type == QEvent.Show and isinstance(obj, QWidget)
+                    and (obj.windowType() == Qt.Popup or obj.isModal()))):
+            for nudge in getattr(self, 'grid_edit_buttons', ())[1:3]:
+                nudge.cancel_hold()
+            self._keyboard_router.release_grid_holds()
         if event_type == QEvent.ApplicationDeactivate:
             self._keyboard_router.release_all()
             self.player_bar.release_input_holds()
@@ -2003,6 +2011,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._keyboard_router.keymap = Keymap(state)
         return True
 
+    def _grid_input_owner(self):
+        bar = self.player_bar
+        return (self._prep_source_occurrence(), bar.current_track(), bar._load_request_token,
+                bar._analysis_generation)
+
     def _dispatch_keyboard_action(self, action):
         if action in NAVIGATION:
             self._navigate_browser_selection(action)
@@ -2018,15 +2031,14 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             # song at key-down: a held key must never start editing the next song.
             operation = action.split('.')[1]
             track_id = pb.current_track()
-            load_request = pb._load_request_token
-            generation = pb._analysis_generation
+            captured = self._grid_input_owner()
             timer = QTimer(self)
             timer.setSingleShot(True)
             def release_grid():
                 timer.stop()
                 timer.deleteLater()
             def repeat_grid():
-                if pb._load_request_token is not load_request or pb._analysis_generation != generation:
+                if self._grid_input_owner() != captured:
                     timer.stop()
                     return
                 focus = QApplication.focusWidget()
@@ -2457,7 +2469,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         return track if str(track.path) == self.player_bar._src_path else None
 
     def _rebind_playback_path(self, track_id, old_path, new_path, *, previous,native_reference=None):
-        """Publish only an accepted conversion or recording relocation."""
+        """Publish only an accepted recording relocation."""
         from .playback_navigation import rebind_path
         if previous[1][0] != track_id or old_path == new_path:
             return
@@ -2883,14 +2895,6 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         outer.addWidget(self.body_stack, 1)
 
         outer.addWidget(self._bottom_bar())
-        self.status_label.setFocusPolicy(Qt.TabFocus)
-        self.status_label.setAccessibleName('Save status and actions')
-        self.status_label.setAccessibleDescription('Press Shift+F10 for available save actions')
-        retry_menu = QShortcut(QKeySequence('Shift+F10'), self.status_label)
-        retry_menu.setContext(Qt.WidgetShortcut)
-        retry_menu.activated.connect(lambda: self._save_retry_menu(self.status_label.rect().center()))
-        self.status_label.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.status_label.customContextMenuRequested.connect(self._save_retry_menu)
 
     def _browser_body(self):
         """Resize the shared playlist/device column without collapsing either pane."""
@@ -3066,6 +3070,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         for button, operation in zip(self.grid_edit_buttons,
                                      ('downbeat', 'left', 'right', 'double', 'halve')):
             button.clicked.connect(lambda _checked=False, op=operation: self._edit_grid(op))
+        for nudge in self.grid_edit_buttons[1:3]:
+            nudge.capture = self._grid_input_owner
         self.grid_edit_buttons[0].pressed.connect(
             lambda: LOG.info('Grid bar-start button pressed: track=%s', self.player_bar.current_track()))
         self.bpm_value = BpmValue(prep)
@@ -3295,11 +3301,6 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                                assignment_reasons={tag.tag_id:self.tag_definition_controller.assignment_reason(
                                    tag.tag_id,tag.source_uuid) for tag in tags})
         self._sync_edit_status()
-
-    def _save_retry_menu(self, point):
-        menu = QMenu(self)
-        self.prep_controller.add_retry_actions(menu)
-        exec_transient_menu(menu, self.status_label.mapToGlobal(point))
 
     def _sync_edit_status(self):
         if not hasattr(self, 'status_label'):
@@ -4412,7 +4413,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 if getattr(self,'_display_input_generation',None)==self._cache_gen
                 and getattr(self,'_browser_cache_inputs',None) is getattr(self,'_display_inputs',None)
                 else None)
-        rows = {tid: dict(row) for tid, row in self._row_cache.items()}
+        # Without a key or current fingerprint inputs the helper can only
+        # publish the library. Avoid copying and transmitting unusable rows.
+        rows = {}
+        if key is not None or inputs is not None:
+            rows = {tid: dict(row) for tid, row in self._row_cache.items()}
         if presentation is not None and presentation.handles(lib):
             presentation.request(lib,inputs,rows,key=key)
             return
@@ -5322,8 +5327,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if not targets:
             return
         from .workers import OneShotTask
+        data_root = self.tag_controller.data_root
         worker = OneShotTask(
-            lambda: file_locations.repair_locations(targets),
+            lambda: file_locations.repair_locations(targets, data_root=data_root),
             log_label="Imported-file location repair")
         self._import_location_worker = worker
         worker.done.connect(lambda result,scope=expected,owner=worker:
@@ -5342,6 +5348,28 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if (expected is None or not self._relink_scope_current(expected)
                 or worker is not None and self._import_location_worker is not worker):return
         if not isinstance(result,file_locations.LocationRepair):return
+        # Automatic bookmark repair cannot transfer pending source operations.
+        held_ids = set()
+        held_paths = set()
+        if result.moved_count:
+            from soundbox import media_conversion_jobs
+            from soundbox.rekordbox_write import WriteProofError
+            pending = self.settings.get(shared_imports.KEY, [])
+            legacy = self.settings.get(media_conversion_jobs.KEY, [])
+            try:
+                shared_imports.validate(pending)
+                media_conversion_jobs.validate(legacy)
+            except (ValueError, TypeError, KeyError, WriteProofError):
+                LOG.warning('Saved audio operations could not be verified during location repair')
+                return
+            for job in pending:
+                for item in job['tracks']:
+                    held_ids.add(item['id'])
+                    held_paths.add(item['path'])
+            for job in legacy:
+                held_ids.update(job['ids'])
+                held_paths.add(job['path'])
+                held_paths.add(str(Path(job['path']).with_suffix('.wav')))
         previous=self.imported;staged=dict(previous);selected=[]
         moved = 0
         bookmarks = 0
@@ -5352,7 +5380,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             path=update.path if update.path is not None else Path(update.expected_path)
             identity='bookmark' if update.path is not None else 'existing-path'
             if update.identity!=identity:continue
-            if update.path is not None and not rec.get(file_locations.BOOKMARK_KEY):continue
+            if update.path is not None and (not rec.get(file_locations.BOOKMARK_KEY)
+                    or track_id in held_ids or update.expected_path in held_paths or str(path) in held_paths):
+                continue
             try:
                 if file_locations.file_epoch(path)!=update.file_epoch:continue
             except OSError:continue
@@ -5366,12 +5396,17 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 rec[file_locations.BOOKMARK_KEY] = update.bookmark
                 bookmarks += 1
                 changed = True
-            if changed:staged[track_id]=rec;selected.append((path,update.file_epoch))
+            if changed:staged[track_id]=rec;selected.append((path,update))
         if not selected:return
         try:
-            if (not self._relink_scope_current(expected)
-                    or any(file_locations.file_epoch(path)!=epoch for path,epoch in selected)):return
-        except OSError:return
+            if not self._relink_scope_current(expected):return
+            for path, update in selected:
+                if update.path is not None:
+                    file_locations.require_safe_move(update.expected_path, path, self.tag_controller.data_root)
+                if file_locations.file_epoch(path) != update.file_epoch:return
+        except (OSError, ValueError) as exc:
+            LOG.warning('Imported-file locations left unchanged: %s', exc)
+            return
         self.imported=staged
         if not self._save_state():
             if self.imported is staged:self.imported=previous
@@ -5443,9 +5478,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
     def _import_files(self, paths: list[str], playlist: str | None = None, *, _expanded=False,
                       _native_destination=None, _source_identity=None, _preferences=None,_local_destination=None):
         """Add non-rekordbox audio files to SoundBox, referenced in place.
-        Float32 WAV conversion belongs to the recoverable shared-import lane.
-        They join the track pool, so they
-        appear in Collection automatically; `playlist` also adds them to that
+        Original files appear in Collection automatically and `playlist` also adds them to that
         SoundBox playlist. Re-importing a file reuses its existing id (so
         overrides/art/playlist entries stick)."""
         if getattr(self,'_usb_format_device',''):
@@ -5484,15 +5517,25 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             worker.start()
             return
         fresh_records={}
-        ids: list[str] = []
+        selected_paths: dict[str, Path] = {}
         skipped: list[str] = []
+        protected = False
         fresh_ids: list[str] = []
         try:
             by_path={str(t.path):tid for tid,t in self.lib.tracks_by_id.items()}
             by_path.update({str(Path(rec['path']).resolve()):tid for tid,rec in self.imported.items()})
+            archives = file_locations.recovery_roots(self.tag_controller.data_root)
             for raw in paths:
                 p = Path(raw).expanduser().resolve()
-                if not imports.is_audio(p) or not p.is_file():
+                try:
+                    info = p.stat() if imports.is_audio(p) else None
+                except FileNotFoundError:
+                    info = None
+                if info is None or not stat.S_ISREG(info.st_mode):
+                    skipped.append(p.name)
+                    continue
+                if file_locations.recovery_audio(p, archives, info):
+                    protected = True
                     skipped.append(p.name)
                     continue
                 tid = by_path.get(str(p))
@@ -5504,11 +5547,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                         added_ts=time.time(), time=0, size=p.stat().st_size)
                     fresh_ids.append(tid)
                     by_path[str(p)] = tid
-                ids.append(tid)
+                selected_paths[tid] = p
         except OSError as exc:
             self._flash_status(f'Couldn’t import files: {exc}',15);return
-        if ids:
-            ids=list(dict.fromkeys(ids))
+        if selected_paths:
+            ids = list(selected_paths)
             bag=[];allow=False
             if playlist:
                 bag=list(self.custom.get(playlist,[]));duplicates=[tid for tid in ids if tid in bag]
@@ -5527,6 +5570,19 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                             or any(tid in self.imported for tid in fresh_records)):
                         self._flash_status('Import changed during confirmation; drop the files again',10);return
                     if not admit():return
+                    # The modal can outlive the selected files or their parents.
+                    try:
+                        archives = file_locations.recovery_roots(self.tag_controller.data_root)
+                        for tid, path in selected_paths.items():
+                            record = self.imported.get(tid)
+                            owner_path = Path(record['path']) if record else path
+                            current = path.stat()
+                            if (owner_path.resolve(strict=True) != path or not stat.S_ISREG(current.st_mode)
+                                    or file_locations.recovery_audio(path, archives, current)):
+                                raise OSError('Import location changed during confirmation')
+                    except (OSError, RuntimeError) as exc:
+                        self._flash_status(str(exc), 15)
+                        return
             if playlist and not self._local_import_current(local_destination,playlist):return
             committer = self._state_committer
             if playlist and committer is not None and committer.local.pending_for((playlist,)):
@@ -5544,7 +5600,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 if self.lib.source_kind=='rekordbox-db' and self.lib.source_library_id:
                     tracks=[imports.make_track(tid,self.imported[tid]) if tid in self.imported
                             else self.lib.tracks_by_id[tid] for tid in ids]
-                    tracks=[replace(t,location_uri=t.path.resolve(strict=True).as_uri()) for t in tracks]
+                    if any(t.path.resolve(strict=True) != selected_paths[t.track_id] for t in tracks):
+                        raise ValueError('Import location changed before registration')
+                    tracks = [replace(t, location_uri=selected_paths[t.track_id].as_uri()) for t in tracks]
                     destination=_native_destination or (dict(kind='custom',name=playlist) if playlist else dict(kind='collection'))
                     self.settings[shared_imports.KEY]=shared_imports.admit(queues[shared_imports.KEY][1],self.lib,
                         tracks,destination,preferences)
@@ -5571,7 +5629,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._build_artist_registry()  # imported names join the deriver
             self._refresh_custom()         # Collection count includes them now
             LOG.info("Imported %d audio files (%d skipped)", len(ids), len(skipped))
-            self._flash_status(f"Imported {len(ids)} ✓", 15)
+            if protected:
+                self._flash_status(f"Imported {len(ids)}. Skipped files that may belong to recovery.", 15)
+            else:
+                self._flash_status(f"Imported {len(ids)} ✓", 15)
             self.shared_import_controller.schedule()
             self.media_controller.discover()
             if _native_destination:
@@ -5606,8 +5667,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         elif skipped:
             QMessageBox.warning(
                 self, "Nothing imported",
-                "None of the dropped files could be imported (not an audio "
-                "file, or the file doesn't exist):\n\n"
+                ("Could not rule out recovery files. Originals are preserved.\n\n" if protected else
+                 "None of the dropped files could be imported (not an audio file, or the file doesn't exist):\n\n")
                 + "\n".join(f"  •  {n}" for n in skipped[:8])
                 + (f"\n  …and {len(skipped) - 8} more" if len(skipped) > 8 else ""))
 
@@ -5809,6 +5870,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         old_settings=dict(self.settings);staged_settings=self.settings
         try:
             destinations={tid:str(path) for tid,path in selected}
+            moves = {(tid, previous[tid]['path']): path for tid, path in destinations.items()
+                     if path != previous[tid]['path']}
+            if moves:
+                import_relink.check_originals(self.settings, moves, self.tag_controller.data_root)
             retained={tid:str(track.path) for tid,track in self.lib.tracks_by_id.items()} if self.lib else {}
             for tid,record in previous.items():retained.setdefault(tid,record['path'])
             retained.update(destinations)
@@ -5819,6 +5884,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 if getattr(active,'track',None) is not None:active_tracks+=active.track,
                 if any(track.track_id==tid and str(track.path)==old for track in active_tracks):
                     raise ValueError('Wait for this track’s analysis to finish before repairing its location')
+                if str(path) != old:
+                    root = self.tag_controller.data_root
+                    file_locations.require_safe_move(old, path, root)
                 digest=staged[tid].get(imports.AUDIO_SHA256_KEY)
                 later[old]-=1
                 keep_old=later[old]>0 or remaining[old]>int(str(path)==old)
@@ -6496,7 +6564,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                                   drop_target=drop_target)
 
     def _device_blocks_source_drain(self):
-        """A queued import or conversion can be the prerequisite for an export."""
+        """A queued import can be the prerequisite for an export."""
         return self._device_operation_owned(domain='source-drain')
 
     def _device_operation_owned(self, target: str | None = None, *, domain=None) -> bool:
@@ -11460,6 +11528,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                          if self._art_fill_current(worker) else None)
         w.profile_changed.connect(lambda tid, worker=w: self._on_auto_art_changed(worker, tid))
         w.cover_changed.connect(lambda tid, worker=w: self._on_auto_art_changed(worker, tid))
+        w.miss_recorded.connect(lambda worker=w: self._flush_art_status()
+                                if self._art_fill_current(worker) else None)
         w.finished.connect(lambda ww=w: self._on_art_finished(ww))
         w.start()
 
@@ -11776,9 +11846,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 self._set_status_text("Ready")
 
     def _on_art_progress(self, done, total):
-        if not self.player_bar.is_playing():
-            self._refresh_model_art()
-        else:
+        # Cover and miss notifications already refresh accepted cache changes.
+        if self.player_bar.is_playing():
             self._art_status_timer.start()
         if self._background_status_available() and not self._preparing_library:
             # A device op (export/sync/delete) owns the status bar; don't fight it.
@@ -12960,8 +13029,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         metadata_controller=getattr(self,'metadata_controller',None)
         unadmitted_metadata=bool(metadata_controller and getattr(metadata_controller,
             'can_quit_with_unadmitted_metadata',lambda:False)())
-        if (getattr(getattr(self, 'media_controller', None), 'active', None)
-                or getattr(getattr(self, 'native_analysis_controller', None), 'active', None)
+        if (getattr(getattr(self, 'native_analysis_controller', None), 'active', None)
                 or getattr(getattr(self, 'shared_import_controller', None), 'cancelling', False)
                 or getattr(getattr(self, 'shared_import_controller', None), 'conversion_tracks', None)
                 or getattr(getattr(self, 'removal_controller', None), 'preparing', False)):

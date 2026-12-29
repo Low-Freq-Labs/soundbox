@@ -144,10 +144,6 @@ class TagAssignmentIntents:
         repository = getattr(self._tag_intent_owner, '_state_repository', None)
         return (repository, repository.generation, repository.area.generation) if repository is not None else None
 
-    @property
-    def assignment_count(self):
-        return len(self.pending)
-
     def queue_error(self, *, presentation=False):
         queue = self.pending
         revision = queue.revision if type(queue) is ObservedList else None
@@ -160,8 +156,6 @@ class TagAssignmentIntents:
                 raise ValueError('Invalid queue')
             for job in self.pending:
                 validate_job(job)
-            if self.assignment_count > 256:
-                raise ValueError('Too many pending assignments')
         except (ValueError, KeyError, TypeError):
             return 'Saved My Tag assignment needs attention; intention preserved'
         if revision is not None and not revision % 2 and queue.revision == revision:

@@ -304,10 +304,22 @@ class PrepStateLane(QObject):
             and type(parts.get('beats')) is FrozenList and len(parts['beats']) >= _BULK_GRID_ROWS
             and type(epoch) is tuple and len(epoch) == 5 and all(type(value) is int for value in epoch))
 
-    def occupancy(self):
-        """Count user intentions once, excluding worker ACKs and checkpoints."""
-        sizes = {job['track_id']: len(job['operations']) for job in self.controller.pending}
-        staged = 0
+    def _bulk_full(self):
+        # Both local save and native ACK rows carry a committed callback.
+        return sum('committed' not in row for row in self.queue) >= _MAX_BULK_GESTURES
+
+    def capacity_reason(self, tid, *, bulk):
+        """Check durable and staged edits without counting ACKs as new input."""
+        if bulk and self._bulk_full():
+            return 'Wait for pending cue/grid edits to finish'
+        sizes = {}
+        for job in self.controller.pending:
+            # Cue admission can validate just its selected job. Do not assume
+            # unrelated headers are usable when accounting for capacity.
+            if (not isinstance(job, dict) or not isinstance(job.get('track_id'), str)
+                    or not isinstance(job.get('operations'), list) or job['track_id'] in sizes):
+                return 'Invalid pending prep identity'
+            sizes[job['track_id']] = len(job['operations'])
         for row in self.queue:
             kind = row['kind']
             if kind == 'admit':
@@ -316,34 +328,15 @@ class PrepStateLane(QObject):
                 count = 1
             else:
                 continue
-            tid = row['tid']
-            sizes[tid] = sizes.get(tid, 0) + count
-            staged += count
-        return sizes, staged
-
-    def capacity_reason(self, tid, *, bulk):
-        sizes, _ = self.occupancy()
-        if tid not in sizes and len(sizes) >= 256:
-            return 'Prep queue full (256 tracks)'
-        if sizes.get(tid, 0) >= 2048:
-            return 'Prep queue full (2,048 operations on this track)'
-        if bulk and len(self.queue) >= _MAX_BULK_GESTURES:
-            return 'Long-grid queue full (128 pending tasks)'
-        return ''
-
-    def capacity_warning(self, sizes):
-        if len(sizes) >= 230:
-            return f'Prep queue near limit ({len(sizes)}/256 tracks)'
-        maximum = max(sizes.values(), default=0)
-        if maximum >= 1843:
-            return f'Track queue near limit ({maximum}/2048 operations)'
-        if len(self.queue) >= 115 and any(row['kind'] == 'bulk' for row in self.queue):
-            return f'Long-grid queue near limit ({len(self.queue)}/{_MAX_BULK_GESTURES})'
+            track = row['tid']
+            sizes[track] = sizes.get(track, 0) + count
+        if (tid not in sizes and len(sizes) >= 256) or sizes.get(tid, 0) >= 2048:
+            return 'Wait for pending cue/grid edits to finish'
         return ''
 
     def admit_preparation(self, track, kind, operation, value=0, **cue):
         """Capture scalar intent now; prepare complete long-grid results later."""
-        if len(self.queue) >= _MAX_BULK_GESTURES or self._bulk_owner.stopping:
+        if self._bulk_full() or self._bulk_owner.stopping:
             self.window._flash_status('Wait for pending cue/grid edits to finish', 10)
             return False
         gesture = PrepGesture(str(uuid4()), kind, operation, value,
@@ -905,9 +898,6 @@ class PrepStateLane(QObject):
         self.schedule();return True
 
     def acknowledge(self, job_id, operation_id):
-        monitor = getattr(self.controller.tags, 'save_status', None)
-        if monitor is not None:
-            monitor.acknowledged()
         if any(row['kind']=='admit' and row['job']['id']==job_id for row in self.queue):
             self.retired.setdefault(job_id,set()).add(operation_id)
 

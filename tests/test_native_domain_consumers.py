@@ -31,7 +31,6 @@ from soundbox import analysis_jobs
 from soundbox import analysis
 from soundbox import media_conversion_jobs as conversion_jobs
 from soundbox import shared_imports as import_jobs
-from soundbox import rekordbox_locator_store as locator
 from soundbox import native_permission_admission as admission
 from soundbox import native_permission_catalog as catalog
 from soundbox import native_permission_repository as permissions
@@ -431,8 +430,6 @@ class NativeConversionIntentConsumers(unittest.TestCase):
         self.controller = MediaConversionController(self.window)
         self.case.controller = self.controller
         self.window.media_controller = self.controller
-        self.controller.schedule = mock.Mock()
-        self.controller.timer.stop()
         self.window._isolated = False
         self.repository = StateRepository(self.window.state)
         self.repository.load()
@@ -467,101 +464,22 @@ class NativeConversionIntentConsumers(unittest.TestCase):
         self.assertTrue(self.window._save_state())
         self.assertEqual(read_state(self.repository.path)['settings'][conversion_jobs.KEY], [job])
 
-    def test_explicit_saved_wave_job_binds_only_conversion_then_preserves_entire_source_and_original_audio(self):
-        w = self.window
-        original = self.case.audio.read_bytes()
-        database = Path(w.lib.source).read_bytes()
-        xml = Path(w.lib.source).with_name('masterPlaylists6.xml').read_bytes()
-        job = self.job()
-        self.persist(job)
-        with self.qualify():
-            self.controller.pump()
-            self.case.wait(lambda: not self.controller.pending and bool(w.settings.get(conversion_jobs.DONE)))
-        self.assertEqual({p.parent.name for p in w.tag_controller.data_root.rglob('authority.json')}, {'conversion'})
-        receipt = w.settings[conversion_jobs.DONE][str(self.case.audio)]
-        self.assertEqual(Path(receipt['original']).read_bytes(), original)
-        self.assertNotEqual(self.case.audio.read_bytes(), original)
-        self.assertEqual(Path(w.lib.source).read_bytes(), database)
-        self.assertEqual(Path(w.lib.source).with_name('masterPlaylists6.xml').read_bytes(), xml)
-        self.assertEqual(read_state(self.repository.path)['settings'][conversion_jobs.DONE], w.settings[conversion_jobs.DONE])
-
-    def test_scoped_grant_never_enables_whole_library_scan_or_queues_from_inflight_format_result(self):
-        w = self.window
-        with self.qualify():
-            admission.prepare_native_permissions(w.tag_controller.data_root, w.lib.source, '123', ('conversion',),
-                area=self.repository.area, guard=lambda: None)
-        self.controller.discover()
-        self.assertFalse(self.controller.scan_again)
-        self.assertFalse(self.controller.scan_timer.isActive())
-        before = self.case.audio.read_bytes(), Path(w.lib.source).read_bytes()
-        # A pre-existing technical scan may finish after permission changes;
-        # its facts can be shown, but its callback may not create consent.
-        self.controller.scan_again = True
-        self.controller.scan()
-        self.case.wait(lambda: self.controller._cache_identity is not None and not self.controller.tasks.pending)
-        self.assertFalse(self.controller.pending)
-        self.assertEqual((self.case.audio.read_bytes(), Path(w.lib.source).read_bytes()), before)
-        self.assertFalse(read_state(self.repository.path)['settings'].get(conversion_jobs.KEY))
-
-    def test_external_canonical_edit_blocks_conversion_before_audio_and_grants(self):
-        job = self.job()
-        self.persist(job)
-        external = StateRepository(self.repository.path)
-        external.load()
-        external.save({'settings': {'newer canonical edit': 'retain'}})
-        canonical = self.repository.path.read_bytes()
-        before = self.case.audio.read_bytes(), Path(self.window.lib.source).read_bytes()
-        with self.qualify():
-            self.controller.pump()
-            self.case.wait(lambda: self.controller._permission_attention is not None)
-        self.assertEqual((self.case.audio.read_bytes(), Path(self.window.lib.source).read_bytes()), before)
-        self.assertEqual(self.repository.path.read_bytes(), canonical)
+    def test_dormant_job_cannot_enroll_scan_or_acknowledge(self):
+        self.persist(self.job())
+        before=self.repository.path.read_bytes()
+        original=self.case.audio.read_bytes()
+        native=Path(self.window.lib.source).read_bytes()
+        with self.qualify(), mock.patch('desktop.media_conversion._media_inventory') as inventory:
+            self.controller.discover()
+            self.controller._prepare_path_observation()
+            self.case.wait(lambda: not self.window.tag_controller.owned)
+            inventory.assert_not_called()
+        self.assertEqual(self.repository.path.read_bytes(),before)
+        self.assertEqual(self.case.audio.read_bytes(),original)
+        self.assertEqual(Path(self.window.lib.source).read_bytes(),native)
         self.assertFalse(list(self.window.tag_controller.data_root.rglob('authority.json')))
-        self.assertEqual(self.controller.pending, [job])
-        with mock.patch.object(self.window.tag_controller, 'run_media_job') as run:
-            self.controller.pump()
-        run.assert_not_called()
+        self.assertFalse(self.window.settings.get(conversion_jobs.DONE))
 
-    def test_registered_flac_first_job_binds_conversion_and_locator_then_real_sql_readback_ack(self):
-        path, binding, repository, _ = self.case.registered_flac_binding()
-        self.repository = repository
-        self.window._state_repository = repository
-        legacy = self.window.tag_controller.data_root / 'rekordbox-media-locator-authority.json'
-        legacy.unlink()
-        original = path.read_bytes()
-        before = self.case.writer.database.with_name('masterPlaylists6.xml').read_bytes()
-        connection = _connect(Path(self.window.lib.source), readonly=True)
-        try:
-            source_before = _state(connection)
-            row_before = locator.encoded_row(connection, 'djmdContent', '1')
-        finally:
-            connection.close()
-        job = self.job(path, identity=binding['local_id'])
-        self.persist(job)
-        with self.qualify():
-            self.controller.pump()
-            self.case.wait(lambda: not self.controller.pending and bool(self.window.settings.get(conversion_jobs.DONE)))
-        self.assertEqual({p.parent.name for p in self.window.tag_controller.data_root.rglob('authority.json')},
-                         {'conversion', 'locator'})
-        target = path.with_suffix('.wav')
-        self.assertEqual(str(self.window.lib.tracks_by_id[binding['local_id']].path), str(target))
-        self.assertEqual(read_state(repository.path)['settings'][import_jobs.BINDINGS][0]['canonical'], str(target))
-        receipt = self.window.settings[conversion_jobs.DONE][str(path)]
-        self.assertEqual(Path(receipt['original']).read_bytes(), original)
-        connection = _connect(Path(self.window.lib.source), readonly=True)
-        try:
-            source_after = _state(connection)
-            row_after = locator.encoded_row(connection, 'djmdContent', '1')
-        finally:
-            connection.close()
-        self.assertEqual((row_after['FolderPath'], row_after['UUID']), (str(target), row_before['UUID']))
-        self.assertEqual({k: v for k, v in row_before.items() if k not in locator.FIELDS},
-                         {k: v for k, v in row_after.items() if k not in locator.FIELDS})
-        self.assertEqual({table: rows for table, rows in source_before['tables'].items()
-                          if table not in ('djmdContent', 'agentRegistry')},
-                         {table: rows for table, rows in source_after['tables'].items()
-                          if table not in ('djmdContent', 'agentRegistry')})
-        self.assertEqual(self.case.writer.database.with_name('masterPlaylists6.xml').read_bytes(), before)
 
 
 class NativeImportIntentConsumers(unittest.TestCase):

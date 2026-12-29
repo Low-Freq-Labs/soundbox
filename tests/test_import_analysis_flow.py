@@ -104,6 +104,29 @@ class ImportAnalysisFlow(unittest.TestCase):
             size=track.path.stat().st_size, epoch=analysis.identity(track.path.stat()))
         return worker, value
 
+    def test_unchanged_tempo_result_does_not_traverse_prepared_playlist(self):
+        from soundbox.browser_views import ViewProjection
+
+        class Rows(list):
+            visits = 0
+
+            def __iter__(self):
+                for row in super().__iter__():
+                    self.visits += 1
+                    yield row
+
+        track = self.track('prepared')
+        worker, value = self.waveform_projection(track, bpm=None)
+        for included in (True, False):
+            with self.subTest(included=included):
+                rows = Rows([{'id': 'other'}])
+                if included:
+                    rows.append(self.win._row_for(track))
+                self.win.model.set_projection(ViewProjection(rows))
+                rows.visits = 0
+                self.win._on_waveform_bpm_ready(worker, value)
+                self.assertEqual(rows.visits, 0)
+
     def test_background_waveform_estimate_fills_key_only_row_without_loading_or_saving(self):
         track = self.track('inconclusive')
         record = {**self.result(track), 'bpm': None, 'beats': [], 'confidence': .18}
@@ -1388,6 +1411,118 @@ class ImportAnalysisFlow(unittest.TestCase):
         with mock.patch('desktop.duplicate_dialog.DuplicateAddDialog',Dialog):
             self.win.table.files_dropped.emit('Set',[str(path) for path in paths])
         if failures:raise failures[0]
+
+    def test_ordinary_hard_link_without_private_archives_is_importable(self):
+        w = self.win
+        w.settings['analysis'] = dict(automatic=False)
+        song = self.root / 'track.wav'
+        song.write_bytes(b'ordinary')
+        alias = self.root / 'existing link.wav'
+        alias.hardlink_to(song)
+        with mock.patch.object(w, '_probe_import_metadata'), mock.patch('desktop.app.QMessageBox.warning') as warning:
+            w._import_files([str(alias)])
+            warning.assert_not_called()
+        self.assertEqual([row['path'] for row in w.imported.values()], [str(alias)])
+        self.assertEqual(song.read_bytes(), b'ordinary')
+
+    def test_archived_link_is_excluded_before_local_import(self):
+        w = self.win
+        w.settings['analysis'] = dict(automatic=False)
+        private = w.tag_controller.data_root / 'media-conversion-originals' / 'op'
+        private.mkdir(parents=True)
+        original = private / 'original.wav'
+        original.write_bytes(b'protected')
+        alias = self.root / 'apparently-normal.wav'
+        alias.hardlink_to(original)
+        clean = self.root / 'ordinary.wav'
+        clean.write_bytes(b'ordinary')
+        with mock.patch.object(w, '_probe_import_metadata'), mock.patch.object(w, '_flash_status') as status:
+            w._import_files([str(alias), str(clean)])
+            self.assertIn('recovery', status.call_args.args[0].lower())
+        self.assertEqual([r['path'] for r in w.imported.values()], [str(clean)])
+        self.assertEqual(StateRepository(w._data_file).load()['imported'], w.imported)
+        self.assertEqual(original.read_bytes(), b'protected')
+        self.assertTrue(original.samefile(alias))
+
+    def test_redirected_archive_refuses_backup_before_publication(self):
+        w = self.win
+        archive = self.root / 'external'
+        archive.mkdir()
+        original = archive / 'saved.wav'
+        original.write_bytes(b'protected')
+        private = w.tag_controller.data_root / 'wave-conversion-originals'
+        private.symlink_to(archive, target_is_directory=True)
+        with mock.patch.object(w, '_probe_import_metadata') as probe, mock.patch.object(w, '_save_state') as save, \
+                mock.patch('desktop.app.QMessageBox.warning'), mock.patch.object(w, '_flash_status') as status:
+            w._import_files([str(original)])
+            save.assert_not_called()
+            probe.assert_not_called()
+            self.assertFalse(w.imported)
+            self.assertIn('recovery', status.call_args.args[0].lower())
+        self.assertEqual(original.read_bytes(), b'protected')
+
+    def test_drop_excludes_private_stages_and_originals_but_keeps_hidden_music(self):
+        from uuid import uuid4
+        w = self.win
+        w.settings['analysis'] = dict(automatic=False)
+        folder = self.root / 'drop'
+        folder.mkdir()
+        clean = folder / '.demo.wav'
+        clean.write_bytes(b'ordinary audio')
+        protected = []
+        for kind in ('wave', 'media'):
+            stage = folder / f'.soundbox-{kind}-{uuid4()}.wav'
+            backup = w.tag_controller.data_root / f'{kind}-conversion-originals' / 'op' / 'original.wav'
+            backup.parent.mkdir(parents=True)
+            for path in (stage, backup):
+                path.write_bytes(b'preserve')
+                protected.append(path)
+        with mock.patch.object(w, '_probe_import_metadata') as probe, \
+                mock.patch('desktop.app.QMessageBox.warning') as warning:
+            w._import_files([str(p) for p in protected])
+            warning.assert_called_once()
+            self.assertFalse(w.imported)
+            probe.assert_not_called()
+            w._import_files([str(folder)])
+            self.wait(lambda: not w._import_tasks.pending)
+            self.assertEqual([rec['path'] for rec in w.imported.values()], [str(clean)])
+            self.assertEqual(StateRepository(w._data_file).load()['imported'], w.imported)
+            self.assertTrue(all(p.read_bytes() == b'preserve' for p in protected))
+
+    def test_duplicate_confirmation_cannot_redirect_a_fresh_drop_to_a_stage(self):
+        self._redirect_drop_during_confirmation(fresh_drop=True)
+
+    def test_duplicate_confirmation_cannot_redirect_existing_only_to_a_stage(self):
+        self._redirect_drop_during_confirmation(fresh_drop=False)
+
+    def test_duplicate_confirmation_cannot_queue_existing_stage_for_registration(self):
+        w = self.win
+        w.lib = Library({}, [], self.root/'master.db', source_kind='rekordbox-db', source_library_id='123')
+        w._rekordbox_source_verified = True
+        w.tag_controller.configure(w.lib, True)
+        self._redirect_drop_during_confirmation(fresh_drop=False)
+
+    def _redirect_drop_during_confirmation(self, *, fresh_drop):
+        w = self.win
+        existing, _later, fresh = self._duplicate_finder_fixture()
+        selected = [existing.path, fresh] if fresh_drop else [existing.path]
+        target = selected[-1]
+        stage = self.root / '.soundbox-wave-123.wav'
+        stage.write_bytes(b'preserve')
+        before = w._data_file.read_bytes()
+        owners = deepcopy((w.imported, w.custom, w.settings.get(shared_imports.KEY), w.settings.get(analysis_jobs.KEY)))
+        def redirect():
+            target.rename(self.root / 'previous.wav')
+            target.symlink_to(stage)
+        with mock.patch.object(w, '_probe_import_metadata') as probe, \
+                mock.patch.object(w.shared_import_controller, 'schedule'):
+            self._finder_drop_during_duplicate(selected, redirect)
+            self.assertTrue(target.is_symlink())
+            self.assertEqual(w._data_file.read_bytes(), before)
+            self.assertEqual((w.imported, w.custom, w.settings.get(shared_imports.KEY),
+                              w.settings.get(analysis_jobs.KEY)), owners)
+            probe.assert_not_called()
+        self.assertEqual(stage.read_bytes(), b'preserve')
 
     def test_finder_duplicate_modal_keeps_unaccepted_imports_out_of_nested_saves(self):
         existing,_later,fresh=self._duplicate_finder_fixture();w=self.win

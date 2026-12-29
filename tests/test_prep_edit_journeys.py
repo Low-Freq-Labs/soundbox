@@ -211,28 +211,71 @@ class NativePrepJourneys(unittest.TestCase):
         self.open_window()
         return job
 
+    def test_cue_during_source_ack_survives_direct_shutdown_and_applies_once_on_restart(self):
+        from copy import deepcopy
+
+        w = self.window
+        prep = w.prep_controller
+        shared = w.tag_controller
+        shared.reserve_source_ack(object())
+        prep._native_owner_not_before = 0
+        applied = []
+        original = cue_store.PilotCueStore.apply
+
+        def apply(store, request):
+            applied.append(request)
+            return original(store, request)
+
+        with mock.patch.object(cue_store.PilotCueStore, 'apply', apply), \
+                mock.patch.object(shared, 'request_cue', wraps=shared.request_cue) as direct:
+            self.assertTrue(w._edit_cue('hot', 0, 'add'))
+            direct.assert_not_called()
+            self.assertFalse(shared._cue_queue)
+            accepted = deepcopy(prep.state_lane.job('logical-2')['operations'])
+            operation, = accepted
+            self.assertEqual((operation['kind'], operation['page'], operation['slot']), ('cue', 'hot', 0))
+            self.assertIsNot(w.shutdown(), False)
+            self.assertTrue(w._shutdown_complete)
+            self.assertTrue(shared.source_ack_pending)
+            saved, = read_state(self.repository.path)['settings'][prep_edits.KEY]
+            self.assertEqual(saved['operations'], accepted)
+            self.assertEqual(applied, [])
+            self.assert_unrelated_preserved(set())
+
+            self.close_window()
+            self.repository = StateRepository(self.root/'app/library.json')
+            self.open_window()
+            self.assertEqual(self.window.prep_controller.job('logical-2')['operations'], accepted)
+            self.settle()
+            request, = applied
+            self.assertEqual((request.track_id, request.page, request.slot), ('2', 'hot', 0))
+            conn = writer._connect(self.source, readonly=True)
+            try:
+                rows = conn.execute("SELECT Kind,InMsec FROM djmdCue WHERE ContentID='2'").fetchall()
+                self.assertEqual(rows, [(1, operation['position'])])
+            finally:
+                conn.close()
+
     def test_prep_capacity_rejection_leaves_cue_and_keyboard_previews_unchanged(self):
         w = self.window
         panel = w.player_bar.cue_panel
         before = list(w.player_bar.wave._beat_times)
         lane = w.prep_controller.state_lane
-        with mock.patch.object(lane, 'occupancy', return_value=({'logical-2': 2048}, 0)):
+        with mock.patch.object(lane, 'capacity_reason', return_value='Wait for pending cue/grid edits to finish'), \
+                mock.patch.object(w, '_flash_status', wraps=w._flash_status) as flash:
             release = w._dispatch_keyboard_action('grid.right')
             release()
-            self.assertIn('2,048 operations', w.status_label.toolTip())
+            flash.assert_any_call('Wait for pending cue/grid edits to finish', 10)
             self.assertEqual(w.player_bar.wave._beat_times, before)
             self.assertIsNone(panel._cues['hot'][0])
             self.assertTrue(panel.hot_slots[0].isEnabled())
             QTest.mouseClick(panel.hot_slots[0], Qt.LeftButton)
             self.assertIsNone(panel._cues['hot'][0])
             self.assertFalse(lane.pending)
-            w._set_status_text('Ready')
-            self.assertIn('Change rejected', w.status_label.text())
             self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [])
         QTest.mouseClick(panel.hot_slots[0], Qt.LeftButton)
         self.settle()
         self.assertIsNotNone(panel._cues['hot'][0])
-        self.assertNotIn('Change rejected', w.tag_controller.footer_status_text)
 
     def test_new_endpoint_refusal_requires_observation_before_yielding_without_restart(self):
         from soundbox.rekordbox_write import WriteProofError
@@ -258,10 +301,8 @@ class NativePrepJourneys(unittest.TestCase):
         self.settle()
         self.assertEqual(grid.read_grid(self.dat_path.read_bytes())[0].tempo, 18000)
 
-    def test_reconciliation_overrides_retry_and_departure_retires_only_observation(self):
+    def test_reconciliation_blocks_retry_and_departure_retires_only_observation(self):
         from dataclasses import replace
-        from desktop.choices import Menu
-
         job = self._restore_double()
         w = self.window
         prep = w.prep_controller
@@ -269,79 +310,48 @@ class NativePrepJourneys(unittest.TestCase):
         prep._native_owner_not_before = 0
         prep.schedule()
         self.wait(lambda: not w.tag_controller.prep_priority and not prep.busy)
-        self.assertTrue(prep._parked_endpoints)
-        menu = Menu(w)
-        prep.add_retry_actions(menu)
-        action, = menu.actions()
+        self.assertTrue(prep._parked(prep.pending[0]))
         with mock.patch.object(w.lib, 'source_binding_issues', {job['track_id']: 'ambiguous'}):
-            self.assertFalse(prep.retry_endpoint(owner, job['prepared']))
-            self.assertNotIn('right-click', w.tag_controller.footer_status_text)
-        with mock.patch.object(prep, 'busy', True):
-            self.assertFalse(prep.retry_endpoint(owner, job['prepared']))
+            self.assertFalse(prep._parked(prep.pending[0]))
         key = prep._attention_key(owner)
         prep._source_attention[key] = (owner, None, 'unpublished')
-        self.assertIn('Reconciliation required', w.tag_controller.footer_status_text)
-        self.assertNotIn('right-click', w.tag_controller.footer_status_text)
-        blocked = Menu(w)
-        prep.add_retry_actions(blocked)
-        self.assertFalse(blocked.actions())
-        action.trigger()
-        self.assertFalse(prep.busy)
+        self.assertTrue(prep.needs_reconciliation())
+        self.assertFalse(prep.retry())
+        self.assertIn('reconciliation', w.tag_controller.footer_status_text)
         previous = w.lib
         w.lib = replace(previous, source_library_id='another-library')
         try:
             prep._refresh_priority()
             self.assertTrue(w.tag_controller.prep_priority)
             self.assertFalse(prep._parked_endpoints)
-            self.assertNotIn('Reconciliation required', w.tag_controller.footer_status_text)
-            self.assertNotIn('right-click', w.tag_controller.footer_status_text)
-            self.assertFalse(prep.retry_endpoint(owner, job['prepared']))
-            copied_owner = prep._source_job_owner(job)
-            self.assertTrue(prep._source_job_current(copied_owner))
-            self.assertFalse(prep.retry_endpoint(copied_owner, job['prepared']))
-            copied = Menu(w)
-            prep.add_retry_actions(copied)
-            self.assertFalse(copied.actions())
+            self.assertFalse(prep.needs_reconciliation())
             self.assertIn(key, prep._source_attention)
         finally:
             w.lib = previous
-        self.assertIn('Reconciliation required', w.tag_controller.footer_status_text)
+        self.assertTrue(prep.needs_reconciliation())
         self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [job])
 
-    def test_retry_menu_refuses_malformed_queue_at_open_and_trigger(self):
-        from desktop.choices import Menu
-        self._restore_double()
+    def test_footer_reports_invalid_prep_operation_until_queue_replaced(self):
+        from copy import deepcopy
+        job = self._restore_double()
         w = self.window
-        prep = w.prep_controller
-        menu = Menu(w)
-        prep.add_retry_actions(menu)
-        action, = menu.actions()
-        with mock.patch.dict(w.settings, {prep_edits.KEY: [{}]}):
-            invalid = Menu(w)
-            prep.add_retry_actions(invalid)
-            self.assertFalse(invalid.actions())
-            with mock.patch.object(prep, '_retry_targets') as retry:
-                action.trigger()
-                retry.assert_not_called()
-            self.assertEqual(w.settings[prep_edits.KEY], [{}])
-            self.assertIn('attention', w.tag_controller.footer_status_text)
-
-    def test_retry_menu_keyboard_only(self):
-        self._restore_double()
-        w = self.window
-        label = w.status_label
-        self.assertTrue(label.focusPolicy() & Qt.TabFocus)
-        w.activateWindow()
-        label.setFocus(Qt.TabFocusReason)
-        self.wait(label.hasFocus)
-        with mock.patch('desktop.app.exec_transient_menu') as execute:
-            QTest.keyClick(label, Qt.Key_F10, Qt.ShiftModifier)
-            execute.assert_called_once()
-            menu, point = execute.call_args.args
-            self.assertTrue(label.rect().contains(label.mapFromGlobal(point)))
-            action, = menu.actions()
-            self.assertIn('Retry tempo save', action.text())
-            menu.deleteLater()
+        tags = w.tag_controller
+        with mock.patch.object(w.prep_controller.state_lane, 'failed', [({}, OSError())]):
+            self.assertEqual(tags.footer_status_text, 'Prep edits need attention: OSError')
+        invalid = deepcopy(job)
+        invalid.update(prepared=None, error='')
+        invalid['operations'][0]['kind'] = 'unknown'
+        before = deepcopy(invalid)
+        self.assertIn(job['error'], tags.footer_status_text)
+        with mock.patch.dict(w.settings, {prep_edits.KEY: [invalid]}):
+            w.prep_controller.pump()
+            with mock.patch.object(prep_edits, 'validate', side_effect=AssertionError('footer revalidated queue')):
+                status = tags.footer_status_text
+            self.assertIn('Invalid pending prep operation', status)
+            self.assertIn('attention', status)
+            self.assertEqual(w.settings[prep_edits.KEY], [before])
+        self.assertIn(job['error'], tags.footer_status_text)
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [job])
 
     def test_retained_failure_remains_visible_after_transient_status_and_restart(self):
         self._restore_double()
@@ -352,10 +362,10 @@ class NativePrepJourneys(unittest.TestCase):
                 self.open_window()
             w = self.window
             w._set_status_text('Ready')
-            self.assertIn('Generated', w.status_label.text())
+            self.assertEqual(w.status_label.focusPolicy(), Qt.NoFocus)
+            self.assertEqual(w.status_label.contextMenuPolicy(), Qt.DefaultContextMenu)
             self.assertIn('Unverified grid/audio end bounds', w.status_label.text())
-            self.assertIn('BPM 1', w.status_label.toolTip())
-        from desktop.choices import Menu
+            self.assertEqual(w.status_label.text(), 'Prep edits need attention: Unverified grid/audio end bounds')
         prep = w.prep_controller
         before = self.dat_path.read_bytes()
         prep._native_owner_not_before = 0
@@ -366,11 +376,7 @@ class NativePrepJourneys(unittest.TestCase):
         completed = []
         self.assertTrue(w.tag_controller.run_playlist_job(lambda: True, lambda worker: completed.append(worker.result)))
         self.wait(lambda: completed == [True])
-        menu = Menu(w)
-        prep.add_retry_actions(menu)
-        action, = menu.actions()
-        self.assertIn('Retry tempo save', action.text())
-        action.trigger()
+        self.assertTrue(prep.retry())
         self.settle()
         self.assertEqual(grid.read_grid(self.dat_path.read_bytes())[0].tempo, 18000)
         w._set_status_text('Ready')
@@ -473,6 +479,95 @@ class NativePrepJourneys(unittest.TestCase):
         for page in ('hot', 'memory'):
             cues = self.window.player_bar.cue_panel._cues[page]
             self.assertEqual(cues[0]['position_ms'], 0)
+
+    def test_grid_hold_cannot_resume_after_popup_or_source_departure(self):
+        from PySide6.QtCore import QEvent, QObject
+        from PySide6.QtGui import QKeyEvent
+        from PySide6.QtWidgets import QMenu
+        from desktop.keyboard import Keymap
+
+        class RepeatTicks(QObject):
+            count = 0
+
+            def eventFilter(self, watched, event):
+                if event.type() == QEvent.Timer:
+                    self.count += 1
+                return False
+
+        w = self.window
+        router = w._keyboard_router
+        router.keymap = Keymap({'bindings': {'grid.right': ['F6']}})
+        button = w.grid_edit_buttons[2]
+        menu = QMenu(w)
+        menu.addAction('Temporary action')
+        with mock.patch.object(w, '_edit_grid', return_value=True) as edit:
+            self.assertTrue(router.handle(QKeyEvent(QEvent.KeyPress, Qt.Key_F6, Qt.NoModifier), True))
+            QTest.mousePress(button, Qt.LeftButton)
+            try:
+                menu.popup(button.mapToGlobal(button.rect().center()))
+                self.assertTrue(menu.isVisible())
+                self.assertFalse(router.held)
+            finally:
+                menu.close()
+                QTest.mouseRelease(button, Qt.LeftButton)
+            self.assertEqual(edit.call_count, 1)
+            ticks = RepeatTicks(button)
+            button.installEventFilter(ticks)
+            QTest.mousePress(button, Qt.LeftButton)
+            try:
+                self.wait(lambda: edit.call_count >= 2)
+                self.assertTrue(button.isDown())
+                count = edit.call_count
+                delivered = ticks.count
+                with mock.patch.object(w, '_prep_source_occurrence', return_value=object()):
+                    self.wait(lambda: ticks.count > delivered)
+                    self.assertEqual(edit.call_count, count)
+                    self.assertFalse(button.isDown())
+            finally:
+                QTest.mouseRelease(button, Qt.LeftButton)
+                button.removeEventFilter(ticks)
+            self.assertEqual(edit.call_count, count)
+            QTest.mouseClick(button, Qt.LeftButton)
+            self.assertEqual(edit.call_count, count + 1)
+
+    def test_grid_input_cancellation_and_aliases_admit_only_live_gestures(self):
+        from PySide6.QtCore import QEvent, QPoint
+        from PySide6.QtGui import QKeyEvent, QMouseEvent
+        from desktop.keyboard import Keymap
+
+        w = self.window
+        router = w._keyboard_router
+        router.keymap = Keymap({'bindings': {'grid.right': ['F6', 'F7']}})
+        def key(kind, code, repeat=False):
+            event = QKeyEvent(kind, code, Qt.NoModifier, '', repeat)
+            self.assertTrue(router.handle(event, True))
+
+        button = w.grid_edit_buttons[2]
+        QTest.mouseClick(button, Qt.LeftButton)
+        QTest.mousePress(button, Qt.LeftButton)
+        outside = QPoint(-5, -5)
+        move = QMouseEvent(QEvent.MouseMove, outside.toPointF(), button.mapToGlobal(outside).toPointF(),
+                           Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+        QApplication.sendEvent(button, move)
+        QTest.mouseRelease(button, Qt.LeftButton, pos=outside)
+        key(QEvent.KeyPress, Qt.Key_F6)
+        key(QEvent.KeyRelease, Qt.Key_F6, True)
+        key(QEvent.KeyPress, Qt.Key_F6, True)
+        key(QEvent.KeyPress, Qt.Key_F7)
+        key(QEvent.KeyRelease, Qt.Key_F6)
+        self.assertEqual(len(router.held), 1)
+        # A release delivered after a busy GUI turn cancels the overdue timer.
+        time.sleep(.33)
+        key(QEvent.KeyRelease, Qt.Key_F7)
+        key(QEvent.KeyPress, Qt.Key_F6)
+        w.eventFilter(w, QEvent(QEvent.WindowDeactivate))
+        self.assertFalse(router.held)
+        QTest.qWait(400)
+        self.wait(lambda: not w.prep_controller.admission_pending)
+        job, = read_state(self.repository.path)['settings'][prep_edits.KEY]
+        self.assertEqual([op['value'] for op in job['operations']], [w.player_bar.grid_nudge_ms()] * 3)
+        self.assertEqual(len({op['id'] for op in job['operations']}), 3)
+        self.assertEqual(w.player_bar.wave._beat_times, [row[1] for row in job['grid']])
 
     def test_restored_tempo_error_then_hot_cue_keyboard_nudge_and_bar_start(self):
         job = self._restore_double()

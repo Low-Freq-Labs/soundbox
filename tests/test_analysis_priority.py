@@ -275,7 +275,7 @@ class WaveformPriority(unittest.TestCase):
             if tags.reserve_state_commit(token):
                 turns.append(kind)
         host.playlist_controller = SimpleNamespace(pending=True, pump=lambda: offer('playlist'))
-        host.media_controller = SimpleNamespace(pending=True, pump=lambda: offer('media'))
+        host.native_analysis_controller = SimpleNamespace(pending=True, pump=lambda: offer('analysis'))
         admission = SimpleNamespace(pending=True, pump=lambda: offer('local'))
         host.metadata_controller = SimpleNamespace(pending=False, admission=admission)
         for index in range(60):
@@ -284,7 +284,7 @@ class WaveformPriority(unittest.TestCase):
             else:
                 AnalysisPriorityMixin._analysis_offer_source_turn(host, host.lib)
             self.assertTrue(tags.release_state_commit(token))
-        self.assertEqual(turns, ['playlist', 'media', 'local'] * 20)
+        self.assertEqual(turns, ['playlist', 'analysis', 'local'] * 20)
 
     def test_ordinary_turn_respects_withdrawn_and_suspended_source_wakeups(self):
         from types import SimpleNamespace
@@ -311,6 +311,133 @@ class WaveformPriority(unittest.TestCase):
         timer.blockSignals(False)
         AnalysisPriorityMixin._offer_idle_library_turn(host)
         self.assertEqual(calls, ['playlist', 'playlist', 'playlist', 'metadata'])
+
+    def test_idle_turn_recognizes_queued_delivery_without_a_retry_timer(self):
+        from types import SimpleNamespace
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QFrame
+        from desktop.analysis_priority import AnalysisPriorityMixin
+        from desktop.tag_controller import TagEditController
+        from desktop.task_owner import DeferredCall
+
+        host = QFrame()
+        self.addCleanup(host.deleteLater)
+        host.lib = self.lib
+        host._shutting_down = host._state_maintenance = False
+        tags = host.tag_controller = TagEditController(self.root/'deferred', host, store_factory=lambda _: None)
+        self.addCleanup(tags.shutdown)
+        calls = []
+        tokens = []
+        for name in ('playlist', 'shared_import', 'native_analysis'):
+            def pump(kind=name):
+                token = object()
+                if tags.reserve_state_commit(token):
+                    tokens.append(token)
+                    calls.append(kind)
+            wake = DeferredCall(pump, host)
+            timer = QTimer(host)
+            setattr(host, name + '_controller', SimpleNamespace(
+                pending=[True], pump=pump, timer=timer, _pump_wakeup=wake))
+            wake.schedule()
+            self.addCleanup(wake.stop)
+        host.shared_import_controller.timer.blockSignals(True)
+        for expected in ('playlist', 'native_analysis', 'playlist', 'shared_import'):
+            AnalysisPriorityMixin._offer_idle_library_turn(host)
+            self.assertTrue(tokens)
+            self.assertEqual(calls[-1], expected)
+            self.assertTrue(tags.release_state_commit(tokens.pop()))
+            if len(calls) == 3:
+                host.shared_import_controller.timer.blockSignals(False)
+        for name in ('playlist', 'shared_import', 'native_analysis'):
+            getattr(host, name + '_controller')._pump_wakeup.stop()
+        AnalysisPriorityMixin._offer_idle_library_turn(host)
+        self.assertEqual(len(calls), 4)
+        # Delivery must recheck the lane already claimed by the direct offer.
+        host.playlist_controller._pump_wakeup = DeferredCall(host.playlist_controller.pump, host)
+        host.playlist_controller._pump_wakeup.schedule()
+        AnalysisPriorityMixin._offer_idle_library_turn(host)
+        self.app.processEvents()
+        self.assertFalse(host.playlist_controller._pump_wakeup.pending)
+        self.assertEqual(calls[4:], ['playlist'])
+        self.assertTrue(tags.release_state_commit(tokens.pop()))
+
+    def test_queued_removal_review_has_a_turn_before_delete_approval(self):
+        from uuid import uuid4
+        from PySide6.QtWidgets import QFrame
+        from desktop.analysis_priority import AnalysisPriorityMixin
+        from desktop.removal import RemovalController, REVIEW
+        from desktop.tag_controller import TagEditController
+
+        host = QFrame()
+        self.addCleanup(host.deleteLater)
+        host.lib = self.lib
+        host._shutting_down = host._state_maintenance = False
+        host._refresh_worker = None
+        host._device_operation_owned = lambda: False
+        review = dict(id=str(uuid4()), source=str(self.lib.source), library_id='fixture',
+                      ids=[self.track.track_id], error='')
+        host.lib.source_library_id = 'fixture'
+        host.settings = {REVIEW: [review]}
+        tags = host.tag_controller = TagEditController(self.root/'review', host, store_factory=lambda _: None)
+        tags.verified = True
+        self.addCleanup(tags.shutdown)
+        controller = host.removal_controller = RemovalController(host)
+        controller.refresh_feedback = mock.Mock()
+        controller._prepare_review = mock.Mock()
+        controller.schedule()
+        self.assertTrue(tags.foreground_waiting)
+        self.assertFalse(controller.pending_delete_ids)
+        AnalysisPriorityMixin._offer_idle_library_turn(host)
+        controller._prepare_review.assert_called_once_with(review)
+        self.assertEqual(host.settings[REVIEW], [review])
+        controller.timer.stop()
+
+    def test_queued_idle_rotation_precedes_a_continuously_rescheduled_playlist(self):
+        from types import SimpleNamespace
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QFrame
+        from desktop.analysis_priority import AnalysisPriorityMixin
+        from desktop.tag_controller import TagEditController
+        from desktop.task_owner import DeferredCall
+
+        class Host(AnalysisPriorityMixin, QFrame):
+            pass
+
+        host = Host()
+        self.addCleanup(host.deleteLater)
+        host.lib = self.lib
+        host._shutting_down = host._state_maintenance = False
+        tags = host.tag_controller = TagEditController(self.root/'queued', host, store_factory=lambda _: None)
+        self.addCleanup(tags.shutdown)
+        host._connect_library_turns()
+        with mock.patch.object(host, '_offer_idle_library_turn') as offer:
+            tags.changed.emit()
+            self.app.processEvents()
+            offer.assert_not_called()
+        turns = []
+        for name, kind in (('playlist', 'playlists'), ('shared_import', 'registration')):
+            lane = SimpleNamespace(pending=list(range(12)), timer=QTimer(host))
+            def pump(owner=lane, domain=kind):
+                if not owner.pending or tags.source_job_owned:
+                    return
+                def completed(worker):
+                    turns.append((domain, owner.pending.pop(0)))
+                tags._run_source_job(domain, lambda: True, completed)
+            lane.pump = pump
+            lane._pump_wakeup = DeferredCall(pump, host)
+            self.addCleanup(lane._pump_wakeup.stop)
+            setattr(host, name + '_controller', lane)
+            if name == 'playlist':
+                tags.changed.connect(lane._pump_wakeup.schedule)
+            tags.idle.connect(lane._pump_wakeup.schedule)
+        token = object()
+        tags.reserve_source_ack(token)
+        tags.release_source_ack(token)
+        end = time.monotonic() + 5
+        while len(turns) < 24 and time.monotonic() < end:
+            QTest.qWait(2)
+        self.assertEqual(turns, [(kind, i) for i in range(12) for kind in ('playlists', 'registration')])
+        self.assertFalse(tags.busy)
 
     def test_nested_analysis_offer_cannot_overwrite_ordinary_turn(self):
         from desktop.analysis_priority import AnalysisPriorityMixin
@@ -395,7 +522,7 @@ class WaveformPriority(unittest.TestCase):
             return lane
         host.playlist_controller = controller('playlists', tags.run_playlist_job)
         host.metadata_controller = controller('metadata', lambda fn, done: tags._run_source_job('metadata', fn, done))
-        host.media_controller = controller('media', tags.run_media_job)
+        host.native_analysis_controller = controller('analysis', tags.run_analysis_job)
         tags.idle.connect(lambda: AnalysisPriorityMixin._offer_idle_library_turn(host))
         tags.idle.emit()
         def wait_until(predicate):
@@ -410,18 +537,22 @@ class WaveformPriority(unittest.TestCase):
         self.assertEqual(len(turns), 17)
         tags.release_source_ack(token)
         wait_until(lambda: len(outcomes) == 36)
-        expected = [(kind, i) for i in range(12) for kind in ('playlists', 'metadata', 'media')]
+        expected = [(kind, i) for i in range(12) for kind in ('playlists', 'metadata', 'analysis')]
         self.assertEqual(turns, expected)
         self.assertEqual(outcomes, [(kind, i, (kind, i) == ('playlists', 3)) for kind, i in expected])
         self.assertFalse(tags.busy)
 
-    def test_refused_pump_before_each_launch_cannot_consume_another_tracks_turn(self):
+    def _prep_scheduler(self, tracks):
         from types import SimpleNamespace
         from desktop.prep_controller import PrepEditController
 
         class Owner(SimpleNamespace):
             pump = PrepEditController.pump
             _prep_candidates = PrepEditController._prep_candidates
+            _queue_valid = PrepEditController._queue_valid
+            _refresh_priority = PrepEditController._refresh_priority
+            _parked = PrepEditController._parked
+            _permission_refused_before_apply = PrepEditController._permission_refused_before_apply
 
             def _source_job_owner(self, job):
                 self.selected = job['id']
@@ -433,21 +564,58 @@ class WaveformPriority(unittest.TestCase):
                 return True
 
         track = SimpleNamespace(imported=False, source_analysis_path='fixture')
-        lib = SimpleNamespace(tracks_by_id={'A': track, 'B': track}, source_kind='rekordbox-db')
+        lib = SimpleNamespace(tracks_by_id=dict.fromkeys(tracks, track), source_kind='rekordbox-db')
         tags = SimpleNamespace(prep_priority=False, busy=False, checking=False, grid_waiting=False,
                                verified=True, source_ack_pending=False)
         w = SimpleNamespace(_shutting_down=False, _state_maintenance=False, _refresh_worker=None,
                             lib=lib, grid_controller=SimpleNamespace(_requires_authority=False))
         jobs = [dict(track_id=k, id=k, source='fixture', library_id='library', error='', version=2, native_ready=False, prepared=None,
                      operations=[dict(id=f'{k}{i}', kind='grid', operation='double') for i in range(64)])
-                for k in 'AB']
+                for k in tracks]
         owner = Owner(window=w, tags=tags, pending=jobs, errors={}, state_lane=SimpleNamespace(pending=False),
                       closing=False, quit_requested=False, busy=False, _owned_queue_capture=lambda: True,
-                      _refresh_priority=lambda: None, retry=lambda **kwargs: False,
+                      _parked_endpoints={}, _unapplied_preparations={}, retry=lambda **kwargs: False,
+                      _endpoint_bound=lambda job: True, _source_job_current=lambda source: True,
                       _job_needs_source_attention=lambda job: False, _native_owner_not_before=0,
                       timer=SimpleNamespace(start=lambda *_: None), _job_matches=lambda *_: True,
                       _status=lambda *_: None, launches=[])
         tags.run_prep_job = owner.submit
+        return owner
+
+    def test_only_unprepared_tracks_rotate_while_session_proofs_are_current(self):
+        from copy import deepcopy
+        from types import SimpleNamespace
+
+        owner = self._prep_scheduler('APBR')
+        _, parked, _, refused = owner.pending
+        parked.update(prepared={'id': 'P0'}, error='Unverified grid/audio end bounds')
+        refused['prepared'] = {'id': 'R0'}
+        owner._parked_endpoints['P'] = (SimpleNamespace(job_id='P'), deepcopy(parked['prepared']))
+        owner._unapplied_preparations['R'] = (SimpleNamespace(job_id='R'), deepcopy(refused['prepared']), True)
+        owner.errors['R'] = 'Permission refused'
+        before = deepcopy(owner.pending)
+        with mock.patch('desktop.tag_controller.device_blocks_library_work', return_value=False):
+            for _ in range(4):
+                owner.pump()
+                self.assertTrue(owner.tags.prep_priority)
+                owner.busy = False
+            self.assertEqual(owner.launches, ['A', 'B', 'A', 'B'])
+            # Without the proof the refused job may own a native result.
+            owner._unapplied_preparations.clear()
+            owner.pump()
+            self.assertEqual(owner.launches, ['A', 'B', 'A', 'B'])
+            owner.errors.clear()
+            # The next ordinary turn would be A. Recovery must take R first.
+            owner._last_offered_job = 'R'
+            self.assertEqual([job['id'] for job in owner._prep_candidates()], ['A', 'B'])
+            owner.pump()
+            self.assertEqual(owner.launches, ['A', 'B', 'A', 'B', 'R'])
+        self.assertEqual(owner.pending, before)
+
+    def test_refused_pump_before_each_launch_cannot_consume_another_tracks_turn(self):
+        owner = self._prep_scheduler('AB')
+        tags = owner.tags
+        jobs = owner.pending
         with mock.patch('desktop.tag_controller.device_blocks_library_work', return_value=False):
             for field in ('busy', 'checking', 'source_ack_pending'):
                 for _ in range(32):
@@ -465,7 +633,7 @@ class WaveformPriority(unittest.TestCase):
     def test_prep_tracks_rotate_without_mutating_or_skipping_a_retained_head(self):
         from types import SimpleNamespace
         from desktop.prep_controller import PrepEditController
-        jobs = [dict(id=i, track_id=str(i), error='', operations=[1, 2]) for i in range(5)]
+        jobs = [dict(id=i, track_id=str(i), prepared=None, error='', operations=[1, 2]) for i in range(5)]
         jobs[2]['error'] = 'retained'
         owner = SimpleNamespace(pending=jobs, errors={}, _job_needs_source_attention=lambda job: job['id'] == 3)
         turns = []
@@ -496,7 +664,7 @@ class WaveformPriority(unittest.TestCase):
             tags._run_source_job(kind, lambda: seen.append(kind), lambda _: None)
         for name, kind in (('playlist_controller', 'playlists'), ('metadata_controller', 'metadata'),
                            ('shared_import_controller', 'registration'), ('native_analysis_controller', 'analysis'),
-                           ('media_controller', 'media')):
+                           ('tag_definition_controller', 'tag-definitions')):
             setattr(host, name, SimpleNamespace(pending=[True], pump=lambda k=kind: offer(k)))
         host.prep_controller = SimpleNamespace(pending=[True], pump=lambda: None)
         for index in range(50):
@@ -508,7 +676,7 @@ class WaveformPriority(unittest.TestCase):
                 QTest.qWait(2)
             self.assertFalse(tags.busy)
             self.assertEqual(len(seen), index + 1)
-        self.assertEqual(seen, ['playlists', 'metadata', 'registration', 'analysis', 'media'] * 10)
+        self.assertEqual(seen, ['playlists', 'tag-definitions', 'metadata', 'registration', 'analysis'] * 10)
 
     def test_rotating_source_turns_do_not_starve_eligible_domains_behind_continuous_cues(self):
         from types import MethodType,SimpleNamespace
@@ -542,10 +710,10 @@ class WaveformPriority(unittest.TestCase):
                  ('shared_import_controller','registration',tags.run_registration_job,'pump'),
                  ('native_analysis_controller','analysis',tags.run_analysis_job,'pump'),
                  ('removal_controller','removal',tags.run_removal_job,'pump'),
-                 ('media_controller','media',tags.run_media_job,'pump'))
+                 ('media_controller','media',tags.run_media_job,'pump'))  # Retired media pump must never run.
         for name,kind,admit,method in methods:
             setattr(host,name,SimpleNamespace(**{method:lambda k=kind,a=admit:pump(k,a)}))
-        expected=['cues','grid','prep','playlists','tag-definitions','metadata','registration','analysis','removal','media']*2
+        expected=['cues','grid','prep','playlists','tag-definitions','metadata','registration','analysis','removal']*2
         for count in range(len(expected)):
             AnalysisPriorityMixin._analysis_offer_source_turn(host,host.lib)
             end=time.monotonic()+3

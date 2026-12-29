@@ -159,23 +159,29 @@ class TagAsyncState(unittest.TestCase):
         controller.window = window
         controller.tags = self.tags
         lane = PrepStateLane(controller)
+        for invalid in ({}, None, {'track_id': 'other', 'operations': None}):
+            controller.pending = [invalid]
+            self.assertEqual(lane.capacity_reason('new', bulk=False), 'Invalid pending prep identity')
+            self.assertEqual(controller.pending, [invalid])
         controller.pending = [dict(track_id=str(i), operations=[{}]) for i in range(255)]
         self.assertFalse(lane.capacity_reason('new', bulk=False))
         lane.queue.append(dict(kind='fast', tid='other'))
-        self.assertIn('256 tracks', lane.capacity_reason('new', bulk=False))
+        self.assertIn('Wait for pending', lane.capacity_reason('new', bulk=False))
         self.assertFalse(lane.capacity_reason('other', bulk=False))
         controller.pending = [dict(track_id='other', operations=[{}] * 2046)]
         lane.queue.append(dict(kind='fast', tid='other', committed=lambda: None))
         self.assertFalse(lane.capacity_reason('other', bulk=False))
         lane.queue.append(dict(kind='bulk', tid='other'))
-        self.assertIn('2,048', lane.capacity_reason('other', bulk=False))
+        self.assertIn('Wait for pending', lane.capacity_reason('other', bulk=False))
         self.assertFalse(lane.capacity_reason('different', bulk=False))
         controller.pending = []
         lane.queue = deque(dict(kind='bulk', tid='other') for _ in range(127))
         self.assertFalse(lane.capacity_reason('other', bulk=True))
-        self.assertIn('127/128', lane.capacity_warning(lane.occupancy()[0]))
+        lane.queue.append(dict(kind='save', tid='other', committed=lambda: None))
+        lane.queue.append(dict(kind='fast', tid='other', committed=lambda: None))
+        self.assertFalse(lane.capacity_reason('other', bulk=True))
         lane.queue.append(dict(kind='bulk', tid='other'))
-        self.assertIn('128 pending', lane.capacity_reason('other', bulk=True))
+        self.assertIn('Wait for pending', lane.capacity_reason('other', bulk=True))
         self.assertFalse(lane.capacity_reason('other', bulk=False))
         lane.queue.clear()
 
@@ -190,21 +196,21 @@ class TagAsyncState(unittest.TestCase):
             jobs.append(job)
         self.w.settings[KEY] = jobs
         self.w._save_state()
-        self.assertIn('255/256', self.tags.footer_status_text)
+        self.assertEqual(self.tags.footer_status_text, 'Updating My Tags…')
         self.assertTrue(self.tags.request(['one'], '11', False))
         self.assertFalse(self.tags.request(['one'], '11', True))
         self.assertEqual(self.tags.selected_tags(['one']), [set()])
-        self.assertIn('Change rejected', self.tags.footer_status_text)
+        self.assertIn('Wait for pending tag changes', self.tags.reason(['one']))
         self.wait(lambda: not self.tags.tag_state_lane.pending)
         self.assertEqual(len(self.tags.pending), 256)
         self.assertFalse(self.tags.request(['one'], '11', True))
-        self.assertIn('256 assignments', self.tags.footer_status_text)
+        self.assertIn('Wait for pending tag changes', self.tags.reason(['one']))
         saved = read_state(self.w._state_repository.path)['settings'][KEY]
         self.assertEqual(saved[:-1], jobs)
         self.assertFalse(saved[-1]['request']['present'])
         self.assertEqual(self.writes, [])
 
-    def test_tag_failure_identifies_native_target_with_a_different_logical_id(self):
+    def test_tag_failure_retains_native_target_with_a_different_logical_id(self):
         track = self.w.lib.tracks_by_id['one']
         track.source_native_id = '801'
         with mock.patch.object(self.store, 'apply', side_effect=OSError('TEMP source refused')):
@@ -212,80 +218,33 @@ class TagAsyncState(unittest.TestCase):
             self.settled()
         self.assertEqual(self.tags.pending[0]['request']['tracks'][0]['track_id'], '801')
         self.assertIn('TEMP source refused', self.tags.footer_status_text)
-        self.assertIn('rekordbox track 801', self.tags.footer_status_text)
         self.assertEqual(self.writes, [])
         self.assertEqual(self.saved, [])
 
-    def test_refusal_preserves_live_status_and_stall_warning(self):
+    def test_existing_status_prioritizes_real_failures_over_routine_assignment(self):
         self.request_durable_only()
-        monitor = self.tags.save_status
-        monitor.reject('My Tags', 'My Tags queue full (256 assignments)')
-        with mock.patch.object(self.tags, '_tag_waiting', True):
-            self.assertIn('quit rekordbox', self.tags.footer_status_text)
-        with mock.patch.object(self.tags, 'busy', True), mock.patch.object(self.tags, '_busy_kind', 'tags'):
-            monitor.started = time.monotonic() - 65
-            text = self.tags.footer_status_text
-            self.assertIn('Writing My Tags', text)
-            self.assertIn('No confirmed progress', text)
-            self.assertIn('Change rejected', text)
+        self.assertEqual(self.tags.footer_status_text, 'Updating My Tags…')
+        with mock.patch.object(self.tags.tag_state_lane, 'failed', [({}, OSError())]):
+            self.assertEqual(self.tags.footer_status_text, 'My Tags need attention — OSError')
+        self.tags.prep_update_status = 'Prep edits need attention: bounds'
+        self.assertEqual(self.tags.footer_status_text, self.tags.prep_update_status)
+        self.tags.prep_update_status = ''
+        self.tags._tag_waiting = True
+        self.assertEqual(self.tags.footer_status_text, 'My Tags pending — quit rekordbox to save')
+        self.tags._tag_waiting = False
         self.tags._pump_tag_intent()
         self.settled()
-
-    def test_refusal_outlives_drain_without_reporting_wait_or_running_a_timer(self):
-        self.w._sync_edit_status = lambda: self.tags.footer_status_text
-        monitor = self.tags.save_status
-        self.request_durable_only()
-        monitor.reject('My Tags', 'My Tags queue full (256 assignments)')
-        self.assertTrue(monitor.timer.isActive())
-        self.tags._pump_tag_intent()
-        self.settled()
-        message = self.tags.footer_status_text
-        self.assertFalse(monitor.timer.isActive())
-        self.assertIsNone(monitor.started)
-        self.assertIn('Change rejected', message)
-        self.assertIn('repeat the edit', message)
-        self.assertIn('queue was full', message)
-        self.assertNotIn('wait for space', message)
-        self.assertNotIn('ago', message)
-        monitor.accept('My Tags')
         self.assertFalse(self.tags.footer_status_text)
 
-    def test_malformed_pending_status_stops_progress_clock(self):
-        self.w._sync_edit_status = lambda: self.tags.footer_status_text
+    def test_malformed_pending_status_preserves_the_original_setting(self):
         self.request_durable_only()
-        self.assertTrue(self.tags.footer_status_text)
-        self.assertTrue(self.tags.save_status.timer.isActive())
-        with mock.patch.dict(self.w.settings, {KEY: [{}]}):
-            self.assertIn('attention', self.tags.footer_status_text)
-            self.assertFalse(self.tags.save_status.timer.isActive())
+        for invalid in ([{}], [{'error': ''}], {}, '', 0, False, None):
+            with self.subTest(invalid=invalid), mock.patch.dict(self.w.settings, {KEY: invalid}):
+                self.assertIn('attention', self.tags.footer_status_text)
+                self.assertEqual(self.w.settings[KEY], invalid)
+            self.assertEqual(self.tags.footer_status_text, 'Updating My Tags…')
         self.tags._pump_tag_intent()
         self.settled()
-
-    def test_stalled_footer_tracks_ack_time_and_keeps_failure_above_activity(self):
-        self.tags.prep_priority = True
-        self.request()
-        with mock.patch('desktop.save_status.monotonic', return_value=100) as clock:
-            monitor = self.tags.save_status
-            monitor.started = None
-            self.assertIn('My Tags 1', self.tags.footer_status_text)
-            clock.return_value = 165
-            self.tags._pump_tag_intent()
-            self.assertIn('No progress', self.tags.footer_status_text)
-            with mock.patch.object(self.tags, 'busy', True), mock.patch.object(self.tags, '_busy_kind', 'tags'):
-                self.assertIn('Writing My Tags', self.tags.footer_status_text)
-                self.assertIn('No confirmed progress', self.tags.footer_status_text)
-                self.assertNotIn('retry', self.tags.footer_status_text)
-                monitor.acknowledged()
-                self.assertNotIn('No confirmed progress', self.tags.footer_status_text)
-            self.tags.prep_update_status = 'Prep edits need attention: bounds'
-            self.assertIn('bounds', self.tags.footer_status_text)
-            self.tags.prep_update_status = ''
-            self.tags._tag_waiting = True
-            self.assertIn('quit rekordbox', self.tags.footer_status_text)
-            self.tags._tag_waiting = False
-            self.tags.prep_priority = False
-            self.settled()
-            self.assertFalse(self.tags.footer_status_text)
 
     def test_assignment_alone_reserves_the_lane_against_ordinary_grid_and_prep(self):
         self.request_durable_only()

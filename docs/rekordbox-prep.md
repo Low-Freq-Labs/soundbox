@@ -115,6 +115,9 @@ assignments. Order composes bounded adjacent leaf swaps within a category.
 Unsupported synced siblings, association states and category changes remain
 refused. A create/delete grant does not imply ordering or rename permission.
 
+The tag deletion preview reports an incomplete count when an intelligent
+playlist rule contains a document type or entity declaration.
+
 Intelligent playlists use exact My Tag ANY/OR rules. Ordinary, smart, normalized
 constructors, ordering, moves and deletion each retain their own bounds.
 [Native playlist organization](native-playlist-order.md) describes them.
@@ -236,10 +239,10 @@ persisting the resolved operation. A captured UI eligibility reason grants no
 source authority and never replaces the writer's fresh checks.
 
 When an older version saved a prepared Double or manual BPM request with
-`Unverified grid/audio end bounds`, reopening preserves it. Right-click the footer
-or focus it with Tab and press Shift+F10. Choose **Retry tempo save** for that track. The retained request releases
-the shared lane only after a worker checks recovery and proves the unchanged
-predecessor. Uncertain outcomes continue to reserve the lane. The next accepted
+`Unverified grid/audio end bounds`, reopening preserves it. Only this tempo-endpoint
+refusal releases the shared lane, and only after a worker checks recovery and
+matches the exact native predecessor and grid digest. This observation expires
+on restart. Uncertain outcomes continue to reserve the lane. The next accepted
 grid or cue gesture can resume that exact request before the new operation.
 Setting the existing downbeat retries just that track. Current worker errors,
 changed identities and Analysis Lock still block admission. The source writer
@@ -280,9 +283,9 @@ replacement are outside those profiles.
 Detection completion and accepted import ACK stage only their exact native jobs in
 the same canonical save. First-use analysis permission never cascades into unrelated
 saved results. Import and background scans leave original audio untouched.
-[Conversion recovery](cdj-media-compatibility.md#conversion-recovery) can finish
-previously prepared work. Locator updates use the saved selection and preserve
-musical state. Confirmed Collection/disk
+[Historical conversions](cdj-media-compatibility.md#historical-transactions)
+remain frozen. Preserve interrupted transactions and original backups. Explicit
+reconnect retains its separate locator checks. Confirmed Collection/disk
 Delete uses its separate reviewed plan and recoverable Trash transaction. The
 native-only Collection-removal mode remains disabled by its production feature
 flag; this does not disable the existing confirmed Collection/disk Graveyard path.

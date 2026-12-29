@@ -314,13 +314,151 @@ class IpodExportCaptureTests(unittest.TestCase):
         from desktop import ipod_export_capture as capture_module
         build=self.enterContext(mock.patch.object(capture_module,'_build',wraps=capture_module._build))
         self.request()
-        self.until(lambda:build.called and not self.w._state_committer.pending)
-        QTest.qWait(20)
-        self.w._start_pulse.assert_called_with('Planning iPod')
-        self.ready.assert_not_called();self.failed.assert_not_called()
-        self.until(lambda:not self.w._state_committer.pending)
-        folder.rmdir();self.w.settings[media_conversion_jobs.KEY]=[];self.save()
-        self.until(lambda:self.ready.called or self.failed.called);self.failed.assert_not_called()
+        self.until(lambda:self.failed.called)
+        QTest.qWait(150)
+        self.ready.assert_not_called()
+        self.failed.assert_called_once()
+        self.assertEqual(build.call_count, 1)
+        self.assertIn('needs attention', str(self.failed.call_args.args[0]))
+        self.assertTrue(folder.is_dir())
+        # Only a new explicit request after synthetic resolution can proceed.
+        folder.rmdir()
+        self.w.settings[media_conversion_jobs.KEY] = []
+        self.save()
+        self.failed.reset_mock()
+        self.request()
+        self.until(lambda:self.ready.called or self.failed.called)
+        self.failed.assert_not_called()
+        self.ready.assert_called_once()
+
+    def test_xml_alias_cannot_retarget_after_empty_recovery_proof(self):
+        job = self.media_job(self.other.with_suffix('.flac'), ['prior'])
+        link = self.root / 'selected.wav'
+        link.symlink_to(self.path)
+        self.w.lib = replace(self.w.lib, source=str(self.root / 'library.xml'),
+                             source_kind='rekordbox-xml', source_library_id='')
+        track = self.w.lib.tracks_by_id['one']
+        self.w.lib.tracks_by_id['one'] = replace(track, location_uri=link.as_uri())
+        self.w.settings[media_conversion_jobs.KEY] = [job]
+        stage = self.root / ('.soundbox-media-' + job['id'] + '.wav')
+        stage.write_bytes(b'unresolved')
+        self.save()
+        self.request()
+        self.until(lambda:self.ready.called or self.failed.called)
+        self.failed.assert_not_called()
+        capture = self.ready.call_args.args[0]
+        capture.verify_worker()
+        link.unlink()
+        link.symlink_to(self.other)
+        with self.assertRaisesRegex(RuntimeError, 'location changed'):
+            capture.verify_worker()
+        self.assertEqual(stage.read_bytes(), b'unresolved')
+
+    def test_link_proof_stops_on_cancellation_and_preserves_stat_errors(self):
+        import os
+        from threading import Event
+        from desktop.ipod_export_fences import capture_media_proofs, require_media_proofs
+        from soundbox.operation_control import OperationCancelled, operation_scope
+        job = self.media_job(self.other, ['prior'])
+        data = dict(media=[job], ids=[], native=[], paths=[str(self.path)], native_source=False,
+                    media_root=self.w.tag_controller.data_root)
+        (self.root / 'alias.wav').hardlink_to(self.path)
+        proofs = capture_media_proofs(data, ())
+        cancel = Event()
+        stat = os.stat
+        calls = []
+        def observe(path, *args, **kwargs):
+            calls.append(str(path))
+            if str(path) == str(self.other):
+                raise OSError('unavailable private file')
+            if cancel_after_first:
+                cancel.set()
+            return stat(path, *args, **kwargs)
+        with mock.patch('desktop.ipod_export_fences.os.stat', side_effect=observe):
+            cancel_after_first = False
+            with self.assertRaisesRegex(RuntimeError, 'Cannot verify selected audio ownership'):
+                require_media_proofs(proofs)
+            calls.clear()
+            cancel_after_first = True
+            with operation_scope(cancel), self.assertRaises(OperationCancelled):
+                require_media_proofs(proofs)
+        self.assertEqual(calls, [str(self.path)])
+
+    def test_differently_named_link_cannot_hide_a_foreign_stage(self):
+        from desktop.ipod_export_fences import capture_media_proofs, require_media_proofs
+        original = self.root / 'Song.flac'
+        output = original.with_suffix('.wav')
+        job = self.media_job(original, ['prior'], 'private error')
+        data = dict(media=[job], ids=[], native=[], paths=[str(self.path)], native_source=False,
+                    media_root=self.w.tag_controller.data_root)
+        stage = self.root / ('.soundbox-media-' + job['id'] + '.wav')
+        stage.write_bytes(b'unresolved')
+        output.hardlink_to(self.other)
+        clean = capture_media_proofs(data, ())
+        require_media_proofs(clean)
+        (self.root / 'another.wav').hardlink_to(self.path)
+        unrelated = capture_media_proofs(data, ())
+        require_media_proofs(unrelated)
+        output.unlink()
+        output.hardlink_to(self.path)
+        with self.assertRaisesRegex(RuntimeError, 'another library'):
+            capture_media_proofs(data, ())
+        for prior in (clean, unrelated):
+            with self.assertRaisesRegex(RuntimeError, 'ownership changed'):
+                require_media_proofs(prior)
+        self.assertEqual(stage.read_bytes(), b'unresolved')
+
+    def test_case_and_unicode_candidates_require_physical_distinction_until_publication(self):
+        from desktop.ipod_export_fences import capture_media_proofs, require_media_proofs, selected_media_jobs
+        job=self.media_job(self.path.with_name('Café.flac'),['prior'],'')
+        selected=self.path.with_name('CAFE\u0301.WAV')
+        data=dict(media=[job],ids=[],native=[],paths=[str(selected)],native_source=False,
+                  media_root=self.w.tag_controller.data_root)
+        stage=self.path.parent/('.soundbox-media-'+job['id']+'.wav')
+        stage.write_bytes(b'unresolved')
+        with mock.patch('os.path.samefile',side_effect=AssertionError('GUI IO')):
+            self.assertEqual(selected_media_jobs(data),[job])
+        with mock.patch('os.path.samefile',return_value=True):
+            with self.assertRaisesRegex(RuntimeError,'another library'):
+                capture_media_proofs(data,())
+        with mock.patch('os.path.samefile',side_effect=PermissionError('denied')):
+            with self.assertRaisesRegex(RuntimeError,'Cannot verify'):
+                capture_media_proofs(data,())
+        with mock.patch('os.path.samefile',return_value=False):
+            proofs=capture_media_proofs(data,())
+            require_media_proofs(proofs)
+        with mock.patch('os.path.samefile',return_value=True):
+            with self.assertRaisesRegex(RuntimeError,'ownership changed'):
+                require_media_proofs(proofs)
+        self.assertEqual(stage.read_bytes(),b'unresolved')
+
+    def test_foreign_output_alias_blocks_xml_without_disclosing_other_library(self):
+        job = self.media_job(self.path.with_suffix('.flac'), ['prior'], 'private failure')
+        self.w.lib = replace(self.w.lib, source=str(self.root / 'library.xml'),
+                             source_kind='rekordbox-xml', source_library_id='')
+        self.w.settings[media_conversion_jobs.KEY] = [job]
+        self.save()
+        self.request()
+        self.until(lambda:self.ready.called or self.failed.called)
+        self.failed.assert_not_called()
+        capture = self.ready.call_args.args[0]
+        self.assertTrue(capture.require_current(self.w, '/generated/ipod'))
+        stage = self.path.parent / ('.soundbox-media-' + job['id'] + '.wav')
+        stage.write_bytes(b'unresolved')
+        with self.assertRaisesRegex(RuntimeError, 'another library') as caught:
+            capture.verify_worker()
+        self.assertNotIn('private failure', str(caught.exception))
+        self.ready.reset_mock()
+        self.request()
+        self.until(lambda:self.failed.called or self.ready.called)
+        self.ready.assert_not_called()
+        self.failed.assert_called_once()
+        self.assertIn('another library', str(self.failed.call_args.args[0]))
+        self.assertNotIn('private failure', str(self.failed.call_args.args[0]))
+        self.assertEqual(stage.read_bytes(), b'unresolved')
+        self.w.settings[media_conversion_jobs.KEY] = []
+        with self.assertRaisesRegex(RuntimeError, 'transition changed'):
+            capture.require_current(self.w, '/generated/ipod')
 
     def test_failed_selected_conversion_reports_attention_instead_of_hiding_it_as_unrelated_work(self):
         job=self.media_job(error='Locator save needs attention')

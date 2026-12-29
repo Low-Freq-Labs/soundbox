@@ -18,25 +18,22 @@ class RemovalSourceTurn(unittest.TestCase):
 
     def test_foreground_review_yields_only_a_proven_disjoint_selected_turn(self):
         from unittest.mock import Mock
-        for kind in ('analysis', 'media'):
-            with self.subTest(kind=kind):
-                host = self.host(object())
-                host.prep_priority = False
-                host.foreground_waiting = True
-                host._run_source_job = Mock(return_value=True)
-                removal = SimpleNamespace(independent_targets=lambda targets: targets == ('other',))
-                host._tag_intent_owner = SimpleNamespace(removal_controller=removal)
-                host._independent_turn = lambda name, ids: TagController._independent_turn(host, name, ids)
-                submit = getattr(TagController, 'run_' + kind + '_job')
-                self.assertFalse(submit(host, None, None, targets=('other',)))
-                host._fair_source_turn = lambda requested: requested == kind
-                self.assertFalse(submit(host, None, None))
-                self.assertFalse(submit(host, None, None, targets=('held',)))
-                host._run_source_job.assert_not_called()
-                host.source_ack_pending = False
-                host._source_ack_tokens.clear()
-                self.assertTrue(submit(host, None, None, targets=('other',)))
-                host._run_source_job.assert_called_once_with(kind, None, None)
+        host = self.host(object())
+        host.prep_priority = False
+        host.foreground_waiting = True
+        host._run_source_job = Mock(return_value=True)
+        removal = SimpleNamespace(independent_targets=lambda targets: targets == ('other',))
+        host._tag_intent_owner = SimpleNamespace(removal_controller=removal)
+        submit = TagController.run_analysis_job
+        self.assertFalse(submit(host, None, None, targets=('other',)))
+        host._fair_source_turn = lambda requested: requested == 'analysis'
+        self.assertFalse(submit(host, None, None))
+        self.assertFalse(submit(host, None, None, targets=('held',)))
+        host._run_source_job.assert_not_called()
+        host.source_ack_pending = False
+        host._source_ack_tokens.clear()
+        self.assertTrue(submit(host, None, None, targets=('other',)))
+        host._run_source_job.assert_called_once_with('analysis', None, None)
 
     def test_unrelated_targets_must_exclude_aliases_outputs_and_confirmed_removal(self):
         from pathlib import Path

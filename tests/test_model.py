@@ -26,6 +26,45 @@ def _rows():
 
 
 class SparseRows(unittest.TestCase):
+    def test_first_track_row_follows_authored_order_across_filter_and_replacement(self):
+        from soundbox.browser_views import ViewProjection
+        rows = _rows()
+        rows.append({**rows[0], 'title': 'Alternate'})
+        model = TrackModel()
+        model.set_projection(ViewProjection(rows))
+        model.set_filter('Alternate')
+        self.assertIs(model.first_track_row('1'), rows[0])
+        self.assertIsNone(model.first_track_row('absent'))
+        model.set_rows(rows[::-1])
+        self.assertIs(model.first_track_row('1'), rows[-1])
+        self.assertIsNone(model.first_track_row('absent'))
+
+    def test_local_refilter_does_not_restore_selection_with_old_query_positions(self):
+        from soundbox.browser_views import ProjectedRows, ViewProjection
+        for change in ('analysis', 'row'):
+            with self.subTest(change=change):
+                projection = ViewProjection(_rows())
+                model = TrackModel([])
+                model.set_projection(projection)
+                key = ('128', None)
+                visible = ProjectedRows(projection, (3,))
+                projection.filtered[key] = visible
+                projection.filtered_positions[key] = visible.seats
+                projection.filtered_objects[key] = visible.objects
+                model.set_filter('128')
+                self.assertEqual(model.prepared_positions().get(('track', '4')), 0)
+
+                # When the query service is unavailable, a local refilter
+                # reuses the query key but has a different ordered result.
+                model.query_request = lambda *_: False
+                if change == 'analysis':
+                    model.update_bpm('1', '128.00')
+                else:
+                    model.patch_rows({'1': {**projection.rows[0], 'bpm': '128.00'}})
+                self.assertEqual([row['id'] for row in model._rows], ['1', '4'])
+                self.assertIsNone(model.prepared_positions())
+                self.assertNotIn(key, projection.filtered_objects)
+
     def test_visible_scalar_change_keeps_list_owner_and_emits_without_reset(self):
         model=TrackModel(_rows());all_rows=model._all_rows;visible=model._rows
         reset=mock.Mock();changed=mock.Mock()
@@ -203,6 +242,29 @@ class ArtColumn(unittest.TestCase):
         self.assertFalse(m.flags(m.index(0, ART_COL)) & Qt.ItemIsEditable)
         self.assertFalse(m.setData(m.index(0, ART_COL), "x"))
 
+    def test_unchanged_art_reuses_prepared_search_until_status_changes(self):
+        from soundbox.browser_views import ViewProjection
+
+        model = TrackModel()
+        projection = ViewProjection(_rows())
+        model.set_projection(projection)
+        model.sort(ART_COL)
+        model.set_filter("bravo")
+        revision = projection.revision
+        statuses = {row["id"]: row["art"] for row in _rows()}
+        request = model.query_request = mock.Mock(return_value=True)
+        model.refresh_art(statuses.get)
+        model.set_filter("")
+        model.set_filter("bravo")
+        request.assert_not_called()
+        self.assertEqual(projection.revision, revision)
+
+        statuses["1"] = "miss"
+        model.refresh_art(statuses.get)
+        self.assertGreater(projection.revision, revision)
+        model.sort(ART_COL)
+        request.assert_called_once_with("bravo", ("art", False))
+
     def test_refresh_art_updates_in_place(self):
         m = TrackModel(_rows())
         m.refresh_art(lambda tid: "cover" if tid == "2" else "miss")
@@ -241,6 +303,31 @@ class DisplayRoles(unittest.TestCase):
 
 
 class AnalysisUpdates(unittest.TestCase):
+    def test_prepared_analysis_updates_only_matching_occurrences(self):
+        from soundbox.browser_views import ViewProjection
+
+        class Rows(list):
+            def __iter__(self):
+                if self.locked:
+                    raise AssertionError('Scanned prepared playlist')
+                return super().__iter__()
+
+        rows = Rows(_rows())
+        rows.locked = False
+        rows.append(dict(rows[1]))
+        model = TrackModel()
+        model.set_projection(ViewProjection(rows))
+        changed = []
+        model.dataChanged.connect(lambda first, *_: changed.append(first.row()))
+        rows.locked = True
+        self.assertFalse(model.update_analysis('2', bpm='121.00', key='3A'))
+        self.assertFalse(model.update_analysis('missing', bpm='119.00'))
+        self.assertEqual(changed, [1, 4])
+        for index in changed:
+            self.assertEqual(rows[index]['bpm'], '121.00')
+            self.assertEqual(rows[index]['key'], '3A')
+        self.assertEqual(rows[0]['bpm'], '140.00')
+
     def test_sorted_analysis_change_without_order_change_keeps_selection_and_updates_cell(self):
         from PySide6.QtCore import QItemSelectionModel
         model=TrackModel(_rows());model.sort(_col('bpm'))

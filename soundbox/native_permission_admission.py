@@ -7,7 +7,6 @@ The existing operation still owns its consent, request, native SQL and ACK.
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
-from typing import Any, cast
 
 from . import native_permission_catalog as catalog
 from . import native_permission_repository as repository
@@ -37,7 +36,7 @@ class NativePermissionCandidate:
 
     def support_for(self, domain):
         """Pure cached lookup suitable for an existing desktop admission check."""
-        catalog.domain_definition(domain)
+        catalog.require_active_domain(domain)
         return next((item for item in self.domains if item.domain == domain), None)
 
     def for_domains(self, domains):
@@ -55,7 +54,7 @@ def _selection(domains):
             or len(set(domains)) != len(domains)):
         raise WriteProofError('Native admission needs distinct existing domains')
     for domain in domains:
-        catalog.domain_definition(domain)
+        catalog.require_active_domain(domain)
     return tuple(domains)
 
 
@@ -100,8 +99,6 @@ def _candidate(data_root, facts, domains, observed_version, *, presentation_only
                 reason = 'This native domain needs its retained protocol qualification'
             elif state in ('disabled', 'incomplete', 'needs-attention'):
                 reason = 'The existing native permission needs attention'
-            elif slot.domain == 'locator':
-                reason = 'A frozen conversion or relocation scope is required'
         supports.append(DomainSupport(slot.domain, slot.domain.replace('-', ' '),
                                       capabilities, state, reason, slot.signature))
     return NativePermissionCandidate(facts, tuple(supports)), slots
@@ -126,13 +123,13 @@ def refresh_native_permissions(data_root, candidate):
     if not isinstance(candidate, NativePermissionCandidate):
         raise WriteProofError('Native permission refresh lost its prior source observation')
     version = _qualify_source(candidate.facts)
-    domains = tuple(item.domain for item in candidate.domains)
+    domains = _selection(tuple(item.domain for item in candidate.domains))
     result, _slots = _candidate(data_root, candidate.facts, domains, version, presentation_only=True)
     return result
 
 
 def prepare_native_permissions(data_root, source, library_id, domains, *, area, guard,
-                               expected_candidate=None, locator_scope=None):
+                               expected_candidate=None):
     """Bind only fresh missing domains for the caller's existing explicit intent.
 
     Existing narrow/pilot/disabled/foreign records are never rewritten or
@@ -155,16 +152,8 @@ def prepare_native_permissions(data_root, source, library_id, domains, *, area, 
             if authority is None:
                 if repository.slot_state(slot) not in ('absent', 'other-library'):
                     raise WriteProofError('The existing native permission cannot be enabled automatically')
-                if slot.domain == 'locator':
-                    catalog.locator_scope_digest(locator_scope, access.facts)
-                    connection = cast(Any, access.connection)
-                    for reference in locator_scope['native']:
-                        rows = list(connection.execute('SELECT UUID FROM djmdContent WHERE ID=?',
-                                                       (reference['id'],)))
-                        if rows != [(reference['uuid'],)]:
-                            raise WriteProofError('The frozen locator intention lost its actual native identities')
                 authority = catalog.issue_authority(slot.domain, access.facts,
-                    observed_version=version, locator_scope=locator_scope)
+                    observed_version=version)
                 missing.append(slot)
                 authorities.append(authority)
             selected.append(authority)

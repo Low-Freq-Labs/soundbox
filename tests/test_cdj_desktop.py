@@ -73,6 +73,8 @@ class CdjDropIntent(unittest.TestCase):
         library = Library({'17': track, 'other': other}, [playlist], '/synthetic/master.db',
                           source_kind='rekordbox-db', source_library_id='42')
         host, started = self.settings_host(library, '/not-a-device')
+        import tempfile
+        host.tag_controller.data_root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         host.titles = {'17': 'Saved title'}; host.overrides = {'17': 'Saved artist'}
         host.settings = {'cdj_my_settings': {'PLAYER': {'fixture': 1}}}; host.art_cache = object()
         with mock.patch('desktop.cdj.device_facts', return_value=SimpleNamespace(
@@ -92,6 +94,77 @@ class CdjDropIntent(unittest.TestCase):
         self.assertEqual(export.call_args.kwargs['titles'], {'17': 'Saved title'})
         self.assertEqual(export.call_args.kwargs['global_profile'], {'PLAYER': {'fixture': 1}})
         self.assertIn(Path('/unselected/song.wav'), frozen.export_source_paths)
+
+    def test_dormant_conversion_does_not_poll_or_authorize_a_staged_alias(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from uuid import uuid4
+        from soundbox.library import Library, Playlist, Track
+        from soundbox.media_transition import MediaTransitionPending
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        data = root / 'state'
+        data.mkdir()
+        original = root / 'Music' / 'Song.flac'
+        original.parent.mkdir()
+        original.write_bytes(b'untouched')
+        selected = Track('17', 'Song', 'Artist', original.with_suffix('.wav').as_uri())
+        other = Track('18', 'Other', 'Artist', (root / 'other.mp3').as_uri())
+        playlist = Playlist('Selected', [], ['17'], 'selected')
+        library = Library({'17': selected, '18': other}, [playlist], str(root / 'db' / 'master.db'),
+                          source_kind='rekordbox-db', source_library_id='42')
+        host, started = self.settings_host(library, '/not-a-device')
+        host.tag_controller.data_root = data
+        job = dict(id=str(uuid4()), source=str(library.source), library_id='42', path=str(original),
+                   ids=['prior'], native=[], error='')
+        host.settings = {'media_conversion_jobs': [job]}
+        host.media_controller = SimpleNamespace(pending=[job], scan_again=False, tasks=SimpleNamespace(pending=0))
+        host.titles = {}
+        host.overrides = {}
+        host.art_cache = None
+        with mock.patch('desktop.cdj.device_facts', return_value=SimpleNamespace(
+                volume_uuid='synthetic-volume', writable=True)), mock.patch('soundbox.cdj_export.plan_export') as export:
+            def plan(**selection):
+                started.clear()
+                CdjDeviceMixin._begin_cdj_export(host, '/not-a-device', **selection)
+                self.assertEqual(len(started), 1)
+                return started[0].operation(lambda: False, lambda *_: None)
+
+            approved = plan(playlists=[playlist])
+            stage = original.parent / ('.soundbox-media-' + job['id'] + '.wav')
+            stage.write_bytes(b'preserve')
+            approved.changes = ()
+            approved.overwritten_playlists = ()
+            approved.requires_commit = True
+            with mock.patch('soundbox.cdj_transaction.commit') as commit:
+                CdjDeviceMixin._review_cdj_plan(host, '/not-a-device', approved)
+                with self.assertRaises(MediaTransitionPending):
+                    started[-1].operation(lambda: False, lambda *_: None)
+                commit.assert_not_called()
+            with self.assertRaises(MediaTransitionPending):
+                plan(playlists=[playlist])
+            job['source'] = str(root / 'other-db' / 'master.db')
+            job['error'] = 'prior failure'
+            with self.assertRaises(MediaTransitionPending):
+                plan(standalone=(selected,))
+            library.source_kind = 'xml'
+            with self.assertRaises(MediaTransitionPending):
+                plan(standalone=(selected,))
+            plan(standalone=(other,))
+            library.source_kind = 'rekordbox-db'
+            # A shared native journal can outlive the queue that created it.
+            from soundbox.rekordbox_analysis_store import shared_root
+            host.settings.clear()
+            recovery = shared_root(data, library.source, library.source_library_id)
+            recovery.mkdir(parents=True)
+            journal = recovery / 'transaction.json'
+            journal.write_bytes(b'unresolved')
+            with self.assertRaises(MediaTransitionPending):
+                plan(standalone=(other,))
+            self.assertEqual(export.call_count, 2)
+            self.assertEqual(journal.read_bytes(), b'unresolved')
+            self.assertEqual(stage.read_bytes(), b'preserve')
+            self.assertEqual(original.read_bytes(), b'untouched')
 
     def test_format_source_separation_includes_external_analysis_locations(self):
         from pathlib import Path

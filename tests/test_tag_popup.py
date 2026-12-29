@@ -65,7 +65,7 @@ class TagPopupBrowsing(unittest.TestCase):
         rect = self.win.table.visualRect(self.win.model.index(2, 0))
         return self.win.table.viewport().mapTo(self.win, rect.center())
 
-    def test_full_queue_restores_checkbox_and_keeps_rejection_visible(self):
+    def test_full_queue_preserves_checked_selection_and_blocks_unadmittable_change(self):
         from copy import deepcopy
         from desktop.tag_assignment_intents import KEY
         from soundbox.mutation_domain import observe
@@ -98,8 +98,8 @@ class TagPopupBrowsing(unittest.TestCase):
         self.assertTrue(box.isChecked())
         QTest.mouseClick(box, Qt.LeftButton, pos=QPoint(8, box.height() // 2))
         self.assertTrue(self.button.checkboxes['tag'].isChecked())
-        self.assertIn('256 assignments', w.status_label.toolTip())
-        self.assertIn('Change rejected', w.status_label.text())
+        self.assertFalse(box.isEnabled())
+        self.assertIn('Wait for pending tag changes', self.button.summary.toolTip())
         self.assertEqual(len(controller.pending) + len(controller.tag_state_lane.queue), 256)
         controller._store_factory.assert_not_called()
         self.button.popup.close()

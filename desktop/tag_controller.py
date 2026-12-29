@@ -139,9 +139,6 @@ class TagEditController(TagAssignmentIntents, QObject):
         self._source_ack_tokens=set()
         self.foreground_waiting = False
         self._ordinary_turn = False
-        from .save_status import SaveStatus
-        self.save_status = SaveStatus(self)
-        self.saved.connect(self.save_status.acknowledged)
         self._init_tag_intents(intent_owner if intent_owner is not None else
             parent if parent is not None and hasattr(parent, 'settings') and hasattr(parent, '_save_state') else None)
 
@@ -188,29 +185,40 @@ class TagEditController(TagAssignmentIntents, QObject):
     @property
     def footer_status_text(self):
         """Routine metadata and canonical checkpoints stay in background controls."""
-        return self.save_status.text() or self._update_status_text(include_metadata=False)
+        return self._update_status_text(include_metadata=False)
 
     def _update_status_text(self, *, include_metadata):
+        if self.tag_state_lane.error:
+            return 'My Tags need attention — ' + self.tag_state_lane.error
+        invalid = self.queue_error(presentation=True)
+        if invalid:
+            return invalid
+        if self.pending and self.pending[0]['error']:
+            return 'My Tags need attention — ' + self.pending[0]['error']
+        if self._tag_ack_conflict and self._probe_error:
+            return self._probe_error
+        prep = getattr(self._tag_intent_owner, 'prep_controller', None)
+        if prep is not None and hasattr(prep, 'save_error'):
+            error = prep.save_error()
+            if error:
+                return 'Prep edits need attention: ' + error
+        if self.prep_update_status.startswith('Prep edits need attention:'):
+            return self.prep_update_status
         if include_metadata and self.state_commit_owned:return 'Saving song details…'
         if self.busy and self._busy_kind == 'analysis':
             return 'Updating song…'
         if self.busy and self._busy_kind == 'playlists':
             return 'Updating playlist…'
-        if self.busy and self._busy_kind == 'removal':
+        if self.busy and self._busy_kind in ('removal', 'media'):
             return 'Updating library…'
-        if self.busy and self._busy_kind == 'media':
-            return 'Converting audio…'
         if include_metadata and self.busy and self._busy_kind == 'metadata':
             return 'Updating song details…'
         if self.busy and self._busy_kind == 'tags':
             return 'Updating My Tags…'
-        if self.tag_state_lane.error:
-            return 'My Tags need attention — ' + self.tag_state_lane.error
         if self.tag_state_lane.pending:
             return 'Saving My Tags…'
-        if self.pending and not self.queue_error():
-            return ('My Tags need attention — ' + self.pending[0]['error'] if self.pending[0]['error']
-                    else 'My Tags pending — quit rekordbox to save' if self._tag_waiting else 'Updating My Tags…')
+        if self.pending:
+            return 'My Tags pending — quit rekordbox to save' if self._tag_waiting else 'Updating My Tags…'
         if self.busy and self._busy_kind == 'tag-definitions':
             return self.definition_update_status or 'Updating tags…'
         if self.busy and self._busy_kind == 'registration':
@@ -254,8 +262,10 @@ class TagEditController(TagAssignmentIntents, QObject):
         source controller's turn may pass deferred cue/grid logical holds;
         active work, recovery/prepared reservations and fresh guards remain.
         """
-        return (self.busy or self.checking or self.admission_paused or self.state_commit_owned or self.source_ack_pending or (self.assignment_reserved and not self._fair_source_turn()) or self.tag_ack_pending
-                or (bool(self._cue_queue) or self.grid_waiting) and not self._fair_source_turn())
+        if (self.busy or self.checking or self.admission_paused or self.state_commit_owned
+                or self.source_ack_pending or self.tag_ack_pending):
+            return True
+        return bool(self.assignment_reserved or self._cue_queue or self.grid_waiting) and not self._fair_source_turn()
 
     def _fair_source_turn(self, kind=None):
         selected=getattr(self,'_analysis_fair_kind','')
@@ -432,9 +442,9 @@ class TagEditController(TagAssignmentIntents, QObject):
         from .native_permissions import reason
         return reason(self, domain, capability)
 
-    def capture_native_permission_intent(self, lib, domains, selected_values, *, locator_scope=None):
+    def capture_native_permission_intent(self, lib, domains, selected_values):
         from .native_permissions import capture_intent
-        return capture_intent(self, lib, domains, selected_values, locator_scope=locator_scope)
+        return capture_intent(self, lib, domains, selected_values)
 
     def native_permission_intent_required(self, lib, domain):
         from .native_permissions import requires_intent
@@ -579,9 +589,13 @@ class TagEditController(TagAssignmentIntents, QObject):
     def _recover_pending(self, lib):
         root = self._write_root(lib)
         journal = root / 'transaction.json'
-        if not journal.exists() and not journal.is_symlink():
+        try:
+            journal.lstat()
+        except FileNotFoundError:
             payloads = root / 'grid-transaction'
-            if not payloads.exists() and not payloads.is_symlink():
+            try:
+                payloads.lstat()
+            except FileNotFoundError:
                 return
             # A crash can leave only verified private retirement after the
             # common journal was removed. The grid store owns that cleanup.
@@ -697,10 +711,7 @@ class TagEditController(TagAssignmentIntents, QObject):
             if authority is None:raise RuntimeError('Collection-deletion recovery has no accepted library permission')
             RemovalStore(authority,self.data_root).recover()
         elif record.get('format') == 'soundbox-native-media-conversion-v1':
-            from soundbox.media_conversion_store import ConversionStore,load_authority as media_authority
-            authority=media_authority(self.data_root/'rekordbox-media-conversion-authority.json',lib.source,lib.source_library_id)
-            if authority is None:raise RuntimeError('Media conversion recovery has no accepted library permission')
-            ConversionStore(authority,self.data_root).recover()
+            raise RuntimeError('Interrupted audio conversion needs attention; originals and journal preserved')
         elif record.get('format') == 'soundbox-native-media-locator-v1':
             from soundbox.rekordbox_locator_store import LocatorStore,load_authority as locator_authority
             authority=locator_authority(self.data_root/'rekordbox-media-locator-authority.json',lib.source,lib.source_library_id)
@@ -787,6 +798,8 @@ class TagEditController(TagAssignmentIntents, QObject):
         if self.tag_state_lane.error:return 'My Tag save needs attention — ' + self.tag_state_lane.error
         if self.pending and (not asynchronous or self.pending[0]['error'] or self._tag_ack_conflict):
             return self.pending[0]['error'] or self._probe_error or 'Updating My Tags…'
+        if asynchronous and self.tag_state_lane.full:
+            return 'Wait for pending tag changes to finish'
         if not asynchronous and self._analysis_blocks_source():return 'Analyzing audio before database updates…'
         if not asynchronous and self.prep_priority:return 'Confirming cue/grid saves…'
         if self.admission_paused or not asynchronous and self.state_commit_owned:return 'Finishing a library save…'
@@ -1029,15 +1042,16 @@ class TagEditController(TagAssignmentIntents, QObject):
             return False
         return self._run_source_job('playlists',callback,finished)
 
-    def _independent_turn(self, kind, targets):
-        removal = getattr(self._tag_intent_owner, 'removal_controller', None)
-        return bool(removal and self._fair_source_turn(kind) and removal.independent_targets(targets))
-
     def run_analysis_job(self, callback, finished, *, targets=()):
-        if self.foreground_waiting and not self._independent_turn('analysis', targets):
+        if self.prep_priority:
             return False
-        if (self.prep_priority
-                or (self._cue_queue or self.grid_waiting) and not self._fair_source_turn('analysis')):return False
+        if self.foreground_waiting or self._cue_queue or self.grid_waiting:
+            if not self._fair_source_turn('analysis'):
+                return False
+        if self.foreground_waiting:
+            removal = getattr(self._tag_intent_owner, 'removal_controller', None)
+            if not removal or not removal.independent_targets(targets):
+                return False
         return self._run_source_job('analysis',callback,finished)
 
     def removal_turn_ready(self,token):
@@ -1057,10 +1071,8 @@ class TagEditController(TagAssignmentIntents, QObject):
             return False
         return self._run_source_job('removal',callback,finished,source_ack_token=source_ack_token)
 
-    def run_media_job(self, callback, finished, *, targets=()):
-        if self.foreground_waiting and not self._independent_turn('media', targets):
-            return False
-        if (self.prep_priority
+    def run_media_job(self,callback,finished):
+        if (self.foreground_waiting or self.prep_priority
                 or (self._cue_queue or self.grid_waiting) and not self._fair_source_turn('media')):return False
         return self._run_source_job('media',callback,finished)
 
@@ -1084,8 +1096,7 @@ class TagEditController(TagAssignmentIntents, QObject):
         # The assignment pump itself yields to prepared prep. Its queue
         # reservation cannot also deny the turn that releases that wait.
         reserved_prep = kind == 'prep' and self.prep_priority
-        continuation = metadata_turn or removal_turn
-        if self.assignment_reserved and not (reserved_prep or continuation or self._fair_source_turn(kind)):
+        if self.assignment_reserved and not (reserved_prep or self._fair_source_turn(kind)):
             return False
         if self.source_ack_pending and not (metadata_turn or removal_turn):
             return False
@@ -1106,11 +1117,11 @@ class TagEditController(TagAssignmentIntents, QObject):
             try:
                 finished(worker)
             finally:
+                if self._cue_queue and not self.busy and not self.state_commit_owned and not self.prep_priority:
+                    self._start_next_cue()
                 self.changed.emit()
                 if not self.busy and not self.state_commit_owned:
                     self.idle.emit()
-                    if self._cue_queue and not self.busy:
-                        self._start_next_cue()
 
         worker = _TagTask(callback, operation=kind,admitted_at=admitted_at)
         priority = QThread.LowPriority if kind in ('playlists','analysis','registration','media') else QThread.InheritPriority
@@ -1118,7 +1129,7 @@ class TagEditController(TagAssignmentIntents, QObject):
         return True
 
     def _start_next_cue(self):
-        if self.source_ack_pending or (self.assignment_reserved and not self._fair_source_turn('cues')):return
+        if self.assignment_reserved or self.source_ack_pending:return
         if self.busy or self.checking or self.admission_paused or self.state_commit_owned or self.prep_priority or self.owner.stopping:return
         if self._analysis_blocks_source():
             QTimer.singleShot(500, self, self._start_next_cue)
@@ -1204,7 +1215,9 @@ class TagEditController(TagAssignmentIntents, QObject):
             self._cue_queue.clear()
             self._ready = False
             self._probe_error = worker.error
-        if not self._cue_queue:
+        if self._cue_queue:
+            if not self.prep_priority:self._start_next_cue()
+        else:
             self._cue_aliases.clear()
         for track_id in changed_tracks:
             self.cue_changed.emit(track_id)
@@ -1214,9 +1227,7 @@ class TagEditController(TagAssignmentIntents, QObject):
             self.changed.emit()
             if worker.error:
                 self.failed.emit(worker.error)
-        self.idle.emit()
-        if self._cue_queue and not self.busy:
-            self._start_next_cue()
+            self.idle.emit()
 
     def _finish(self, worker):
         self.last_operation = self._busy_kind or 'tags'

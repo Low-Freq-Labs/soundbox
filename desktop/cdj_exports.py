@@ -22,7 +22,7 @@ from soundbox.device_operations import DeviceCommand, Phase, adapter_result
 from soundbox.export_snapshot import capture_export
 from soundbox.operation_control import CancellationReason, OperationCancelled, request_cancel
 from soundbox.export_session import ExportSession, ExportIntent, ExportAsset
-from .cdj import CdjWorker, _source_edits_error, _source_edits_pending
+from .cdj import CdjWorker, _cdj_media_guard, _require_cdj_originals, _source_edits_error, _source_edits_pending
 from .devices import device_facts, device_target_profile
 from .task_owner import TaskOwner
 from .export_session_presentation import ExportSessionPresentation
@@ -453,10 +453,11 @@ class CdjExports(QObject):
         facts=device_facts(lane.path,cached_only=True)
         request=lane.request
         profile=deepcopy(self.host.settings.get('cdj_my_settings',{}))
+        prepare_export = _cdj_media_guard(self.host)
         def prepare(cancel,progress):
             if cancel() or not self.current(request):raise OperationCancelled('CDJ capture was cancelled before preparation')
             inputs=self._materialize(ticket,groups)
-            return plan_export(inputs.library,inputs.playlists,lane.path,
+            return prepare_export(inputs, plan_export, inputs.library,inputs.playlists,lane.path,
                 token=request.identity.mount_token,volume_uuid=facts.volume_uuid,
                 titles=inputs.titles,artists=inputs.artists,art_cache=self.host.art_cache,
                 standalone=inputs.standalone,additive=True,target_role=lane.role,
@@ -477,10 +478,11 @@ class CdjExports(QObject):
         from soundbox.cdj_export import extend_export
         base=lane.latest_plan
         request=lane.request
+        prepare_export = _cdj_media_guard(self.host)
         def prepare(cancel,progress):
             if cancel() or not self.current(request):raise OperationCancelled('Source changed or addition was cancelled before preparation')
             inputs=self._materialize(ticket,groups)
-            return extend_export(base,inputs.library,inputs.playlists,
+            return prepare_export(inputs, extend_export, base, inputs.library, inputs.playlists, predecessor=base,
                 titles=inputs.titles,artists=inputs.artists,art_cache=self.host.art_cache,
                 standalone=inputs.standalone,should_cancel=cancel,on_progress=progress)
         worker=CdjWorker(prepare)
@@ -643,11 +645,12 @@ class CdjExports(QObject):
         profile = deepcopy(host.settings.get('cdj_my_settings', {}))
         lane.caption = 'Preparing CDJ export'
 
+        prepare_export = _cdj_media_guard(self.host)
         def prepare(cancel, progress):
             if not self.current(request):
                 raise OperationCancelled('USB or source changed before preparation')
             inputs = request.capture.materialize()
-            return plan_export(inputs.library, inputs.playlists, lane.path,
+            return prepare_export(inputs, plan_export, inputs.library, inputs.playlists, lane.path,
                 token=request.identity.mount_token, volume_uuid=facts.volume_uuid,
                 titles=inputs.titles, artists=inputs.artists, art_cache=host.art_cache,
                 standalone=inputs.standalone, additive=True, target_role=request.role,
@@ -709,6 +712,7 @@ class CdjExports(QObject):
             nonlocal result_snapshot
             if not self.current(request):
                 raise OperationCancelled('USB or source changed before publication')
+            _require_cdj_originals(result)
             outcome = commit(result, should_cancel=cancel, on_progress=progress)
             if self.current(request):
                 from .usb_device_view import read_native_usb_snapshot

@@ -15,8 +15,8 @@ for the package identity and verification scope.
 - Discover each user's paths and bind operations to the actual selected source.
   Provider admission controls personal integrations. Never ship user accounts,
   credentials, curation, photographs, device state or authority files.
-- Playback and ordinary export preserve original audio. Legacy conversion recovery
-  and confirmed removal have separate ownership and recovery rules.
+- Playback, import and export preserve desktop originals byte-for-byte.
+  Preserve unresolved conversion evidence without replay or cleanup.
 
 ## Canonical state
 
@@ -30,6 +30,8 @@ Those records and the manifest are inseparable.
   or installation. Backups materialize complete logical state.
 - Enforce the 64 MiB logical-state limit before replacing canonical bytes.
   Preserve legacy readable formats and existing record/digest semantics.
+  On load, validate each distinct record once. Count every reference toward
+  the logical limit and give each entry an independent copy.
 - Ordinary saves compare the actual canonical owner, generation, revision and
   selected values. Another completed writer cannot be adopted onto stale RAM.
 - Publish a worker's committed leaves into current state; unrelated preferences
@@ -70,12 +72,12 @@ laws; it does not claim every value or codec was independently observed natively
   It is not a fresh source observation or worker write proof.
 - The lock order for publication is physical source ownership, AppData permission
   mutex, then the injected canonical area lock.
-- A general locator permission represents its qualified exact-source protocol.
-  Its first durable conversion-intent digest is enrollment provenance. Every
-  subsequent operation still requires its own selection, resource and row guards.
+- Historical locator permissions can authorize explicit reconnect only.
+  Preserve their original enrollment provenance and require fresh selection,
+  resource and row guards. No new locator grants are issued.
 
 Cues, grids/manual BPM, tag assignments, tag definitions/order, playlists,
-registration, initial analysis, metadata, conversion, locators and collection
+registration, initial analysis, metadata, explicit reconnect and collection
 removal retain separate authority types and protocol restrictions.
 
 ## Source transactions and recovery
@@ -180,9 +182,14 @@ Battery Eco limits background preparation only when unplugged at 25% charge
 or less. macOS Low Power Mode separately pauses bulk preparation on battery.
 
 [Collection media](cdj-media-compatibility.md) stays byte-identical on import
-and discovery. The desktop conversion paths only reconcile previously prepared
-operations. Retain exact originals and recovery evidence for those operations.
-Device export uses its own separate copies.
+and discovery. Conversion jobs and grants are historical evidence. No worker
+may resume them or enroll a conversion or conversion locator permission.
+Device export uses separate copies and preserves audio content.
+Import refuses private stages and archives. A redirected archive prevents
+admission. When an archive directory exists, a multiply linked file on its
+volume may be an original, so import leaves it untouched without scanning the
+archive. Export checks selected file identities against historical jobs on
+the worker and repeats the comparison before publication.
 
 Cue/grid intentions retain their exact source/song/UUID/path and original order.
 Immediate previews are pending presentation, not native success. A newer gesture
@@ -192,14 +199,18 @@ be abandoned; durable intentions and recovery remain for normal restart.
 Deferred full checkpoints during prep Quit preserve the canonical prep leaf or
 absence under the checkpoint's original revision, while saving unrelated curation.
 
-Window close and Command-Q can leave validated idle analysis, conversion, import,
-playlist, tag definition, metadata and USB settings queues for restart. An unresolved prepared
-grid reserves the source writer. For the retained tempo endpoint refusal only,
-a joined worker can release that reservation after recovery and verification
-of the exact native predecessor and grid digest. This session-only observation
-does not clear the error or grant a write. Later gestures on the same track
-retain their ordered predecessor. Right-clicking the footer offers a scoped
-retry with fresh worker checks. Restart requires a new observation. Quit verifies the complete ordered
+Window close and Command-Q can leave validated idle analysis, import,
+playlist, tag definition, metadata and USB settings queues for restart. An unresolved
+prepared grid reserves the source writer. A worker may release that reservation
+for a retained tempo endpoint refusal after checking recovery, the exact native
+predecessor and the grid digest. The observation expires on restart. It cannot
+clear an error or authorize a write. Metadata dispatch stops before a reserved
+native row to preserve its prepared revision.
+If a permission check refuses a request prepared in this session before its
+first native attempt, another prep track may reach its own checks. Other
+writers remain excluded. Restored requests have no such proof. Later gestures
+on the same track retain their ordered predecessor. The worker verifies the
+request again before writing. Quit verifies the complete ordered
 queues against the current repository on a worker and rechecks source ownership,
 runtime values and active writers before closing. Unregistered metadata also
 requires a matching import and unchanged track and binding evidence. Verification
@@ -218,9 +229,9 @@ Unsaved admissions and unverifiable state still require attention.
   provenance. Partial/inconclusive results preserve native/manual/newer components.
 - Audio acquisition proves captured bytes with stable before/opened/closed/after
   identity and bounded retry. Transform/copy from that local capture.
-- Conversion preserves originals and exact native references. Locator publication
-  updates the existing record under its own protocol; it never creates duplicate
-  content rows to repair a path. A crash between the phases resumes the job.
+- Only explicit reconnect can publish a locator for a missing recording.
+  Its journal can reconcile committed or rolled-back SQL. Legacy conversion
+  journals stay intact and block conflicting work.
 - Confirmed removal binds the exact selection, native/resource state and shared
   references. Database commit and exact resource disposition remain recoverable.
 - Graveyard opens its existing confirmation from prepared selection facts before

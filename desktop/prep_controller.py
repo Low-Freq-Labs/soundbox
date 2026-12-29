@@ -55,11 +55,8 @@ class PrepEditController(QObject):
         self.quit_requested = False
         self._native_owner_not_before=0.0
         self._cue_stores=OrderedDict()
-        try:
-            if self._owned_queue_capture() is None:
-                edits.validate(self.pending)
-            self.tags.prep_priority=any(j['prepared'] is not None for j in self.pending)
-        except ValueError:self.tags.prep_priority=True
+        self.tags.prep_priority = not self._queue_valid() or any(
+            job['prepared'] is not None for job in self.pending)
         self.timer=QTimer(self); self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.pump)
         self.tags.idle.connect(self.schedule)
@@ -71,6 +68,7 @@ class PrepEditController(QObject):
         self._grid_capture_wanted = None
         self._source_attention = {}
         self._parked_endpoints = {}
+        self._unapplied_preparations = {}
         self._grid_capture_tasks.drained.connect(self._start_grid_capture)
 
     def current_grid_owner(self, tid):
@@ -222,7 +220,11 @@ class PrepEditController(QObject):
     def admission_pending(self):return self.state_lane.pending
 
     @property
-    def admission_error(self):return str(self.state_lane.failed[0][1]) if self.state_lane.failed else ''
+    def admission_error(self):
+        if not self.state_lane.failed:
+            return ''
+        error = self.state_lane.failed[0][1]
+        return str(error).strip() or type(error).__name__
 
     def drain_admissions(self):return self.state_lane.drain()
 
@@ -295,7 +297,8 @@ class PrepEditController(QObject):
             else:
                 selected=self.job(tid)
                 edits.validate([{**selected,'grid':[]}] if selected else [])
-        except ValueError as exc:return str(exc)
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            return str(exc) if isinstance(exc, ValueError) and str(exc) else 'Invalid pending prep queue'
         job=self.job(tid)
         track=self.window.lib.tracks_by_id.get(tid) if self.window.lib else None
         if job and not self._job_matches(job,self.window.lib,track):
@@ -450,15 +453,23 @@ class PrepEditController(QObject):
         quit_saves = getattr(self.window, '_quit_saves', None)
         if quit_saves is not None:
             quit_saves.requested = False
-        reason=self.reason(tid,grid=kind=='grid')
-        if reason:self.window._flash_status(reason,10);return False
+        reason = self.reason(tid, grid=kind == 'grid')
         lane = getattr(self, 'state_lane', None)
-        bulk = lane is not None and lane.enabled and lane.prepares_large_grid(tid, kind)
-        if lane is not None and lane.enabled:
-            limit = lane.capacity_reason(tid, bulk=bulk)
-            if limit:
-                self.tags.save_status.reject('Prep', limit)
-                return False
+        bulk = False
+        if not reason and lane is not None and lane.enabled:
+            bulk = lane.prepares_large_grid(tid, kind)
+            reason = lane.capacity_reason(tid, bulk=bulk)
+            if reason and kind == 'grid' and operation == 'downbeat' and not lane.pending:
+                # A Set on an existing bar start can retry the frozen head
+                # without appending an operation. Keep the normal ownership
+                # checks and no-change detection in both grid paths below.
+                job = self.job(tid)
+                if (edits.retryable_grid_endpoint(job) and type(value) is int
+                        and any(row[0] == 1 and row[1] == value for row in job['grid'])):
+                    reason = ''
+        if reason:
+            self.window._flash_status(reason, 10)
+            return False
         if bulk:
             return lane.admit_preparation(self.window.lib.tracks_by_id[tid], kind, operation, value, **cue)
         prepared = getattr(self, 'prepared_grid_selection', None)
@@ -544,6 +555,8 @@ class PrepEditController(QObject):
         start = next((index + 1 for index, job in enumerate(queue) if job['id'] == previous), 0)
         for offset in range(len(queue)):
             job = queue[(start + offset) % len(queue)]
+            if job['prepared'] is not None:
+                continue
             if job['error'] or job['track_id'] in self.errors or self._job_needs_source_attention(job):
                 continue
             yield job
@@ -561,16 +574,11 @@ class PrepEditController(QObject):
 
         accepted = self._request(tid,'grid',operation,value)
         if accepted:
-            if hasattr(getattr(self, 'tags', None), 'save_status'):
-                self.tags.save_status.accept('Prep')
             epochs = getattr(self, '_analysis_grid_epochs', {})
             self._analysis_grid_epochs = {**epochs, tid: epochs.get(tid, 0) + 1}
         return accepted
     def request_cue(self, tid, page, slot, operation, position):
-        accepted = self._request(tid,'cue',operation,page=page,slot=slot,position=position)
-        if accepted and hasattr(getattr(self, 'tags', None), 'save_status'):
-            self.tags.save_status.accept('Prep')
-        return accepted
+        return self._request(tid,'cue',operation,page=page,slot=slot,position=position)
 
     def publish_cues(self, tid):
         """Make an accepted gesture usable without any persistence/analysis work."""
@@ -649,8 +657,27 @@ class PrepEditController(QObject):
         return (owner.job_id == job['id'] and prepared == job['prepared']
                 and self._endpoint_bound(job) and self._source_job_current(owner))
 
+    def reserves_native_row(self, source, library_id, native_id):
+        # A parked tempo request still pins its complete native row revision.
+        return any((owner.source, owner.library_id, owner.native_id) == (source, library_id, native_id)
+                   for owner, _prepared in self._parked_endpoints.values())
+
+    def _permission_refused_before_apply(self, job):
+        # Never infer an untouched request from an error string or a restart.
+        proof = self._unapplied_preparations.get(job['track_id'])
+        if proof is None or job['track_id'] not in self.errors:
+            return False
+        owner, prepared, refused = proof
+        return (refused and owner.job_id == job['id'] and prepared == job['prepared']
+                and self._source_job_current(owner) and not self._job_needs_source_attention(job))
+
     def _refresh_priority(self):
         jobs = self.pending
+        if self._unapplied_preparations:
+            active = {job['track_id']: job['id'] for job in jobs if job['prepared'] is not None}
+            for tid, (owner, _, _) in tuple(self._unapplied_preparations.items()):
+                if active.get(tid) != owner.job_id or not self._source_job_current(owner):
+                    del self._unapplied_preparations[tid]
         if self._parked_endpoints:
             # Only session observations expire. Durable requests and unresolved
             # source results remain with their original owners.
@@ -661,44 +688,40 @@ class PrepEditController(QObject):
             job['prepared'] is not None and job['track_id'] not in self._parked_endpoints
             for job in jobs)
 
-    def endpoint_retry_owner(self, job):
-        if (self.busy or self.admission_pending or self.state_lane.failed
-                or self.closing or self.quit_requested or self.window._shutting_down
-                or self.window._state_maintenance or self.needs_reconciliation()
-                or not self._endpoint_bound(job)):
-            return None
-        owner = self._source_job_owner(job)
-        return owner if owner is not None and self._source_job_current(owner) else None
-
-    def _retry_queue_valid(self):
+    def _queue_valid(self):
+        queue = self.pending
         try:
             if self._owned_queue_capture() is None:
-                edits.validate(self.pending)
-        except (ValueError, TypeError, KeyError, OverflowError):
+                edits.validate(queue)
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            self._invalid_queue = (queue, str(exc) or 'Invalid pending prep queue')
             return False
+        self._invalid_queue = None
         return True
 
-    def retry_endpoint(self, owner, prepared):
-        if not self._retry_queue_valid():
-            return False
-        job = self.job(owner.track_id)
-        if (not job or job['id'] != owner.job_id or job['prepared'] != prepared
-                or not self._source_job_current(owner) or self.endpoint_retry_owner(job) is None):
-            return False
-        return self._retry_targets({owner.track_id})
+    def validation_error(self, queue):
+        # The footer can display a refusal without walking captured grid rows.
+        failure = self._invalid_queue
+        return failure[1] if failure is not None and failure[0] is queue else ''
 
-    def add_retry_actions(self, menu):
-        if not self._retry_queue_valid():
-            return
-        for job in self.pending:
-            owner = self.endpoint_retry_owner(job)
-            if owner is None:
-                continue
-            prepared = deepcopy(job['prepared'])
-            name = self.window.lib.tracks_by_id[owner.track_id].name.replace('&', '&&')
-            action = menu.addAction('Retry tempo save — ' + name)
-            action.triggered.connect(
-                lambda checked=False, capture=owner, request=prepared: self.retry_endpoint(capture, request))
+    def save_error(self):
+        """Existing status text must not hide a failed save behind routine work."""
+        queue = self.pending
+        reason = self.admission_error or self.validation_error(queue)
+        if reason:
+            return reason
+        if not isinstance(queue, list):
+            return 'Invalid pending prep queue'
+        for job in queue:
+            if (not isinstance(job, dict) or not isinstance(job.get('track_id'), str)
+                    or not isinstance(job.get('id'), str)):
+                return 'Invalid pending prep identity'
+            if self._job_needs_source_attention(job):
+                return 'Original prep result needs canonical reconciliation before retry'
+            error = self.errors.get(job['track_id']) or job.get('error')
+            if error:
+                return str(error)
+        return ''
 
     def schedule(self):
         # Lane release should wake a queued gesture on the next event turn,
@@ -712,6 +735,7 @@ class PrepEditController(QObject):
             self.tags.prep_update_status=message;self.tags.changed.emit()
 
     def _fail(self, tid, error, *, refresh=True):
+        error = str(error).strip() or "Couldn’t save prep edits"
         job=self.job(tid)
         if job and job['version']==2 and self.state_lane.enabled:
             queue=[{**j,'error':str(error)[:4096]} if j['track_id']==tid else j for j in self.pending]
@@ -893,11 +917,10 @@ class PrepEditController(QObject):
         if self.state_lane.pending:
             self.state_lane.pump();return
         if self.closing or self.quit_requested or w._shutting_down or self.busy:return
-        try:
-            if self._owned_queue_capture() is None:
-                edits.validate(self.pending)
-        except ValueError as exc:
-            self.tags.prep_priority=True;self._status(str(exc));return
+        if not self._queue_valid():
+            self.tags.prep_priority = True
+            self._status(self.validation_error(self.pending))
+            return
         self._refresh_priority()
         if not self.pending:
             if self.admission_error:
@@ -905,14 +928,14 @@ class PrepEditController(QObject):
             self._status('');self.window._finish_edit_status(quiet=True);return
         if self.retry(obsolete_version_only=True):
             return
-        if self.tags.prep_priority:
-            # Unknown outcomes stay exclusive. Only a fresh pre-write
-            # observation can release an endpoint refusal for this session.
-            selected = next(j for j in self.pending if j['prepared'] is not None and not self._parked(j))
-            if self._job_needs_source_attention(selected) or selected['track_id'] in self.errors:
-                return
-        else:
+        # A permission refusal can yield within prep without giving another
+        # domain the source lane. A possible native result still owns it.
+        selected = next((j for j in self.pending if j['prepared'] is not None
+                         and not self._parked(j) and not self._permission_refused_before_apply(j)), None)
+        if selected is None:
             selected = next(self._prep_candidates(), None)
+        elif self._job_needs_source_attention(selected) or selected['track_id'] in self.errors:
+            return
         if selected is None:return
         owned_capture = (self._owned_queue_capture()
             if (type(selected['version']) is int and selected['version'] == 2 and selected['native_ready']
@@ -1089,6 +1112,7 @@ class PrepEditController(QObject):
             return result
         def completed(worker):
             self.busy=False
+            preparation = self._unapplied_preparations.pop(tid, None)
             if owned_capture is not None and (source_owner is None
                     or not self._source_job_current(source_owner)
                     or not grid_admission.capture_current(owned_capture)
@@ -1110,10 +1134,13 @@ class PrepEditController(QObject):
                 self._fail(tid, worker.error)
                 return
             result=worker.result
+            if preparation is not None and (result.get('waiting') or result.get('permission_attention')):
+                owner, prepared, _ = preparation
+                self._unapplied_preparations[tid] = (owner, prepared, bool(result.get('permission_attention')))
             if result.get('permission_attention'):
                 self.errors[tid] = 'Saved library changed; reload before retrying prep edits'
-                self.timer.stop()
                 self._status(self.errors[tid])
+                self.schedule()
                 return
             if result.get('waiting'):
                 self._native_owner_not_before=time.monotonic()+2.0
@@ -1145,7 +1172,9 @@ class PrepEditController(QObject):
                 def native_saved(_ack):
                     self.busy = False
                     self._refresh_priority()
-                    if kind == 'completed':
+                    if kind == 'prepared':
+                        self._unapplied_preparations[tid] = (source_owner, deepcopy(result['prepared']), False)
+                    else:
                         self.state_lane.acknowledge(job['id'], op['id'])
                         fresh = w.lib.tracks_by_id[tid]
                         w.lib.tracks_by_id[tid] = replace(fresh, bpm=f"{result['row']['BPM']/100:.2f}", **result['cue_fields'])
@@ -1221,7 +1250,7 @@ class PrepEditController(QObject):
             self.busy = False
             self.timer.start(2000)
             return
-        # A busy owner, delayed ACK or refused worker cannot consume a turn.
+        # Admission consumes the turn even if Qt later reports a launch failure.
         self._last_offered_job = selected['id']
         self._status('Updating beatgrid…' if operation_kind == 'grid' else 'Updating cue…')
 

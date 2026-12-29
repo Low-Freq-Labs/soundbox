@@ -5,7 +5,6 @@ real copied-source observer; a substituted synthetic schema is explicitly not
 native qualification, native SQL acceptance or a transferred personal grant.
 """
 from dataclasses import replace
-from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -32,7 +31,6 @@ from soundbox.rekordbox_cue_store import CueLibraryAuthority, load_cue_authority
 from soundbox.rekordbox_grid_store import GridLibraryAuthority, load_grid_authority
 from soundbox.rekordbox_playlist_store import PlaylistAuthority, load_authority as load_playlist_authority
 from soundbox.rekordbox_write import WriteProofError
-from soundbox.rekordbox_write import _connect
 from soundbox.state_repository import StateChangedError, StateRepository
 from tests import test_metadata_permission_repository as repository_fixture
 from tests import test_metadata_save_admission as encrypted_fixture
@@ -291,6 +289,20 @@ class NativeDomainRepository(unittest.TestCase):
         self.assertEqual(self.load(authority), authority)
         self.case.assert_state_unchanged()
 
+    def test_mixed_publication_refused_before_creating_any_slot(self):
+        cues = self.authority()
+        common = dict(database=cues.database, library_id=cues.library_id, schema_sha256=cues.schema_sha256)
+        for domain, old in (
+            ('conversion', conversion.ConversionAuthority(**common, accepted=True, accepted_reference_sha256='a' * 64)),
+            ('locator', locator.LocatorAuthority(**common, authorization_sha256='b' * 64, track_ids=('1',))),
+        ):
+            with self.subTest(domain=domain):
+                slots = (self.capture(cues), self.capture(old, domain))
+                with self.assertRaisesRegex(WriteProofError, 'retired'):
+                    repository.publish_slots(slots, (cues, old), area=self.area, guard=lambda: None)
+                self.assertFalse((self.data / repository.NAMESPACE).exists())
+        self.case.assert_state_unchanged()
+
     def test_all_fifteen_original_authority_wires_and_narrow_flags_survive_scoped_loaders(self):
         common = dict(database=str(self.source), library_id='generated-DBID',
                       schema_sha256=catalog.SCHEMA_SHA256)
@@ -319,11 +331,30 @@ class NativeDomainRepository(unittest.TestCase):
             'metadata': (metadata.MetadataAuthority(**accepted, profile=metadata.ALBUM_PROFILE), metadata.load_authority),
             'removal': (removal.RemovalAuthority(**reference), removal.load_authority),
         }
-        self.assertEqual(set(catalog.DOMAINS), set(expected))
+        historical = {'conversion', 'locator'}
+        self.assertEqual(set(catalog.DOMAINS), set(expected) - historical)
         for domain, (authority, loader) in expected.items():
             with self.subTest(domain=domain):
                 raw = catalog.encode_authority(domain, authority)
                 self.assertEqual(catalog.decode_authority(domain, raw), authority)
+                if domain in historical:
+                    from desktop.native_permissions import has_legacy_authority
+                    # Read both original wire formats without issuing a grant.
+                    legacy = self.legacy(authority, domain)
+                    self.assertEqual(loader(legacy, self.source, authority.library_id), authority)
+                    slot = self.capture(authority, domain)
+                    for directory in (item.path for item in slot.directories[1:]):
+                        directory.mkdir(mode=0o700, exist_ok=True)
+                    slot.payload.path.write_bytes(raw)
+                    slot.descriptor.path.write_bytes(catalog._encode(repository._scope_value(slot, authority, raw)))
+                    for path in (slot.payload.path, slot.descriptor.path):
+                        path.chmod(0o600)
+                    self.assertEqual(loader(legacy, self.source, authority.library_id), authority)
+                    self.assertEqual(self.capture(authority, domain).payload.raw, raw)
+                    lib = SimpleNamespace(source=self.source, source_library_id=authority.library_id)
+                    self.assertFalse(has_legacy_authority(SimpleNamespace(data_root=self.data), lib, domain))
+                    self.assertEqual(legacy.read_bytes(), raw + b'\n')
+                    continue
                 slot = self.publish(authority, domain)
                 legacy_path = self.data / catalog.domain_definition(domain)[0]
                 self.assertFalse(legacy_path.exists())
@@ -490,24 +521,7 @@ class NativeDomainAdmission(unittest.TestCase):
         retained.rename(source)
         self.case.assert_unchanged()
 
-    def locator_fixture(self):
-        identity = '3b494310-dc8c-4c13-bec5-a63e84d21907'
-        connection = _connect(self.case.source)
-        try:
-            connection.execute('ALTER TABLE djmdContent ADD COLUMN UUID TEXT')
-            connection.execute('UPDATE djmdContent SET UUID=? WHERE ID=?', (identity, '1'))
-            self.case.synthetic_schema = tags._schema(connection)
-        finally:
-            connection.close()
-        self.case.original_source = self.case.source_files()
-        path = self.case.root / 'Alex café' / 'Music' / 'Generated source.flac'
-        return dict(source=str(self.case.source), library_id='fixture-A',
-            operation_id='26630509-8bc9-4467-a86c-b9e022b9d23e', path=str(path),
-            target=str(path.with_suffix('.wav')), native=[dict(id='1', uuid=identity)])
-
-    def test_all_fifteen_first_intents_bind_only_own_domain_and_locator_has_source_protocol_scope(self):
-        scope = self.locator_fixture()
-        issued = {}
+    def test_all_active_domains_bind_only_own_authority(self):
         with self.qualification():
             observed = self.observe(catalog.DOMAINS)
             self.assertTrue(all(item.state == 'absent' for item in observed.domains))
@@ -515,7 +529,7 @@ class NativeDomainAdmission(unittest.TestCase):
             for domain in catalog.DOMAINS:
                 with self.subTest(domain=domain):
                     before = self.inventory()
-                    authority, = self.prepare((domain,), **({'locator_scope': scope} if domain == 'locator' else {}))
+                    authority, = self.prepare((domain,))
                     self.assertEqual((authority.database, authority.library_id, authority.schema_sha256,
                                       authority.application_version),
                         (str(self.case.source), 'fixture-A', self.case.synthetic_schema, catalog.APPLICATION_VERSION))
@@ -523,37 +537,27 @@ class NativeDomainAdmission(unittest.TestCase):
                     self.assertEqual(repository.authority_from_slot(slot), authority)
                     for name, raw in before.items():
                         self.assertEqual((self.case.data / name).read_bytes(), raw)
-                    issued[domain] = authority
             self.assertEqual({p.parent.name for p in self.case.data.rglob('authority.json')}, set(catalog.DOMAINS))
-            locator_authority = issued['locator']
-            self.assertEqual(locator_authority.track_ids, ())
-            self.assertIn(locator_authority.native_reference_sha256, catalog.qualification_for('locator').native_witnesses)
-            facts = observed.facts
-            self.assertEqual(locator_authority.authorization_sha256, catalog.locator_scope_digest(scope, facts))
-            # Root explicitly qualified the source-wide existing protocol. The
-            # first intent is provenance, not a claim that this digest limits
-            # future IDs/paths; existing operation/CAS guards still own those.
-            next_scope = deepcopy(scope)
-            next_scope['operation_id'] = '725cafaf-610e-40fc-87e0-bceff2122ab9'
-            self.assertEqual(self.prepare(('locator',), locator_scope=next_scope), (locator_authority,))
         self.case.assert_unchanged()
 
-    def test_locator_requires_valid_first_intent_and_fresh_actual_native_uuid(self):
-        scope = self.locator_fixture()
-        malformed = []
-        for key, value in (('library_id', 'foreign'), ('operation_id', 'not-a-uuid'),
-                           ('native', []), ('target', scope['path'])):
-            changed = deepcopy(scope)
-            changed[key] = value
-            malformed.append(changed)
-        wrong_uuid = deepcopy(scope)
-        wrong_uuid['native'][0]['uuid'] = '725cafaf-610e-40fc-87e0-bceff2122ab9'
-        malformed.extend((wrong_uuid, None))
+    def test_retired_domains_refused_before_source_or_partial_publication(self):
+        before = self.inventory()
         with self.qualification():
-            for index, value in enumerate(malformed):
-                with self.subTest(index=index), self.assertRaises(WriteProofError):
-                    self.prepare(('locator',), locator_scope=value)
-                self.assertFalse(list(self.case.data.rglob('authority.json')))
+            candidate = self.observe(('cues',))
+            facts = candidate.facts
+            for domain in ('conversion', 'locator'):
+                with self.subTest(domain=domain):
+                    with self.assertRaisesRegex(WriteProofError, 'retired'):
+                        catalog.issue_authority(domain, facts, observed_version=catalog.APPLICATION_VERSION)
+                    stale = replace(candidate, domains=(replace(candidate.domains[0], domain=domain),))
+                    with self.assertRaisesRegex(WriteProofError, 'retired'):
+                        admission.refresh_native_permissions(self.case.data, stale)
+                    with mock.patch.object(admission, 'metadata_source_owner') as owner:
+                        for call in (self.observe, self.prepare):
+                            with self.assertRaisesRegex(WriteProofError, 'retired'):
+                                call(('cues', domain))
+                        owner.assert_not_called()
+        self.assertEqual(self.inventory(), before)
         self.case.assert_unchanged()
 
 
@@ -576,11 +580,38 @@ class NativeDomainCanonicalIntent(unittest.TestCase):
     def capture(self):
         return self.bridge.capture_intent(self.tags, self.lib, ('cues',), self.values)
 
+    def test_historical_grant_cannot_skip_intent_checks(self):
+        authority = conversion.ConversionAuthority(database=str(self.lib.source),
+            library_id=self.lib.source_library_id, schema_sha256=catalog.SCHEMA_SHA256,
+            accepted=True, accepted_reference_sha256='a' * 64)
+        self.assertFalse(self.bridge.has_legacy_authority(self.tags, self.lib, 'conversion'))
+        legacy = self.case.data / catalog.domain_definition('conversion')[0]
+        raw = catalog.encode_authority('conversion', authority)
+        legacy.write_bytes(raw)
+        legacy.chmod(0o600)
+        self.assertEqual(conversion.load_authority(legacy, self.lib.source, self.lib.source_library_id), authority)
+        self.assertTrue(self.bridge.has_legacy_authority(self.tags, self.lib, 'conversion'))
+        foreign = SimpleNamespace(source=self.case.source_b, source_library_id=self.lib.source_library_id)
+        self.assertFalse(self.bridge.has_legacy_authority(self.tags, foreign, 'conversion'))
+        self.assertTrue(self.bridge.requires_intent(self.tags, self.lib, 'conversion'))
+        with self.assertRaisesRegex(WriteProofError, 'retired'):
+            self.bridge.capture_intent(self.tags, self.lib, ('conversion', 'locator'), self.values)
+        self.assertEqual(legacy.read_bytes(), raw)
+        self.assertFalse(list(self.case.data.rglob('authority.json')))
+        self.case.assert_state_unchanged()
+
+    def test_retired_intent_rejected_before_filtering_existing_grants(self):
+        for domains in (('conversion',), ('locator',), ('cues', 'conversion', 'locator')):
+            with self.subTest(domains=domains), mock.patch.object(repository, 'capture_slot') as capture:
+                with self.assertRaisesRegex(WriteProofError, 'retired'):
+                    self.bridge.capture_intent(self.tags, self.lib, domains, self.values)
+                capture.assert_not_called()
+
     def test_exact_saved_intent_uses_fresh_proof_at_every_publication_guard(self):
         prepare = self.capture()
         self.values[('settings', 'retained')] = 'caller mutated after capture'
         calls = []
-        def publisher(root, source, library_id, domains, *, area, guard, locator_scope):
+        def publisher(root, source, library_id, domains, *, area, guard):
             self.assertEqual((root, source, library_id, domains, area),
                 (self.case.data, self.case.source_a, 'generated-DBID', ('cues',), self.repository.area))
             guard()

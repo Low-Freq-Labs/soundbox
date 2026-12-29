@@ -354,7 +354,7 @@ class RemovalController(QObject):
         return ''
 
     def independent_targets(self, targets):
-        """Only queued reviews can yield to unrelated analysis or conversion."""
+        """Only queued reviews can yield to unrelated analysis."""
         from unicodedata import normalize
         from .source_jobs import conversion_paths
         w = self.window

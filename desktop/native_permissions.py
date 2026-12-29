@@ -32,13 +32,18 @@ def reason(tags, domain, capability=None):
     return ''
 
 
-def requires_intent(tags, lib, domain):
-    """New scoped grants keep canonical intent proof on later operations too."""
+def has_legacy_authority(tags, lib, domain):
+    """Read existing library-wide eligibility without granting new permissions."""
     try:
         slot = permissions.capture_slot(Path(tags.data_root).resolve(), lib.source, lib.source_library_id, domain)
-        return slot.scoped_precedence or permissions.authority_from_slot(slot) is None
+        return not slot.scoped_precedence and permissions.authority_from_slot(slot) is not None
     except (OSError, ValueError, TypeError, WriteProofError):
-        return True  # The worker reports an unsafe slot; presentation grants nothing.
+        return False
+
+
+def requires_intent(tags, lib, domain):
+    """An old grant cannot bypass admission for a retired operation."""
+    return domain not in catalog.DOMAINS or not has_legacy_authority(tags, lib, domain)
 
 
 def capture_attention(window, message):
@@ -59,7 +64,7 @@ def attention_reason(window, attention):
     return message
 
 
-def capture_intent(tags, lib, domains, selected_values, *, locator_scope=None):
+def capture_intent(tags, lib, domains, selected_values):
     """Capture on the GUI owner; invoke the result only in its source worker."""
     owner = tags._tag_intent_owner
     repository = getattr(owner, '_state_repository', None)
@@ -72,10 +77,9 @@ def capture_intent(tags, lib, domains, selected_values, *, locator_scope=None):
     area_generation = area.generation
     permission_epoch = tags.metadata_permission_epoch
     expected = deepcopy(selected_values)
-    scope = deepcopy(locator_scope)
     domains = tuple(domains)
     for domain in domains:
-        catalog.domain_definition(domain)
+        catalog.require_active_domain(domain)
 
     def guard():
         current = tags.lib
@@ -101,7 +105,7 @@ def capture_intent(tags, lib, domains, selected_values, *, locator_scope=None):
         if not missing:
             return ()
         result = prepare_native_permissions(tags.data_root, lib.source,
-            lib.source_library_id, missing, area=area, guard=guard, locator_scope=scope)
+            lib.source_library_id, missing, area=area, guard=guard)
         guard()
         return result
 

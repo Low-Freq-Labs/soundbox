@@ -140,6 +140,10 @@ mod tests {
         std::fs::create_dir(&output).unwrap();
         let options = rbl_export::ExportOptions { defaults: Some(&profile), sync: Some(&source), ..Default::default() };
         rbl_export::export_with_options(&output, &request.tracks, &[], &[], &options, &mut |_| {}).unwrap();
+        for name in rbl_export::MY_SETTINGS_FILES {
+            assert!(!output.join("PIONEER").join(name).try_exists().unwrap(),
+                    "Unexpected host profile in generated export: {name}");
+        }
         complete_metadata(&output, &request).unwrap();
         let db = rbl_onelibrary::ExportLibrary::open_read_only(&output.join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
         let row: (i64,i64,i64) = db.connection().query_row("SELECT contentLink,cueUpdateCount,masterContentId FROM content", [],

@@ -134,6 +134,25 @@ class AnalysisPriorityMixin:
         self._analysis_source_turn = (str(self.lib.source), self.lib.source_library_id)
         AnalysisPriorityMixin._offer_library_turn(self, ordinary=False)
 
+    def _connect_library_turns(self):
+        from .task_owner import DeferredCall
+
+        # A release emits changed before idle. Queue ahead of individual
+        # changed listeners, but offer work only after a real idle signal.
+        self._library_released = False
+        self._library_turn_wakeup = DeferredCall(self._deliver_library_turn, self)
+        self.tag_controller.changed.connect(self._library_turn_wakeup.schedule)
+        self.tag_controller.idle.connect(self._queue_library_turn)
+
+    def _queue_library_turn(self):
+        self._library_released = True
+        self._library_turn_wakeup.schedule()
+
+    def _deliver_library_turn(self):
+        if self._library_released:
+            self._library_released = False
+            self._offer_idle_library_turn()
+
     def _offer_idle_library_turn(self):
         """Offer joined lane releases to waiting domains in rotating order."""
         tags = self.tag_controller
@@ -163,8 +182,7 @@ class AnalysisPriorityMixin:
                    ('metadata', getattr(self, 'metadata_controller', None), 'pump'),
                    ('registration', getattr(self, 'shared_import_controller', None), 'pump'),
                    ('analysis', getattr(self, 'native_analysis_controller', None), 'pump'),
-                   ('removal', getattr(self, 'removal_controller', None), 'pump'),
-                   ('media', getattr(self, 'media_controller', None), 'pump'))
+                   ('removal', getattr(self, 'removal_controller', None), 'pump'))
         # Both release paths share one cursor and the same domain order.
         # Timer-only admissions can lose every idle interval to a source pump.
         prep = getattr(self, 'prep_controller', None)
@@ -190,7 +208,7 @@ class AnalysisPriorityMixin:
                     if not tags.grid_waiting:
                         continue
                 elif kind == 'removal':
-                    if controller is None or not controller.pending_delete_ids:
+                    if not tags.foreground_waiting:
                         continue
                 elif not getattr(controller, 'pending', None):
                     continue
@@ -198,8 +216,10 @@ class AnalysisPriorityMixin:
                 # A durable row is not necessarily scheduled. Let the domain
                 # withdraw its wakeup or pause delivery without losing its place.
                 timer = getattr(controller, 'timer', None)
-                if timer is not None and (timer.signalsBlocked() or not timer.isActive()):
-                    continue
+                if timer is not None:
+                    wakeup = getattr(controller, '_pump_wakeup', None)
+                    if timer.signalsBlocked() or not (timer.isActive() or wakeup and wakeup.pending):
+                        continue
             pump = getattr(controller, method, None)
             tags._analysis_fair_kind = kind
             try:
