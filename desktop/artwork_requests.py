@@ -132,17 +132,19 @@ class ArtworkRequests(TaskOwner):
                         and any(self.latest.get(r.track_id) is r.token for r in settled)):
                     window._flash_status('Artwork target changed; choose the image again', 8)
             finally:
-                self.requests.pop(finished, None)
-                for request in settled:
+                # A modal failure can dispatch a cache handoff during publication.
+                # Release this worker's current tokens, leaving newer choices intact.
+                for request in self.requests.pop(finished, ()):
                     request.cache.release_manual(request.track_id, request.token)
                     if self.latest.get(request.track_id) is request.token:
                         self.latest.pop(request.track_id)
                 window._finish_oneshot(finished, owned=True)
                 self.changed.emit()
 
-        self.adopt(worker, retired)
         window._oneshots = [*getattr(window, '_oneshots', ()), worker]
-        worker.start()
+        # True transfers ownership. Even a launch refusal completes through
+        # retired with an exception, so the caller must not settle it twice.
+        super().start(worker, retired)
         return True
 
     def manual_pending(self, track_id=None):

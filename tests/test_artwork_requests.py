@@ -79,6 +79,126 @@ class ArtworkRequestOwnership(unittest.TestCase):
         self.assertTrue(entered.wait(1))
         return self.window._oneshots[-1]
 
+    def refuse_request(self, action):
+        owner = self.window._art_requests
+        with mock.patch.object(_OneShotArt, 'start', side_effect=RuntimeError('launch refused')) as start:
+            try:
+                action()
+                start.assert_called_once()
+            except RuntimeError:
+                # Retire any orphan if the old split launch path returns.
+                self.window._shutting_down = True
+                for worker in tuple(owner._workers):
+                    if not worker.isRunning() and not worker.isFinished():
+                        owner._retire_worker(worker)
+                raise
+
+    def assert_released(self):
+        w = self.window
+        self.assertFalse(w._art_requests.latest)
+        self.assertFalse(w._art_requests.requests)
+        self.assertFalse(w._oneshots)
+        for tid in ('chosen', 'other'):
+            self.assertFalse(w.art_cache._manual_reserved(tid))
+
+    def test_refused_manual_request_releases_reservation_and_permits_retry(self):
+        w = self.window
+        with mock.patch('desktop.app.QMessageBox.warning') as warning:
+            self.refuse_request(lambda: w._run_oneshot('chosen', mock.Mock(), local=True))
+            self.settle()
+        warning.assert_called_once()
+        self.assert_released()
+        self.assertEqual(w.art_cache.cover_snapshot('chosen').data, self.old)
+        self.assertFalse(w.art_cache.has_review_undo('chosen'))
+        w._run_oneshot('chosen', lambda: picture('green'), local=True)
+        self.settle()
+        self.assertEqual(w.art_cache.cover_snapshot('chosen').data, artencode.ensure_device_safe(picture('green').data))
+
+    def test_refused_catalog_request_completes_once_without_changing_either_cover(self):
+        w = self.window
+        action = dict(kind='file', artist='Artist', tids=['chosen', 'other'], path=str(self.root / 'unused.png'))
+        done = mock.Mock()
+        with mock.patch('desktop.app.QMessageBox.warning') as warning:
+            self.refuse_request(lambda: w._apply_catalog_action(action, done))
+            self.settle()
+        warning.assert_called_once()
+        done.assert_called_once_with(False, None)
+        self.assert_released()
+        self.assertEqual(w.art_cache.cover_snapshot('chosen').data, self.old)
+        self.assertIsNone(w.art_cache.canonical_image_path('other'))
+
+    def refresh_unrelated_library(self):
+        w = self.window
+        previous = w.art_cache
+        added = Track('added', 'New', 'Artist', 'file:///synthetic/added.wav')
+        w.lib = replace(w.lib, tracks_by_id={**w.lib.tracks_by_id, 'added': added})
+        current = previous.for_library(w.lib)
+        w._art_requests.handoff_cache(previous, current)
+        previous.retire()
+        w.art_cache = current
+
+    def test_refused_local_image_releases_handed_off_cache_for_auto_fill(self):
+        w = self.window
+        w.art_cache = w.art_cache.for_library(w.lib)
+        with mock.patch('desktop.app.QMessageBox.warning',
+                        side_effect=lambda *_: self.refresh_unrelated_library()) as warning:
+            self.refuse_request(lambda: w._run_oneshot('other', mock.Mock(), local=True))
+            self.settle()
+        warning.assert_called_once()
+        self.assertTrue(w.art_cache.store_auto_if_unfetched('other', picture('green')))
+        self.assert_released()
+
+    def test_refused_catalog_handoff_releases_only_its_own_reservations(self):
+        w = self.window
+        w.art_cache = w.art_cache.for_library(w.lib)
+        action = dict(kind='file', artist='Artist', tids=['chosen', 'other'], path=str(self.root / 'unused.png'))
+        done = mock.Mock()
+
+        def warning(*_):
+            self.refresh_unrelated_library()
+            self.held(tid='chosen')
+
+        with mock.patch('desktop.app.QMessageBox.warning', side_effect=warning) as report:
+            self.refuse_request(lambda: w._apply_catalog_action(action, done))
+            QCoreApplication.processEvents()
+            report.assert_called_once()
+            done.assert_called_once_with(False, None)
+            self.assertTrue(w.art_cache._manual_reserved('chosen'))
+            self.assertFalse(w.art_cache.store_auto_if_unfetched('chosen', picture('green')))
+            self.assertTrue(w.art_cache.store_auto_if_unfetched('other', picture('green')))
+            self.release.set()
+            self.settle()
+        self.assert_released()
+        self.assertEqual(w.art_cache.cover_snapshot('chosen').data, artencode.ensure_device_safe(picture('blue').data))
+
+    def test_refused_request_cannot_release_newer_selection(self):
+        w = self.window
+        with mock.patch('desktop.app.QMessageBox.warning') as warning:
+            self.refuse_request(lambda: w._run_oneshot('chosen', mock.Mock(), local=True))
+            self.held()
+            QCoreApplication.processEvents()
+            self.assertTrue(w.art_cache._manual_reserved('chosen'))
+            self.assertTrue(w._art_requests.manual_pending('chosen'))
+            self.release.set()
+            self.settle()
+        warning.assert_not_called()
+        self.assert_released()
+        self.assertEqual(w.art_cache.cover_snapshot('chosen').data, artencode.ensure_device_safe(picture('blue').data))
+
+    def test_refused_picker_search_keeps_local_selection_available(self):
+        from desktop.artpicker import ArtPickerDialog, _CandidateSearch
+        with mock.patch.object(_CandidateSearch, 'start', side_effect=RuntimeError('launch refused')):
+            dialog = ArtPickerDialog('Artist', 'Title', provider=mock.Mock())
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(dialog.shutdown)
+        self.assertIn('could not start', dialog.status.text())
+        path = str(self.root / 'chosen.png')
+        with mock.patch('desktop.artpicker.QFileDialog.getOpenFileName', return_value=(path, '')):
+            dialog._use_file()
+        dialog.shutdown()
+        self.assertEqual(dialog.choice, {'kind': 'file', 'path': path})
+        self.assertEqual(dialog._tasks.pending, 0)
+
     def test_local_picker_reads_and_normalizes_on_worker_then_joins_before_publication(self):
         w = self.window;payload = picture('blue');path = self.root / 'selected.png'
         provider_scope=mock.Mock(side_effect=AssertionError('Local image used an online provider'))
