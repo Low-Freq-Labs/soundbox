@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+from threading import Event
 import time
 
 from PySide6.QtCore import QObject, QTimer
@@ -56,6 +57,7 @@ class CdjRequest:
     native_uuids: dict
     capture: object = None
     volume_uuid: str = ''
+    destination_failed: Event = field(default_factory=Event, compare=False, repr=False)
 
 
 @dataclass
@@ -483,17 +485,30 @@ class CdjExports(QObject):
 
     def _extend(self,lane,ticket,groups):
         from soundbox.cdj_export import extend_export
-        base=lane.latest_plan
-        request=lane.request
+        from soundbox.device_staging import destination_write_failed
+
+        base = lane.latest_plan
+        request = lane.request
+        stop = lane.state.cancellation
         prepare_export = _cdj_media_guard(self.host)
-        def prepare(cancel,progress):
-            if cancel() or not self.current(request):raise OperationCancelled('Source changed or addition was cancelled before preparation')
-            inputs=self._materialize(ticket,groups)
-            return prepare_export(inputs, extend_export, base, inputs.library, inputs.playlists, predecessor=base,
-                titles=inputs.titles,artists=inputs.artists,art_cache=self.host.art_cache,
-                standalone=inputs.standalone,should_cancel=cancel,on_progress=progress)
-        worker=CdjWorker(prepare)
-        worker.stop=lane.state.cancellation
+
+        def prepare(cancel, progress):
+            try:
+                if cancel() or not self.current(request):
+                    raise OperationCancelled('Source changed or addition was cancelled before preparation')
+                inputs = self._materialize(ticket, groups)
+                return prepare_export(inputs, extend_export, base, inputs.library, inputs.playlists,
+                    predecessor=base, titles=inputs.titles, artists=inputs.artists, art_cache=self.host.art_cache,
+                    standalone=inputs.standalone, should_cancel=cancel, on_progress=progress)
+            except Exception as error:
+                if destination_write_failed(error):
+                    # The publisher can reach rollback before Qt delivers the joined result.
+                    request.destination_failed.set()
+                    request_cancel(stop, CancellationReason.FAILURE)
+                raise
+
+        worker = CdjWorker(prepare)
+        worker.stop = stop
         lane.delta_worker=worker
         lane.delta_base=base
         def retired(captured):
@@ -502,7 +517,10 @@ class CdjExports(QObject):
             lane.delta_base=None
             lane.delta_ticket=None
             result=captured.result
-            if lane.pending_terminal is not None or not self.current(request) or lane.state.cancellation.is_set():
+            if isinstance(result, Exception) and destination_write_failed(result):
+                suspend_cdj_failure(self.host, request.identity, result)
+                lane.session.reject_delta(ticket, result)
+            elif lane.pending_terminal is not None or not self.current(request) or lane.state.cancellation.is_set():
                 close=getattr(result,'close',None)
                 if close is not None:close()
             elif isinstance(result,Exception):
@@ -720,8 +738,9 @@ class CdjExports(QObject):
             if not self.current(request):
                 raise OperationCancelled('USB or source changed before publication')
             _require_cdj_originals(result)
-            outcome = commit(result, should_cancel=cancel, on_progress=progress)
-            if self.current(request):
+            outcome = commit(result, should_cancel=cancel, on_progress=progress,
+                             destination_failed=request.destination_failed.is_set)
+            if not request.destination_failed.is_set() and self.current(request):
                 from .usb_device_view import read_native_usb_snapshot
                 try:
                     result_snapshot = read_native_usb_snapshot(lane.path, request.identity.mount_token, facts)

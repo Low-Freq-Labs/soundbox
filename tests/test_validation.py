@@ -80,6 +80,37 @@ class ActualExecutionEvidence(unittest.TestCase):
                     unhandled_errors=[],
                     case_timings=[dict(id=identity, seconds=.1) for identity in ids])
 
+    def test_verification_checks_the_report_bound_to_the_receipt(self):
+        with tempfile.TemporaryDirectory() as area:
+            directory = Path(area)
+            receipt = directory / 'release.json'
+            phase = directory / 'offscreen.json'
+            stale = dict(self.report(), run_id='old')
+            phase.write_text(json.dumps(stale))
+            (directory / 'native.json').write_text('{}')
+            snapshot = dict(repository={}, environment={})
+            receipt.write_text(json.dumps(dict(
+                status='passed', version=1, render=True, run_id='current',
+                inputs=snapshot, artifacts={}, fixtures={},
+                report_digests={'offscreen': validation_inputs.digest(stale), 'native': 'invalid'})))
+            digest = validation_inputs.digest
+
+            def replace_after_digest(report):
+                result = digest(report)
+                phase.write_text(json.dumps(self.report()))
+                return result
+
+            with mock.patch.object(validation, 'DIRECTORY', directory), \
+                    mock.patch.object(validation, 'RECEIPT', receipt), \
+                    mock.patch.object(validation, 'artifact_inputs', return_value={}), \
+                    mock.patch.object(validation_inputs, 'capture', return_value=snapshot), \
+                    mock.patch.object(validation_inputs, 'fixture_inputs', return_value={}):
+                with mock.patch.object(validation_inputs, 'digest', side_effect=replace_after_digest):
+                    with self.assertRaisesRegex(ValueError, 'stale or failed actual execution: offscreen'):
+                        validation.verify_current()
+                with self.assertRaisesRegex(ValueError, 'Test report changed: offscreen'):
+                    validation.verify_current()
+
     def test_saved_summary_cannot_overstate_execution_or_lose_required_journeys(self):
         reports = [self.report()]
         rows = [dict(name='journey', selectors={'test_example': reports[0]['executed']})]

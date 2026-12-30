@@ -340,6 +340,54 @@ class ExpandableCdjController(unittest.TestCase):
         self.assertEqual(len(next(row for row in native.playlists if row.title == 'Overlap').entries), 4)
         self.assertEqual({row.source_id for row in native.songs}, {'17', '18', '19'})
 
+    def test_addition_destination_failure_stops_copy_and_keeps_recovery(self):
+        self.hold_base_commit()
+        self._fail_addition_before_gui_join()
+
+    def test_addition_failure_during_catalog_readback_keeps_manifest_unpublished(self):
+        verify = tx._verify_published
+
+        def hold_catalog(session, relative, expected):
+            result = verify(session, relative, expected)
+            if relative == tx.DATABASE_FILES[-1]:
+                self.entered.set()
+                if not self.release.wait(15):
+                    raise AssertionError('Catalog readback was not released')
+            return result
+
+        with mock.patch.object(tx, '_verify_published', side_effect=hold_catalog):
+            self._fail_addition_before_gui_join()
+
+    def _fail_addition_before_gui_join(self):
+        import errno
+        from soundbox.device_staging import DestinationWriteError
+
+        failure = DestinationWriteError(errno.EIO, 'USB read failed')
+        path = str(self.case.target)
+        self.assertTrue(self.controller.enqueue(path, [self.case.playlist]))
+        self.until(self.entered.is_set)
+        lane = self.controller.lanes[self.key]
+        identity = lane.request.identity
+        session = lane.session
+        with mock.patch.object(cdj_export, 'extend_export', side_effect=failure), \
+                mock.patch.object(tx, 'recover', wraps=tx.recover) as recover:
+            self.assertTrue(self.controller.enqueue(path, [self.collection]))
+            self.controller.kick()
+            # Hold GUI retirement until both workers have returned.
+            self.assertTrue(lane.delta_worker.wait(5000))
+            self.assertTrue(lane.state.cancellation.is_set())
+            self.release.set()
+            self.assertTrue(lane.worker.wait(5000))
+            self.until(lambda: lane.request is None and not self.controller.tasks.pending)
+            recover.assert_not_called()
+        self.assertIn('reconnect', lane.caption)
+        self.assertEqual(vars(self.host).get('_cdj_write_failures'), {path: identity})
+        self.assertTrue((self.case.target / tx.JOURNAL).is_file())
+        self.assertFalse((self.case.target / tx.MANIFEST).exists())
+        self.assertEqual(len(session.intents), 2)
+        self.assertIn(str(failure), session.snapshot().errors)
+        self.assertFalse(self.host._device_coordinator.owned(path))
+
     def test_failed_addition_reports_attention_after_base_success_without_stopping_copy(self):
         self.hold_base_commit()
         self.assertTrue(self.controller.enqueue(str(self.case.target),[self.case.playlist]))

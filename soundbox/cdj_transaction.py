@@ -540,17 +540,17 @@ def _check_baseline(session, change, should_cancel=lambda:False):
         raise ValueError('USB changed after approval; prepare the export again')
 
 
-def commit(plan, *, should_cancel=lambda:False, on_progress=lambda *_:None):
+def commit(plan, *, should_cancel=lambda:False, on_progress=lambda *_:None, destination_failed=lambda:False):
     """Publish a prepared plan in its owned lane, authorized by a drop or review."""
     started=time.perf_counter_ns()
     try:
         completed: set[str] = set()
         try:
             return _commit(plan,should_cancel=should_cancel,on_progress=on_progress,
-                           completed=completed)
+                           completed=completed, destination_failed=destination_failed)
         except OperationCancelled:
             from .operation_control import user_cancelled
-            if not plan.partial_track_ids or not user_cancelled():
+            if destination_failed() or not plan.partial_track_ids or not user_cancelled():
                 raise
             from contextvars import copy_context
             cancellation_context=copy_context()
@@ -595,7 +595,8 @@ def _verify_published(session, relative, expected):
             return _identity(after)
 
 
-def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=()):
+def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=(),
+            destination_failed=lambda:False):
     preflight_started=time.perf_counter_ns()
     _check_cancel(should_cancel, 'CDJ export cancelled before publication')
     session = CdjSession(plan.target, [], token=plan.mount_identity[0], volume_uuid=plan.volume_uuid,
@@ -721,12 +722,18 @@ def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=(
                 raise ValueError('CDJ catalog exceeds bounded readback size')
             with destination_io(session.target / relative, 'catalog_readback'):
                 _verify_published(session,relative,expected)
+        # A concurrent addition can lose the attachment during catalog readback.
+        # Leave the executing journal for reconnect even at this late boundary.
+        if destination_failed():
+            raise OperationCancelled('USB failed before manifest publication')
         session.atomic_write(session.target/MANIFEST, _json(plan.manifest))
+        if destination_failed():
+            raise OperationCancelled('USB failed before the commit acknowledgement')
         journal['state'] = 'committed'
         session.atomic_write(session.target/JOURNAL, _json(journal))
         record_metric('cdj_committed_copy_bytes', sum(change.size for change in plan.changes if change.new_sha256))
     except Exception as error:
-        if destination_write_failed(error):
+        if destination_write_failed(error) or destination_failed():
             # The local receipt and pending journal already identify every
             # change. Reconcile against fresh bytes on a healthy attachment.
             setattr(error, 'recovery_status', 'recovery required')
