@@ -491,6 +491,8 @@ class TrackLoadBenchmark(unittest.TestCase):
 
 
 class NativeDeckContract(unittest.TestCase):
+    _cadence_root = Path(__file__).resolve().parents[1] / "build/check"
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
@@ -2489,10 +2491,49 @@ class NativeDeckContract(unittest.TestCase):
         self.assertGreater(
             self.deck.diagnostic_audio_detail_buffer_bytes(), 0)
 
+    def test_cadence_failure_preserves_timing_only_and_propagates(self):
+        self.deck.setSource(QUrl.fromLocalFile(str(self.audio)))
+        self.deck.play()
+        self._wait_until(lambda: self.deck.playbackState() == PlaybackState.PLAYING)
+        with tempfile.TemporaryDirectory() as folder:
+            root = self._cadence_root = Path(folder)
+            for _ in range(2):
+                previous = set(root.iterdir())
+                original = AssertionError("cadence control")
+                with self.assertRaises(AssertionError) as raised:
+                    with self._trace_cadence():
+                        stats = self._measure_cadence(QTest.qWait, 100)
+                        raise original
+                self.assertIs(raised.exception, original)
+                new = set(root.iterdir()) - previous
+                self.assertEqual(len(new), 1)
+                saved = new.pop()
+                self.assertIn(saved.name, str(original.__notes__))
+                self.assertEqual(set(os.listdir(saved)), {"frames.csv", "window.json"})
+                with (saved / "frames.csv").open() as stream:
+                    self.assertTrue(list(csv.DictReader(stream)))
+                window = json.loads((saved / "window.json").read_text())
+                self.assertEqual(window["case"], self.id())
+                self.assertEqual(window["stats"], list(stats))
+                self.assertEqual(window["window"], list(self._cadence_window))
+
+            self._cadence_root = saved / "frames.csv"  # A regular file cannot contain a trace directory.
+            with self.assertRaises(AssertionError) as raised:
+                with self._trace_cadence():
+                    self._measure_cadence(QTest.qWait, 100)
+                    raise AssertionError("storage control")
+            self.assertEqual(str(raised.exception), "storage control")
+            self.assertIn("retention failed", str(raised.exception.__notes__))
+            self._cadence_root = root
+            with self._trace_cadence():
+                self._measure_cadence(QTest.qWait, 100)
+            self.assertEqual(len(list(root.iterdir())), 2)
+
     @contextmanager
-    def _trace_cadence(self):
+    def _trace_cadence(self, requested_zoom=None):
         # Include the warmup for already queued drawables, but retain exactly
         # the original reset/read window and assertions for the pass decision.
+        self._cadence_window = self._cadence_stats = None
         self.deck.diagnostic_begin_timing_trace()
         try:
             yield
@@ -2502,12 +2543,31 @@ class NativeDeckContract(unittest.TestCase):
                     self.deck.diagnostic_finish_frame_trace(Path(folder))
                     with (Path(folder) / "frames.csv").open() as stream:
                         rows = list(csv.DictReader(stream))
-                failure.add_note(self._timing_evidence(rows))
+                    if self._cadence_window is not None:
+                        failure.add_note(self._timing_evidence(rows))
+                    try:
+                        self._retain_cadence(Path(folder), requested_zoom, failure)
+                    except Exception as exc:
+                        failure.add_note(f"Timing retention failed ({exc})")
             except Exception as exc:
                 failure.add_note(f"Frame timing unavailable ({exc})")
             raise
         finally:
             self.deck.diagnostic_cancel_frame_trace()
+
+    def _retain_cadence(self, folder, requested_zoom, failure):
+        """Keep the original timing rows, including warmup, only on assertion failure."""
+        self._cadence_root.mkdir(parents=True, exist_ok=True)
+        saved = Path(tempfile.mkdtemp(prefix="cadence-", dir=self._cadence_root))
+        shutil.copyfile(folder / "frames.csv", saved / "frames.csv")
+        failure.add_note(f"Timing evidence: {saved.name}/frames.csv")
+        window = dict(case=self.id(), run=os.environ.get("SOUNDBOX_VALIDATION_RUN"),
+                      pid=os.getpid(), requested_zoom=requested_zoom,
+                      actual_zoom=self.deck.diagnostic_zoom(), window=self._cadence_window,
+                      stats=self._cadence_stats, refresh=self.host.screen().refreshRate(),
+                      scale=self.host.devicePixelRatioF(), exposed=self.host.windowHandle().isExposed(),
+                      underruns=self.deck.diagnostic_underruns())
+        (saved / "window.json").write_text(json.dumps(window))
 
     def _timing_evidence(self, rows):
         # macOS monotonic and Core Animation both use mach_absolute_time.
@@ -2532,6 +2592,7 @@ class NativeDeckContract(unittest.TestCase):
         wait(milliseconds)
         stats = self.deck.diagnostic_display_stats()
         self._cadence_window = start, time.monotonic()
+        self._cadence_stats = stats
         return stats
 
     def _presentation_timing(self, count, fps, gap):
@@ -2566,7 +2627,7 @@ class NativeDeckContract(unittest.TestCase):
         expected = min(120.0, max(60.0, screen_rate))
         for zoom in (24.0, 1536.0):
             self.deck.set_zoom(zoom)
-            with self._trace_cadence():
+            with self._trace_cadence(zoom):
                 QTest.qWait(150)
                 presentations, fps, max_gap_ms = self._measure_cadence(QTest.qWait, 700)
                 timing = self._presentation_timing(presentations, fps, max_gap_ms)
@@ -2617,7 +2678,7 @@ class NativeDeckContract(unittest.TestCase):
         for zoom in (24, 92, 1500):
             with self.subTest(mode=mode, zoom=zoom):
                 self.deck.set_zoom(zoom)
-                with self._trace_cadence():
+                with self._trace_cadence(zoom):
                     QTest.qWait(150)
                     presentations, fps, gap = self._measure_cadence(QTest.qWait, 700)
                     timing = self._presentation_timing(presentations, fps, gap)
@@ -3079,7 +3140,7 @@ class NativeDeckContract(unittest.TestCase):
         for zoom in (24, 32, 48, 64, 92, 128, 184, 256, 384, 576, 864, 1152, 1500):
             with self.subTest(zoom=zoom):
                 self.assertEqual(self.deck.set_zoom(zoom), zoom)
-                with self._trace_cadence():
+                with self._trace_cadence(zoom):
                     run_display(150)
                     start = self.deck.diagnostic_presented_frame()
                     count, fps, longest_ms = self._measure_cadence(run_display, 1000)

@@ -123,6 +123,21 @@ class InterruptedVerification(unittest.TestCase):
                     live, relative_path=Path("track.wav"), size=5, sha256=_hash(live))
             self.assertFalse((root / "cache").exists())
 
+    def test_interrupted_read_timing_includes_failed_open(self):
+        from soundbox import operation_control as control
+        import errno
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            track = root/'track'
+            track.write_bytes(b'data')
+            verifier = InterruptedFileVerifier(root/'cache', 'a'*64)
+            with control.operation_scope(None), mock.patch.object(os, 'open', side_effect=OSError(errno.EIO, 'offline')):
+                with self.assertRaises(OSError):
+                    verifier.verify(track, relative_path=Path('track'), size=4, sha256='b'*64)
+                metrics = control._metrics.get()
+                self.assertEqual(metrics['interrupted_verification_reads'], 1)
+                self.assertIn('interrupted_read_elapsed_ns', metrics)
+
     def test_symlink_is_not_an_adoption_candidate(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

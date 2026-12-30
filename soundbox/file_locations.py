@@ -267,7 +267,74 @@ class LocationRepair:
                    if update.path is not None)
 
 
-def repair_locations(imported: dict[str, dict]) -> LocationRepair:
+def _require_absent(path: Path) -> None:
+    """Allow a renamed parent, but never treat a broken link or IO error as absence."""
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('Invalid original audio path')
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        for parent in path.parents:
+            try:
+                info = parent.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                return
+            break
+    raise ValueError('Original audio location is occupied or uncertain')
+
+
+def recovery_roots(data_root: Path):
+    """Observe the two private archive directories once per admission pass."""
+    roots = set()
+    for name in ('media-conversion-originals', 'wave-conversion-originals'):
+        try:
+            info = (data_root / name).lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError('Audio recovery directory is unavailable or redirected')
+        roots.add((info.st_dev, info.st_ino))
+    return roots
+
+
+def recovery_audio(path: Path, roots, info: os.stat_result) -> bool:
+    """Check a resolved recording without walking the private archives."""
+    name = path.name.casefold()
+    if name.startswith(('.soundbox-media-', '.soundbox-wave-')) and name.endswith('.wav'):
+        return True
+    if not roots:
+        return False
+    if info.st_nlink > 1 and any(dev == info.st_dev for dev, _ in roots):
+        return True  # Cannot disprove an archive alias on the same volume.
+    for parent in path.parents:
+        if parent.name.casefold() in ('media-conversion-originals', 'wave-conversion-originals'):
+            info = parent.stat()
+            if (info.st_dev, info.st_ino) in roots:
+                return True
+    return False
+
+
+def require_safe_move(old_path, new_path, data_root) -> None:
+    """Keep recovery files outside the active library, including via directory links."""
+    try:
+        old, new = Path(old_path), Path(new_path)
+        _require_absent(old)
+        if not new.is_absolute() or '..' in new.parts:
+            raise ValueError('Invalid replacement audio path')
+        info = new.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError('Invalid replacement audio path')
+        resolved = new.resolve(strict=True)
+        root = Path(data_root).resolve(strict=True)
+        if recovery_audio(resolved, recovery_roots(root), info):
+            raise ValueError('Recovery audio cannot be used as a replacement')
+    except (OSError, RuntimeError) as exc:
+        raise ValueError('Could not verify the original and replacement audio locations') from exc
+
+
+def repair_locations(imported: dict[str, dict], *, data_root: Path | None = None) -> LocationRepair:
     """Backfill bookmarks and precisely resolve moved imported files.
 
     This function is worker-safe: it treats ``imported`` as an immutable
@@ -280,26 +347,39 @@ def repair_locations(imported: dict[str, dict]) -> LocationRepair:
         expected = str(rec.get("path", ""))
         old = Path(expected)
         size = int(rec.get("size", 0) or 0)
-        if _valid_candidate(old, size):
-            if not rec.get(BOOKMARK_KEY):
+        try:
+            epoch = file_epoch(old)
+        except FileNotFoundError:
+            missing_count += 1
+        except (OSError, ValueError):
+            unresolved[track_id] = rec
+            continue
+        else:
+            if size > 0 and epoch[2] != size:
+                unresolved[track_id] = rec
+            elif not rec.get(BOOKMARK_KEY):
                 try:
-                    epoch=file_epoch(old);bookmark=create_bookmark(old)
-                    if bookmark and file_epoch(old)==epoch:
+                    bookmark = create_bookmark(old)
+                    if bookmark and file_epoch(old) == epoch:
                         updates[track_id] = LocationUpdate(expected_path=expected,
                             bookmark=bookmark,file_epoch=epoch,identity='existing-path')
-                except OSError:pass
+                except OSError:
+                    pass
             continue
 
-        missing_count += 1
         candidate = resolve_bookmark(rec.get(BOOKMARK_KEY))
         if candidate is not None and _valid_candidate(candidate, size):
             try:
+                if data_root is not None:
+                    require_safe_move(old, candidate, data_root)
+                else:
+                    _require_absent(old)
                 epoch=file_epoch(candidate);bookmark=create_bookmark(candidate)
                 if file_epoch(candidate)==epoch:
                     updates[track_id] = LocationUpdate(expected_path=expected,path=candidate,
                         bookmark=bookmark,file_epoch=epoch,identity='bookmark')
                 else:unresolved[track_id]=rec
-            except OSError:unresolved[track_id]=rec
+            except (OSError, ValueError):unresolved[track_id]=rec
         else:
             unresolved[track_id] = rec
 

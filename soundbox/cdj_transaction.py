@@ -6,6 +6,7 @@ recovery is retired after durable commit. Manifest publication is last.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import json
 import io
@@ -20,10 +21,10 @@ import unicodedata
 import uuid
 
 from .cdj_usb import DATABASE_FILES, PROFILE_FILES, CdjReadSession, assert_no_database_journals, _identity,digest
-from .sync import DeviceSession
-from .device_staging import staged_output
+from .sync import DeviceSession, _destination_stat
+from .device_staging import DestinationWriteError, claim_descriptor, destination_io, destination_write_failed, staged_output
 from .operation_control import (CommittedOperationError, OperationCancelled,
-                                cancellation_disabled, checkpoint, phase_progress, record_metric)
+                                cancellation_disabled, checkpoint, measure_io, phase_progress, record_metric)
 
 MANIFEST = '.soundbox-cdj/manifest.json'
 JOURNAL = '.soundbox-cdj/pending.json'
@@ -63,12 +64,17 @@ def _relative(path):
 
 
 class CdjSession(DeviceSession):
-    def __init__(self, target, sources, *, token, volume_uuid, target_role='generic_usb'):
+    def __init__(self, target, sources, *, token, volume_uuid, target_role='generic_usb',
+                 destination_failed=lambda:False):
+        self.destination_failed = destination_failed
+        self._require_destination()
         if not volume_uuid:
             raise ValueError('A verified USB volume identity is required')
         if target_role != 'generic_usb':
             raise ValueError('Unknown CDJ export target role')
-        super().__init__(Path(target), list(sources), create=False, allow_external_roots=True)
+        guard_paths = list(sources)
+        with destination_io(Path(target), 'identity'):
+            super().__init__(Path(target), guard_paths, create=False, allow_external_roots=True)
         if self.mount_identity[0] != token:
             raise ValueError('USB was remounted; prepare the export again')
         self.volume_uuid = volume_uuid
@@ -77,6 +83,7 @@ class CdjSession(DeviceSession):
         self._directory_cache = {}
         self._validate_layout()
 
+    @destination_io(None, 'identity')
     def _validate_layout(self):
         root=self.target.stat()
         root_identity=(root.st_dev,root.st_ino,root.st_mtime_ns,root.st_ctime_ns)
@@ -93,9 +100,17 @@ class CdjSession(DeviceSession):
             if observed:
                 raise ValueError('CDJ export requires a generic USB without iPod, Rockbox or hidden libraries')
 
+    def _require_destination(self):
+        # Recovery disables ordinary cancellation, but never a known USB failure.
+        if self.destination_failed():
+            raise DestinationWriteError('USB failed during concurrent export planning')
+
+    @destination_io(None, 'identity')
     def revalidate(self):
+        self._require_destination()
         super().revalidate()
         self._validate_layout()
+        self._require_destination()
 
     def _directory_names(self, parent, info):
         if not stat.S_ISDIR(info.st_mode) or info.st_dev != self.mount_identity[0]:
@@ -144,6 +159,7 @@ class CdjSession(DeviceSession):
             parent = actual
         return tuple(result)
 
+    @destination_io(None, 'identity')
     def guard(self, path):
         self.revalidate()
         candidate=Path(path)
@@ -179,12 +195,19 @@ class CdjSession(DeviceSession):
     @staticmethod
     def _flush_directory(fd):
         try:
-            os.fsync(fd)
+            with measure_io('cdj_directory_flush'):
+                os.fsync(fd)
         except OSError as exc:
             if exc.errno != errno.EINVAL:
                 raise
 
-    def _publish(self, stream, destination, should_cancel=lambda:False, expected_sha256=None):
+    def _sync_directory(self, fd):
+        self._require_destination()
+        self._flush_directory(fd)
+        self._require_destination()
+
+    def _publish(self, stream, destination, should_cancel=lambda:False, expected_sha256=None, *,
+                 replace=True, before_publish=None, verify_previous=None, expected_previous=None) -> os.stat_result:
         import hashlib
         copied=hashlib.sha256() if expected_sha256 else None
         size=os.fstat(stream.fileno()).st_size if copied is not None else 0
@@ -194,14 +217,26 @@ class CdjSession(DeviceSession):
         except ValueError:pass  # Relative destinations retain their original guard admission.
         label=relative.as_posix()
         if copied is not None:phase_progress('CDJ copying',0,size,label)
+        published: os.stat_result | None = None
+
+        def acknowledge(parent: int) -> None:
+            nonlocal published
+            self._sync_directory(parent)
+            published = os.fstat(output.fileno())
+
         with staged_output(destination, self.parent_fd, self.revalidate,
-                           after_publish=self._flush_directory, mode=0o600) as output:
+                           before_publish=before_publish, verify_previous=verify_previous,
+                           expected_previous=expected_previous, after_publish=acknowledge,
+                           mode=0o600, replace=replace, destination_failed=self.destination_failed) as output:
             while True:
                 _check_cancel(should_cancel, 'CDJ publication cancelled')
                 block = stream.read(1024*1024)
+                self._require_destination()
                 if not block:break
-                output.write(block)
+                with destination_io(destination, 'write'):
+                    output.write(block)
                 if copied is not None:
+                    record_metric('cdj_submitted_bytes', len(block))
                     copied.update(block)
                     done+=len(block)
                     now=time.monotonic()
@@ -211,33 +246,38 @@ class CdjSession(DeviceSession):
             if copied is not None and copied.hexdigest()!=expected_sha256:
                 raise ValueError('Candidate changed while copying')
         if copied is not None:phase_progress('CDJ copying',done,size,label)
+        assert published is not None
+        return published
 
-    def atomic_write(self, destination, data):
-        with cancellation_disabled():
-            self._publish(io.BytesIO(data), destination)
+    def atomic_write(self, destination, data, *, replace=True, before_publish=None, verify_previous=None):
+        with cancellation_disabled(), destination_io(destination):
+            self._publish(io.BytesIO(data), destination, replace=replace, before_publish=before_publish, verify_previous=verify_previous)
 
-    def atomic_copy(self, source, destination, *, should_cancel=lambda:False, expected_sha256=None):
+    def atomic_copy(self, source, destination, *, should_cancel=lambda:False,
+                    expected_sha256=None, replace=True, expected_previous=None) -> os.stat_result:
         with Path(source).open('rb') as stream:
-            self._publish(stream, destination, should_cancel,expected_sha256)
+            return self._publish(stream, destination, should_cancel, expected_sha256,
+                                 replace=replace, expected_previous=expected_previous)
 
     def rename(self, source, destination):
-        with self.parent_fd(source) as (source_fd, source_name):
+        with destination_io(destination, 'rename'), self.parent_fd(source) as (source_fd, source_name):
             with self.parent_fd(destination, create=True) as (target_fd, target_name):
                 self.revalidate()
                 os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
-                self._flush_directory(source_fd)
-                self._flush_directory(target_fd)
+                self._sync_directory(source_fd)
+                self._sync_directory(target_fd)
 
     def unlink(self, path, *, missing_ok=False):
-        with self.parent_fd(path) as (fd, name):
+        with destination_io(path, 'unlink'), self.parent_fd(path) as (fd, name):
             self.revalidate()
             try:
                 os.unlink(name, dir_fd=fd)
             except FileNotFoundError:
                 if not missing_ok:
                     raise
-            self._flush_directory(fd)
+            self._sync_directory(fd)
 
+    @destination_io(None, 'readback')
     def read_optional(self, path, *, limit=64*1024*1024):
         self.guard(self.target/path)
         reader = CdjReadSession(self.target, self.mount_identity[0])
@@ -324,15 +364,28 @@ class CdjPlan:
             self.workspace = None
 
 
-def _hash_file(path, cancel=lambda: False):
+def _baseline_hash(path, cancel):
+    with destination_io(path, 'baseline'):
+        return _hash_file(path, cancel)
+
+
+def _free_space(target):
+    with destination_io(target, 'space'):
+        return shutil.disk_usage(target).free
+
+
+def _hash_file(path, cancel=lambda: False, *, stage='cdj_baseline'):
     import hashlib
     digest_value = hashlib.sha256()
     _check_cancel(cancel)
-    with path.open('rb') as stream:
+    # Mark a failed destination read before closing the stream can mask it.
+    read = nullcontext() if stage == 'cdj_candidate' else destination_io(path, 'readback')
+    with measure_io(stage), path.open('rb') as stream, read:
         while True:
             _check_cancel(cancel)
             block = stream.read(1024*1024)
             if not block:break
+            record_metric(stage + '_bytes', len(block))
             digest_value.update(block)
     return digest_value.hexdigest()
 
@@ -402,7 +455,7 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
             raise ValueError('Candidate has a FAT filename collision')
         seen.add(_key(path))
         if deferred_baseline is None:session.guard(session.target/path)
-        new_hash, size = _hash_file(local, should_cancel), local.stat().st_size
+        new_hash, size = _hash_file(local, should_cancel, stage='cdj_candidate'), local.stat().st_size
         if path in source_contracts and (new_hash,size)!=(source_contracts[path]['sha256'],source_contracts[path]['size']):
             raise ValueError('Generated CDJ audio differs from captured source')
         destination = session.target/path
@@ -410,8 +463,7 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
         old = None
         if deferred_baseline is not None:
             old=owner['sha256'] if owner else None
-        elif destination.exists():
-            info = destination.lstat()
+        elif (info := _destination_stat(destination)) is not None:
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError('CDJ destination is not a regular file')
             # Hash the affected destination before approval; never infer ownership
@@ -423,7 +475,7 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
             else:
                 # Interrupted, unowned payloads require fresh exact bytes.
                 # FAT/exFAT can preserve the entire stat tuple across writes.
-                old = _hash_file(destination, should_cancel)
+                old = _baseline_hash(destination, should_cancel)
         profile_path = path in ('PIONEER/' + n for n in PROFILE_FILES)
         if path in expected_profile_hashes and old != expected_profile_hashes[path]:
             raise ValueError('USB settings changed during preparation; retry to preserve the current profile')
@@ -450,8 +502,11 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
             continue
         # Removed managed media participates in this same reviewed rollback set.
         destination = session.guard(session.target/path)
-        if deferred_baseline is None and (not destination.is_file() or _hash_file(destination, should_cancel) != owner['sha256']):
-            raise ValueError(f'Removed owned CDJ file changed: {path}')
+        if deferred_baseline is None:
+            info = _destination_stat(destination)
+            if (info is None or not stat.S_ISREG(info.st_mode)
+                    or _baseline_hash(destination, should_cancel) != owner['sha256']):
+                raise ValueError(f'Removed owned CDJ file changed: {path}')
         changes.append(Change(path, owner['sha256'], None))
     last_report = time.monotonic()
     for index, path in enumerate(sorted(removed_files), 1):
@@ -463,10 +518,10 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
                 changes.append(Change(path,owner['sha256'],None,retire=True))
             continue
         destination=session.guard(session.target/path)
-        if destination.exists():
-            if not stat.S_ISREG(destination.lstat().st_mode):
+        if (info := _destination_stat(destination)) is not None:
+            if not stat.S_ISREG(info.st_mode):
                 raise ValueError('Removed CDJ asset is not a regular file')
-            changes.append(Change(path,_hash_file(destination,should_cancel),None,retire=True))
+            changes.append(Change(path,_baseline_hash(destination,should_cancel),None,retire=True))
         now = time.monotonic()
         if now - last_report >= 0.1 or index == len(removed_files):
             phase_progress('CDJ checking removals', index, len(removed_files), path)
@@ -474,7 +529,7 @@ def make_plan(session, candidate, *, selection, db_id, view, workspace=None, sho
     if not source_contracts.keys() <= inventory.keys():
         raise ValueError('Captured CDJ audio is missing from the candidate')
     required = sum(c.size for c in changes if c.new_sha256)
-    if deferred_baseline is None and required + 16*1024*1024 > shutil.disk_usage(session.target).free:
+    if deferred_baseline is None and required + 16*1024*1024 > _free_space(session.target):
         raise ValueError('Insufficient USB free space for the recoverable generation')
     manifest = dict(schema=1, volume_uuid=session.volume_uuid, generation=uuid.uuid4().hex,
                     db_id=db_id, selection=selection, files=inventory, view=view,
@@ -493,70 +548,76 @@ def _json(value):
 
 def _check_baseline(session, change, should_cancel=lambda:False):
     path = session.guard(session.target/change.path)
+    info = _destination_stat(path)
     if change.old_sha256 is None:
-        if path.exists():
+        if info is not None:
             raise ValueError('USB changed after approval; a new destination is occupied')
-    elif not path.is_file() or _hash_file(path,should_cancel) != change.old_sha256:
+    elif info is None or not stat.S_ISREG(info.st_mode) or _baseline_hash(path, should_cancel) != change.old_sha256:
         raise ValueError('USB changed after approval; prepare the export again')
 
 
-def commit(plan, *, should_cancel=lambda:False, on_progress=lambda *_:None):
+def commit(plan, *, should_cancel=lambda:False, on_progress=lambda *_:None, destination_failed=lambda:False):
     """Publish a prepared plan in its owned lane, authorized by a drop or review."""
     started=time.perf_counter_ns()
     try:
         completed: set[str] = set()
         try:
             return _commit(plan,should_cancel=should_cancel,on_progress=on_progress,
-                           completed=completed)
+                           completed=completed, destination_failed=destination_failed)
         except OperationCancelled:
             from .operation_control import user_cancelled
-            if not plan.partial_track_ids or not user_cancelled():
+            if destination_failed() or not plan.partial_track_ids or not user_cancelled():
                 raise
             from contextvars import copy_context
             cancellation_context=copy_context()
             from .cdj_partial_export import finalize_partial
             with cancellation_disabled():
                 return finalize_partial(plan, completed, on_progress=on_progress,
-                    current=lambda:cancellation_context.run(user_cancelled))
+                    current=lambda:cancellation_context.run(user_cancelled),
+                    destination_failed=destination_failed)
     finally:
         record_metric('cdj_commit_elapsed_ns',time.perf_counter_ns()-started)
+
+
+class _ReadbackMismatch(ValueError):
+    """The destination was readable but did not match the approved payload."""
 
 
 def _verify_published(session, relative, expected):
     """Hash the pinned destination, retaining exact before/after entity epochs."""
     import hashlib
-    with session.parent_fd(session.target/relative) as (parent, name):
+    with measure_io('cdj_readback'), session.parent_fd(session.target/relative) as (parent, name):
         descriptor=os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        try:
+        with claim_descriptor(descriptor):
             before=os.fstat(descriptor)
             if not stat.S_ISREG(before.st_mode) or before.st_size!=expected['size']:
-                raise ValueError('Published CDJ asset size/type failed readback: '+relative)
+                raise _ReadbackMismatch('Published CDJ asset size/type failed readback: '+relative)
             checksum=hashlib.sha256()
             remaining=before.st_size
             while remaining:
                 block=os.read(descriptor,min(1024*1024,remaining))
                 if not block:
-                    raise ValueError('Published CDJ asset ended during readback: '+relative)
+                    raise _ReadbackMismatch('Published CDJ asset ended during readback: '+relative)
                 checksum.update(block)
                 remaining-=len(block)
             if os.read(descriptor,1):
-                raise ValueError('Published CDJ asset grew during readback: '+relative)
+                raise _ReadbackMismatch('Published CDJ asset grew during readback: '+relative)
             after=os.fstat(descriptor)
-            current=os.stat(name,dir_fd=parent,follow_symlinks=False)
             session.revalidate()
+            current=os.stat(name,dir_fd=parent,follow_symlinks=False)
             if (_identity(before)!=_identity(after) or _identity(after)!=_identity(current)
                     or checksum.hexdigest()!=expected['sha256']):
-                raise ValueError('Published CDJ asset failed readback: '+relative)
+                raise _ReadbackMismatch('Published CDJ asset failed readback: '+relative)
             record_metric('cdj_readback_bytes',before.st_size)
-        finally:
-            os.close(descriptor)
+            return _identity(after)
 
 
-def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=()):
+def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=(),
+            destination_failed=lambda:False):
     preflight_started=time.perf_counter_ns()
     _check_cancel(should_cancel, 'CDJ export cancelled before publication')
     session = CdjSession(plan.target, [], token=plan.mount_identity[0], volume_uuid=plan.volume_uuid,
-                         target_role=plan.target_role)
+                         target_role=plan.target_role, destination_failed=destination_failed)
     if session.mount_identity != plan.mount_identity:
         raise ValueError('USB identity changed after approval')
     if session.ipod_control_identity!=plan.ipod_control_identity:
@@ -567,9 +628,10 @@ def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=(
         raise ValueError('USB manifest changed after approval')
     if plan.deferred_predecessor:
         required=sum(change.size for change in plan.changes if change.new_sha256)
-        if required+16*1024*1024>shutil.disk_usage(session.target).free:
+        if required+16*1024*1024>_free_space(session.target):
             raise ValueError('Insufficient USB free space for the admitted export addition')
-    assert_no_database_journals(session.target,session.mount_identity[0])
+    with destination_io(session.target, 'baseline'):
+        assert_no_database_journals(session.target,session.mount_identity[0])
     for path,expected in plan.setup_profile_hashes:
         if path not in {'PIONEER/'+name for name in PROFILE_FILES}:
             raise ValueError('Invalid setup-only player profile precondition')
@@ -584,25 +646,28 @@ def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=(
         _check_baseline(session, change,should_cancel)
         # Small metadata is checked before publication; new audio is hashed in
         # its one copy pass, rather than read twice locally and again from USB.
-        if change.new_sha256 and not change.path.startswith('Contents/') and _hash_file(plan.candidate/change.path, should_cancel) != change.new_sha256:
+        if change.new_sha256 and not change.path.startswith('Contents/') and _hash_file(plan.candidate/change.path, should_cancel, stage='cdj_candidate') != change.new_sha256:
             raise ValueError('Candidate changed after approval')
         now=time.monotonic()
         if now-checked_at>=0.1 or index+1==len(plan.changes):
             phase_progress('CDJ checking',index+1,len(plan.changes),change.path)
             checked_at=now
-    if not plan.requires_commit:
+    # A partial receipt names a specific generation. Even a byte-identical
+    # subset must verify its assets and publish that generation before ACK.
+    if not plan.requires_commit and not verify_assets:
         record_metric('cdj_preflight_elapsed_ns',time.perf_counter_ns()-preflight_started)
         return plan.manifest
     for path in DATABASE_FILES:
         if path in plan.manifest['files'] and not any(c.path==path for c in plan.changes):
-            if _hash_file(session.guard(session.target/path),should_cancel)!=plan.manifest['files'][path]['sha256']:
+            if _baseline_hash(session.guard(session.target/path),should_cancel)!=plan.manifest['files'][path]['sha256']:
                 raise ValueError('USB library changed during preparation; retry the update')
     record_metric('cdj_preflight_elapsed_ns',time.perf_counter_ns()-preflight_started)
     verify_assets=set(verify_assets)
     changed_assets={change.path for change in plan.changes if change.new_sha256}
     for path in sorted(verify_assets-changed_assets):
         _check_cancel(should_cancel, 'CDJ retained media readback cancelled')
-        _verify_published(session,path,plan.manifest['files'][path])
+        with destination_io(session.target / path, 'asset_readback'):
+            _verify_published(session,path,plan.manifest['files'][path])
     transaction = '.soundbox-cdj/transactions/'+plan.manifest['generation']
     journal = dict(schema=1, volume_uuid=plan.volume_uuid, mount_identity=list(plan.mount_identity),
                    transaction=transaction, state='executing',
@@ -624,7 +689,14 @@ def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=(
         os.close(directory_fd)
     _check_cancel(should_cancel, 'CDJ export cancelled before publication')
     phase_progress('CDJ saving',0,1,'')
-    session.atomic_write(session.target/JOURNAL, _json(journal))
+    try:
+        session.atomic_write(session.target/JOURNAL, _json(journal))
+    except Exception as error:
+        # A directory flush may fail after the executing journal became visible.
+        # Preserve the receipt and check the actual decision on a fresh mount.
+        if destination_write_failed(error):
+            setattr(error, "recovery_status", "recovery required")
+        raise
     retirement_count=sum(c.retire for c in plan.changes)
     total=len(plan.changes)+retirement_count
     try:
@@ -634,22 +706,26 @@ def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=(
         for index, change in enumerate(plan.changes):
             _check_cancel(should_cancel, 'CDJ export cancelled; restoring previous generation')
             phase_progress('CDJ publishing',index,len(plan.changes),change.path)
-            if change.path in DATABASE_FILES:
-                assert_no_database_journals(session.target,session.mount_identity[0])
-            _check_baseline(session, change,should_cancel)
-            path = session.guard(session.target/change.path)
+            with destination_io(session.target / change.path, 'baseline'):
+                if change.path in DATABASE_FILES:
+                    assert_no_database_journals(session.target, session.mount_identity[0])
+                _check_baseline(session, change, should_cancel)
+                path = session.guard(session.target / change.path)
             if change.old_sha256:
-                backup = session.guard(session.target/transaction/change.path)
-                session.rename(path, backup)
+                with destination_io(path, 'move_original'):
+                    backup = session.guard(session.target/transaction/change.path)
+                    session.rename(path, backup)
             if change.new_sha256:
                 copy_started=time.perf_counter_ns()
                 try:
-                    session.atomic_copy(plan.candidate/change.path, path, should_cancel=should_cancel,expected_sha256=change.new_sha256)
+                    session.atomic_copy(plan.candidate/change.path, path, should_cancel=should_cancel,
+                                        expected_sha256=change.new_sha256)
                 finally:
                     record_metric('cdj_copy_elapsed_ns',time.perf_counter_ns()-copy_started)
                 record_metric('cdj_published_bytes',change.size)
                 if change.path in verify_assets:
-                    _verify_published(session,change.path,plan.manifest['files'][change.path])
+                    with destination_io(path, 'asset_readback'):
+                        _verify_published(session,change.path,plan.manifest['files'][change.path])
                 if completed is not None:completed.add(change.path)
             on_progress(index+1, total, change.path)
             phase_progress('CDJ publishing',index+1,len(plan.changes),change.path)
@@ -661,13 +737,33 @@ def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=(
                 continue  # Settings-only operations can retain a legacy subset.
             if expected['size']>64*1024*1024:
                 raise ValueError('CDJ catalog exceeds bounded readback size')
-            _verify_published(session,relative,expected)
+            with destination_io(session.target / relative, 'catalog_readback'):
+                _verify_published(session,relative,expected)
+        # A concurrent addition can lose the attachment during catalog readback.
+        # Leave the executing journal for reconnect even at this late boundary.
+        if destination_failed():
+            raise OperationCancelled('USB failed before manifest publication')
         session.atomic_write(session.target/MANIFEST, _json(plan.manifest))
+        if destination_failed():
+            raise OperationCancelled('USB failed before the commit acknowledgement')
         journal['state'] = 'committed'
         session.atomic_write(session.target/JOURNAL, _json(journal))
+        record_metric('cdj_committed_copy_bytes', sum(change.size for change in plan.changes if change.new_sha256))
     except Exception as error:
-        recover(session, plan.recovery_root, retain_new=True)
-        if isinstance(error, OperationCancelled):setattr(error, 'recovery_status', 'rolled back')
+        if destination_write_failed(error) or destination_failed():
+            # The local receipt and pending journal already identify every
+            # change. Reconcile against fresh bytes on a healthy attachment.
+            setattr(error, 'recovery_status', 'recovery required')
+            raise
+        try:
+            recover(session, plan.recovery_root, retain_new=True)
+        except Exception as recovery_error:
+            # A cancellation with unresolved recovery cannot finalize a subset.
+            recovery_error.add_note(f'Original publication failure: {error!r}')
+            setattr(recovery_error, 'recovery_status', 'recovery required')
+            raise recovery_error from error
+        if isinstance(error, OperationCancelled):
+            setattr(error, 'recovery_status', 'rolled back')
         raise
     cleanup_started=time.perf_counter_ns()
     try:
@@ -701,8 +797,9 @@ def _receipt_path(root, volume_uuid, generation):
 def _retire_removed(session, journal, *, should_cancel=lambda:False, on_progress=lambda *_:None):
     """Resume exact selected-member cleanup only after manifest-last commit."""
     _check_cancel(should_cancel, 'CDJ cleanup cancelled after saving the export')
-    if journal['state']!='committed' or session.read_optional(MANIFEST,limit=8*1024*1024)!=_json(journal['new_manifest']):
-        raise ValueError('Media retirement requires the committed manifest')
+    with destination_io(session.target, 'cleanup'):
+        if journal['state']!='committed' or session.read_optional(MANIFEST,limit=8*1024*1024)!=_json(journal['new_manifest']):
+            raise ValueError('Media retirement requires the committed manifest')
     paths=[]
     for change in journal['changes']:
         _check_cancel(should_cancel, 'CDJ cleanup cancelled after saving the export')
@@ -710,10 +807,19 @@ def _retire_removed(session, journal, *, should_cancel=lambda:False, on_progress
         relative=_relative(change['path'])
         if change['new'] is not None or relative in DATABASE_FILES or relative in ('PIONEER/'+n for n in PROFILE_FILES):
             raise ValueError('Invalid media retirement')
-        if (session.target/relative).exists():raise ValueError('Removed media reappeared; preserve recovery')
-        backup=session.guard(session.target/journal['transaction']/relative)
-        if backup.exists():
-            if not backup.is_file() or _hash_file(backup,should_cancel)!=change['old']:
+        with destination_io(session.target, 'cleanup'):
+            try:
+                (session.target / relative).lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError('Removed media reappeared; preserve recovery')
+            backup = session.guard(session.target / journal['transaction'] / relative)
+            try:
+                info = backup.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or _hash_file(backup,should_cancel)!=change['old']:
                 raise ValueError('Removed media recovery changed; preserve it')
             paths.append(backup)
     for index,backup in enumerate(paths):
@@ -728,8 +834,43 @@ def recover(session, recovery_root, *, dry_run=False, retain_new=False):
         return _recover(session,recovery_root,dry_run=dry_run,retain_new=retain_new)
 
 
+def _recovery_digest(path):
+    """Only confirmed absence can be treated as a missing transaction member."""
+    with destination_io(path, 'recovery'):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('Unexpected CDJ recovery file type; preserve all evidence')
+        return _hash_file(path, stage='cdj_recovery')
+
+
+def _retained_assets(session, recovery_root, journal):
+    """Reconcile prior paired evidence only for unchanged, approved retry assets."""
+    prior = reusable_proof(session, recovery_root).get('files', {})
+    inventory = journal['new_manifest']['files']
+    changed = {entry['path'] for entry in journal['changes']}
+    for name, checksum in prior.items():
+        contract = inventory.get(name)
+        if (name in changed or not contract or not contract['owned']
+                or contract['sha256'] != checksum
+                or not name.startswith(('Contents/', 'PIONEER/USBANLZ/', 'PIONEER/Artwork/'))):
+            continue
+        with destination_io(session.target / name, 'recovery'):
+            try:
+                identity = _verify_published(session, _relative(name), contract)
+            except (FileNotFoundError, _ReadbackMismatch) as error:
+                if destination_write_failed(error):
+                    raise
+                # A missing or disputed optional asset grants no ownership.
+                continue
+        yield name, checksum, list(identity)
+
+
 def _recover(session, recovery_root, *, dry_run=False, retain_new=False):
-    assert_no_database_journals(session.target,session.mount_identity[0])
+    with destination_io(session.target, 'recovery'):
+        assert_no_database_journals(session.target,session.mount_identity[0])
     raw = session.read_optional(JOURNAL, limit=8*1024*1024)
     if raw is None:
         return
@@ -751,11 +892,18 @@ def _recover(session, recovery_root, *, dry_run=False, retain_new=False):
     # A later native export supersedes this interrupted generation. Inspect
     # only the small current catalogs; never roll them back over the new export
     # or audit its songs. Leave all media and saved metadata untouched.
-    newer=False
+    newer = False
+    observed_catalogs = {}
     for change in value['changes']:
-        if change['path'] in DATABASE_FILES:
-            current=session.read_optional(change['path'])
-            if current is not None and __import__('hashlib').sha256(current).hexdigest() not in (change['old'],change['new']):newer=True
+        relative = change['path']
+        if relative in DATABASE_FILES:
+            with measure_io('cdj_recovery_catalog'):
+                current = session.read_optional(relative)
+                observed = digest(current) if current is not None else None
+                observed_catalogs[relative] = observed
+                record_metric('cdj_recovery_catalog_bytes', len(current or b''))
+            if observed is not None and observed not in (change['old'], change['new']):
+                newer = True
     if newer:
         from .cdj_usb import read_library
         native=read_library(session.target,session.mount_identity[0],allow_pending=True)
@@ -774,13 +922,19 @@ def _recover(session, recovery_root, *, dry_run=False, retain_new=False):
     # Validate the whole recovery set before changing any member.
     actions = []
     for change in value['changes']:
-        path = session.guard(session.target/_relative(change['path']))
-        backup = session.guard(session.target/transaction/change['path'])
+        with destination_io(session.target, 'recovery'):
+            path = session.guard(session.target/_relative(change['path']))
+            backup = session.guard(session.target/transaction/change['path'])
         # A prior copy and equal stat fields cannot prove current USB bytes.
         # Old completed maps/ledgers are ignored; the locally bound intent and
         # exact fresh live/backup hashes alone authorize recovery actions.
-        live = _hash_file(path) if path.is_file() else None
-        saved = _hash_file(backup) if backup.is_file() else None
+        # A read-only preview already captured these exact catalog bytes.
+        # A real recovery always checks again before admitting mutation.
+        if dry_run and change['path'] in observed_catalogs:
+            live = observed_catalogs[change['path']]
+        else:
+            live = _recovery_digest(path)
+        saved = _recovery_digest(backup)
         if saved not in (None, change['old']) or live not in (None, change['old'], change['new']):
             raise ValueError('Ambiguous CDJ recovery bytes; preserve all evidence')
         if change['old'] and saved is None and live != change['old'] and not (value['state']=='committed' and change.get('retire') and change['new'] is None):
@@ -804,7 +958,8 @@ def _recover(session, recovery_root, *, dry_run=False, retain_new=False):
             elif change['old'] is None and live == change['new']:
                 if retain_new and change['path'] not in DATABASE_FILES and change['path'] not in {'PIONEER/'+name for name in PROFILE_FILES}:
                     reusable[change['path']]=live
-                    observations[change['path']]=list(_identity(path.stat()))
+                    with destination_io(path, 'recovery'):
+                        observations[change['path']] = list(_identity(path.lstat()))
                 else:session.unlink(path)
         old = value['old_manifest']
         if old is None:
@@ -812,6 +967,10 @@ def _recover(session, recovery_root, *, dry_run=False, retain_new=False):
         else:
             session.atomic_write(session.target/MANIFEST, old.encode())
         if retain_new:
+            # The predecessor must be restored before matching the prior receipt.
+            for name, checksum, identity in _retained_assets(session, recovery_root, value):
+                reusable[name] = checksum
+                observations[name] = identity
             proof=dict(schema=1,volume_uuid=session.volume_uuid,generation=value['new_manifest']['generation'],
                 old_manifest=old,files=reusable,observations=observations,
                 selection=value['new_manifest']['selection'],db_id=value['new_manifest']['db_id'],
@@ -830,10 +989,15 @@ def reusable_proof(session,recovery_root):
     if raw is None or recovery_root is None:return {}
     try:
         proof=json.loads(raw)
-        if proof.get('schema')!=1 or proof.get('volume_uuid')!=session.volume_uuid:return {}
+        if not isinstance(proof, dict) or proof.get('schema')!=1 or proof.get('volume_uuid')!=session.volume_uuid:
+            return {}
         receipt=_receipt_path(recovery_root,session.volume_uuid,proof['generation'])
         if json.loads(receipt.with_suffix('.reusable.json').read_bytes())!=proof:return {}
-        old=session.read_optional(MANIFEST,limit=8*1024*1024)
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    # Local proof is optional. Failure to read the live predecessor is terminal.
+    old = session.read_optional(MANIFEST, limit=8*1024*1024)
+    try:
         if proof['old_manifest'] != (old.decode() if old else None):
             if not old:
                 return {}

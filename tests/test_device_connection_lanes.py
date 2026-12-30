@@ -161,6 +161,53 @@ class IndependentDeviceConnections(unittest.TestCase):
         self.enterContext(mock.patch('desktop.workers.device_profile', return_value=profile))
         self.enterContext(mock.patch('desktop.workers.device_facts', return_value=DeviceFacts()))
 
+    def test_repeated_ipod_scans_reuse_only_device_input_until_a_writer_or_source_change(self):
+        from soundbox import engine
+        from soundbox.device_profile import DeviceProfile
+        from soundbox.library import Library
+        path = str(self.path)
+        state = self.path / '.soundbox'
+        state.mkdir()
+        (state / 'manifest.json').write_bytes(b'{"playlists": {}}')
+        profile = DeviceProfile('rockbox', 'Rockbox', 'msdos', True, False, True, False, False)
+        self.host._device_profiles[path] = profile
+        self.host._usb_device_rows[path] = ('Rockbox', 100, 0, profile)
+        self.host.lib = Library({}, [], self.path.parent / 'generated.xml')
+        self.host._provide_device_scan_playlists = lambda worker: worker.provide_playlists(
+            [], lib=self.host.lib, artist_overrides={}, title_overrides={})
+        self._probe_services(lambda **_: [('Rockbox', path, 100)])
+        self.enterContext(mock.patch('desktop.workers.device_profile', return_value=profile))
+        snapshot = UsbSnapshot(self.path, self.identity.mount_token, DeviceFacts())
+        self.enterContext(mock.patch('desktop.usb_device_view.read_usb_snapshot', return_value=snapshot))
+        def refresh():
+            self.connections.refresh()
+            self.until(lambda: self.connections.tasks.pending == 0)
+        with mock.patch.object(engine, 'capture_device_drift_manifest',
+                               wraps=engine.capture_device_drift_manifest) as read, \
+                mock.patch.object(engine, 'device_drift', wraps=engine.device_drift) as compare:
+            refresh()
+            refresh()
+            self.assertEqual((read.call_count, compare.call_count), (1, 2))
+            owner = object()
+            coordinator = self.host._device_coordinator
+            other_path = str(self.path.parent / 'another')
+            other = DeviceSessionIdentity(other_path, 2)
+            coordinator.observe(other)
+            epoch = coordinator.observation_epoch(path)
+            coordinator.begin(DeviceCommand(other, 'export'), owner, Phase.EXECUTING)
+            self.assertEqual(coordinator.observation_epoch(path), epoch)
+            coordinator.finished(owner)
+            coordinator.disconnect(other_path)
+            coordinator.begin(DeviceCommand(self.identity, 'export'), owner, Phase.EXECUTING)
+            refresh()
+            self.assertEqual(compare.call_count, 2)
+            coordinator.finished(owner)
+            refresh()
+            self.assertEqual(read.call_count, 2)
+            self.host.lib = Library({}, [], self.path.parent / 'different.xml')
+            refresh()
+            self.assertEqual((read.call_count, compare.call_count), (3, 4))
+
     def test_initial_catalog_precedes_first_row_and_idle_poll_reuses_it(self):
         path = str(self.path)
         self.host._device_coordinator.disconnect(path)

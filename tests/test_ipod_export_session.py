@@ -14,6 +14,39 @@ from soundbox.native_export_extension import extend_stock_export
 
 
 class NativeSessionProgress(unittest.TestCase):
+    def test_immediate_provider_completion_still_counts_outstanding_submission(self):
+        from concurrent.futures import Future
+        from soundbox import cloud_export, operation_control as control
+        reads = cloud_export.CloudExportReads()
+        self.addCleanup(reads.close)
+        def immediate(*args):
+            task = Future()
+            task.set_result(True)
+            return task
+        reads._pool = mock.Mock()
+        reads._pool.submit.side_effect = immediate
+        paths = [Path('cloud1'), Path('cloud2')]
+        with control.operation_scope(None), mock.patch.object(cloud_export, 'is_cloud_storage_source', return_value=True), \
+                mock.patch.object(cloud_export, '_placeholder', return_value=True):
+            reads.enqueue(paths, None, dict.fromkeys(paths))
+            self.assertEqual(control._metrics.get()['provider_peak_outstanding'], 1)
+
+    def test_ordered_preparation_includes_provider_wait(self):
+        from concurrent.futures import Future
+        from soundbox import cloud_export, operation_control as control
+        reads = cloud_export.CloudExportReads()
+        path = Path('existing')
+        task = reads._jobs[path] = Future()
+        original = cloud_export.wait
+        def finish(*args, **kwargs):
+            self.assertFalse(task.done())
+            task.set_result(True)
+            return original(*args, **kwargs)
+        with control.operation_scope(None), mock.patch.object(cloud_export, 'wait', finish):
+            with reads.preparing([path], None, {}) as ordered:
+                self.assertEqual(list(ordered([path])), [path])
+            self.assertIn('provider_wait_elapsed_ns', control._metrics.get())
+
     def test_cloud_read_queue_deduplicates_and_replenishes_while_first_file_waits(self):
         import os
         import tempfile
@@ -541,6 +574,29 @@ class NativeSessionIntegration(unittest.TestCase):
             w._show_export_dialog(path)
             ask.assert_called_once()
             dispatch.assert_not_called()
+
+    def test_stock_destination_eio_blocks_same_attachment_and_keeps_selection(self):
+        import errno
+        from soundbox import device_staging
+        f = self.fixture
+        path = f.paths[0]
+        target = f.manager.get(path)
+        self.enterContext(mock.patch('desktop.stock_catalog_sync.device_fs', return_value='msdos'))
+        self.enterContext(mock.patch('desktop.stock_catalog_sync.device_facts', return_value=f.facts[path]))
+        reads = []
+        f.manager.read(path, f.window._device_profiles[path], after_result=reads.append)
+        f.until(lambda: bool(reads))
+        self.assertEqual(reads, [None])
+        failure = device_staging.DestinationWriteError(errno.EIO, 'device offline')
+        with mock.patch.object(device_staging.NewFilePublication, 'publish', side_effect=failure) as publish:
+            f.window._begin_stock_ipod_sync(path, [f.fixture.playlist])
+            f.until(lambda: target.request is None and not target.busy)
+        self.assertEqual(publish.call_count, 1, (target.result, f.messages))
+        self.assertEqual(f.window._ipod_write_failures[path], target.identity)
+        self.assertTrue(f.manager.needs_sync(path))
+        self.assertFalse(f.manager.dispatch('_begin_stock_ipod_sync', path, [f.fixture.playlist]))
+        self.assertFalse(f.manager.owned(path))
+        self.assertLess(target.progress.value(), 1000)
 
     def test_stock_export_only_leaves_other_playlist_edits_pending(self):
         f = self.fixture

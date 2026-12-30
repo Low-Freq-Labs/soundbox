@@ -62,6 +62,66 @@ class DurableAssignment(unittest.TestCase):
             QTest.qWait(5)
         self.fail('Assignment did not settle')
 
+    def _probe_tags(self):
+        from desktop.app import MainWindow
+        MainWindow._probe_tags(SimpleNamespace(
+            tag_controller=self.controller, _refresh_worker=None, _state_maintenance=False,
+            _shutting_down=False, _sync_tags=mock.Mock()))
+
+    def test_tag_probe_waits_for_source_ack_and_the_ready_assignment(self):
+        controller = self.controller
+        self.store.check_ready = mock.Mock()
+        token = object()
+        controller.reserve_source_ack(token)
+        try:
+            self.assertTrue(controller.request(['2'], 'tag', True))
+            self.assertTrue(controller.assignment_owned)
+            self.assertFalse(controller.assignment_reserved)
+            request = deepcopy(controller.pending[0]['request'])
+            self._probe_tags()
+            self.assertFalse(controller.checking)
+            self.assertFalse(controller.busy)
+            self.assertEqual(self.calls, [])
+            self.assertEqual(self.persisted[-1][KEY][0]['request'], request)
+        finally:
+            controller.release_source_ack(token)
+        self.assertTrue(controller.assignment_reserved)
+        self._probe_tags()
+        self.assertFalse(controller.checking)
+        self.wait(lambda: not controller.pending and not controller.busy)
+        self.assertEqual([job.operation_id for job in self.calls], [request['operation_id']])
+        self.assertEqual(self.persisted[-1][KEY], [])
+        self.store.check_ready.assert_not_called()
+        self._probe_tags()
+        self.assertTrue(controller.checking)
+        self.wait(lambda: not controller.checking)
+        self.store.check_ready.assert_called_once_with()
+
+    def test_tag_probe_waits_for_source_ack_without_assignments(self):
+        self.store.check_ready = mock.Mock()
+        controller = self.controller
+        first, last = object(), object()
+        controller.reserve_source_ack(first)
+        controller.reserve_source_ack(last)
+        controller.source_admitted = mock.Mock()
+        with mock.patch.object(controller, '_recover_pending', wraps=controller._recover_pending) as recover:
+            try:
+                self._probe_tags()
+                self.assertFalse(controller.checking)
+                controller.release_source_ack(first)
+                self._probe_tags()
+                self.assertFalse(controller.checking)
+                controller.source_admitted.assert_not_called()
+                recover.assert_not_called()
+                self.store.check_ready.assert_not_called()
+            finally:
+                controller.release_source_ack(last)
+            self._probe_tags()
+            self.wait(lambda: not controller.checking)
+            controller.source_admitted.assert_called_once_with()
+            recover.assert_called_once_with(controller.lib)
+            self.store.check_ready.assert_called_once_with()
+
     def test_persist_before_preview_and_ack_before_publishing_full_fresh_library(self):
         self.assertTrue(self.controller.request(['2'],'tag',True))
         self.assertEqual(self.persisted[0][KEY][0]['request']['tracks'][0]['source_uuid'],'u2')

@@ -174,7 +174,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         try:
             removed = sync_mod.clean_applefiles(
                 target, expected_mount_identity=report.mount_identity)
-        except RuntimeError as exc:
+        except (OSError, RuntimeError) as exc:
             print(f"\n{exc}")
             return 2
         print(f"\nCleaned {removed} macOS AppleDouble (._*) file(s) from Music/ and Playlists/.")

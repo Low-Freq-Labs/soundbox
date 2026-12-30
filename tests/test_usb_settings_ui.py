@@ -106,6 +106,30 @@ class UsbSettingsUI(unittest.TestCase):
         return next((pair,control) for pair,control in self.pages.my_settings.controls.items()
                     if control.isEnabled() and control.count()>1)
 
+    def test_failed_cdj_baseline_blocks_queued_settings(self):
+        import errno
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from desktop.cdj import suspend_cdj_failure
+        from soundbox import cdj_transaction as tx
+
+        mount = self.w._device_coordinator.mounts[self.dev]
+        self.name('Queued')
+        self.assertTrue(self.controller.pending)
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / 'catalog').write_bytes(b'old')
+            session = tx.CdjSession(root, [], token=root.stat().st_dev, volume_uuid='device-uuid')
+            with mock.patch.object(tx, '_hash_file', side_effect=OSError(errno.EIO, 'lost catalog')):
+                with self.assertRaises(OSError) as caught:
+                    tx._check_baseline(session, tx.Change('catalog', tx.digest(b'old'), None))
+        suspend_cdj_failure(self.w, mount, caught.exception)
+        self.controller._not_before = 0
+        self.controller.pump()
+        self.wait(lambda: bool(self.started or any(job['error'] for job in self.controller.pending)))
+        self.assertEqual(self.started, [])
+        self.assertIn('USB mount', self.controller.pending[0]['error'])
+
     def test_first_open_during_profile_replacement_keeps_current_options_and_drafts(self):
         from desktop.usb_preferences import MySettingsEditor
         editor = MySettingsEditor(deferred=True, auto_apply=True)
@@ -200,6 +224,117 @@ class UsbSettingsUI(unittest.TestCase):
         self.assertEqual(remounted.currentText(), '3Band')
         self.assertFalse(self.started)
         self.assertFalse(self.written)
+
+    def test_waiting_library_keeps_visible_failure_on_retry_and_clears_on_usb_switch(self):
+        w, pages, controller = self.w, self.pages, self.controller
+        original = w.lib
+        with mock.patch.object(controller, 'factory', side_effect=RuntimeError('source A details')):
+            self.name('First')
+            self.wait(lambda: controller.pending and controller.pending[0]['error']
+                      and not controller.admission_pending)
+        self.assertEqual(pages.settings_error.text(), 'source A details')
+        w.lib = replace(original, source_library_id='library-B')
+        self.addCleanup(setattr, w, 'lib', original)
+        controller.pump()
+        self.assertTrue(pages.settings_attention.isHidden())
+        self.name('Waiting')
+        self.wait(lambda: len(controller.pending) == 2 and not controller.admission_pending)
+        controller.pump()
+        before = read_state(w._state_repository.path)['settings'][QUEUE]
+        message = pages.settings_error.text()
+        self.assertIn('waiting', message)
+        self.assertNotIn('source A details', message)
+        self.assertFalse(pages.settings_attention.isHidden())
+        QTest.mouseClick(pages.settings_retry, Qt.LeftButton)
+        self.app.processEvents()
+        self.assertEqual(pages.settings_error.text(), message)
+        self.assertEqual(controller.pending, before)
+        current = pages._snapshot
+        other = replace(current, target=current.target.with_name('USB-B'), mount_token=8,
+                        facts=replace(current.facts, volume_uuid='other'))
+        pages.set_snapshot(other, name='Other', profile=pages._delete_profile, free=None, drift=None,
+                           attachment=DeviceSessionIdentity(str(other.target), 8))
+        controller.pump()
+        self.assertTrue(pages.settings_attention.isHidden())
+        self.assertIsNone(pages._settings_error_binding)
+        w._present_usb_device(self.dev)
+        controller.pump()
+        self.assertEqual(pages.settings_error.text(), message)
+        self.assertIs(pages._settings_error_binding[0], pages._snapshot)
+        self.assertEqual(read_state(w._state_repository.path)['settings'][QUEUE], before)
+        self.assertFalse(self.started)
+        self.assertFalse(self.written)
+
+    def test_foreign_failure_cannot_clear_a_local_unsaved_draft(self):
+        w, pages, controller = self.w, self.pages, self.controller
+        original = w.lib
+        with mock.patch.object(controller, 'factory', side_effect=RuntimeError('other library')):
+            self.name('First')
+            self.wait(lambda: controller.pending and controller.pending[0]['error']
+                      and not controller.admission_pending)
+        w.lib = replace(original, source_library_id='library-B')
+        self.addCleanup(setattr, w, 'lib', original)
+        binding = pages._settings_binding()
+        draft = {'device_name': 'Unsaved'}
+        scope = w._usb_settings_scope()
+        pages.retain_unadmitted_settings(binding, draft, scope)
+        message = pages.settings_error.text()
+        controller.pump()
+        self.assertTrue(message)
+        self.assertEqual(pages.settings_error.text(), message)
+        self.assertFalse(pages.settings_discard.isHidden())
+        self.assertEqual(pages._unadmitted_settings, [(binding, draft, scope)])
+        self.assertFalse(self.written)
+
+    def _failed_local_save_after_page_switch(self, *, acknowledgement):
+        w, pages, controller = self.w, self.pages, self.controller
+        original = w._state_repository.commit_patch
+
+        def fail(patch):
+            changes, _ = patch.edits()
+            queue = changes.get(('settings', QUEUE))
+            if queue is not None and (queue == []) == acknowledgement:
+                raise OSError('local storage unavailable' + ('' if acknowledgement else 'x' * 4500))
+            return original(patch)
+
+        with mock.patch.object(w._state_repository, 'commit_patch', side_effect=fail):
+            self.name('Chosen')
+            self.wait(lambda: bool(controller.admission_error))
+        self.assertIn('local storage unavailable', pages.settings_error.text())
+        self.assertLessEqual(len(pages.settings_error.text()), 4096)
+        self.assertFalse(controller.queue_error())
+        current = pages._snapshot
+        other = replace(current, target=current.target.with_name('USB-B'), mount_token=8,
+                        facts=replace(current.facts, volume_uuid='other'))
+        pages.set_snapshot(other, name='Other', profile=pages._delete_profile, free=None, drift=None,
+                           attachment=DeviceSessionIdentity(str(other.target), 8))
+        controller.pump()
+        self.assertTrue(pages.settings_attention.isHidden())
+        if acknowledgement:
+            w._device_coordinator.disconnect(self.dev)
+            w._device_coordinator.observe(DeviceSessionIdentity(self.dev, 9))
+            w._device_mount_tokens[self.dev] = 9
+            current = replace(current, mount_token=9)
+            w._usb_view_cache[self.dev] = current
+        w._present_usb_device(self.dev)
+        controller.pump()
+        self.assertFalse(pages.settings_attention.isHidden())
+        self.assertIn('local storage unavailable', pages.settings_error.text())
+        self.assertIs(pages._settings_error_binding[0], current)
+        self.assertEqual(len(self.written), int(acknowledgement))
+        QTest.mouseClick(pages.settings_retry, Qt.LeftButton)
+        self.wait(self.settled)
+        self.assertTrue(pages.settings_attention.isHidden())
+        self.assertEqual(self.written, [{'device_name': 'Chosen'}])
+        self.assertEqual(read_state(w._state_repository.path)['settings'][QUEUE], [])
+        if acknowledgement:
+            self.assertIs(w._usb_view_cache[self.dev], current)
+
+    def test_remounted_usb_restores_local_ack_retry_without_another_write(self):
+        self._failed_local_save_after_page_switch(acknowledgement=True)
+
+    def test_returned_usb_restores_failed_admission_before_dispatch(self):
+        self._failed_local_save_after_page_switch(acknowledgement=False)
 
     def test_failed_ack_keeps_newer_return_to_baseline_through_each_publication(self):
         w,p,c=self.w,self.pages,self.controller

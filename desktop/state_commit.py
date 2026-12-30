@@ -45,6 +45,9 @@ def _prepare_gui_publication(repository, commit, *, prepare_prep=False, prep_cap
     # A complete cleanup plan has one nested target per changed track. Build
     # revision tracking on this detached publication before waking the GUI.
     from soundbox import mutation_domain, source_truth
+    tag_path = ('settings', 'pending_tag_assignments')
+    if tag_path in replacements and isinstance(replacements[tag_path], list):
+        replacements[tag_path] = mutation_domain.observe(replacements[tag_path])
     targets = ('settings', source_truth.TARGETS)
     if ('settings', source_truth.MIGRATION) in replacements and targets in replacements:
         replacements[targets] = mutation_domain.observe(replacements[targets])
@@ -443,14 +446,22 @@ class StateCommitter(QObject):
             return False
         return True
 
-    def flush_preferences(self):
+    def flush_preferences(self, *, retry=False):
         """Final teardown flush stays worker-owned even after ordinary owners stop."""
         self._preference_timer.stop()
         if self.owner.pending:self.owner.drain()
         if not self._preferences:return not self._preference_inflight
         if self.owner.stopping:
             self.owner=TaskOwner(self);self.owner.drained.connect(self._pump_preferences)
-        if not self._pump_preferences(allow_shutdown=True):return False
+        previous_error = self._preference_error
+        if retry:
+            # An explicit close can retry the retained batch. The pump still
+            # verifies its repository epoch before submitting any edits.
+            self._preference_error = None
+        if not self._pump_preferences(allow_shutdown=True):
+            if self._preference_error is None:
+                self._preference_error = previous_error
+            return False
         self.owner.drain()
         return not self.preferences_pending
 

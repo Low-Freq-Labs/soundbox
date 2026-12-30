@@ -124,6 +124,27 @@ class CompositeDriftEfficiencyTests(unittest.TestCase):
             "rockbox_artwork_sides": [116, 160],
         })
 
+    def test_poll_stops_at_first_playlist_io_failure(self):
+        import errno
+        files = {'/' + key: dict(source=key, kind='playlist', owned=True, size=3)
+                 for key in ('first', 'second')}
+        catalog = dict(files=files, playlists=dict(first={}, second={}))
+        second = self.target / 'second'
+        second.write_bytes(b'123')
+        self.assertEqual(dual_ipod._changed_managed_playlist_keys(self.target, catalog), {'first'})
+        observed = []
+        root = self.target.resolve()
+        original = Path.stat
+        def probe(path, **kwargs):
+            if path.parent == root and path.name in ('first', 'second'):
+                observed.append(path.name)
+                raise OSError(errno.EIO, 'offline')
+            return original(path, **kwargs)
+        with mock.patch.object(Path, 'stat', probe), self.assertRaises(OSError) as failure:
+            dual_ipod._changed_managed_playlist_keys(self.target, catalog)
+        self.assertEqual(failure.exception.errno, errno.EIO)
+        self.assertEqual(observed, ['first'])
+
     def test_overlap_reuses_observations_only_within_each_poll(self):
         real_is_file = Path.is_file
         source_checks = []
@@ -429,7 +450,15 @@ class DualIpodSyncTests(unittest.TestCase):
                 opened.append(path)
             return original_open(path, *args, **kwargs)
 
-        with mock.patch.object(Path, "open", opening):
+        original_fdopen = os.fdopen
+        baseline = playlist_path.stat()
+
+        def opening_descriptor(fd, *args, **kwargs):
+            if os.path.samestat(os.fstat(fd), baseline):
+                opened.append(playlist_path)
+            return original_fdopen(fd, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", opening), mock.patch.object(os, "fdopen", opening_descriptor):
             plan = self._plan(reconcile=True, audit_existing=False)
             self.assertFalse(plan.requires_commit)
             self.assertEqual(len(opened), 1)
@@ -498,26 +527,80 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertEqual(len(plan.media_plans), 2)
         self.assertEqual(len(plan.playlists), 20)
 
+    def test_historical_playlist_stat_fault_is_not_reported_as_missing(self):
+        import errno
+        commit_dual_ipod_sync(self._plan())
+        manifest = device_manifest.load_composite(self.ipod)
+        relative = next(path for path, row in manifest['files'].items() if row['kind'] == 'playlist')
+        playlist = (self.ipod / relative.lstrip('/')).resolve()
+        original_stat = os.stat
+        calls = []
+
+        def failed_stat(path, *args, **kwargs):
+            if path == playlist or (path == playlist.name and 'dir_fd' in kwargs):
+                calls.append(playlist)
+                raise OSError(errno.EIO, 'playlist metadata read failed')
+            return original_stat(path, *args, **kwargs)
+
+        with mock.patch.object(os, 'stat', failed_stat), self.assertRaises(OSError) as caught:
+            dual_ipod._read_historical_playlist_identities(self.ipod, manifest, self.library)
+        self.assertEqual(caught.exception.errno, errno.EIO)
+        self.assertEqual(calls, [playlist])
+        playlist.unlink()
+        with self.assertRaisesRegex(DualIpodError, 'playlist is missing'):
+            dual_ipod._read_historical_playlist_identities(self.ipod, manifest, self.library)
+
+    def test_playlist_replacement_before_open_cannot_supply_unrelated_bytes(self):
+        commit_dual_ipod_sync(self._plan())
+        manifest = device_manifest.load_composite(self.ipod)
+        relative = next(path for path, row in manifest['files'].items() if row['kind'] == 'playlist')
+        playlist = (self.ipod / relative.lstrip('/')).resolve()
+        other = self.base / 'unrelated'
+        other.write_bytes(b'unrelated')
+        original_stat = os.stat
+        swapped = []
+
+        def redirect(path, *args, **kwargs):
+            info = original_stat(path, *args, **kwargs)
+            if not swapped and (path == playlist or (path == playlist.name and 'dir_fd' in kwargs)):
+                swapped.append(path)
+                playlist.rename(playlist.with_suffix('.saved'))
+                playlist.symlink_to(other)
+            return info
+
+        with mock.patch.object(os, 'stat', redirect), mock.patch.object(
+                os, 'fdopen', side_effect=AssertionError('redirected playlist opened')):
+            with self.assertRaises(OSError) as caught:
+                dual_ipod._read_historical_playlist_identities(self.ipod, manifest, self.library)
+        self.assertEqual(len(swapped), 1)
+        import errno
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+        self.assertEqual(other.read_bytes(), b'unrelated')
+
     def test_growing_playlist_capture_is_bounded(self):
         commit_dual_ipod_sync(self._plan())
         manifest = device_manifest.load_composite(self.ipod)
         relative = next(path for path, row in manifest["files"].items()
                         if row["kind"] == "playlist")
         playlist_path = (self.ipod / relative.lstrip("/")).resolve()
-        original_open = Path.open
+        original_open = os.fdopen
         reads = []
 
-        class GrowingPlaylist(io.BytesIO):
-            def read(self, size=-1):
-                reads.append(size)
-                return super().read(size)
+        def opening(fd, *args, **kwargs):
+            stream = original_open(fd, *args, **kwargs)
+            if os.path.samestat(os.fstat(fd), playlist_path.stat()):
+                with playlist_path.open("ab") as growing:
+                    growing.write(b"x" * (dual_ipod._MAX_MANAGED_PLAYLIST_BYTES + 100))
+                original_read = stream.read
 
-        def opening(path, *args, **kwargs):
-            if path == playlist_path:
-                return GrowingPlaylist(b"x" * (dual_ipod._MAX_MANAGED_PLAYLIST_BYTES + 100))
-            return original_open(path, *args, **kwargs)
+                def read(size=-1):
+                    reads.append(size)
+                    return original_read(size)
 
-        with mock.patch.object(Path, "open", opening), self.assertRaisesRegex(
+                stream.read = read
+            return stream
+
+        with mock.patch.object(os, "fdopen", opening), self.assertRaisesRegex(
                 DualIpodError, "too large"):
             dual_ipod._read_historical_playlist_identities(self.ipod, manifest, self.library)
         self.assertEqual(reads, [dual_ipod._MAX_MANAGED_PLAYLIST_BYTES + 1])
@@ -2748,6 +2831,223 @@ class DualIpodSyncTests(unittest.TestCase):
             self.assertEqual(getattr(failure.exception, 'device_write_interrupted', False), code == errno.EIO)
             self.assertFalse(target.exists())
 
+    def test_first_dual_payload_eio_retains_executing_journal_and_unchanged_catalog(self):
+        import errno
+        from soundbox import device_staging
+        database = self.ipod / 'iPod_Control/iTunes/iTunesDB'
+        before = database.read_bytes()
+        plan = self._plan()
+        self.assertIsNone(plan.manifest_sha256_before)
+        failure = device_staging.DestinationWriteError(errno.EIO, 'offline')
+        with mock.patch.object(device_staging.NewFilePublication, 'publish', side_effect=failure):
+            with self.assertRaises(DualIpodError) as caught:
+                commit_dual_ipod_sync(plan)
+        self.assertTrue(caught.exception.device_write_interrupted)
+        self.assertEqual(database.read_bytes(), before)
+        self.assertFalse(device_manifest.manifest_path(self.ipod).exists())
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+        self.assertEqual(len(list((self.media_cache.root/'transaction-outcomes-v1').glob('*.json'))), 1)
+        self.assertFalse(self._plan().file_adoptions)
+
+    def _interrupt_first_export(self):
+        import errno
+        from soundbox import device_staging
+        extra = self.sources / 'another.wav'
+        _wave(extra, 1323, 333, width=3)
+        self.library.tracks_by_id['extra'] = Track('extra', 'Another', 'Fixture', extra.as_uri())
+        selected = [Playlist('Fresh', [], ['unsafe', 'extra'], pid='fresh')]
+        plan = self._plan(selected, preserve_conflicts=True)
+        first, second = plan.media_copies
+        publish = device_staging.NewFilePublication.publish
+        def interrupt(publication):
+            if publication.destination == self.ipod.resolve() / second.relative_path:
+                raise device_staging.DestinationWriteError(errno.EIO, 'offline')
+            return publish(publication)
+        with mock.patch.object(device_staging.NewFilePublication, 'publish', interrupt):
+            with self.assertRaises(dual_ipod.InterruptedMediaWrite):
+                commit_dual_ipod_sync(plan)
+        self.assertFalse(device_manifest.manifest_path(self.ipod).exists())
+        self.assertEqual(_hash(self.ipod / first.relative_path), first.sha256)
+        return selected, first, second
+
+    def test_copy_custody_eio_never_retires_the_verified_payload(self):
+        import errno
+        plan = self._plan()
+        first = plan.media_copies[0]
+        path = plan.target / first.relative_path
+        capture = dual_ipod.stock_delete.capture
+        faults = []
+
+        def observe(session, relative, **kwargs):
+            if session.target == plan.target and relative == first.relative_path and path.exists():
+                faults.append(relative)
+                raise OSError(errno.EIO, 'copy custody unavailable')
+            return capture(session, relative, **kwargs)
+
+        with mock.patch.object(dual_ipod.stock_delete, 'capture', observe):
+            with self.assertRaises(dual_ipod.InterruptedMediaWrite) as caught:
+                commit_dual_ipod_sync(plan)
+        self.assertEqual(faults, [first.relative_path])
+        self.assertEqual(_hash(path), first.sha256)
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+        self.assertFalse(device_manifest.manifest_path(plan.target).exists())
+
+    def test_cancelled_partial_plan_eio_preserves_verified_media(self):
+        self._assert_partial_write_interrupted('plan.json')
+
+    def test_cancelled_partial_receipt_eio_preserves_verified_media(self):
+        self._assert_partial_write_interrupted('partial-export.json')
+
+    def _assert_partial_write_interrupted(self, fault_name):
+        import errno
+        from threading import Event
+        from soundbox.operation_control import operation_scope
+        extra = self.sources / 'another24.wav'
+        _wave(extra, 1323, 300, width=3)
+        self.library.tracks_by_id['another'] = Track('another', 'Another', 'Fixture', extra.as_uri())
+        self.playlist.keys = ['safe', 'unsafe', 'another']
+        plan = self._plan()
+        first, second = plan.media_copies
+        self.assertFalse(plan.file_rewrites)
+        database = plan.target / plan.stock.database_relative_path
+        before = database.read_bytes()
+        cancel = Event()
+        faults = []
+        later = []
+        write = DeviceSession.atomic_write
+        retire = dual_ipod.stock_delete.retire
+
+        def progress(done, _total, _name):
+            if done:
+                cancel.set()
+
+        def fail(session, path, data, **kwargs):
+            if session.target == plan.target:
+                if faults:
+                    later.append(path)
+                elif cancel.is_set() and Path(path).name == fault_name:
+                    faults.append(path)
+                    raise OSError(errno.EIO, 'partial publication failed')
+            return write(session, path, data, **kwargs)
+
+        def observe(session, item, claim, **kwargs):
+            if faults and session.target == plan.target:
+                later.append(item.relative_path)
+            return retire(session, item, claim, **kwargs)
+
+        with operation_scope(cancel), mock.patch.object(DeviceSession, 'atomic_write', fail), \
+                mock.patch.object(dual_ipod.stock_delete, 'retire', observe):
+            with self.assertRaises(dual_ipod.InterruptedMediaWrite) as caught:
+                commit_dual_ipod_sync(plan, progress, should_finalize_partial=cancel.is_set)
+        self.assertEqual(len(faults), 1)
+        self.assertEqual(later, [])
+        self.assertEqual(_hash(plan.target / first.relative_path), first.sha256)
+        self.assertFalse((plan.target / second.relative_path).exists())
+        self.assertEqual(database.read_bytes(), before)
+        self.assertFalse(device_manifest.manifest_path(plan.target).exists())
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+
+    def test_pre_catalog_adoption_eio_retains_staged_media_and_journal(self):
+        import errno
+        selected, first, second = self._interrupt_first_export()
+        retry = self._plan(selected, preserve_conflicts=True)
+        adopted = retry.target / first.relative_path
+        staged = retry.target / second.relative_path
+        database = retry.target / 'iPod_Control/iTunes/iTunesDB'
+        before = database.read_bytes()
+        original = Path.lstat
+        faults = []
+
+        def observe(path, *args, **kwargs):
+            if path == adopted and staged.exists():
+                faults.append(path)
+                raise OSError(errno.EIO, 'adopted file unavailable')
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'lstat', observe):
+            with self.assertRaises(dual_ipod.InterruptedMediaWrite) as caught:
+                commit_dual_ipod_sync(retry)
+        self.assertEqual(faults, [adopted])
+        self.assertEqual(database.read_bytes(), before)
+        self.assertEqual(_hash(staged), second.sha256)
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+        self.assertFalse(device_manifest.manifest_path(self.ipod).exists())
+
+    def test_first_export_rejects_identical_replacement_at_plan_and_preflight(self):
+        selected, first, _ = self._interrupt_first_export()
+        retry = self._plan(selected, preserve_conflicts=True)
+        self.assertEqual(len(retry.file_adoptions), 1)
+        live = self.ipod / first.relative_path
+        foreign = live.with_suffix('.other')
+        foreign.write_bytes(live.read_bytes())
+        foreign.replace(live)
+        before = live.stat()
+        self.assertFalse(self._plan(selected, preserve_conflicts=True).file_adoptions)
+        result = commit_dual_ipod_sync(retry)
+        self.assertEqual(result.recovered_media, 0)
+        self.assertEqual(live.stat().st_ino, before.st_ino)
+        self.assertNotIn('/' + first.relative_path.as_posix(), device_manifest.load(self.ipod)['files'])
+
+    def _replace_first_adoption_at_publication(self, *, after):
+        selected, first, _ = self._interrupt_first_export()
+        retry = self._plan(selected, preserve_conflicts=True)
+        self.assertEqual(len(retry.file_adoptions), 1)
+        live = self.ipod / first.relative_path
+        foreign = live.with_suffix('.other')
+        foreign.write_bytes(live.read_bytes())
+        identity = foreign.stat().st_ino
+        manifest = device_manifest.manifest_path(self.ipod.resolve())
+        original = DeviceSession.atomic_write
+
+        def publish(session, path, data, **options):
+            if path == manifest and not after:
+                foreign.replace(live)
+            result = original(session, path, data, **options)
+            if path == manifest and after:
+                foreign.replace(live)
+            return result
+
+        with mock.patch.object(DeviceSession, 'atomic_write', publish):
+            with self.assertRaisesRegex(DualIpodError, 'adopted file changed'):
+                commit_dual_ipod_sync(retry)
+        self.assertEqual(live.stat().st_ino, identity)
+        self.assertFalse(manifest.exists())
+
+    def test_first_adoption_rechecked_before_manifest_rename(self):
+        self._replace_first_adoption_at_publication(after=False)
+
+    def test_first_adoption_rechecked_after_manifest_rename(self):
+        self._replace_first_adoption_at_publication(after=True)
+
+    def test_first_export_only_recovers_locally_witnessed_publications(self):
+        selected, first, second = self._interrupt_first_export()
+        # The incomplete journal alone cannot establish ownership of either file.
+        receipt, = (self.media_cache.root / 'transaction-outcomes-v1').glob('*.json')
+        proof = receipt.read_bytes()
+        receipt.unlink()
+        self.assertFalse(self._plan(selected, preserve_conflicts=True).file_adoptions)
+        receipt.write_bytes(proof)
+        foreign = self.ipod / second.relative_path
+        foreign.parent.mkdir(parents=True, exist_ok=True)
+        prepared = self.media_cache.materialize(second.media_plan)
+        try:
+            foreign.write_bytes(prepared.payload.read_bytes())
+        finally:
+            self.media_cache.discard(prepared)
+        self.assertEqual(_hash(foreign), second.sha256)
+        retry = self._plan(selected, preserve_conflicts=True)
+        self.assertEqual([item.relative_path for item in retry.file_adoptions], [first.relative_path])
+        self.assertEqual(len(retry.media_copies), 1)
+        self.assertNotEqual(retry.media_copies[0].relative_path, second.relative_path)
+        result = commit_dual_ipod_sync(retry)
+        self.assertEqual((result.recovered_media, result.copied_media), (1, 1))
+        self.assertEqual(_hash(foreign), second.sha256)
+        self.assertNotIn('/' + second.relative_path.as_posix(), device_manifest.load(self.ipod)['files'])
+
     def test_two_destination_flush_failures_resume_only_freshly_proven_copies(self):
         import errno
         from soundbox import device_staging
@@ -2870,12 +3170,14 @@ class DualIpodSyncTests(unittest.TestCase):
             len(retry.stock.copies) + 1,
         )
 
+        self.dual_usb_pace.reset_mock()
         progress = []
         result = commit_dual_ipod_sync(
             retry,
             on_progress=lambda done, total, label: progress.append(
                 (done, total, label)),
         )
+        self.dual_usb_pace.assert_not_called()
         self.assertEqual(result.copied_media, 0)
         self.assertEqual(result.recovered_media, 1)
         self.assertIn(
@@ -3022,6 +3324,34 @@ class DualIpodSyncTests(unittest.TestCase):
             commit_dual_ipod_sync(retry)
         self.assertEqual(manifest_path.read_bytes(), manifest_before)
         self.assertEqual(landed.read_bytes(), b"x" * media.size)
+
+    def test_inner_stock_failure_keeps_both_existing_catalogs(self):
+        import errno
+        from soundbox import device_staging
+        commit_dual_ipod_sync(self._plan())
+        source = self.sources / 'new-stock.wav'
+        _wave(source, 1323, 300)
+        self.library.tracks_by_id['new'] = Track('new', 'New', 'Fixture', source.as_uri())
+        selected = [Playlist('Second', [], ['new'], pid='second')]
+        plan = self._plan(selected)
+        database = self.ipod / 'iPod_Control/iTunes/iTunesDB'
+        manifest = device_manifest.manifest_path(self.ipod)
+        baseline = database.read_bytes(), manifest.read_bytes()
+        original = device_staging.NewFilePublication.publish
+        failed = self.ipod.resolve() / plan.stock.copies[0].relative_path
+        def publish(output):
+            if output.destination == failed:
+                raise device_staging.DestinationWriteError(errno.EIO, 'stock offline')
+            original(output)
+        with mock.patch.object(device_staging.NewFilePublication, 'publish', publish):
+            with self.assertRaises(dual_ipod.InterruptedMediaWrite) as caught:
+                commit_dual_ipod_sync(plan)
+        self.assertTrue(caught.exception.device_write_interrupted)
+        self.assertEqual((database.read_bytes(), manifest.read_bytes()), baseline)
+        self.assertFalse(failed.exists())
+        commit_dual_ipod_sync(self._plan(selected))
+        self.assertNotEqual(database.read_bytes(), baseline[0])
+        self.assertNotEqual(manifest.read_bytes(), baseline[1])
 
     def test_interrupted_stock_media_is_verified_and_adopted_on_retry(self):
         commit_dual_ipod_sync(self._plan())

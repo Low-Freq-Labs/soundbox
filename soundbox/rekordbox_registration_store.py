@@ -15,7 +15,7 @@ import sqlite3
 import tempfile
 import secrets
 from datetime import datetime, timezone
-from uuid import UUID,uuid4
+from uuid import uuid4
 
 from . import native_registration_plan as planner
 from .native_media import MediaIdentity, capture_media,epoch as media_epoch
@@ -198,7 +198,10 @@ class RegistrationStore:
             raise RecoveryRequired('Registration recovery is incomplete; evidence preserved') from exc
 
     def _recover_locked(self):
-        if not self.journal.exists() and not self.journal.is_symlink():return None
+        try:
+            self.journal.lstat()
+        except FileNotFoundError:
+            return None
         record=self._record();self._guard_xml();xml_sha=_sha(self.xml)
         if xml_sha!=record['payload_sha256']['before.xml']:raise RecoveryRequired('Registration XML changed after interruption')
         conn=self.lease._connect()
@@ -297,86 +300,6 @@ class RegistrationStore:
                             AliasProof.from_dict(alias).revalidate()
                 self.lease._guard();self._media_current(request)
             return request
-
-    def convert_imports(self, tracks, recovery_root, operation_id, *, expected=None, acknowledged=(),
-                        resume_only=False, reduce_gain=True, clip_overs=False, before_replace=lambda _tid:None):
-        """Explicit import-only audio exception; native registration stays separate.
-
-        No registered path/alias is ever replaced. Hold the common source lock,
-        require the accepted catalog, and recheck native ownership before each
-        publication. Preserve gain unless peaks exceed PCM range.
-        The GUI persists each identity transfer
-        before prepare(); this never broadens the accepted native format profile.
-        """
-        from . import wave_conversion as conversion
-        from .analysis import identity,result_key
-        from .media_probe import read_media_header
-        from .rekordbox_write import _rows
-        # This domain only converts WAVE. An all-other-format gesture has no
-        # conversion work and grants no source action; registration retains its
-        # own fresh lock/recovery/apps/authority checks immediately afterward.
-        candidates=[track for track in tracks if Path(track['path']).suffix.lower()=='.wav']
-        # 16/24-bit PCM has no conversion action. A bounded header observation
-        # may skip this domain's catalog capture, but never a conversion receipt
-        # or uncertain path/header. Registration still captures and hashes the
-        # actual bytes afterward; this observation grants no registration facts.
-        recovery=Path(recovery_root)
-        if resume_only:
-            pending=[]
-            for track in candidates:
-                receipt=recovery/operation_id/result_key(Path(track['path']))/'receipt.json'
-                if receipt.exists() or receipt.is_symlink():pending.append(track)
-            candidates=pending
-        if candidates and recovery==recovery.resolve() and str(UUID(operation_id))==operation_id:
-            pending=[]
-            for track in candidates:
-                path=Path(track['path']);receipt=recovery/operation_id/result_key(path)/'receipt.json'
-                try:
-                    if path.is_symlink() or path!=path.resolve(strict=True) or receipt.exists() or receipt.is_symlink():
-                        pending.append(track);continue
-                    header=read_media_header(path)
-                    if header.family=='wav' and header.codec in ('pcm_s16le','pcm_s24le'):continue
-                except (OSError,ValueError,RuntimeError):pass
-                pending.append(track)
-            candidates=pending
-        if not candidates:return []
-        expected = expected or {}; receipts = []
-        with self.lease._lock():
-            self._recover_locked(); self.lease._guard()
-            with encrypted_backup(self.database) as snapshot:
-                conn = _connect(snapshot, readonly=True)
-                try:
-                    if (_identity(conn) != (self.authority.library_id,'6000')
-                            or _schema(conn) != self.authority.schema_sha256):
-                        raise WriteProofError('Conversion source library/schema changed')
-                    native_paths = set()
-                    for row in _rows(conn,'djmdContent'):
-                        if row.get('FolderPath'):
-                            native_paths.add(str(Path(row['FolderPath']).resolve()))
-                finally:conn.close()
-            before = identity(self.database.stat())
-            wal = self.database.with_name(self.database.name+'-wal')
-            wal_before = identity(wal.stat()) if wal.exists() else None
-            def guard():
-                self.lease._guard()
-                if (identity(self.database.stat()) != before
-                        or (identity(wal.stat()) if wal.exists() else None) != wal_before):
-                    raise ConflictError('Native catalog changed before WAVE conversion')
-                before_replace(track['id'])
-            for track in candidates:
-                path = Path(track['path'])
-                if str(path.resolve(strict=True)) in native_paths:continue
-                if track['id'] in acknowledged:continue
-                try:
-                    receipt = conversion.convert(path,Path(recovery_root),operation_id,track['id'],
-                        expected_sha256=expected.get(track['id']),reduce_gain=reduce_gain,
-                        clip_overs=clip_overs,guard=guard,resume_only=resume_only)
-                except ValueError as exc:raise ValueError(f'{path.name}: {exc}') from exc
-                if receipt is not None:
-                    # Persist this identity transfer before touching another
-                    # song; a later unsupported file must not strand its data.
-                    receipts.append(receipt);break
-            return receipts
 
     def prepare_retry(self, request, *, preserve_audio=False):
         """Keep committed receipts; renew only a proven uncommitted intention."""

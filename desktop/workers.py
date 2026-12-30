@@ -24,6 +24,7 @@ from PySide6.QtCore import QThread, Signal
 
 from soundbox import engine, metadata, rekordbox_db
 from soundbox.library import Playlist
+from soundbox.device_staging import DestinationWriteError
 from soundbox.export_snapshot import ExportSnapshot, capture_export
 from soundbox.providers import ArtworkProvider, provider_operation
 from soundbox.operation_control import (CancellationEvent, CancellationReason, OperationCancelled,
@@ -180,6 +181,9 @@ class ExportWorker(QThread):
                     if expected_manifest_absent:options['expected_manifest_absent']=True
                     if self.extension_stream is not None:
                         options['_extension_stream'] = self.extension_stream
+                    volume = device_facts(device, cached_only=True).volume_uuid
+                    if volume:
+                        options['volume_uuid'] = volume
                     rep = engine.export_playlists(
                         inputs.library, playlists, device, dry_run=False, derive_artists=True,
                         on_progress=cb, should_cancel=self._should_cancel, clean=False,
@@ -188,7 +192,8 @@ class ExportWorker(QThread):
                         rockbox_media_cache=self.rockbox_media_cache,
                         rockbox_art_cache=self.rockbox_art_cache,**options)
                     self._reports.append((device, rep))
-                    if any(p.errors for p in getattr(rep, "playlists", [])):
+                    if (getattr(rep, 'device_write_interrupted', False)
+                            or any(p.errors for p in getattr(rep, "playlists", []))):
                         self.cancel(CancellationReason.FAILURE)
                     elif getattr(rep, "cancelled", False):
                         self.cancel(getattr(self.cancellation, 'reason', None) or CancellationReason.FAILURE)
@@ -234,6 +239,10 @@ class ExportWorker(QThread):
             try:
                 engine.clean_device(dev, directories,
                                     expected_mount_identity=next(iter(identities)))
+            except DestinationWriteError as error:
+                for target, report in self._reports:
+                    if target == dev and isinstance(report, SyncReport):
+                        report.interrupt_cleanup(error)
             except Exception:  # noqa: BLE001
                 pass
         if self.rockbox_media_cache is not None:
@@ -326,6 +335,9 @@ class ResyncWorker(QThread):
             if command is not None and command.target.mount_token:
                 if Path(self.device).stat().st_dev != command.target.mount_token:
                     raise RuntimeError("Sync target was remounted; confirmation expired")
+            volume = device_facts(self.device, cached_only=True).volume_uuid
+            if volume:
+                options['volume_uuid'] = volume
             rep = engine.resync_device(
                 inputs.library, self.device, on_progress=cb,
                 should_cancel=self._should_cancel,
@@ -456,6 +468,9 @@ class DeviceScanWorker(QThread):
         self._playlists_ready = threading.Event()
         self._playlist_capture_error = None
         self.drift_captures = {}
+        self.drift_attachment = None
+        self.previous_drift = None
+        self.observed_drift = None
         self._drift_capture_errors = set()
         self.display_rows = None
         self.stock_catalog_witnesses = dict(stock_catalog_witnesses or {})
@@ -639,7 +654,15 @@ class DeviceScanWorker(QThread):
                     self.results=None;return
                 try:
                     with operation_scope(self.cancellation):
-                        self.drift_captures[path]=engine.capture_device_drift_manifest(path)
+                        if self.drift_attachment is None or path in self.new_paths:
+                            self.drift_captures[path] = engine.capture_device_drift_manifest(path)
+                        else:
+                            from soundbox.device_manifest_capture import observe_drift
+                            self.observed_drift = observe_drift(
+                                Path(path), self.drift_attachment, self.previous_drift,
+                                engine.capture_device_drift_manifest)
+                            self.drift_captures[path] = (
+                                self.observed_drift.capture if self.observed_drift else None)
                 except OperationCancelled:
                     self.results=None;return
                 except Exception:self._drift_capture_errors.add(path)
@@ -1676,10 +1699,8 @@ class WaveformFillWorker(QThread):
         LOG.info("Library preparation ended: %d cached", done)
 
 
-class OneShotTask(QThread):
-    """Run one callable off the UI thread; emits its result — or the exception
-    (callers type-check). Used for backup zip/restore (193MB of art shouldn't
-    beachball the app)."""
+class _CallableTask(QThread):
+    """Share cancellation and device checks while retaining the joined task result."""
     done = Signal(object)
 
     phase_progress = Signal(str, object, object, str)
@@ -1700,12 +1721,15 @@ class OneShotTask(QThread):
             if Path(command.target.path).stat().st_dev != command.target.mount_token:
                 raise RuntimeError("Device mount changed before operation")
 
-    def run(self):
+    def _invoke(self):
+        return self.fn()
+
+    def _execute(self):
         try:
             with operation_scope(self.cancellation, self.phase_progress.emit):
                 checkpoint()
                 self._validate_command()
-                self.result = self.fn()
+                self.result = self._invoke()
                 command = getattr(self, "device_command", None)
                 if command is not None and command.intent in {"inspect", "verify", "import"}:
                     self._validate_command()
@@ -1715,50 +1739,28 @@ class OneShotTask(QThread):
             if self.log_label:
                 LOG.exception("%s failed", self.log_label)
             self.result = exc
+
+
+class OneShotTask(_CallableTask):
+    """Run a callable off the UI thread and emit its result or exception."""
+
+    def run(self):
+        self._execute()
         self.done.emit(self.result)
 
 
-class ProgressTask(QThread):
+class ProgressTask(_CallableTask):
     """Run one callable with a thread-safe, numeric progress callback."""
     progress = Signal(int, int, str)
-    done = Signal(object)
 
-    phase_progress = Signal(str, object, object, str)
-
-    def __init__(self, fn, *, log_label: str = ""):
-        super().__init__()
-        self.fn = fn
-        self.log_label = log_label
-        self.result = None
-        self.cancellation = threading.Event()
-
-    def cancel(self):
-        self.cancellation.set()
-
-    def _validate_command(self):
-        command = getattr(self, "device_command", None)
-        if command is not None and command.target.path and command.target.mount_token:
-            if Path(command.target.path).stat().st_dev != command.target.mount_token:
-                raise RuntimeError("Device mount changed before operation")
+    def _invoke(self):
+        return self.fn(self.progress.emit)
 
     def run(self):
         started = time.monotonic()
         if self.log_label:
             LOG.info("%s started", self.log_label)
-        try:
-            with operation_scope(self.cancellation, self.phase_progress.emit):
-                checkpoint()
-                self._validate_command()
-                self.result = self.fn(self.progress.emit)
-                command = getattr(self, "device_command", None)
-                if command is not None and command.intent in {"inspect", "verify", "import"}:
-                    self._validate_command()
-                if getattr(self, "cancel_after_result", False):
-                    checkpoint()
-        except Exception as exc:  # noqa: BLE001 — surfaced to the UI
-            if self.log_label:
-                LOG.exception("%s failed", self.log_label)
-            self.result = exc
+        self._execute()
         if self.log_label:
             LOG.info("%s %s in %.2fs", self.log_label,
                      "failed" if isinstance(self.result, Exception) else "completed",

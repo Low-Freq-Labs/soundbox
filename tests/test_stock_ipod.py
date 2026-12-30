@@ -452,6 +452,45 @@ class StockIpodSync(unittest.TestCase):
         self.assertNotEqual(snapshot.database_sha256, _hash(database))
         self.assertNotEqual(snapshot.library_persistent_id, 0xABCDEF)
 
+    def test_stock_new_copy_eio_stops_before_catalog_and_keeps_local_facts(self):
+        import errno
+        from soundbox import device_staging
+        from soundbox.rockbox_media import RockboxMediaCache
+        extra = self.sources / 'extra.wav'
+        _wave(extra, 1764, 400)
+        self.library.tracks_by_id['extra'] = Track('extra', 'Extra', 'Fixture Artist', extra.as_uri())
+        self.playlist.keys.append('extra')
+        cache = RockboxMediaCache(self.base / 'staging')
+        self.addCleanup(cache.clear)
+        plan = plan_stock_ipod_sync(self.library, [self.playlist], self.ipod,
+            model_number='MA446', filesystem='msdos', usb_family='iPod Video',
+            rockbox_media_cache=cache)
+        self.assertGreaterEqual(len(plan.copies), 2)
+        database = self.ipod / plan.database_relative_path
+        counts = database.parent / 'Play Counts'
+        baseline = database.read_bytes(), counts.read_bytes()
+        publish = device_staging.NewFilePublication.publish
+        writes = []
+        def fail_second(output):
+            writes.append(output.destination)
+            if len(writes) == 2:
+                raise device_staging.DestinationWriteError(errno.EIO, 'simulated destination failure')
+            return publish(output)
+        with mock.patch.object(device_staging.NewFilePublication, 'publish', fail_second):
+            with self.assertRaises(StockIpodError) as caught:
+                commit_stock_ipod_sync(plan)
+        self.assertTrue(caught.exception.device_write_interrupted)
+        self.assertEqual(len(writes), 2)
+        self.assertTrue(writes[0].is_file())
+        self.assertFalse(writes[1].exists())
+        self.assertEqual(baseline, (database.read_bytes(), counts.read_bytes()))
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+        receipt, = (cache.root / 'transaction-outcomes-v1').glob('*.json')
+        item = plan.copies[0]
+        self.assertEqual(json.loads(receipt.read_bytes())['verified_before_failure'],
+                         [[str(item.relative_path), item.size, item.sha256]])
+
     def test_stock_noop_reuses_exact_committed_source_proofs_without_audio_reads(self):
         store = StockIpodShadowStore(self.base / "stock-state")
         options = dict(model_number="MA446", filesystem="msdos",
@@ -2061,6 +2100,42 @@ class StockIpodSync(unittest.TestCase):
             commit_stock_ipod_sync(plan)
         self.assertFalse((self.ipod / plan.copies[0].relative_path).exists())
         self.assertFalse((self.ipod / ".soundbox").exists())
+
+    def test_existing_catalog_lost_install_ack_retains_generation_and_recovery(self):
+        import errno
+        plan = self._copy_ownership_plan()
+        self.assertIsNone(plan.first_export)
+        self.assertIsNone(plan.rendered_artwork)
+        self.assertFalse(plan.rewrites)
+        self.assertTrue(plan.copies)
+        database = self.ipod / plan.database_relative_path
+        counts = database.parent / 'Play Counts'
+        original = database.read_bytes()
+        pending = counts.read_bytes()
+        self.assertNotEqual(original, plan.rendered_database)
+        replace = os.replace
+        writes = []
+
+        def lose_ack(source, destination, **kwargs):
+            replace(source, destination, **kwargs)
+            if destination == database.name and kwargs.get('dst_dir_fd') is not None:
+                writes.append(destination)
+                raise OSError(errno.EIO, 'catalog installation acknowledgement lost')
+
+        with (mock.patch.object(os, 'replace', lose_ack),
+              mock.patch.object(stock_ipod.stock_delete, 'retire', wraps=stock_ipod.stock_delete.retire) as retire,
+              self.assertRaises(stock_ipod.InterruptedStockCopy) as caught):
+            commit_stock_ipod_sync(plan)
+        self.assertEqual(writes, [database.name])
+        retire.assert_not_called()
+        self.assertTrue(caught.exception.device_write_interrupted)
+        self.assertEqual(database.read_bytes(), plan.rendered_database)
+        self.assertEqual(counts.read_bytes(), pending)
+        for item in plan.copies:
+            self.assertEqual(_hash(self.ipod / item.relative_path), item.sha256)
+        recovery = caught.exception.recovery_directory
+        self.assertEqual((recovery / 'iTunesDB.before').read_bytes(), original)
+        self.assertEqual(json.loads((recovery / 'plan.json').read_bytes())['transaction_state'], 'executing')
 
     def test_database_write_failure_removes_only_new_media(self):
         plan = plan_stock_ipod_sync(

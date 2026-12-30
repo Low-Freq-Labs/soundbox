@@ -16,6 +16,29 @@ from scripts.validation_sensitivity import FAULTS, check_detection, mutated_sour
 
 
 class ActualExecutionEvidence(unittest.TestCase):
+    def test_wrong_patch_refused_before_release_work_or_receipt_changes(self):
+        with tempfile.TemporaryDirectory() as area:
+            directory = Path(area) / 'check'
+            receipt = directory / 'release.json'
+            with mock.patch.object(validation, 'DIRECTORY', directory), \
+                    mock.patch.object(validation, 'RECEIPT', receipt), \
+                    mock.patch.object(sys, 'version_info', (3, 14, 4)), \
+                    mock.patch.object(sys, 'version', '3.14.4 (test)'), \
+                    mock.patch.object(validation, 'default_workers', side_effect=AssertionError), \
+                    mock.patch.object(validation.inputs, 'capture', side_effect=AssertionError):
+                for flags in (['--render'], ['--verify']):
+                    with self.subTest(flags=flags), mock.patch.object(sys, 'argv', ['validation', *flags]):
+                        with self.assertRaisesRegex(SystemExit, r'3\.14\.10.*3\.14\.4.*[.]venv.*requirements'):
+                            validation.main()
+                        self.assertFalse(directory.exists())
+                directory.mkdir()
+                receipt.write_bytes(b'preserved')
+                for action in (validation.verify_current, lambda: validation.release(SimpleNamespace(workers=1))):
+                    with self.assertRaisesRegex(SystemExit, 'Release requires Python'):
+                        action()
+                    self.assertEqual(receipt.read_bytes(), b'preserved')
+
+
     def test_renderer_child_has_private_profile_paths(self):
         from scripts import check_tests
         from soundbox import cdj_usb
@@ -56,6 +79,37 @@ class ActualExecutionEvidence(unittest.TestCase):
                     skipped=0, expected_failures=0, errors=[], failures=[],
                     unhandled_errors=[],
                     case_timings=[dict(id=identity, seconds=.1) for identity in ids])
+
+    def test_verification_checks_the_report_bound_to_the_receipt(self):
+        with tempfile.TemporaryDirectory() as area:
+            directory = Path(area)
+            receipt = directory / 'release.json'
+            phase = directory / 'offscreen.json'
+            stale = dict(self.report(), run_id='old')
+            phase.write_text(json.dumps(stale))
+            (directory / 'native.json').write_text('{}')
+            snapshot = dict(repository={}, environment={})
+            receipt.write_text(json.dumps(dict(
+                status='passed', version=1, render=True, run_id='current',
+                inputs=snapshot, artifacts={}, fixtures={},
+                report_digests={'offscreen': validation_inputs.digest(stale), 'native': 'invalid'})))
+            digest = validation_inputs.digest
+
+            def replace_after_digest(report):
+                result = digest(report)
+                phase.write_text(json.dumps(self.report()))
+                return result
+
+            with mock.patch.object(validation, 'DIRECTORY', directory), \
+                    mock.patch.object(validation, 'RECEIPT', receipt), \
+                    mock.patch.object(validation, 'artifact_inputs', return_value={}), \
+                    mock.patch.object(validation_inputs, 'capture', return_value=snapshot), \
+                    mock.patch.object(validation_inputs, 'fixture_inputs', return_value={}):
+                with mock.patch.object(validation_inputs, 'digest', side_effect=replace_after_digest):
+                    with self.assertRaisesRegex(ValueError, 'stale or failed actual execution: offscreen'):
+                        validation.verify_current()
+                with self.assertRaisesRegex(ValueError, 'Test report changed: offscreen'):
+                    validation.verify_current()
 
     def test_saved_summary_cannot_overstate_execution_or_lose_required_journeys(self):
         reports = [self.report()]
@@ -189,7 +243,7 @@ class ExactInputEvidence(unittest.TestCase):
         original = dict(environment={'python':'same'}, repository={name:dict(
             kind='file', executable=False, sha256='original') for name in (
                 'docs/HANDOFF.md', 'README.md', 'desktop/player.py', 'tests/test_player.py',
-                'scripts/release-coverage.json', 'AGENTS.md', 'docs/AGENTS.md', 'docs/CLAUDE.md',
+                'scripts/release-coverage.json', 'AGENTS.md', 'docs/AGENTS.md', 'docs/nested/AGENTS.md',
                 '.github/workflows/validation.yml')})
         for name in original['repository']:
             changed = deepcopy(original)

@@ -38,17 +38,22 @@ class PreparedStartup:
         """Worker-only cleanup before ownership transfers to a MainWindow."""
         if self.claimed:
             return
-        for service in (self.cache_process, self.native_reader):
-            while True:
-                try:
-                    service.close()
+        close_helpers((self.cache_process, self.native_reader))
+
+
+def close_helpers(services):
+    """A timed out helper still owns its process until the real join."""
+    for service in services:
+        while True:
+            try:
+                service.close()
+                break
+            except (OSError, RuntimeError) as error:
+                process = service.process if hasattr(service, 'process') else service.worker.process
+                if process is None or process.poll() is not None:
+                    LOG.warning('Library helper shutdown reported: %s', error)
                     break
-                except (OSError, RuntimeError) as error:
-                    process = service.process if hasattr(service, 'process') else service.worker.process
-                    if process is None or process.poll() is not None:
-                        LOG.warning('Startup helper shutdown reported: %s', error)
-                        break
-                    LOG.warning('Waiting for startup helper: %s', error)
+                LOG.warning('Waiting for owned library helper: %s', error)
 
 
 def prepare(root: Path) -> PreparedStartup:

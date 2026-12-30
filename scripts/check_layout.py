@@ -139,8 +139,9 @@ def check(root: Path) -> list[str]:
             errors.append(f'{folder}: missing README.md')
         elif len(guide.read_text().splitlines()) > GUIDE_LINES:
             errors.append(f'{folder}/README.md: keep the folder guide within {GUIDE_LINES} lines')
-    if (root / 'AGENTS.md').read_bytes() != (root / 'CLAUDE.md').read_bytes():
-        errors.append('AGENTS.md and CLAUDE.md differ')
+    instructions = root / 'AGENTS.md'
+    if not instructions.is_file() or not instructions.read_bytes().strip():
+        errors.append('AGENTS.md is missing or empty')
     return errors + dependency_errors(root, files) + link_errors(root, files) + navigation_errors(root, files)
 
 

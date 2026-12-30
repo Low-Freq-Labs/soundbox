@@ -47,6 +47,357 @@ class TestSyncEndToEnd(unittest.TestCase):
         self.assertEqual(pr.missing, 1)
         self.assertEqual(rep.bytes_to_copy, 4 + 6)
 
+    def test_dry_run_of_owned_repair_never_writes(self):
+        playlist = replace(self.lib.playlists[0], keys=['1'])
+        sync_mod.run(self.lib, [playlist], self.target, dry_run=False)
+        track, = self.target.rglob('Good One.flac')
+        track.write_bytes(b'XXXX')
+        before = {path: path.read_bytes() for path in self.target.rglob('*') if path.is_file()}
+        result = sync_mod.run(self.lib, [playlist], self.target, dry_run=True)
+        self.assertEqual(result.bytes_to_copy, 4)
+        self.assertEqual(result.completed_media, ())
+        self.assertEqual({path: path.read_bytes() for path in self.target.rglob('*') if path.is_file()}, before)
+
+    def test_generic_cli_preflight_failure_is_device_neutral(self):
+        import errno
+        from contextlib import redirect_stdout
+        from soundbox import cli
+
+        self.target.mkdir()
+        output = io.StringIO()
+        failure = OSError(errno.EIO, 'destination space unavailable')
+        with (
+            mock.patch.object(os, 'statvfs', side_effect=failure),
+            mock.patch.object(sync_mod, 'clean_applefiles') as cleanup,
+            redirect_stdout(output),
+        ):
+            status = cli.main(['sync', '--xml', str(self.xml), '--target', str(self.target)])
+        self.assertEqual(status, 1)
+        cleanup.assert_not_called()
+        self.assertIn('Device preflight', output.getvalue())
+        self.assertIn('destination space unavailable', output.getvalue())
+        self.assertNotIn('Rockbox preflight', output.getvalue())
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_device_root_observation_eio_prevents_creation(self):
+        self._destination_probe_failure('root')
+
+    def test_device_layout_observation_eio_prevents_publication(self):
+        self._destination_probe_failure('layout')
+
+    def test_device_space_observation_eio_prevents_copy(self):
+        self._destination_probe_failure('space')
+
+    def test_device_low_space_stat_eio_prevents_copy(self):
+        self._destination_probe_failure('low')
+
+    def test_device_track_stat_eio_prevents_copy(self):
+        self._destination_probe_failure('track')
+
+    def test_device_parent_observation_eio_after_copy_prevents_publication(self):
+        self._destination_probe_failure('parent')
+
+    def test_device_cover_observation_eio_prevents_publication(self):
+        self._destination_probe_failure('cover')
+
+    def test_device_cover_read_eio_prevents_publication(self):
+        self._destination_probe_failure('digest')
+
+    def _destination_probe_failure(self, stage):
+        import errno
+        from contextlib import ExitStack
+        target = self.target.resolve()
+        if stage != 'root':
+            target.mkdir()
+        song = target / 'Music/Artist X/Good One/Good One.flac'
+        cover = song.parent / 'cover.jpg'
+        image = self.root / 'art.jpg'
+        image.write_bytes(b'cover')
+        art = mock.Mock()
+        art.image_path.return_value = image
+        if stage == 'digest':
+            song.parent.mkdir(parents=True)
+            cover.write_bytes(image.read_bytes())
+        faults = []
+        writes = []
+        stat = Path.stat
+        digest = sync_mod._sha256
+        copy = sync_mod.DeviceSession.atomic_copy
+
+        def offline():
+            faults.append(stage)
+            raise OSError(errno.EIO, 'destination observation failed')
+
+        def observe(path, *args, **kwargs):
+            if (stage == 'root' and path == target or stage == 'layout' and path == target / '.rockbox'
+                    or stage in ('low', 'track') and path == song
+                    or stage == 'parent' and path == song.parent and song in writes
+                    or stage == 'cover' and path == cover):
+                offline()
+            return stat(path, *args, **kwargs)
+
+        def read(path, **kwargs):
+            if stage == 'digest' and path == cover:
+                offline()
+            return digest(path, **kwargs)
+
+        def install(session, source, destination, **kwargs):
+            self.assertFalse(faults, 'new copy after observation failure')
+            result = copy(session, source, destination, **kwargs)
+            writes.append(destination)
+            return result
+
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(Path, 'stat', observe))
+            stack.enter_context(mock.patch.object(sync_mod, '_sha256', read))
+            stack.enter_context(mock.patch.object(sync_mod.DeviceSession, 'atomic_copy', install))
+            stack.enter_context(mock.patch.object(sync_mod.DeviceSession, 'atomic_write',
+                                                   side_effect=AssertionError('unexpected publication')))
+            if stage == 'space':
+                stack.enter_context(mock.patch.object(os, 'statvfs', side_effect=lambda path: offline()))
+            elif stage == 'low':
+                stack.enter_context(mock.patch.object(os, 'statvfs', return_value=mock.Mock(f_bavail=0, f_frsize=1)))
+            report = sync_mod.run(self.lib, self.lib.playlists, target, dry_run=False, art_cache=art)
+        self.assertEqual(faults, [stage])
+        self.assertTrue(report.device_write_interrupted)
+        self.assertFalse(report.publication_complete)
+        self.assertEqual(writes, [song] if stage in ('cover', 'digest', 'parent') else [])
+        self.assertTrue(any('destination observation failed' in error
+                            for row in report.playlists for error in row.errors))
+        if stage == 'root':
+            self.assertFalse(target.exists())
+        if stage == 'digest':
+            self.assertEqual(cover.read_bytes(), image.read_bytes())
+
+    def test_root_recheck_failure_stops_before_first_mkdir(self):
+        import errno
+        target = self.target.resolve()
+        original = Path.stat
+        ready = False
+        faults = []
+
+        def validate():
+            nonlocal ready
+            ready = True
+
+        def observe(path, *args, **kwargs):
+            if ready and path == target:
+                faults.append(path)
+                raise OSError(errno.EIO, 'lost root')
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'stat', observe):
+            report = sync_mod.run(self.lib, self.lib.playlists, target, dry_run=False, validate_inputs=validate)
+        self.assertEqual(faults, [target])
+        self.assertTrue(report.device_write_interrupted)
+        self.assertIn('preflight', report.playlists[0].errors[0])
+        self.assertFalse(target.exists())
+
+    def test_source_cover_read_eio_is_not_a_device_failure(self):
+        import errno
+        image = self.root / 'art.jpg'
+        image.write_bytes(b'cover')
+        art = mock.Mock()
+        art.image_path.return_value = image
+        digest = sync_mod._sha256
+
+        def read(path):
+            if path == image.resolve():
+                raise OSError(errno.EIO, 'source cover unavailable')
+            return digest(path)
+
+        with mock.patch.object(sync_mod, '_sha256', read):
+            result = sync_mod.run(self.lib, [replace(self.lib.playlists[0], keys=['1'])], self.target,
+                                  dry_run=False, art_cache=art)
+        self.assertFalse(result.device_write_interrupted)
+        self.assertFalse(result.publication_complete)
+        self.assertTrue(any('source cover unavailable' in error for error in result.playlists[0].errors))
+
+    def test_cover_arriving_during_copy_is_preserved(self):
+        image = self.root / 'art.jpg'
+        image.write_bytes(b'cover')
+        art = mock.Mock()
+        art.image_path.return_value = image
+        copy = sync_mod.DeviceSession.atomic_copy
+        arrivals = []
+
+        def install(session, source, destination, **kwargs):
+            if destination.name == 'cover.jpg':
+                with destination.open('xb') as handle:
+                    handle.write(b'foreign')
+                arrivals.append(destination)
+            return copy(session, source, destination, **kwargs)
+
+        with mock.patch.object(sync_mod.DeviceSession, 'atomic_copy', install):
+            result = sync_mod.run(self.lib, [replace(self.lib.playlists[0], keys=['1'])], self.target,
+                                  dry_run=False, art_cache=art)
+        cover, = arrivals
+        self.assertEqual(cover.read_bytes(), b'foreign')
+        self.assertFalse(result.publication_complete)
+        self.assertFalse(result.device_write_interrupted)
+        self.assertTrue(result.playlists[0].errors)
+
+    def test_repair_uses_attributable_copy_outside_operation_scope(self):
+        import posix
+        playlist = replace(self.lib.playlists[0], keys=['1'])
+        sync_mod.run(self.lib, [playlist], self.target, dry_run=False)
+        track, = self.target.rglob('Good One.flac')
+        track.write_bytes(b'XXXX')
+        with mock.patch.object(posix, '_fcopyfile', side_effect=AssertionError('ambiguous native copy'),
+                               create=True):
+            result = sync_mod.run(self.lib, [playlist], self.target, dry_run=False)
+        self.assertTrue(result.publication_complete)
+        self.assertEqual(track.read_bytes(), b'AAAA')
+
+    def test_installed_audio_name_must_still_match_the_verified_file(self):
+        self._replace_installed_file(cover=False)
+
+    def test_installed_cover_name_must_still_match_the_verified_file(self):
+        self._replace_installed_file(cover=True)
+
+    def _replace_installed_file(self, *, cover):
+        image = self.root / 'art.jpg'
+        image.write_bytes(b'cover')
+        art = mock.Mock()
+        art.image_path.return_value = image
+        copy = sync_mod.DeviceSession.atomic_copy
+        replacements = []
+
+        def install(session, source, destination, **kwargs):
+            result = copy(session, source, destination, **kwargs)
+            if destination.name == ('cover.jpg' if cover else 'Good One.flac'):
+                other = self.root / 'other'
+                other.write_bytes(b'x' * destination.stat().st_size)
+                other.replace(destination)
+                replacements.append(destination)
+            return result
+
+        with mock.patch.object(sync_mod.DeviceSession, 'atomic_copy', install):
+            result = sync_mod.run(self.lib, [replace(self.lib.playlists[0], keys=['1'])], self.target,
+                                  dry_run=False, art_cache=art)
+        path, = replacements
+        self.assertEqual(path.read_bytes(), b'x' * (5 if cover else 4))
+        self.assertFalse(result.publication_complete)
+        self.assertTrue(result.playlists[0].errors)
+        self.assertEqual(len(result.completed_media), int(cover))
+        self.assertNotIn('/' + path.relative_to(self.target.resolve()).as_posix(),
+                         manifest.load(self.target)['files'])
+
+    def test_replacement_after_destination_hash_prevents_adoption(self):
+        self._change_during_hash(link=False)
+
+    def test_link_before_destination_hash_prevents_adoption(self):
+        self._change_during_hash(link=True)
+
+    def _change_during_hash(self, *, link):
+        playlist = replace(self.lib.playlists[0], keys=['1'])
+        sync_mod.run(self.lib, [playlist], self.target, dry_run=False)
+        path, = self.target.resolve().rglob('Good One.flac')
+        before = manifest.read_device_manifest(self.target)
+        other = self.root / 'other'
+        other.write_bytes(b'XXXX')
+        digest = sync_mod._sha256
+        changes = []
+
+        def read(candidate, **kwargs):
+            if candidate != path:
+                return digest(candidate, **kwargs)
+            changes.append(candidate)
+            if link:
+                path.unlink()
+                path.symlink_to((self.src / 'good1.flac').resolve())
+                return digest(candidate, **kwargs)
+            saved = digest(candidate, **kwargs)
+            other.replace(path)
+            return saved
+
+        with mock.patch.object(sync_mod, '_sha256', read):
+            result = sync_mod.run(self.lib, [playlist], self.target, dry_run=False)
+        self.assertEqual(changes, [path])
+        self.assertFalse(result.publication_complete)
+        self.assertTrue(result.playlists[0].errors)
+        self.assertEqual(result.completed_media, ())
+        self.assertEqual(manifest.read_device_manifest(self.target), before)
+        self.assertEqual(path.is_symlink(), link)
+        self.assertEqual(path.read_bytes(), b'AAAA' if link else b'XXXX')
+
+    def test_repair_refuses_audio_swapped_at_final_parent_exit(self):
+        self._repair_race(cover=False)
+
+    def test_repair_refuses_cover_swapped_at_final_parent_exit(self):
+        self._repair_race(cover=True)
+
+    def test_repair_lookup_failure_at_replace_stops_publication(self):
+        self._repair_race(cover=False, offline=True)
+
+    def _repair_race(self, *, cover, offline=False):
+        import errno
+        from contextlib import contextmanager
+        image = self.root / 'art.jpg'
+        image.write_bytes(b'cover')
+        art = mock.Mock()
+        art.image_path.return_value = image
+        playlist = replace(self.lib.playlists[0], keys=['1'])
+        sync_mod.run(self.lib, [playlist], self.target, dry_run=False, art_cache=art)
+        name = 'cover.jpg' if cover else 'Good One.flac'
+        leaf, = self.target.resolve().rglob(name)
+        damaged = b'?' * leaf.stat().st_size
+        leaf.write_bytes(damaged)
+        other = self.root / 'other'
+        other.write_bytes(b'x' * len(damaged))
+        parent = sync_mod.DeviceSession.parent_fd
+        stat = os.stat
+        arrivals = []
+        failures = []
+
+        @contextmanager
+        def revalidate(session, path, **kwargs):
+            with parent(session, path, **kwargs) as pair:
+                yield pair
+            if path == leaf and not kwargs.get('create') and not arrivals and list(leaf.parent.glob('*.sbpart')):
+                arrivals.append(path)
+                if not offline:
+                    other.replace(path)
+
+        def observe(path, *args, **kwargs):
+            if offline and arrivals and path == name and kwargs.get('dir_fd') is not None:
+                failures.append(name)
+                raise OSError(errno.EIO, 'lost previous occupant')
+            return stat(path, *args, **kwargs)
+
+        before = manifest.manifest_path(self.target).read_bytes()
+        with mock.patch.object(sync_mod.DeviceSession, 'parent_fd', revalidate), mock.patch.object(os, 'stat', observe):
+            result = sync_mod.run(self.lib, [playlist], self.target, dry_run=False, art_cache=art)
+        self.assertEqual(arrivals, [leaf])
+        self.assertEqual(failures, [name] if offline else [])
+        self.assertEqual(leaf.read_bytes(), damaged if offline else b'x' * len(damaged))
+        self.assertFalse(result.publication_complete)
+        self.assertTrue(result.playlists[0].errors)
+        self.assertEqual(result.device_write_interrupted, offline)
+        if offline:
+            self.assertEqual(manifest.manifest_path(self.target).read_bytes(), before)
+            self.assertEqual(len(list(leaf.parent.glob('*.sbpart'))), 1)
+
+    def test_truncation_before_install_observation_is_not_a_verified_copy(self):
+        from soundbox import device_staging
+        rename = device_staging._rename_new
+        damaged = []
+
+        def truncate(parent, source, name):
+            rename(parent, source, name)
+            if name == 'Good One.flac':
+                leaf, = self.target.rglob(name)
+                with leaf.open('r+b') as handle:
+                    handle.truncate(1)
+                damaged.append(leaf)
+
+        with mock.patch.object(device_staging, '_rename_new', truncate):
+            result = sync_mod.run(self.lib, [replace(self.lib.playlists[0], keys=['1'])], self.target, dry_run=False)
+        self.assertEqual(len(damaged), 1)
+        self.assertFalse(result.publication_complete)
+        self.assertTrue(result.playlists[0].errors)
+        self.assertEqual(result.completed_media, ())
+
     def test_explicit_folder_root_survives_rockbox_export_and_sync(self):
         canonical=Playlist('BASSSTATION',['SETS','HAMDI'],['1'],'selected')
         self.lib.playlists=[canonical]
@@ -129,6 +480,21 @@ class TestSyncEndToEnd(unittest.TestCase):
                                  title_overrides=titles, artist_overrides=artists)
             self.assertFalse(self.target.exists())
             self.assertEqual(source.read_bytes(), original)
+
+    def test_both_layouts_publish_a_shared_root_playlist_once(self):
+        root = Playlist("Root", [], ["1"], pid="root")
+        nested = Playlist("Set", ["Night"], ["1"], pid="nested")
+        write = sync_mod.DeviceSession.atomic_write
+        published = []
+        def count(session, path, payload, **options):
+            if path.suffix == ".m3u8":
+                published.append(path.relative_to(self.target.resolve() / "Playlists").as_posix())
+            return write(session, path, payload, **options)
+        with mock.patch.object(sync_mod.DeviceSession, "atomic_write", count):
+            report = sync_mod.run(self.lib, [root, nested], self.target, layout="both", dry_run=False)
+        self.assertTrue(report.publication_complete)
+        self.assertCountEqual(published, ["Root.m3u8", "Night/Set.m3u8", "Night - Set.m3u8"])
+        self.assertEqual([len(row.playlist_files) for row in report.playlists], [1, 2])
 
     def test_same_source_compatible_logical_metadata_shares_payload_and_caches_display(self):
         source = self.lib.tracks_by_id["1"].path
@@ -418,9 +784,9 @@ class TestSyncEndToEnd(unittest.TestCase):
         retained_device = self.target / "Music/Artist Y/Good Two/Good Two.mp3"
         forbidden = {retained.resolve(), retained_device.resolve()}
         hash_file = sync_mod._sha256
-        def checked_hash(path):
+        def checked_hash(path, **kwargs):
             self.assertNotIn(path.resolve(), forbidden)
-            return hash_file(path)
+            return hash_file(path, **kwargs)
         with mock.patch.object(sync_mod, "_sha256", side_effect=checked_hash), \
                 mock.patch("soundbox.source_acquisition.record_metric") as metric:
             report = sync_mod.resync(self.lib, self.target)

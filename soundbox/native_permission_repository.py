@@ -172,6 +172,8 @@ def publish_slots(slots, authorities, *, area, guard):
     """Fresh domains only, under physical → permission → canonical ownership."""
     if not slots or len(slots) != len(authorities) or len({slot.domain for slot in slots}) != len(slots):
         raise WriteProofError('Native permission publication lost its exact domain selection')
+    for slot in slots:
+        catalog.require_active_domain(slot.domain)
     root = slots[0].data_root
     identity = slots[0].directories[0].identity
     if area.root != root or identity is None or any(slot.data_root != root for slot in slots):

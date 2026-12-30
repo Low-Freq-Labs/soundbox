@@ -315,7 +315,7 @@ def _image_mapping(previous, native, partial, folder, *, session, reusable):
     transfers: list[tuple[Path,str]] = []
     for identity in sorted({artwork_id(s.artwork) for s in partial.songs if s.artwork}):
         paths = artwork_paths(identity)
-        hashes = tuple(_hash_file(folder/p) for p in paths)
+        hashes = tuple(_hash_file(folder/p, stage='cdj_candidate') for p in paths)
         target = by_digest.get(hashes)
         if target is None:
             # Deleted catalog entries can leave any of the four variants behind.

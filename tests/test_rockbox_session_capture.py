@@ -247,6 +247,52 @@ class RockboxOperationSession(unittest.TestCase):
             sync.resync(self.library, self.target)
         self.assertFalse(self.target.exists())
 
+    def test_cleanup_preserves_rejected_claims_and_their_companions(self):
+        folder = self.target / 'Playlists'
+        folder.mkdir()
+        claim = folder / '.soundbox-rejected-0123456789abcdef.sbpart'
+        companion = folder / ('._' + claim.name)
+        claim.write_bytes(b'foreign')
+        companion.write_bytes(b'companion')
+        (folder / 'orphan.wav.sbpart').write_bytes(b'partial')
+        self.assertEqual(sync.clean_applefiles(self.target, [folder]), 1)
+        self.assertEqual(sync.clean_applefiles(self.target), 0)
+        self.assertEqual(claim.read_bytes(), b'foreign')
+        self.assertEqual(companion.read_bytes(), b'companion')
+
+    def test_cleanup_eio_stops_the_batch_and_marks_the_original_report(self):
+        import errno
+        from desktop.workers import ExportWorker
+        from soundbox import engine
+        for route in ('engine', 'worker'):
+            with self.subTest(route=route):
+                for name in ('Music', 'Playlists'):
+                    folder = self.target / name
+                    folder.mkdir(exist_ok=True)
+                    (folder / '._generated').write_bytes(b'sidecar')
+                attempts = []
+                unlink = os.unlink
+
+                def fail(name, **kwargs):
+                    if name == '._generated':
+                        attempts.append(name)
+                        raise OSError(errno.EIO, 'failed cleanup')
+                    unlink(name, **kwargs)
+
+                with mock.patch.object(os, 'unlink', fail):
+                    if route == 'engine':
+                        report = engine.export_playlists(self.library, [self.playlist], self.target,
+                                                         derive_artists=False)
+                    else:
+                        worker = ExportWorker(self.library)
+                        worker.add(str(self.target), [self.playlist])
+                        worker.run()
+                        (_, report), = worker.result
+                self.assertEqual(attempts, ['._generated'])
+                self.assertTrue(report.device_write_interrupted)
+                self.assertFalse(report.publication_complete)
+                self.assertIn('failed cleanup', str(report.playlists[0].errors))
+
     def test_engine_export_cleanup_uses_reported_original_mount_identity(self):
         from soundbox import engine
         original = sync.clean_applefiles

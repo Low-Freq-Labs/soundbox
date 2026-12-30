@@ -57,6 +57,13 @@ Discovery and status workers claim idle targets before probing and skip active
 devices. Healthy targets refresh independently of blocked ones. Cached kernel
 attachment changes revoke disconnected or replaced owners without opening
 their filesystems.
+For known idle iPods, routine scans can reuse a parsed device manifest up
+to 16 MiB for less than 20 seconds. Each pass still checks the attachment,
+directory and file metadata and compares current library inputs. A change
+hidden by coarse filesystem timestamps is detected on the next full capture.
+Mount, source and operation changes invalidate reuse. Planning, recovery
+and publication always obtain their own evidence.
+
 Captured volume identity, mount path, attachment epoch and filesystem capabilities
 must still match before mutation. A remembered serial/model is a hint, never write
 authority. Disconnect, mount replacement, source departure and cancellation retain
@@ -85,8 +92,9 @@ same source checks as ordinary planning. The planner checks those receipts
 against current file identity and display metadata. A failed read stays
 ineligible for transfer. A bounded set of read-only handles can reduce
 repeat downloads. The provider controls caching and bandwidth. Each
-transfer still requires fresh source checks and exact audio verification. Background discovery never starts these requests. Legacy conversion
-recovery and confirmed Collection disposal are separate operations.
+transfer still requires fresh source checks and exact audio verification. Background discovery
+never starts these requests. Device export cannot resume legacy conversion
+work or authorize Collection disposal.
 
 ## CDJ USB
 
@@ -108,6 +116,10 @@ Transactions retain an affected-file journal on the USB and a matching compact
 Mac receipt. The manifest publishes last. Recovery restores only owned affected
 objects or preserves ambiguity; it cannot roll back over a later coherent native
 export. Unknown journals and changed baselines stop writes.
+A device I/O failure while checking the CDJ baseline suspends queued settings
+writes on that attachment. Local candidate failures leave the attachment usable.
+Partial exports verify retained assets and publish the generation named in
+the receipt even when the selected subset has identical content.
 
 USB tabs expose Overview, Playlists, Category, Sort, Column, Color and My Settings.
 Opening the USB browser starts preparing My Settings in short GUI turns.
@@ -180,6 +192,10 @@ fails after initialization, a verified empty library can remain for retry.
 Unexpected files are preserved. First export does not format the volume or
 replace the Apple control files.
 
+Local diagnostics record the observed USB mode separately from the database
+signature check. An Apple USB observation alone cannot distinguish firmware
+USB from Disk Mode. Neither observation grants permission to write.
+
 ### Hardware identity
 
 Connection inspection in Apple USB mode saves a small, portable
@@ -231,9 +247,20 @@ musical values or incompatible images still stop publication.
 ### Stock media and artwork publication
 
 The stock route validates MP3 or stereo PCM16/44.1-kHz WAV and native database
-fields before publication. Media conversion for a destination produces separate
-outputs; it does not rewrite the desktop original. Existing device-owned playback
-history and unknown native fields remain intact.
+fields before publication. Export preserves desktop originals byte-for-byte
+and never transcodes the audio. Rockbox and dual-boot device copies can omit
+embedded pictures and carry the selected title and artist. SoundBox verifies
+that the audio content survives these changes and prepares cover art separately.
+Existing device-owned playback history and unknown native fields remain intact.
+
+A destination I/O failure while staging new, unindexed stock tracks stops
+publication and retains the executing recovery plan. This includes checking
+free space, applying file metadata, capturing ownership and sealing a partial
+export after cancellation. Unsupported FAT metadata remains optional. A
+first export can retain its signed empty catalog and unindexed artwork.
+If a catalog rename loses its acknowledgement, the populated catalog may
+already be present. Preserve the journal and verify the actual generation
+on reconnect. Earlier media replacements still require reconciliation.
 
 Managed media/artwork is staged and checked before `iTunesDB` publishes. Native
 artwork links, bounded format records and opaque bytes belong to that device;
@@ -265,6 +292,20 @@ must prove which current entries are managed; a missing mapping asks for explici
 selection instead of inferring deletion. Composite ownership cannot be handled by
 the standalone Rockbox route.
 
+Standalone Rockbox publishes new tracks exclusively. A file arriving during
+copy remains untouched. On media I/O failure, the writer leaves the
+prior playlist and manifest in place and records completed copies locally
+when the Mac staging cache is available. A new session checks actual bytes.
+An equal unindexed file does not confer deletion rights. Source failures on
+a healthy destination can still record partial ownership on the device.
+
+Distinct playlist names can produce the same FAT filename. The writer
+checks alternate names against existing and newly assigned playlist owners.
+If playlist or manifest publication fails with a device I/O error, earlier
+renames may already be visible. SoundBox stops further writes and leaves the
+request pending. Reconnect and check the device before resuming. An unowned
+playlist remains a conflict even when its bytes match.
+
 New playlists with multiple cloud recordings can grow in verified batches.
 SoundBox keeps authored order and duplicates, prepares resident songs while
 downloads run, and can take a separately added playlist between batches.
@@ -283,8 +324,10 @@ commit, playlists and the composite manifest publish in coordinated order. A lat
 failure retains the inner rollback material until the outer transaction finishes.
 Two independent exporters must not race over the same device.
 
-With an existing composite catalog, a device I/O error during a new Rockbox
-file write or flush stops the batch before replacements or catalog publication.
+A destination I/O error while staging new dual-boot files stops the batch
+before replacements or catalog publication, including on the first export.
+The same rule covers new stock tracks when the outer transaction has made
+no replacements. Changed media or catalogs still require reconciliation.
 SoundBox retains the executing journal and unindexed copies, records the
 failure locally, and suspends exports and background probes on that attachment.
 Eject remains available after the worker finishes. After the device is checked
@@ -386,7 +429,94 @@ transaction. A changed configuration requires a fresh plan. Explicit tag-based
 display formats remain unchanged; stock-only and catalog-only operations do not
 change Rockbox preferences. See the [Rockbox 4.0 setting definition](https://github.com/Rockbox/rockbox/blob/v4.0-final/apps/settings_list.c).
 
+## Local I/O measurements
+
+Worker logs count logical work during each operation. Submitted bytes may
+still fail a file flush, readback, close or catalog commit. A completed copy
+counter never authorizes adoption. The stock and dual counters separate
+new media flushes and verification from the final catalog decision.
+Latency buckets include unsuccessful attempts. Provider queue depth and
+wait time describe preparation on the Mac. The eight-worker limit does
+not describe simultaneous device writes.
+
+Recovery always checks the current attachment. The verifier counts repeated
+opens and unique paths without logging those paths. Read-only verification
+does not insert a write settle delay. New media writes still use the original
+hardware pacing policy.
+
 ## Recovery and status
+
+After a destination I/O failure, eject normally and reconnect before retrying.
+The affected CDJ attachment stops accepting exports, settings changes, playlist
+management and journal recovery. Exports already waiting for the attachment
+stop before planning. Failed settings remain queued for explicit retry while
+other USB volumes can finish their own settings in order.
+A failure during cleanup can leave a committed
+catalog with cleanup still pending. Keep the journal and Mac recovery evidence.
+
+Before a first dual export has a manifest, a retry pairs the executing device
+plan with completed copies recorded on this Mac and the original stock database
+digest. It checks each candidate's file identity and verifies every byte before
+publication. It rechecks adopted files before publishing the catalogs and
+verifies the bytes again at final readback.
+
+Standalone Rockbox counts a new or repaired song as copied only after
+checking the published file and refreshing its inventory row. An interrupted
+copy cannot contribute the previous row to a new recovery receipt. Dry runs
+only estimate copies and never repair owned files. A new song or cover
+requires an unused name. For an owned repair, the writer checks the prior
+file through the pinned parent immediately before replacement. Another
+writer can still change that name between the check and the rename.
+
+If the final ownership check rejects a manifest, SoundBox keeps local evidence
+of installations when a media cache is configured. A disputed file remains
+protected. SoundBox can reuse an unaffected playlist when the volume, prior
+manifest, playlist identity, file identity and fresh contents agree with
+its local record. A volume UUID lets SoundBox find a new playlist receipt
+after the same device returns at a different mount path. Older receipts
+require the original path. Without a UUID, the original path and mount
+identity must both match. A missing proof leaves
+the occupant protected. New playlist rows bind ownership to the published
+file. A different file at the same path remains protected even with identical
+contents. If final readback detects a substitution, SoundBox withdraws that
+claim only while the same manifest generation is still present. A later
+export can recreate a missing playlist exclusively. An occupant at a
+disputed path still blocks export.
+
+When a playlist leaves the managed library, SoundBox checks its saved length,
+digest and any recorded file identity before claiming it for removal. A
+changed playlist or an unresolved claim stops cleanup before orphaned media
+is removed. The prior manifest remains available for reconciliation.
+
+For a standalone Rockbox replacement, SoundBox checks the prior file against
+its manifest entry and moves it to a reserved `.previous` name before installing
+the flushed playlist. Older entries require the saved size and digest. Both
+moves require exclusive rename support. SoundBox checks the claimed bytes
+again after the move and before disposal, including edits made through an
+open file handle. If installation fails, restoration
+requires a healthy attachment, the original file and a free playlist name.
+A retry can locate the previous file directly and must prove ownership again.
+Removing that playlist while replacement is unresolved preserves the claim,
+manifest row and referenced media. A pending removal also blocks re-export
+of that playlist. Sync checks both claim names for unchanged and removed
+playlists before publishing other changes. These lookups use the exact
+saved spelling even when the new name differs only in case.
+Cleanup can stop after deleting a playlist but before updating the manifest.
+Before skipping a wanted playlist or reusing its inventory, Sync checks the
+managed playlist name, size and recorded file identity. A changed playlist
+can resume from a previous claim or a verified publication receipt. The
+writer checks the corresponding bytes and identity before reuse. Planned
+songs and covers without a surviving prior playlist binding need fresh
+name and size checks. Files that may have been orphaned and older files
+reused in a changed playlist also need a fresh digest matching the saved
+record. Matching bytes grant no new ownership. Unchanged legacy media
+outside the changed playlists receive metadata checks only. Use Deep Verify
+to detect same-size changes there. A missing file stops Sync through the
+existing error path. Explicit Export checks the
+source and destination bytes for repair.
+If an installation acknowledgement is lost, both files can remain. SoundBox
+preserves an unverified occupant for review. A destination I/O failure during
+cleanup also stops further publication and leaves evidence for recovery.
 
 Explicit Cancel stops new song admission and finalizes fully verified/reusable
 requested songs in authored occurrence order. A replacement publishes this usable

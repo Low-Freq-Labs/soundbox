@@ -1,4 +1,7 @@
+import errno
+import os
 import tempfile
+from unittest import mock
 import unittest
 from pathlib import Path
 from urllib.parse import quote
@@ -29,6 +32,632 @@ class TestResync(unittest.TestCase):
 
     def _music(self):
         return sorted(p.name for p in (self.dev / "Music").glob("*/*") if p.is_dir())
+
+    def test_cleanup_manifest_read_failure_retains_new_copy_and_stops_prune(self):
+        from soundbox import sync
+        removed = Playlist('Removed', [], ['a'], pid='1')
+        kept = Playlist('Kept', [], ['b'], pid='2')
+        engine.export_playlists(self._lib(removed, kept), [removed, kept], self.dev, dry_run=False)
+        kept.keys.append('c')
+        load, run = manifest.load, sync.run
+        published = []
+        def publish(*args, **kwargs):
+            report = run(*args, **kwargs)
+            self.assertTrue(report.publication_complete)
+            published.append(report.completed_media)
+            return report
+        def inspect(*args, **kwargs):
+            if published:
+                raise OSError(errno.EIO, 'cleanup manifest unavailable')
+            return load(*args, **kwargs)
+        with (
+            mock.patch.object(manifest, 'load', inspect),
+            mock.patch.object(sync, 'run', publish),
+            mock.patch.object(sync, '_prune_manifest_owned') as prune,
+            mock.patch.object(sync, 'clean_applefiles') as clean,
+        ):
+            report = engine.resync_device(self._lib(kept), self.dev)
+        self.assertTrue(report.device_write_interrupted)
+        self.assertFalse(report.publication_complete)
+        self.assertTrue(report.completed_media)
+        self.assertEqual(published, [report.completed_media])
+        self.assertIn('cleanup manifest unavailable', report.playlists[0].errors[0])
+        prune.assert_not_called()
+        clean.assert_not_called()
+        self.assertIn('1', manifest.load(self.dev)['playlists'])
+
+    def _export_orphan(self):
+        playlist = Playlist('Removed', [], ['a'], pid='1')
+        engine.export_playlists(self._lib(playlist), [playlist], self.dev, dry_run=False)
+        relative, = self._m3u8s()
+        return self.dev / relative, '/' + relative
+
+    def _assert_playlist_conflict(self, path, expected):
+        before = manifest.manifest_path(self.dev).read_bytes()
+        report = engine.resync_device(self._lib(), self.dev)
+        self.assertTrue(path.is_file(), 'Cleanup discarded the disputed playlist')
+        self.assertEqual(path.read_bytes(), expected)
+        self.assertFalse(report.publication_complete)
+        self.assertFalse(report.device_write_interrupted)
+        self.assertTrue(any('Playlist cleanup stopped' in error
+                            for item in report.playlists for error in item.errors))
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), before)
+        self.assertEqual(self._music(), ['A'])
+
+    def test_orphan_legacy_playlist_requires_saved_bytes(self):
+        path, key = self._export_orphan()
+        saved = manifest.load(self.dev)
+        saved['files'][key].pop('published_entity')
+        manifest.save(self.dev, saved)
+        replacement = self.dev / 'replacement'
+        payload = b'x' * path.stat().st_size
+        replacement.write_bytes(payload)
+        replacement.replace(path)
+        self._assert_playlist_conflict(path, payload)
+
+    def test_orphan_playlist_same_entity_and_timestamp_require_saved_bytes(self):
+        path, key = self._export_orphan()
+        info = path.stat()
+        payload = b'x' * info.st_size
+        with path.open('r+b') as output:
+            output.write(payload)
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        self.assertEqual(path.stat().st_ino, info.st_ino)
+        self.assertEqual(manifest.load(self.dev)['files'][key]['published_entity'],
+                         manifest.playlist_entity(path.stat()))
+        self._assert_playlist_conflict(path, payload)
+
+    def test_orphan_playlist_substitution_after_stat_is_preserved(self):
+        path, _ = self._export_orphan()
+        replacement = self.dev / 'replacement'
+        replacement.write_bytes(b'foreign')
+        stat = os.stat
+        swaps = []
+
+        def substitute(name, *args, **kwargs):
+            result = stat(name, *args, **kwargs)
+            if not swaps and kwargs.get('dir_fd') is not None and name == path.name:
+                swaps.append(name)
+                replacement.replace(path)
+            return result
+
+        with mock.patch.object(os, 'stat', substitute):
+            self._assert_playlist_conflict(path, b'foreign')
+        self.assertEqual(swaps, [path.name])
+
+    def test_orphan_same_inode_edit_during_claim_preserves_playlist_and_media(self):
+        from soundbox import stock_delete
+        path, _ = self._export_orphan()
+        info = path.stat()
+        changed = b'z' * info.st_size
+        move = stock_delete._exclusive_move
+        edits = []
+
+        def edit(parent, name, holding, claim):
+            if name == path.name:
+                edits.append(name)
+                writer.write(changed)
+                os.utime(writer.fileno(), ns=(info.st_atime_ns, info.st_mtime_ns))
+            move(parent, name, holding, claim)
+
+        with path.open('r+b', buffering=0) as writer, mock.patch.object(stock_delete, '_exclusive_move', edit):
+            self._assert_playlist_conflict(path, changed)
+        self.assertEqual(edits, [path.name])
+        self.assertEqual(path.stat().st_ino, info.st_ino)
+
+    def test_orphan_claim_digest_eio_never_restores_or_deletes(self):
+        from soundbox import stock_delete
+        path, _ = self._export_orphan()
+        payload = path.read_bytes()
+        baseline = manifest.manifest_path(self.dev).read_bytes()
+        read = os.pread
+        move = stock_delete._exclusive_move
+        moves = []
+        faults = []
+
+        def claim(*args):
+            move(*args)
+            moves.append(args[-1])
+
+        def fail(handle, size, offset):
+            if moves:
+                faults.append(offset)
+                raise OSError(errno.EIO, 'claim unavailable')
+            return read(handle, size, offset)
+
+        with mock.patch.object(stock_delete, '_exclusive_move', claim), mock.patch.object(os, 'pread', fail):
+            result = engine.resync_device(self._lib(), self.dev)
+        self.assertTrue(result.device_write_interrupted)
+        self.assertEqual(faults, [0])
+        retained, = moves
+        self.assertFalse(path.exists())
+        self.assertEqual((self.dev / '.soundbox' / retained).read_bytes(), payload)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), baseline)
+        self.assertEqual(self._music(), ['A'])
+
+    def _interrupt_replacement(self, *siblings):
+        from soundbox import device_staging
+        playlist = Playlist('Removed', [], ['a'], pid='1')
+        selected = [playlist, *siblings]
+        engine.export_playlists(self._lib(*selected), selected, self.dev)
+        path = self.dev / 'Playlists/Removed.m3u8'
+        baseline = manifest.manifest_path(self.dev).read_bytes()
+        payload = path.read_bytes()
+        rename = device_staging._rename_new
+        claims = []
+
+        def lose_ack(parent, source, destination):
+            rename(parent, source, destination)
+            if source == path.name:
+                claims.append(path.with_name(destination))
+                raise OSError(errno.EIO, 'lost replacement claim acknowledgement')
+
+        with mock.patch.object(device_staging, '_rename_new', lose_ack):
+            result = engine.export_playlists(self._lib(playlist), [playlist], self.dev)
+        self.assertTrue(result.device_write_interrupted)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), baseline)
+        claim, = claims
+        self.assertEqual(claim.read_bytes(), payload)
+        self.assertFalse(path.exists())
+        return path, claim, payload
+
+    def test_removal_after_interrupted_replacement_keeps_claim_and_media(self):
+        path, claim, payload = self._interrupt_replacement()
+        self._assert_playlist_conflict(claim, payload)
+        self.assertFalse(path.exists())
+
+    def test_removal_preserves_live_legacy_playlist_beside_replacement_claim(self):
+        path, claim, payload = self._interrupt_replacement()
+        saved = manifest.load(self.dev)
+        saved['files']['/' + path.relative_to(self.dev).as_posix()].pop('published_entity')
+        manifest.save(self.dev, saved)
+        path.write_bytes(payload)
+        self._assert_playlist_conflict(claim, payload)
+        self.assertEqual(path.read_bytes(), payload)
+
+    def test_removal_rechecks_replacement_claim_after_move(self):
+        from soundbox import device_staging, stock_delete
+        path, _ = self._export_orphan()
+        payload = path.read_bytes()
+        claim = path.with_name(device_staging.previous_claim(path.name))
+        move = stock_delete._exclusive_move
+
+        def arrive(parent, name, holding, destination):
+            move(parent, name, holding, destination)
+            if name == path.name:
+                claim.write_bytes(b'earlier generation')
+
+        with mock.patch.object(stock_delete, '_exclusive_move', arrive):
+            self._assert_playlist_conflict(path, payload)
+        self.assertEqual(claim.read_bytes(), b'earlier generation')
+
+    def test_replacement_claim_lookup_eio_stops_removal(self):
+        self._assert_claim_lookup_eio(self._interrupt_replacement(), self._lib())
+
+    def test_retirement_claim_lookup_eio_stops_returning_playlist(self):
+        playlist = Playlist('Removed', [], ['a', 'b'], pid='1')
+        self._assert_claim_lookup_eio(self._interrupt_removal(), self._lib(playlist))
+
+    def _assert_claim_lookup_eio(self, interrupted, library):
+        path, claim, payload = interrupted
+        baseline = manifest.manifest_path(self.dev).read_bytes()
+        stat = os.stat
+        faults = []
+
+        def fail(name, *args, **kwargs):
+            if name == claim.name and kwargs.get('dir_fd') is not None:
+                faults.append(name)
+                raise OSError(errno.EIO, 'unreadable claim')
+            return stat(name, *args, **kwargs)
+
+        with mock.patch.object(os, 'stat', fail):
+            result = engine.resync_device(library, self.dev)
+        self.assertEqual(faults, [claim.name])
+        self.assertTrue(result.device_write_interrupted)
+        self.assertFalse(path.exists())
+        self.assertEqual(claim.read_bytes(), payload)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), baseline)
+        self.assertEqual(self._music(), ['A'])
+
+    def _interrupt_removal(self):
+        from soundbox import stock_delete
+        path, _ = self._export_orphan()
+        payload = path.read_bytes()
+        baseline = manifest.manifest_path(self.dev).read_bytes()
+        move = stock_delete._exclusive_move
+
+        def lose_ack(*args):
+            move(*args)
+            raise OSError(errno.EIO, 'lost claim acknowledgement')
+
+        with mock.patch.object(stock_delete, '_exclusive_move', lose_ack):
+            report = engine.resync_device(self._lib(), self.dev)
+        self.assertTrue(report.device_write_interrupted)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), baseline)
+        claim, = (self.dev / '.soundbox').glob('playlist-retire-*.m3u8')
+        self.assertFalse(path.exists())
+        self.assertEqual(claim.read_bytes(), payload)
+        return path, claim, payload
+
+    def test_orphan_playlist_lost_claim_ack_keeps_evidence_on_retry(self):
+        _, claim, payload = self._interrupt_removal()
+        self._assert_playlist_conflict(claim, payload)
+
+    def _assert_return_blocked(self, interrupted, *, explicit, keys, name='Removed'):
+        path, claim, payload = interrupted
+        baseline = manifest.manifest_path(self.dev).read_bytes()
+        playlist = Playlist(name, [], keys, pid='1')
+        lib = self._lib(playlist)
+        result = (engine.export_playlists(lib, [playlist], self.dev)
+                  if explicit else engine.resync_device(lib, self.dev))
+        self.assertFalse(result.publication_complete)
+        self.assertFalse(result.device_write_interrupted)
+        self.assertTrue(any(claim.name in error for item in result.playlists for error in item.errors))
+        self.assertFalse(path.exists())
+        self.assertEqual(claim.read_bytes(), payload)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), baseline)
+        self.assertEqual(self._music(), ['A'])
+
+    def test_explicit_export_after_interrupted_removal_keeps_claim(self):
+        self._assert_return_blocked(self._interrupt_removal(), explicit=True, keys=['a', 'b'])
+
+    def test_changed_resync_after_interrupted_removal_keeps_claim(self):
+        self._assert_return_blocked(self._interrupt_removal(), explicit=False, keys=['a', 'b'])
+
+    def _interrupt_disposal(self, *siblings, media=False, legacy=False):
+        removed = Playlist('Removed', [], ['a'], pid='1')
+        selected = [removed, *siblings]
+        engine.export_playlists(self._lib(*selected), selected, self.dev)
+        path = self.dev / 'Playlists/Removed.m3u8'
+        original = path.read_bytes()
+        if legacy:
+            saved = manifest.load(self.dev)
+            saved['files']['/Playlists/Removed.m3u8'].pop('published_entity')
+            manifest.save(self.dev, saved)
+        before = manifest.manifest_path(self.dev).read_bytes()
+        song, = (self.dev / 'Music/Artist/A').glob('*.wav')
+        unlink = os.unlink
+        attempts = []
+
+        def lose_ack(name, *args, **kwargs):
+            unlink(name, *args, **kwargs)
+            selected_leaf = name == song.name if media else str(name).startswith('playlist-retire-')
+            if selected_leaf:
+                attempts.append(name)
+                raise OSError(errno.EIO, 'lost disposal acknowledgement')
+
+        with mock.patch.object(os, 'unlink', lose_ack):
+            result = engine.resync_device(self._lib(*siblings), self.dev)
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(result.device_write_interrupted)
+        self.assertFalse(path.exists())
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), before)
+        return removed, path, original
+
+    def _assert_incomplete_inventory(self, *wanted, **options):
+        before = {path: path.read_bytes() for path in self.dev.rglob('*') if path.is_file()}
+        result = engine.resync_device(self._lib(*wanted), self.dev, **options)
+        self.assertFalse(result.publication_complete)
+        self.assertFalse(result.device_write_interrupted)
+        self.assertTrue(any(row.errors for row in result.playlists))
+        self.assertEqual({path: path.read_bytes() for path in self.dev.rglob('*') if path.is_file()}, before)
+
+    def test_unchanged_return_after_playlist_disposal_cannot_skip_missing_output(self):
+        removed, _, _ = self._interrupt_disposal()
+        self._assert_incomplete_inventory(removed)
+
+    def test_missing_return_stops_changed_sibling_before_copy(self):
+        removed, _, _ = self._interrupt_disposal(Playlist('Sibling', [], ['b'], pid='2'))
+        self._assert_incomplete_inventory(Playlist('Sibling', [], ['b', 's'], pid='2'), removed)
+
+    def test_changed_return_after_media_disposal_cannot_reuse_stale_inventory(self):
+        removed, _, _ = self._interrupt_disposal(media=True)
+        removed.keys.append('b')
+        self._assert_incomplete_inventory(removed)
+
+    def test_recreated_playlist_after_media_disposal_is_not_the_original(self):
+        removed, path, original = self._interrupt_disposal(media=True)
+        path.write_bytes(original)
+        self._assert_incomplete_inventory(removed)
+
+    def test_legacy_playlist_alone_cannot_prove_missing_media(self):
+        removed, path, original = self._interrupt_disposal(media=True, legacy=True)
+        path.write_bytes(original)
+        self._assert_incomplete_inventory(removed)
+
+    def test_changed_legacy_playlist_cannot_reuse_missing_audio(self):
+        removed, path, original = self._interrupt_disposal(media=True, legacy=True)
+        path.write_bytes(original)
+        removed.keys.append('b')
+        self._assert_incomplete_inventory(removed)
+
+    def test_linked_playlist_cannot_pass_unchanged_sync(self):
+        path, _ = self._export_orphan()
+        os.link(path, self.dev / 'other.m3u8')
+        self._assert_incomplete_inventory(Playlist('Removed', [], ['a'], pid='1'))
+
+    def test_surviving_sibling_cannot_adopt_missing_orphan_audio(self):
+        sibling = Playlist('Sibling', [], ['b'], pid='2')
+        self._interrupt_disposal(sibling, media=True)
+        sibling.keys.append('a')
+        self._assert_incomplete_inventory(sibling)
+
+    def test_surviving_sibling_cannot_adopt_same_size_foreign_audio(self):
+        sibling = Playlist('Sibling', [], ['b'], pid='2')
+        self._interrupt_disposal(sibling, media=True)
+        song = self.dev / 'Music/Artist/A/A.wav'
+        song.write_bytes(b'x' * (self.src / 'A.wav').stat().st_size)
+        sibling.keys.append('a')
+        self._assert_incomplete_inventory(sibling)
+
+    def test_legacy_membership_cannot_exempt_new_sibling_from_digest_check(self):
+        sibling = Playlist('Sibling', [], ['b'], pid='2')
+        removed, path, original = self._interrupt_disposal(sibling, media=True, legacy=True)
+        path.write_bytes(original)
+        song = self.dev / 'Music/Artist/A/A.wav'
+        song.write_bytes(b'x' * (self.src / 'A.wav').stat().st_size)
+        before = {leaf: leaf.read_bytes() for leaf in self.dev.rglob('*') if leaf.is_file()}
+        with mock.patch.object(os, 'pread', side_effect=AssertionError('unexpected payload read')):
+            report = engine.resync_device(self._lib(removed, sibling), self.dev)
+        self.assertFalse(any(row.errors for row in report.playlists))
+        self.assertEqual({leaf: leaf.read_bytes() for leaf in self.dev.rglob('*') if leaf.is_file()}, before)
+        issues = engine.verify_export(self.dev, deep=True)['managed_issues']
+        self.assertIn('checksum mismatch: /Music/Artist/A/A.wav', issues)
+        sibling.keys.append('a')
+        self._assert_incomplete_inventory(removed, sibling)
+
+    def test_healthy_legacy_noop_does_not_rehash_audio_or_promote_identity(self):
+        _, key = self._export_orphan()
+        saved = manifest.load(self.dev)
+        saved['files'][key].pop('published_entity')
+        manifest.save(self.dev, saved)
+        before = manifest.manifest_path(self.dev).read_bytes()
+        with mock.patch.object(os, 'pread', side_effect=AssertionError('unexpected payload read')):
+            result = engine.resync_device(self._lib(Playlist('Removed', [], ['a'], pid='1')), self.dev)
+        self.assertFalse(any(row.errors for row in result.playlists))
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), before)
+
+    def test_bound_playlist_cannot_reuse_track_without_saved_digest(self):
+        self._export_orphan()
+        saved = manifest.load(self.dev)
+        saved['files']['/Music/Artist/A/A.wav'].pop('sha256')
+        manifest.save(self.dev, saved)
+        self._assert_incomplete_inventory(Playlist('Removed', [], ['a', 'b'], pid='1'))
+
+    def test_bound_playlist_refuses_nonhex_track_digest(self):
+        self._export_orphan()
+        saved = manifest.load(self.dev)
+        saved['files']['/Music/Artist/A/A.wav']['sha256'] = 'z' * 64
+        manifest.save(self.dev, saved)
+        self._assert_incomplete_inventory(Playlist('Removed', [], ['a', 'b'], pid='1'))
+
+    def test_transfer_requires_orphan_digest(self):
+        sibling = Playlist('Sibling', [], ['b'], pid='2')
+        self._interrupt_disposal(sibling)
+        saved = manifest.load(self.dev)
+        saved['files']['/Music/Artist/A/A.wav'].pop('sha256')
+        manifest.save(self.dev, saved)
+        sibling.keys.append('a')
+        self._assert_incomplete_inventory(sibling)
+
+    def test_transfer_read_fault_preserves_orphan_and_allows_verified_retry(self):
+        sibling = Playlist('Sibling', [], ['b'], pid='2')
+        self._interrupt_disposal(sibling)
+        sibling.keys.append('a')
+        song = self.dev / 'Music/Artist/A/A.wav'
+        original = song.stat().st_ino, song.read_bytes()
+        before = manifest.manifest_path(self.dev).read_bytes()
+        read = os.pread
+        faults = []
+
+        def offline(fd, count, offset):
+            if os.fstat(fd).st_ino == original[0]:
+                faults.append(offset)
+                raise OSError(errno.EIO, 'orphan read failed')
+            return read(fd, count, offset)
+
+        with mock.patch.object(os, 'pread', offline):
+            result = engine.resync_device(self._lib(sibling), self.dev)
+        self.assertEqual(faults, [0])
+        self.assertTrue(result.device_write_interrupted)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), before)
+        result = engine.resync_device(self._lib(sibling), self.dev)
+        self.assertTrue(result.publication_complete, result.playlists)
+        self.assertEqual((song.stat().st_ino, song.read_bytes()), original)
+        self.assertIn('A.wav', (self.dev / 'Playlists/Sibling.m3u8').read_text())
+
+    def test_healthy_playlist_keeps_managed_audio_unprobed(self):
+        path, _ = self._export_orphan()
+        original = os.stat
+
+        def observe(name, *args, **kwargs):
+            if kwargs.get('dir_fd') is not None:
+                self.assertNotEqual(name, 'A.wav')
+            return original(name, *args, **kwargs)
+
+        with mock.patch.object(os, 'stat', observe), mock.patch.object(os, 'pread', side_effect=AssertionError):
+            result = engine.resync_device(self._lib(Playlist('Removed', [], ['a'], pid='1')), self.dev)
+        self.assertFalse(any(row.errors for row in result.playlists))
+        self.assertTrue(path.is_file())
+
+    def test_restored_membership_cannot_adopt_missing_orphan_audio(self):
+        initial = Playlist('Kept', [], ['a', 'b'], pid='1')
+        engine.export_playlists(self._lib(initial), [initial], self.dev)
+        unlink = os.unlink
+
+        def lose_ack(name, *args, **kwargs):
+            unlink(name, *args, **kwargs)
+            if name == 'A.wav':
+                raise OSError(errno.EIO, 'lost media disposal acknowledgement')
+
+        with mock.patch.object(os, 'unlink', lose_ack):
+            report = engine.resync_device(self._lib(Playlist('Kept', [], ['b'], pid='1')), self.dev)
+        self.assertTrue(report.device_write_interrupted)
+        self.assertFalse((self.dev / 'Music/Artist/A/A.wav').exists())
+        self.assertEqual(manifest.load(self.dev)['files']['/Music/Artist/A/A.wav']['playlists'], [])
+        self._assert_incomplete_inventory(initial)
+
+    def test_surviving_sibling_checks_orphan_artwork_with_and_without_source(self):
+        self._interrupted_cover_transfer(replaced=False)
+
+    def test_surviving_sibling_refuses_same_size_foreign_cover(self):
+        self._interrupted_cover_transfer(replaced=True)
+
+    def _interrupted_cover_transfer(self, *, replaced):
+        removed = Playlist('Removed', [], ['a'], pid='1')
+        sibling = Playlist('Sibling', [], ['b'], pid='2')
+        cover = self.src / 'cover.jpg'
+        cover.write_bytes(b'generated cover')
+        art = mock.Mock()
+        art.image_path.side_effect = lambda key: cover if key == 'a' else None
+        engine.export_playlists(self._lib(removed, sibling), [removed, sibling], self.dev, art_cache=art)
+        # Model an existing manifest whose cover is retired before the audio.
+        import json
+        saved = manifest.load(self.dev)
+        rows = saved['files']
+        cover_key = '/Music/Artist/A/cover.jpg'
+        saved['files'] = {cover_key: rows.pop(cover_key), **rows}
+        manifest.manifest_path(self.dev).write_bytes(json.dumps(saved).encode())
+        unlink = os.unlink
+
+        def lose_ack(name, *args, **kwargs):
+            unlink(name, *args, **kwargs)
+            if name == 'cover.jpg':
+                raise OSError(errno.EIO, 'lost artwork disposal acknowledgement')
+
+        with mock.patch.object(os, 'unlink', lose_ack):
+            report = engine.resync_device(self._lib(sibling), self.dev, art_cache=art)
+        self.assertTrue(report.device_write_interrupted)
+        directory = self.dev / 'Music/Artist/A'
+        self.assertFalse((directory / 'cover.jpg').exists())
+        self.assertTrue((directory / 'A.wav').exists())
+        if replaced:
+            (directory / 'cover.jpg').write_bytes(b'x' * cover.stat().st_size)
+        sibling.keys.append('a')
+        self._assert_incomplete_inventory(sibling, art_cache=art)
+        self._assert_incomplete_inventory(sibling)
+
+    def test_continued_removal_after_playlist_disposal_can_finish(self):
+        self._interrupt_disposal()
+        result = engine.resync_device(self._lib(), self.dev)
+        self.assertFalse(any(row.errors for row in result.playlists))
+        self.assertEqual(self._music(), [])
+        self.assertEqual(manifest.load(self.dev)['files'], {})
+
+    def test_unchanged_playlist_metadata_eio_interrupts_before_writes(self):
+        path, _ = self._export_orphan()
+        before = manifest.manifest_path(self.dev).read_bytes()
+        original = os.stat
+        faults = []
+
+        def offline(name, *args, **kwargs):
+            if name == path.name and kwargs.get('dir_fd') is not None:
+                faults.append(name)
+                raise OSError(errno.EIO, 'offline')
+            return original(name, *args, **kwargs)
+
+        with mock.patch.object(os, 'stat', offline):
+            result = engine.resync_device(self._lib(Playlist('Removed', [], ['a'], pid='1')), self.dev)
+        self.assertEqual(faults, [path.name])
+        self.assertTrue(result.device_write_interrupted)
+        self.assertFalse(result.publication_complete)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), before)
+
+    def test_unchanged_resync_reports_interrupted_removal(self):
+        self._assert_return_blocked(self._interrupt_removal(), explicit=False, keys=['a'])
+
+    def test_unchanged_resync_reports_interrupted_replacement(self):
+        self._assert_return_blocked(self._interrupt_replacement(), explicit=False, keys=['a'])
+
+    def test_unchanged_resync_replacement_claim_eio(self):
+        playlist = Playlist('Removed', [], ['a'], pid='1')
+        self._assert_claim_lookup_eio(self._interrupt_replacement(), self._lib(playlist))
+
+    def test_case_only_rename_preserves_original_replacement_claim(self):
+        self._assert_return_blocked(self._interrupt_replacement(), explicit=True, keys=['a'], name='REMOVED')
+        self.assertEqual(self._m3u8s(), [])
+
+    def test_displaced_claim_stops_two_changed_playlists_before_first_install(self):
+        sibling = Playlist('Sibling', [], ['b'], pid='2')
+        path, claim, payload = self._interrupt_replacement(sibling)
+        baseline = manifest.manifest_path(self.dev).read_bytes()
+        other = self.dev / 'Playlists/Sibling.m3u8'
+        original = other.read_bytes()
+        changed = Playlist('Sibling', [], ['b', 's'], pid='2')
+        renamed = Playlist('REMOVED', [], ['a'], pid='1')
+        result = engine.export_playlists(self._lib(changed, renamed), [changed, renamed], self.dev)
+        self.assertFalse(result.publication_complete)
+        self.assertTrue(any(claim.name in error for item in result.playlists for error in item.errors))
+        self.assertEqual(other.read_bytes(), original)
+        self.assertFalse(path.exists())
+        self.assertEqual(claim.read_bytes(), payload)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), baseline)
+        self.assertEqual(self._music(), ['A', 'B'])
+
+        exact = Playlist('Removed', [], ['a'], pid='1')
+        retry = engine.export_playlists(self._lib(changed, exact), [changed, exact], self.dev)
+        self.assertTrue(retry.publication_complete, retry.playlists)
+        self.assertFalse(claim.exists())
+        self.assertEqual(path.read_bytes(), payload)
+        self.assertNotEqual(other.read_bytes(), original)
+
+    def test_removed_playlist_claim_stops_changed_sibling_before_copy(self):
+        sibling = Playlist('Sibling', [], ['b'], pid='2')
+        path, claim, payload = self._interrupt_replacement(sibling)
+        baseline = manifest.manifest_path(self.dev).read_bytes()
+        other = self.dev / 'Playlists/Sibling.m3u8'
+        original = other.read_bytes()
+        changed = Playlist('Sibling', [], ['b', 's'], pid='2')
+        result = engine.resync_device(self._lib(changed), self.dev)
+        self.assertFalse(result.publication_complete)
+        self.assertTrue(any(claim.name in error for item in result.playlists for error in item.errors))
+        self.assertEqual(other.read_bytes(), original)
+        self.assertFalse(path.exists())
+        self.assertEqual(claim.read_bytes(), payload)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), baseline)
+        self.assertEqual(self._music(), ['A', 'B'])
+
+    def test_retirement_claim_arriving_during_export_prevents_install(self):
+        path, claim, payload = self._interrupt_removal()
+        baseline = manifest.manifest_path(self.dev).read_bytes()
+        claim.rename(path)
+        playlist = Playlist('Removed', [], ['a'], pid='1')
+
+        def arrive(*args):
+            if path.exists() and not claim.exists():
+                path.rename(claim)
+
+        result = engine.export_playlists(self._lib(playlist), [playlist], self.dev, on_progress=arrive)
+        self.assertFalse(result.publication_complete)
+        self.assertTrue(any(claim.name in error for item in result.playlists for error in item.errors))
+        self.assertFalse(path.exists())
+        self.assertEqual(claim.read_bytes(), payload)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), baseline)
+        self.assertEqual(self._music(), ['A'])
+
+    def test_orphan_playlist_stat_eio_stops_before_next_unlink_and_manifest_save(self):
+        selected = [Playlist('First', [], ['a'], pid='1'), Playlist('Second', [], ['b'], pid='2')]
+        engine.export_playlists(self._lib(*selected), selected, self.dev, dry_run=False)
+        baseline = manifest.manifest_path(self.dev).read_bytes()
+        playlists = self._m3u8s()
+        self.assertEqual(len(playlists), 2)
+        live_names = {Path(path).name for path in playlists}
+        original = os.stat
+        attempts = []
+
+        def observe(name, *args, **kwargs):
+            if kwargs.get('dir_fd') is not None and name in live_names:
+                attempts.append(name)
+                raise OSError(errno.EIO, 'playlist unavailable')
+            return original(name, *args, **kwargs)
+
+        with mock.patch.object(os, 'stat', observe):
+            report = engine.resync_device(self._lib(), self.dev)
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(report.device_write_interrupted)
+        self.assertFalse(report.publication_complete)
+        self.assertEqual(self._m3u8s(), playlists)
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), baseline)
 
     def test_rename_move_add_remove_and_shared_safety(self):
         P1 = Playlist(name="SONNY.AIF", folder_path=[], keys=["a", "s"], pid="1")

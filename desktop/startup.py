@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QElapsedTimer, QLockFile, QObject, QRectF, QStandardPaths, QThread, QTimer, Qt
+from PySide6.QtCore import QElapsedTimer, QLockFile, QMetaObject, QObject, QRectF, QStandardPaths, QThread, QTimer, Qt
 from PySide6.QtGui import QCursor, QPainter
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
@@ -60,6 +60,34 @@ class _Preparation(QThread):
             self.error = error
 
 
+def join_cleanup(parent, operation):
+    """Cleanup is required even if Qt refuses to start a fresh worker."""
+    owner = TaskOwner(parent)
+    worker = _Preparation(operation)
+    launched = owner.start(worker)
+    owner.join()
+    owner.deleteLater()
+    if launched:
+        if worker.error is not None:
+            raise worker.error
+        return
+
+    # The refused worker never ran. Use a separate thread backend only on
+    # this path, keeping the GUI dispatcher alive until the operation returns.
+    from concurrent.futures import ThreadPoolExecutor
+    from PySide6.QtCore import QCoreApplication, QEventLoop
+    loop = QEventLoop()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(operation)
+        future.add_done_callback(lambda _: QMetaObject.invokeMethod(loop, 'quit', Qt.QueuedConnection))
+        loop.exec(QEventLoop.ExcludeUserInputEvents)
+        # Quit can interrupt exec while a helper still needs GUI delivery.
+        while not future.done():
+            QCoreApplication.processEvents(
+                QEventLoop.ExcludeUserInputEvents | QEventLoop.WaitForMoreEvents)
+        future.result()
+
+
 def _prepare_runtime():
     # The splash already owns a live QApplication/event loop. These imports
     # define classes but construct no widgets or source/account services.
@@ -95,21 +123,14 @@ class Startup(QObject):
         def retired(captured):
             if captured.error is not None:
                 if not self.stopping:
-                    sys.excepthook(type(captured.error), captured.error, captured.error.__traceback__)
-                    self.splash.hide()
-                    QMessageBox.critical(None, 'SoundBox could not start', str(captured.error))
-                    self.application.quit()
+                    self._preparation_failed(captured.error)
                 return
             try:
                 complete(captured.result)
             except Exception as error:
-                sys.excepthook(type(error), error, error.__traceback__)
-                self.splash.hide()
-                QMessageBox.critical(None, 'SoundBox could not start', str(error))
-                self.application.quit()
+                self._preparation_failed(error)
 
-        self.tasks.adopt(worker, retired)
-        worker.start()
+        self.tasks.start(worker, retired)
 
     def _runtime_ready(self, runtime):
         if self.stopping:
@@ -126,7 +147,7 @@ class Startup(QObject):
             self.splash.hide()
             QMessageBox.warning(None, 'SoundBox already running',
                                 'Another SoundBox instance owns this library. Close it before opening another.')
-            self.application.quit()
+            self._request_quit()
             return
         from .startup_preparation import prepare
         self._work(lambda: prepare(root), self._state_ready)
@@ -141,19 +162,15 @@ class Startup(QObject):
             self.splash.hide()
             state = run_first_launch(prepared.repository, prepared.state)
             if state is None:
-                self.application.quit()
+                self._request_quit()
                 return
             prepared.state = state
             self.splash.show()
         if self.stopping:
             return
-        try:
-            self.window = core.MainWindow(providers=providers, startup=prepared,
-                                          runtime_errors=errors, isolated_dir=self.isolated_dir,
-                                          defer_settings=True)
-        except Exception:
-            self.application.quit()
-            raise
+        self.window = core.MainWindow(providers=providers, startup=prepared,
+                                      runtime_errors=errors, isolated_dir=self.isolated_dir,
+                                      defer_settings=True)
         # The window owns the state, snapshot and services now. Retaining the
         # startup payload for the session would pin obsolete library generations.
         self.prepared = None
@@ -180,8 +197,12 @@ class Startup(QObject):
     def _preparation_failed(self, error):
         sys.excepthook(type(error), error, error.__traceback__)
         self.splash.hide()
-        QMessageBox.critical(None, 'SoundBox could not start', str(error))
-        self.application.quit()
+        QMessageBox.critical(None, 'SoundBox could not start', str(error) or type(error).__name__)
+        self._request_quit()
+
+    def _request_quit(self):
+        # aboutToQuit drains the owner. Let the reporting worker retire first.
+        QMetaObject.invokeMethod(self.application, 'quit', Qt.QueuedConnection)
 
     def _finish_window(self):
         if self.stopping or self.window is None:
@@ -218,11 +239,7 @@ class Startup(QObject):
         self.stopping = True
         self.tasks.drain()
         if self.prepared is not None and not self.prepared.claimed:
-            worker = _Preparation(self.prepared.close)
-            cleanup = TaskOwner(self)
-            cleanup.adopt(worker)
-            worker.start()
-            cleanup.drain()
+            join_cleanup(self, self.prepared.close)
         self.splash.close()
 
 

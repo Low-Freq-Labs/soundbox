@@ -115,6 +115,15 @@ class RockboxPlaylistNameMigration(unittest.TestCase):
         with mock.patch.object(sync, 'run', side_effect=AssertionError('Clean migration repeated')):
             self.assertEqual(sync.resync(self.lib, self.target).playlists, [])
 
+    def test_identical_replacement_is_not_owned_for_retirement(self):
+        replacement = self.old.with_suffix('.other')
+        replacement.write_bytes(self.old_bytes)
+        identity = replacement.stat().st_ino
+        replacement.replace(self.old)
+        report = sync.resync(self.lib, self.target)
+        self.assertTrue(report.playlists[0].errors)
+        self.assertEqual(self.old.stat().st_ino, identity)
+
     def test_same_size_user_edit_to_owned_old_file_is_kept_with_attention(self):
         changed = bytearray(self.old_bytes); changed[-1] ^= 1; self.old.write_bytes(changed)
         with mock.patch('soundbox.playlist_retirement.stock_delete.retire',
@@ -147,11 +156,11 @@ class RockboxPlaylistNameMigration(unittest.TestCase):
     def test_foreign_entry_replacement_after_hash_is_never_retired(self):
         from soundbox import stock_delete
         real = stock_delete.retire
-        def replace_before_claim(session, item, claim):
+        def replace_before_claim(session, item, claim, **kwargs):
             replacement = self.target / 'replacement.m3u8'
             replacement.write_bytes(b'Foreign replacement')
             replacement.replace(self.old)
-            return real(session, item, claim)
+            return real(session, item, claim, **kwargs)
         with mock.patch.object(stock_delete, 'retire', side_effect=replace_before_claim):
             report = sync.resync(self.lib, self.target)
         self.assertTrue(report.playlists[0].errors)
@@ -223,10 +232,10 @@ class RockboxPlaylistNameMigration(unittest.TestCase):
     def test_failed_new_publication_retains_old_proof_before_source_metadata_is_updated(self):
         self.playlist.name = 'BASS'; self.playlist.folder_path = ['NEW GENRES']
         real = sync.DeviceSession.atomic_write
-        def refuse_playlist(session, destination, payload):
+        def refuse_playlist(session, destination, payload, **kwargs):
             if destination.suffix == '.m3u8':
                 raise OSError('Playlist publication unavailable')
-            return real(session, destination, payload)
+            return real(session, destination, payload, **kwargs)
         with mock.patch.object(sync.DeviceSession, 'atomic_write', new=refuse_playlist):
             report = sync.resync(self.lib, self.target)
         self.assertTrue(report.playlists[0].errors)

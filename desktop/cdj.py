@@ -14,6 +14,19 @@ from .devices import device_facts, device_target_profile
 from .device_progress import CopyAverage
 
 
+def cdj_suspended(host, path):
+    failed = vars(host).get('_cdj_write_failures', {}).get(path)
+    return failed is not None and host._device_coordinator.mounts.get(path) == failed
+
+
+def suspend_cdj_failure(host, mount, result):
+    """A joined failure belongs only to the attachment that started the operation."""
+    from soundbox.device_staging import destination_write_failed
+    if (mount is not None and isinstance(result, Exception) and destination_write_failed(result)
+            and host._device_coordinator.mounts.get(mount.path) == mount):
+        vars(host).setdefault('_cdj_write_failures', {})[mount.path] = mount
+
+
 def _cdj_progress_bar(host, done=None, total=0):
     """Show known song-copy work; other CDJ phases have no overall percentage."""
     host.progress.setTextVisible(False)
@@ -91,19 +104,64 @@ def _cdj_progress(host, worker, state, stage, done, total, label):
     host.status_label.setToolTip(message)
 
 
+def _cdj_media_guard(host):
+    """Freeze legacy intents here. Inspect physical evidence on the planning worker."""
+    from soundbox.media_conversion_jobs import KEY
+    root = getattr(host.tag_controller, 'data_root', None)
+    pending = deepcopy(host.settings.get(KEY, []))
+
+    def prepare(inputs, planner, *args, predecessor=None, **kwargs):
+        from .ipod_export_fences import capture_media_proofs
+        library = inputs.library
+        tracks = {}
+        if pending:
+            tracks.update((track.track_id, track) for track in inputs.standalone)
+            for playlist in inputs.playlists:
+                tracks.update((track.track_id, track) for track in library.resolve(playlist))
+        paths = {path for track in tracks.values() for path in (track.path, track.native_path)}
+        data = dict(scope=(str(library.source), library.source_library_id), media_root=root,
+                    native_source=library.source_kind == 'rekordbox-db', media=pending,
+                    ids=list(tracks), paths=[str(path) for path in paths],
+                    native=[(t.native_id, t.source_uuid) for t in tracks.values() if t.source_uuid])
+        from soundbox.operation_control import checkpoint
+        canonical = {}
+        for path in paths:
+            checkpoint()
+            canonical[path] = str(path.resolve(strict=False))
+        proofs = capture_media_proofs(data, canonical.values())
+        plan = planner(*args, **kwargs)
+        try:
+            for path, value in canonical.items():
+                checkpoint()
+                if str(path.resolve(strict=False)) != value:
+                    raise ValueError('Selected audio location changed during CDJ preparation')
+        except (OSError, ValueError, RuntimeError):
+            plan.close()
+            raise
+        prior = getattr(predecessor, '_media_transitions', ())
+        if prior or proofs:
+            plan._media_transitions = prior + proofs
+        return plan
+
+    return prepare
+
+
+def _require_cdj_originals(plan):
+    from .ipod_export_fences import require_media_proofs
+    require_media_proofs(getattr(plan, '_media_transitions', ()))
+
+
 def _source_edits_pending(host):
     controller=getattr(host,'playlist_controller',None)
     imports=getattr(host,'shared_import_controller',None)
     analysis=getattr(host,'native_analysis_controller',None)
     prep=getattr(host,'prep_controller',None)
-    media=getattr(host,'media_controller',None)
     definitions=getattr(host,'tag_definition_controller',None)
     metadata=getattr(host,'metadata_controller',None)
     return bool(host.tag_controller.owned or controller and
                 (controller.pending or controller.queue_error()) or imports and
                 (imports.pending or imports.queue_error()) or analysis and analysis.pending or prep and
                 (prep.pending or getattr(prep,'admission_pending',False) or getattr(prep,'admission_error',''))
-                or media and (media.scan_again or media.tasks.pending or any(not j['error'] for j in media.pending))
                 or definitions and (definitions.pending or definitions.queue_error())
                 or metadata and (metadata.pending or metadata.queue_error() or getattr(metadata,'migration_pending',False))
                 or getattr(host.tag_controller,'pending',[])
@@ -240,6 +298,8 @@ class CdjDeleteRequest:
 
     def current(self,host):
         try:
+            if cdj_suspended(host, self.device):
+                return False
             facts=device_facts(self.device,cached_only=True)
             profile=device_target_profile(host._device_profiles.get(self.device),
                                           '' if self.role=='generic_usb' else self.role)
@@ -276,6 +336,8 @@ class CdjInitializeRequest:
 
     def current(self,host):
         try:
+            if cdj_suspended(host, self.device):
+                return False
             facts=device_facts(self.device,cached_only=True)
             profile=device_target_profile(host._device_profiles.get(self.device),
                                           '' if self.role=='generic_usb' else self.role)
@@ -474,6 +536,9 @@ class CdjDeviceMixin:
         from soundbox import cdj_export
         if self._shutting_down or self.lib is None:
             return
+        if cdj_suspended(self, dev):
+            self._flash_status('USB I/O failed. Eject normally and reconnect before exporting.', 15)
+            return
         if from_drop and drop_target is None:
             drop_target = (self._device_mount_tokens.get(dev,0),device_facts(dev,cached_only=True).volume_uuid)
         if self._defer_device_operation_until_scan_finishes(
@@ -563,9 +628,10 @@ class CdjDeviceMixin:
             # Additive publication touches only this explicit selection.
             all_playlists = ()
             global_profile = deepcopy(self.settings.get('cdj_my_settings',{}))
+            prepare_export = _cdj_media_guard(self)
             def operation(cancel, progress):
                 inputs = captured.materialize()
-                return cdj_export.plan_export(
+                return prepare_export(inputs, cdj_export.plan_export,
                     inputs.library, inputs.playlists, dev, token=token, volume_uuid=facts.volume_uuid,
                     all_playlists=all_playlists, titles=inputs.titles, artists=inputs.artists, art_cache=self.art_cache,
                     should_cancel=cancel, on_progress=progress, recovery_root=recovery, additive=True,
@@ -635,6 +701,7 @@ class CdjDeviceMixin:
             try:
                 if request_current is not None and not request_current():
                     raise OperationCancelled('USB, source or selected device role changed before publication')
+                _require_cdj_originals(plan)
                 return cdj_transaction.commit(plan, should_cancel=cancel, on_progress=progress)
             finally:
                 close_plan()
@@ -1002,6 +1069,9 @@ class CdjDeviceMixin:
         from soundbox import cdj_transaction
         if self._device_operation_owned():
             return
+        if cdj_suspended(self, dev):
+            self._flash_status('USB I/O failed. Eject normally and reconnect before recovery.', 15)
+            return
         if self._defer_device_operation_until_scan_finishes(lambda:self._recover_cdj(dev,target_role=target_role)):
             return
         facts = device_facts(dev,cached_only=True)
@@ -1010,7 +1080,13 @@ class CdjDeviceMixin:
         sources = [t.path for t in self.lib.tracks_by_id.values()] if self.lib else []
         self._exporting = True
         self._release_eject_ready()
+        attachment = self._device_coordinator.mounts.get(dev)
+        def require_current():
+            if (attachment is None or self._device_coordinator.mounts.get(dev) != attachment
+                    or cdj_suspended(self, dev)):
+                raise RuntimeError('USB changed or failed. Reconnect before recovery.')
         def inspect(_cancel,_progress):
+            require_current()
             session = cdj_transaction.CdjSession(dev,sources,token=token,volume_uuid=facts.volume_uuid, target_role=target_role)
             return cdj_transaction.recover(session,root,dry_run=True)
         worker = CdjWorker(inspect)
@@ -1030,14 +1106,21 @@ class CdjDeviceMixin:
                     QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
                 self._finish_cdj(dev,None,cancelled=True)
                 return
+            try:
+                require_current()
+            except RuntimeError as error:
+                self._finish_cdj(dev, error)
+                return
             def apply(_cancel,_progress):
                 from soundbox.cdj_usb import digest
+                require_current()
                 session = cdj_transaction.CdjSession(dev,sources,token=token,volume_uuid=facts.volume_uuid, target_role=target_role)
                 if session.mount_identity != tuple(result['mount_identity']):
                     raise ValueError('USB was remounted after recovery review')
                 if digest(session.read_optional(cdj_transaction.JOURNAL,limit=8*1024*1024)) != result['journal_sha256']:
                     raise ValueError('USB recovery journal changed after review')
-                cdj_transaction.recover(session,root)
+                require_current()
+                cdj_transaction.recover(session, root, retain_new=True)
             current = CdjWorker(apply)
             self._cdj_worker = current
             current.finished.connect(lambda w=current:self._finish_device_result_worker(

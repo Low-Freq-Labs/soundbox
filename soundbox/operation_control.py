@@ -1,5 +1,6 @@
 """Cooperative cancellation scoped to a worker, disabled during recovery."""
 import logging
+import time
 from contextlib import contextmanager
 from contextvars import Context, ContextVar, copy_context
 from enum import StrEnum
@@ -120,6 +121,27 @@ def record_metric(name: str, value: int = 1, *, peak: bool = False) -> None:
             with lock:
                 previous = metrics.get(name, 0)
                 metrics[name] = max(previous, value) if peak else previous + value
+
+
+@contextmanager
+def measure_io(stage: str) -> Iterator[None]:
+    """Use fixed stage names and bounded latency buckets, including failed calls."""
+    if _metrics.get() is None:
+        yield
+        return
+    started = time.monotonic_ns()
+    try:
+        yield
+    finally:
+        elapsed = time.monotonic_ns() - started
+        record_metric(stage + '_elapsed_ns', elapsed)
+        record_metric(stage + '_max_ns', elapsed, peak=True)
+        for limit in (1, 10, 100, 1000):
+            if elapsed < limit * 1_000_000:
+                record_metric(f'{stage}_under_{limit}ms')
+                break
+        else:
+            record_metric(stage + '_at_least_1s')
 
 
 def copied_operation_contexts(count: int) -> list[Context]:
