@@ -116,7 +116,7 @@ from .stock_ipod_format import StockWriteFormat, inspect_stock_write_format, sto
 from .stock_ipod_signing import verified_stock_signing_context, sign_stock_database
 from .stock_ipod_native_preserve import preserve_native_catalog
 from .stock_ithmb_transaction import hash_existing_segment, require_file_baseline, publish_new_segments
-from .sync import DeviceSession, VerifiedCopyReceipt, assert_target_safe
+from .sync import DeviceSession, VerifiedCopyReceipt, _destination_payload, assert_target_safe
 from .device_staging import (PublicationOwnershipLost, claim_descriptor, destination_io,
                              destination_write_failed, new_file_output)
 from .device_plan_selection import StockContentIndex
@@ -3938,6 +3938,16 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                 f"Managed media changed after dry-run: {delete_item.relative_path}")
         preflight.advance(label=str(delete_item.relative_path))
     before_by_path = {item.relative_path: item for item in plan.artwork_before}
+    # The outer composite transaction already stages artwork it will remove.
+    # Keep the inner copy if Cancel could publish a partial selection.
+    outer_artwork: dict[Path, stock_delete.IndexedFile] = {}
+    if (plan.defer_cleanup and plan.first_export is None and plan.final_track_count == 0
+            and not plan.source_device_dbids and plan.rendered_artwork is None):
+        for relative in plan.artwork_delete_paths:
+            entity = stock_delete.capture(session, relative)
+            if entity is None:
+                raise StockIpodError(f"Missing managed artwork: {relative}")
+            outer_artwork[relative] = entity
     for relative in plan.artwork_delete_paths:
         before = before_by_path.get(relative)
         live = session.guard(relative)
@@ -4016,7 +4026,8 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
     recovery_bytes = len(original_database) + len(plan.rendered_database)
     if plan.first_export is not None:
         recovery_bytes += len(original_database)
-    recovery_bytes += sum(item.size for item in plan.artwork_before)
+    recovery_bytes += sum(item.size for item in plan.artwork_before
+                          if item.relative_path not in outer_artwork)
     if not plan.dual_boot:
         recovery_bytes += sum(item.size_before for item in plan.rewrites)
     if original_play_counts is not None:
@@ -4030,10 +4041,10 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
             f"needs {required} bytes, has {free} bytes.")
     recovery_abs = session.guard(recovery)
     previous_retirement_warnings = resume_completed_payload_retirement(session, 'stock-ipod-recovery')
-    # First use has no prior catalog to retry against. Once the journal exists,
-    # finish the empty rollback point before honoring a cooperative cancellation.
+    # Finish first-use setup or register the empty selection's catalog backups
+    # before honoring cancellation. Both need an owned rollback point.
     initialization = finalization.enter_context(ExitStack())
-    if plan.first_export is not None:
+    if plan.first_export is not None or outer_artwork:
         checkpoint()
         initialization.enter_context(cancellation_disabled())
     recovery_payloads = begin_recovery(session, recovery)
@@ -4044,6 +4055,8 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
         session.atomic_write(recovery / "Play Counts.before", original_play_counts)
         payload_paths.append(recovery / 'Play Counts.before')
     for artwork_item in plan.artwork_before:
+        if artwork_item.relative_path in outer_artwork:
+            continue
         source = session.guard(artwork_item.relative_path)
         destination = recovery / "artwork" / (
             artwork_item.relative_path.name + ".before")
@@ -4098,6 +4111,17 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
     artwork_committed = False
     staging_new_files = True
     try:
+        if outer_artwork:
+            initialization.close()
+            checkpoint()
+        # Recovery now owns the staged catalogs if a late change vetoes publication.
+        for relative, entity in outer_artwork.items():
+            source = session.guard(relative)
+            before = before_by_path[relative]
+            _, matches = _destination_payload(source, before.size, before.sha256)
+            if not matches:
+                raise StockIpodError(f"Managed artwork changed during staging: {source}")
+            stock_delete.verify(session, entity)
         if plan.first_export is not None:
             plan.first_export.publish(session, recovery)
             initialization.close()

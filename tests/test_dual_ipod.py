@@ -2568,7 +2568,7 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertFalse(shadow.artwork)
         self.assertIsNone(engine.device_drift(self.library, self.ipod))
 
-    def test_composite_sync_to_zero_removes_shared_media_and_stock_artwork(self):
+    def _plan_sync_to_zero(self):
         capabilities = capabilities_for_family_gen("iPod Video", "5.5th Gen")
         self.assertIsNotNone(capabilities)
         existing_media = self.ipod / "iPod_Control/Music/F00/AAAA.wav"
@@ -2602,22 +2602,111 @@ class DualIpodSyncTests(unittest.TestCase):
         for source in self.art_cache.values.values():
             source.unlink(missing_ok=True)
         self.library.playlists.clear()
-        plan = plan_dual_ipod_sync(
-            self.library,
-            [],
-            self.ipod,
-            model_number="MA446",
-            filesystem="msdos",
-            rockbox_media_cache=self.media_cache,
-            rockbox_art_cache=self.rockbox_art_cache,
-            art_cache=self.art_cache,
-            stock_art_cache=self.stock_art_cache,
-            stock_shadow_store=self.stock_shadow_store,
-            identity_key="fixture-device",
-            reconcile=True,
-            usb_family='iPod Video',
-        )
+        return self._plan([], reconcile=True), managed_media
 
+    def test_composite_sync_to_zero_cancels_after_catalog_staging(self):
+        from threading import Event
+        from soundbox.operation_control import operation_scope, OperationCancelled
+
+        plan, media = self._plan_sync_to_zero()
+        stop = Event()
+        write = DeviceSession.atomic_write
+        paths = media + [plan.target / path for path in plan.stock.artwork_delete_paths]
+        paths.extend([plan.target / "iPod_Control/iTunes/iTunesDB", plan.target / ".soundbox/manifest.json"])
+        before = {path: _hash(path) for path in paths}
+
+        def cancel(session, destination, data, **kwargs):
+            result = write(session, destination, data, **kwargs)
+            if Path(destination).name == "iTunesDB.before":
+                stop.set()
+            return result
+
+        with mock.patch.object(DeviceSession, "atomic_write", cancel), operation_scope(stop):
+            with self.assertRaises(OperationCancelled):
+                commit_dual_ipod_sync(plan, should_finalize_partial=lambda: True)
+        for path, expected in before.items():
+            self.assertEqual(_hash(path), expected, path)
+        recovery = plan.target / ".soundbox/stock-ipod-recovery"
+        self.assertFalse(list(recovery.rglob("*.before")))
+        self.assertEqual(json.loads((recovery / "pending-retirement.json").read_bytes())["directories"], {})
+
+    def test_composite_sync_to_zero_stops_on_late_artwork_change(self):
+        self._assert_changed_artwork_stops_sync(identical=False)
+
+    def test_composite_sync_to_zero_retires_staging_after_identical_replacement(self):
+        self._assert_changed_artwork_stops_sync(identical=True)
+
+    def _assert_changed_artwork_stops_sync(self, *, identical):
+        plan, media = self._plan_sync_to_zero()
+        artwork = plan.target / plan.stock.artwork_delete_paths[0]
+        before = {path: _hash(path) for path in media + [
+            plan.target / "iPod_Control/iTunes/iTunesDB",
+            plan.target / ".soundbox/manifest.json",
+        ]}
+        replacement = artwork.read_bytes() if identical else b"x" * artwork.stat().st_size
+        original = self.ipod / "original"
+        incoming = self.ipod / "incoming"
+        incoming.write_bytes(replacement)
+        identity = incoming.stat()
+        write = DeviceSession.atomic_write
+
+        def replace_artwork(session, destination, data, **kwargs):
+            result = write(session, destination, data, **kwargs)
+            if Path(destination).name == "iTunesDB.before":
+                if identical:
+                    artwork.rename(original)
+                    incoming.rename(artwork)
+                else:
+                    artwork.write_bytes(replacement)
+            return result
+
+        with mock.patch.object(DeviceSession, "atomic_write", replace_artwork):
+            error = stock_ipod.stock_delete.IndexedDeleteError if identical else stock_ipod.StockIpodError
+            message = "Indexed file changed" if identical else "Managed artwork changed"
+            with self.assertRaisesRegex(error, message):
+                commit_dual_ipod_sync(plan)
+        self.assertEqual(artwork.read_bytes(), replacement)
+        for path, expected in before.items():
+            self.assertEqual(_hash(path), expected, path)
+
+        recovery = plan.target / ".soundbox/stock-ipod-recovery"
+        self.assertFalse(list(recovery.rglob("*.before")))
+        pending = recovery / "pending-retirement.json"
+        self.assertEqual(json.loads(pending.read_bytes())["directories"], {})
+        if identical:
+            self.assertTrue(os.path.samestat(artwork.stat(), identity))
+            # The external writer restores the original before a fresh sync.
+            artwork.rename(incoming)
+            original.rename(artwork)
+            commit_dual_ipod_sync(self._plan([], reconcile=True))
+            self.assertFalse(artwork.exists())
+            self.assertTrue(os.path.samestat(incoming.stat(), identity))
+            self.assertEqual(json.loads(pending.read_bytes())["directories"], {})
+
+    def test_composite_sync_to_zero_restores_artwork_on_manifest_failure(self):
+        plan, media = self._plan_sync_to_zero()
+        artwork = [plan.target / path for path in plan.stock.artwork_delete_paths]
+        self.assertEqual(len(artwork), 3)
+        before = {path: _hash(path) for path in artwork + media + [
+            plan.target / "iPod_Control/iTunes/iTunesDB",
+            plan.target / ".soundbox/manifest.json",
+        ]}
+        write = DeviceSession.atomic_write
+
+        def fail_manifest(session, destination, data, **kwargs):
+            if Path(destination).name == "manifest.json":
+                self.assertTrue(all(not path.exists() for path in artwork))
+                raise OSError("injected manifest failure")
+            return write(session, destination, data, **kwargs)
+
+        with mock.patch.object(DeviceSession, "atomic_write", fail_manifest):
+            with self.assertRaisesRegex(OSError, "injected manifest failure"):
+                commit_dual_ipod_sync(plan)
+        for path, expected in before.items():
+            self.assertEqual(_hash(path), expected, path)
+
+    def test_composite_sync_to_zero_removes_shared_media_and_stock_artwork(self):
+        plan, managed_media = self._plan_sync_to_zero()
         self.assertEqual(plan.stock.removed_track_count, 1)
         self.assertEqual(plan.stock.final_track_count, 0)
         self.assertEqual(len(plan.stock.media_deletes), 1)
@@ -2628,12 +2717,23 @@ class DualIpodSyncTests(unittest.TestCase):
             item.kind == "stock-artwork" for item in plan.file_deletes), 3)
         progress = []
         self.assertEqual(plan.progress_total, 2)
-        result = commit_dual_ipod_sync(
-            plan,
-            on_progress=lambda done, total, _label: progress.append(
-                (done, total)),
-        )
+        artwork_paths = {plan.target / path for path in plan.stock.artwork_delete_paths}
+        staged = []
+        copy = DeviceSession.atomic_copy
 
+        def observe_copy(session, source, destination, **kwargs):
+            if source in artwork_paths:
+                staged.append(source)
+            return copy(session, source, destination, **kwargs)
+
+        with mock.patch.object(DeviceSession, "atomic_copy", observe_copy):
+            result = commit_dual_ipod_sync(
+                plan,
+                on_progress=lambda done, total, _label: progress.append(
+                    (done, total)),
+            )
+
+        self.assertCountEqual(staged, artwork_paths)
         self.assertEqual(get_ipod_tracks(read_ipod(self.ipod)), [])
         self.assertEqual(progress, [(0, 2), (1, 2), (2, 2)])
         self.assertTrue(all(not path.exists() for path in managed_media))
