@@ -220,19 +220,30 @@ def media_claim(relative: Path) -> Path:
     return Path('.soundbox') / ('media-retire-' + token)
 
 
-def retire_media(session, relative: Path, row: dict) -> None:
+def verify_current_playlist(session, relative: Path, row: dict) -> None:
+    """Require the saved publication, including its bytes, before inferring a repair."""
+    with destination_io(relative, 'readback'), session.parent_fd(relative) as (parent, _):
+        info = _inventory_stat(parent, relative, session.mount_identity[0])
+        if 'published_entity' not in row:
+            raise OSError(f'No saved playlist identity for {relative}. Export the affected playlist again.')
+        if row.get('published_entity') != playlist_entity(info):
+            raise OSError(f'Playlist binding changed: {relative}')
+        _require_media_bytes(parent, relative, info, row)
+
+
+def retire_media(session, relative: Path, row: dict) -> bool:
     """Reusing matching bytes never grants custody of a track or cover."""
     if (row.get('kind') not in ('track', 'artwork') or row.get('owned') is not True
             or row.get('playlists') != [] or relative.parts[:1] != ('Music',) or '..' in relative.parts):
         raise OSError('Missing managed media ownership')
-    _retire_file(session, relative, row, media=True)
+    return _retire_file(session, relative, row, media=True)
 
 
-def retire_playlist(session, relative: Path, row: dict) -> None:
-    _retire_file(session, relative, row, media=False)
+def retire_playlist(session, relative: Path, row: dict) -> bool:
+    return _retire_file(session, relative, row, media=False)
 
 
-def _retire_file(session, relative: Path, row: dict, *, media: bool) -> None:
+def _retire_file(session, relative: Path, row: dict, *, media: bool) -> bool:
     """Prove the saved entity and bytes before and after the exclusive move."""
     if (type(row.get('size')) is not int or row['size'] < 0 or not isinstance(row.get('sha256'), str)
             or len(row['sha256']) != 64):
@@ -243,17 +254,21 @@ def _retire_file(session, relative: Path, row: dict, *, media: bool) -> None:
         require_clear_claims(session, [relative], replacement_claim)
     if item is None:
         require_clear_claims(session, [relative], claim_path)
-        return
+        return True
     with session.parent_fd(relative) as (parent, name):
         handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with claim_descriptor(handle):
             opened = os.fstat(handle)
             if item.epoch != claim_epoch(opened):
                 raise OSError('The old file changed. Its bytes were preserved.')
-            if media:
-                if row.get('published_entity') != playlist_entity(opened):
-                    raise OSError('Media ownership cannot be verified. File preserved.')
-            else:
+            if media and 'published_entity' not in row:
+                require_clear_claims(session, [relative], claim_path)
+                _verify_bytes(row, handle)
+                stock_delete.verify(session, item)
+                return False
+            if media and row.get('published_entity') != playlist_entity(opened):
+                raise OSError('Media ownership cannot be verified. File preserved.')
+            if not media:
                 require_playlist_owner(row, opened)
             _verify_bytes(row, handle)
             stock_delete.verify(session, item)
@@ -270,3 +285,4 @@ def _retire_file(session, relative: Path, row: dict, *, media: bool) -> None:
 
             stock_delete.retire(session, item, claim_path(relative), before_unlink=verify_claim,
                                 protect_claim=True)
+            return True

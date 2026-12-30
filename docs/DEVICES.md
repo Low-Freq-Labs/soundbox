@@ -493,11 +493,23 @@ covers. Matching an existing file does not grant ownership. Before removing
 unreferenced media, Sync checks the recorded identity, size and digest. It
 moves the file exclusively to a recovery name and checks the bytes again
 before deletion. Ambiguous legacy media, replacements and interrupted claims
-are preserved. Sync can retry pending removals after cancellation even when
+are preserved. If an older row lacks a file identity but its bytes still
+match, Sync leaves the file in place, reports it and removes only its
+manifest reference. A mismatched identity, changed bytes or disputed claim
+stops cleanup. Sync can retry pending removals after cancellation even when
 playlist membership has already been published. An explicit export alone
 does not request cleanup on an unchanged Sync. A moved playlist records
 its new destination so retry can distinguish a superseded file from a
-wanted playlist with missing membership. Ambiguous membership stops cleanup.
+wanted playlist with missing membership. A verified partial playlist can
+resume after a move. When a missing source returns, Sync can repair its
+membership if the previous playlist proves the omission in that position.
+These repairs require a saved playlist identity and matching bytes. Build
+264 did not save that identity. Ordinary unchanged Sync and additions still
+work. A cancelled playlist move or a returning source already exported by
+another playlist can leave ambiguous membership. If Sync reports a missing
+playlist identity, explicitly export the affected playlist again, then retry
+Sync. If the file changed or ownership is disputed, preserve the files and
+export to a clean destination.
 
 SoundBox expects exclusive use during export. Concurrent changes by other
 writers are unsupported. Only the fresh retirement name acquired exclusively

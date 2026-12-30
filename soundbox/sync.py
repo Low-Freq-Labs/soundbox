@@ -2057,12 +2057,13 @@ def run(
                     continue
             pr.playlist_files.append(str(op))
 
-        if displaced and not dry_run and not pr.errors and playlist_identity not in incomplete:
+        if displaced and not dry_run and not pr.errors:
             # Membership publication and retirement can be separated by cancellation.
             successor = '/' + destinations[0].relative_to(target).as_posix()
             for prior in displaced:
                 old_path = '/' + prior.as_posix()
-                if _destination_key(old_path) != _destination_key(successor):
+                if (_destination_key(old_path) != _destination_key(successor)
+                        and managed_files.get(successor, {}).get('published_entity')):
                     managed_files[old_path]['superseded_by'] = successor
 
         report.playlists.append(pr)
@@ -2237,8 +2238,69 @@ def _has_playlist_successor(rows: dict, path: str, row: dict) -> bool:
             and current.get('playlists') == [row['source']])
 
 
+def _verify_membership_repairs(session, rows, previous, entries, wanted, changing, gaps) -> set[tuple[str, str]]:
+    """Recover a partial move or a previously missing source from a bound playlist."""
+    from .playlist_retirement import verify_current_playlist
+
+    active: dict[str, list[str]] = {}
+    displaced: dict[str, list[str]] = {}
+    for path, row in rows.items():
+        if not isinstance(row, dict) or row.get('kind') != 'playlist' or row.get('owned') is not True:
+            continue
+        key = row.get('source')
+        if not isinstance(key, str) or key not in gaps:
+            continue
+        if row.get('playlists') == [key]:
+            active.setdefault(key, []).append(path)
+        elif row.get('playlists') == [] and 'superseded_by' not in row:
+            displaced.setdefault(key, []).append(path)
+
+    omissions = set()
+    for index, playlist in enumerate(wanted):
+        key = manifest.playlist_key(playlist)
+        if key not in active:
+            continue
+        saved = previous[key]
+        if key in changing:
+            if saved.get('sig') == 'partial' and key in displaced:
+                for current in active[key]:
+                    verify_current_playlist(session, Path(current.lstrip('/')), rows[current])
+                for old in displaced[key]:
+                    rows[old]['superseded_by'] = active[key][0]
+            continue
+
+        # Rebuild the previous M3U in order. A damaged membership cannot turn
+        # an actual path in that file into a matching MISSING comment.
+        selected = entries[index]
+        missing = set()
+        for entry in selected:
+            prior = rows.get(entry.device_path)
+            if entry.device_path and entry.device_path not in rows:
+                missing.add(entry.device_path)
+            elif (isinstance(prior, dict) and prior.get('kind') == 'track'
+                    and isinstance(prior.get('playlists'), list) and key not in prior['playlists']):
+                missing.add(entry.device_path)
+        if not missing:
+            continue
+        prior_entries = [pl_mod.M3UEntry(None, entry.artist, entry.name) if entry.device_path in missing
+                         else entry for entry in selected]
+        encoded = pl_mod.render_m3u8(prior_entries).encode('utf-8')
+        digest = hashlib.sha256(encoded).hexdigest()
+        if all(rows[path].get('source_identity') == saved.get('sig')
+               and rows[path].get('sha256') == digest for path in active[key]):
+            for current in active[key]:
+                verify_current_playlist(session, Path(current.lstrip('/')), rows[current])
+            for path in missing:
+                location = _destination_key(path)
+                omissions.add((key, location))
+                omissions.add((key, location.rsplit('/', 1)[0]))
+    return omissions
+
+
 def _require_cleanup_memberships(rows: dict, planned: dict[str, set[str]],
-                                 wanted: set[str], changing: set[str], *, published: bool = False) -> None:
+                                 wanted: set[str], changing: set[str], *,
+                                 gaps: set[str] | None = None,
+                                 omissions: set[tuple[str, str]] | None = None) -> None:
     """An absent or inconsistent membership is never evidence of an orphan."""
     from .playlist_retirement import PENDING_RETIREMENT
 
@@ -2256,20 +2318,26 @@ def _require_cleanup_memberships(rows: dict, planned: dict[str, set[str]],
             if (row.get('owned') is True and PENDING_RETIREMENT not in row
                     and key in wanted and key not in members
                     and (members or not _has_playlist_successor(rows, path, row))):
-                raise OSError(f'Missing active playlist binding: {path}')
+                if gaps is None:
+                    raise OSError(f'Missing active playlist binding: {path}')
+                gaps.add(key)
         elif kind in ('track', 'artwork'):
             location = _destination_key(path)
             if kind == 'artwork':
                 location = location.rsplit('/', 1)[0]
             required = planned.get(location)
-            if required and any(key not in members and (published or key not in changing)
-                                for key in required):
-                raise OSError(f'Missing active media binding: {path}')
+            for key in required or ():
+                if key in members or key in changing or (omissions and (key, location) in omissions):
+                    continue
+                if gaps is None:
+                    raise OSError(f'Missing active media binding: {path}')
+                gaps.add(key)
 
 
 def _prune_manifest_owned(
         session: DeviceSession, rows: dict[str, dict], *,
-        media: bool, retry_only: bool = False, should_cancel: Callable[[], bool] | None = None) -> int:
+        media: bool, retry_only: bool = False, should_cancel: Callable[[], bool] | None = None,
+        preserved: list[str] | None = None) -> int:
     """Retire owned playlists before touching their unreferenced media."""
     from .playlist_retirement import PENDING_RETIREMENT, retire_media, retire_playlist
     from .stock_delete import IndexedDeleteError
@@ -2293,13 +2361,17 @@ def _prune_manifest_owned(
                 try:
                     with destination_io(relative, 'retirement'):
                         path = session.guard(relative)
-                        retire(session, relative, row)
+                        retired = retire(session, relative, row)
                 except (OSError, IndexedDeleteError) as error:
                     if destination_write_failed(error):
                         raise
                     raise _CleanupConflict(f'{kind} cleanup stopped for {relative}: {error}') from error
-                emptied.add(path.parent)
-                removed += 1
+                if not retired:
+                    if preserved is not None:
+                        preserved.append(device_path)
+                else:
+                    emptied.add(path.parent)
+                    removed += 1
             # Matching unowned occupants lose only their manifest reference.
             rows.pop(device_path)
     if should_cancel and should_cancel():
@@ -2422,7 +2494,12 @@ def resync(
                 planned_members.setdefault(path_key, set()).add(key)
                 planned_members.setdefault(path_key.rsplit('/', 1)[0], set()).add(key)
     try:
-        _require_cleanup_memberships(prior_files, planned_members, wanted_keys, drifted_keys)
+        gaps: set[str] = set()
+        _require_cleanup_memberships(prior_files, planned_members, wanted_keys, drifted_keys, gaps=gaps)
+        if gaps:
+            # Only an inconsistent inventory needs the extra catalog proof.
+            omissions = _verify_membership_repairs(session, prior_files, prev, entries, wanted, drifted_keys, gaps)
+            _require_cleanup_memberships(prior_files, planned_members, wanted_keys, drifted_keys, omissions=omissions)
     except OSError as error:
         return _playlist_claim_conflict(session, error)
     prior_paths_by_key: dict[str, set[str]] = {}
@@ -2529,7 +2606,7 @@ def resync(
                 mm = manifest.load(target, session=session)
                 rows = mm.setdefault("files", {})
                 try:
-                    _require_cleanup_memberships(rows, planned_members, wanted_keys, replacing, published=True)
+                    _require_cleanup_memberships(rows, planned_members, wanted_keys, set())
                 except OSError as error:
                     raise _CleanupConflict(str(error)) from error
                 for k in removed_keys:
@@ -2542,10 +2619,15 @@ def resync(
                 media_prune = media_prune or prune and any(
                     not row.get("playlists") and row.get("kind") in {"track", "artwork"}
                     for row in rows.values())
+                preserved: list[str] = []
                 _prune_manifest_owned(session, rows, media=media_prune, retry_only=retry_only,
-                                      should_cancel=should_cancel)
+                                      should_cancel=should_cancel, preserved=preserved)
                 session.revalidate()
                 manifest.save(target, mm, session=session)
+                if preserved:
+                    report.publication_complete = False
+                    report.playlists.append(PlaylistReport(name='Rockbox cleanup', errors=[
+                        f'Preserved legacy file without a saved identity: {path}' for path in preserved]))
         except OperationCancelled:
             report.cancelled = True
             report.publication_complete = False
