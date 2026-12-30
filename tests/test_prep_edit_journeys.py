@@ -594,6 +594,113 @@ class NativePrepJourneys(unittest.TestCase):
         self.assertNotIn(job['error'], w.status_label.text())
         self.assertEqual(hashlib.sha256(self.audio.read_bytes()).hexdigest(), self.audio_hash)
 
+    def test_restored_double_allows_independent_tag_commit_and_cold_receipt_retry(self):
+        from contextlib import closing
+        from copy import deepcopy
+        import json
+        from threading import Event
+        from desktop.tag_assignment_intents import KEY
+        from soundbox.library import LibraryTag
+
+        other = self.root / 'other.wav'
+        other.write_bytes(self.audio.read_bytes())
+        with closing(writer._connect(self.source)) as conn:
+            conn.execute("UPDATE djmdContent SET FolderPath=? WHERE ID='1'", (str(other),))
+            authority = tags.TagWriteAuthority(str(self.source), 'synthetic-library', tags._schema(conn))
+        grant = self.root / 'app/rekordbox-tag-authority.json'
+        grant.write_bytes(permissions.encode_authority('tags', authority))
+
+        def links():
+            with closing(writer._connect(self.source, readonly=True)) as conn:
+                return conn.execute("SELECT * FROM djmdSongMyTag WHERE ContentID='1' AND MyTagID='12'").fetchall()
+
+        def configure(window, library):
+            # Read the fixture's actual encrypted memberships. Both writers use
+            # the normal authority lookup, shared journal and durable ACK.
+            library.source_tags = [LibraryTag('12', 'Riddim', source_uuid='tag-riddim')]
+            library.tracks_by_id['logical-1'] = Track('logical-1', 'Other', '', other.as_uri(),
+                source_native_id='1', source_uuid='track-one', source_tag_ids=['11'])
+            def readback(source):
+                self.assertEqual(source, self.source)
+                result = deepcopy(library)
+                if links():
+                    result.tracks_by_id['logical-1'].source_tag_ids.append('12')
+                return result
+            window.tag_controller._loader = readback
+
+        job = self._restore_double()
+        self.close_window()
+        self.open_window(configure)
+        w = self.window
+        controller = w.tag_controller
+        controller.probe()
+        self.wait(lambda: not controller.checking)
+        self.assertTrue(controller.request(['logical-1'], '12', True), controller.reason(['logical-1']))
+        self.wait(lambda: controller.assignment_reserved)
+        assignment, = read_state(self.repository.path)['settings'][KEY]
+        root = controller._write_root(w.lib)
+        journal = root / 'transaction.json'
+        before = self.dat_path.read_bytes()
+        entered, release = Event(), Event()
+
+        def interrupt(phase):
+            if phase == 'after-commit':
+                entered.set()
+                if not release.wait(15):
+                    raise RuntimeError('Fixture never released tag commit')
+                raise OSError('Interrupted after tag commit')
+
+        with (mock.patch.object(tags, '_fault', interrupt),
+              mock.patch.object(w, '_start_rekordbox_refresh')):
+            try:
+                w.prep_controller._native_owner_not_before = 0
+                w.prep_controller.schedule()
+                self.wait(entered.is_set)
+                self.assertTrue(controller.busy)
+                self.assertTrue(w.prep_controller._parked(w.prep_controller.pending[0]))
+                self.assertFalse(controller.run_playlist_job(lambda: True, lambda _: None))
+                saved = read_state(self.repository.path)['settings']
+                self.assertEqual(saved[KEY], [assignment])
+                self.assertEqual(saved[prep_edits.KEY], [job])
+            finally:
+                release.set()
+            self.wait(lambda: not controller.busy and not controller.tag_ack_pending)
+        retained, = read_state(self.repository.path)['settings'][KEY]
+        self.assertIn('Interrupted after tag commit', retained['error'])
+        self.assertEqual(retained['request'], assignment['request'])
+        self.assertEqual(json.loads(journal.read_bytes())['request'], assignment['request'])
+        committed, = links()
+        self.close_window()
+
+        # No session evidence or cached store can authorize a cold recovery.
+        self.repository = StateRepository(self.root / 'app/library.json')
+        self.open_window(configure)
+        w = self.window
+        controller = w.tag_controller
+        self.assertTrue(controller.prep_priority)
+        self.assertEqual(controller.pending, [retained])
+        self.assertEqual(w.prep_controller.pending, [job])
+        self.assertTrue(controller.retry())
+        with mock.patch.object(tags.LiveTagStore, '_apply', side_effect=AssertionError('Duplicate tag SQL')):
+            w.prep_controller._native_owner_not_before = 0
+            w.prep_controller.schedule()
+            self.wait(lambda: not controller.pending and not controller.tag_ack_pending)
+        self.assertFalse(journal.exists())
+        receipt = json.loads((root / 'tag-assignment-completed.json').read_bytes())
+        self.assertEqual(receipt['request'], assignment['request'])
+        self.assertEqual(receipt['outcome'], 'committed')
+        self.assertEqual(links(), [committed])
+        self.assertEqual(controller.selected_tags(['logical-1']), [{'11', '12'}])
+        self.assertEqual(self.dat_path.read_bytes(), before)
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [job])
+        self.assertTrue(w.prep_controller.retry())
+        self.settle()
+        self.assertEqual(grid.read_grid(self.dat_path.read_bytes())[0].tempo, 18000)
+        self.assertEqual(links(), [committed])
+        self.assertEqual(read_state(self.repository.path)['settings'][KEY], [])
+        for path in (self.audio, other):
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), self.audio_hash)
+
     def test_cold_prepared_double_and_ready_assignment_drain_with_new_cues(self):
         from threading import Event
         from desktop.tag_assignment_intents import KEY

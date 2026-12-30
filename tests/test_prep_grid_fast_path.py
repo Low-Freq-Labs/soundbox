@@ -520,6 +520,97 @@ class PrepGridFastPath(unittest.TestCase):
         self.assertEqual(sibling, self.jobs[1])
         self.assertFalse(self.native.attempted)
 
+    def reopen_with_pending(self, expected):
+        self.assertFalse(self.native.attempted)
+        self.assertIsNot(self.window.shutdown(), False)
+        self.assertTrue(self.window._shutdown_complete)
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], expected)
+        self.close_window()
+        self.repository = StateRepository(self.root / 'app/library.json')
+        self.make_window()
+        self.assertEqual(self.window.prep_controller.pending, expected)
+
+    def test_last_track_retry_preserves_queue_and_rejects_another_track(self):
+        self.close_window()
+        # Valid retained jobs from other tracks. Neither selected track has work yet.
+        jobs = []
+        for index in range(255):
+            tid = str(100 + index)
+            job = deepcopy(self.jobs[1])
+            job.update(track_id=tid, native_id=tid, source_uuid=str(UUID(int=5000 + index)),
+                       id=str(UUID(int=6000 + index)))
+            job['operations'][0]['id'] = str(UUID(int=7000 + index))
+            jobs.append(job)
+        prep_edits.validate(jobs)
+        self.initial['settings'][prep_edits.KEY] = jobs
+        self.repository.save(self.initial)
+        w = self.make_window()
+        prep = w.prep_controller
+        lane = prep.state_lane
+
+        # A new job captures the generated recording's duration from the deck.
+        w.player_bar._dur = 31_000
+
+        def refuse_extra():
+            self.assertFalse(prep.request_cue('8', 'memory', 0, 'add', 2000))
+            self.assertEqual(w.status_label.text(), 'Wait for pending cue/grid edits to finish')
+            self.assertIsNone(prep.requested_cues('8'))
+
+        with mock.patch.object(self.repository, 'commit_patch', side_effect=OSError('Generated full disk')):
+            self.assertTrue(prep.request_cue('7', 'hot', 0, 'add', 1000), w.status_label.text())
+            accepted = deepcopy(lane.job('7'))
+            refuse_extra()
+            self.wait(lambda: not prep.admission_pending)
+        self.assertIn('Generated full disk', prep.admission_error)
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], jobs)
+        self.assertTrue(lane.retry())
+        self.wait(lambda: not prep.admission_pending)
+        self.assertFalse(prep.admission_error)
+        refuse_extra()
+        self.reopen_with_pending([*jobs, accepted])
+        w = self.window
+        prep = w.prep_controller
+        refuse_extra()
+
+    def test_bulk_limit_retry_preserves_order_through_shutdown(self):
+        self.close_window()
+        job = self.initial['settings'][prep_edits.KEY][0]
+        job['duration'] = 960
+        job['grid'] = [[i % 4 + 1, 40 + round(i * 60000 / 128), 128.0] for i in range(2048)]
+        self.repository.save(self.initial)
+        w = self.make_window()
+        self.open_track()
+        prep = w.prep_controller
+        lane = prep.state_lane
+        durable = []
+        lane.gesture_durable.connect(durable.append)
+        with mock.patch.object(self.repository, 'commit_prep_record_update',
+                               side_effect=OSError('Generated bulk storage failure')):
+            for i in range(128):
+                self.assertTrue(prep.request_grid('7', 'shift', 1 if i % 2 == 0 else -1))
+            accepted = [row['gesture'].operation_id for row in lane.queue]
+            self.assertEqual(len(set(accepted)), 128)
+            before = list(w.player_bar.wave._beat_times)
+            self.assertFalse(prep.request_grid('7', 'shift', 1))
+            self.assertEqual(w.status_label.text(), 'Wait for pending cue/grid edits to finish')
+            self.assertEqual(w.player_bar.wave._beat_times, before)
+            self.wait(lambda: not prep.admission_pending)
+        self.assertIn('Generated bulk storage failure', prep.admission_error)
+        self.assertEqual([row['gesture'].operation_id for row, _ in lane.failed], accepted)
+        self.assertEqual(durable, [])
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY],
+                         self.initial['settings'][prep_edits.KEY])
+        self.assertTrue(lane.retry())
+        self.assertIsNot(w.shutdown(), False)
+        self.assertTrue(w._shutdown_complete)
+        self.assertEqual(durable, accepted)
+        saved = read_state(self.repository.path)['settings'][prep_edits.KEY]
+        self.assertEqual(saved[1], self.jobs[1])
+        self.assertEqual(saved[0]['grid'], job['grid'])
+        self.assertEqual(saved[0]['operations'][:1], job['operations'])
+        self.assertEqual([op['id'] for op in saved[0]['operations'][1:]], accepted)
+        self.reopen_with_pending(saved)
+
     def test_bulk_admission_excludes_local_and_native_ack_rows(self):
         self.ready_selection()
         w = self.window
