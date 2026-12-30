@@ -446,14 +446,22 @@ class StateCommitter(QObject):
             return False
         return True
 
-    def flush_preferences(self):
+    def flush_preferences(self, *, retry=False):
         """Final teardown flush stays worker-owned even after ordinary owners stop."""
         self._preference_timer.stop()
         if self.owner.pending:self.owner.drain()
         if not self._preferences:return not self._preference_inflight
         if self.owner.stopping:
             self.owner=TaskOwner(self);self.owner.drained.connect(self._pump_preferences)
-        if not self._pump_preferences(allow_shutdown=True):return False
+        previous_error = self._preference_error
+        if retry:
+            # An explicit close can retry the retained batch. The pump still
+            # verifies its repository epoch before submitting any edits.
+            self._preference_error = None
+        if not self._pump_preferences(allow_shutdown=True):
+            if self._preference_error is None:
+                self._preference_error = previous_error
+            return False
         self.owner.drain()
         return not self.preferences_pending
 

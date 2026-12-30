@@ -485,6 +485,153 @@ class QtStateCommits(unittest.TestCase):
         self.assertEqual(w.settings['columns_state'],'Restored')
         self.assertEqual(read_state(w._state_repository.path)['settings']['columns_state'],'Restored')
 
+    def fail_helper_and_preference_shutdown(self):
+        w = self.window
+        w.settings['columns_state'] = 'Retired'
+        w._save_state()
+        del w.settings['columns_state']
+        w._shutting_down = w._shutdown_waiting = True
+        w._state_committer = self.committer
+        w._settings_dirty_keys = {'sidebar_width', 'columns_state'}
+        w.settings['sidebar_width'] = 321
+        w._set_status_text = mock.Mock()
+        w._flash_status = mock.Mock()
+        w._cache_process = mock.Mock()
+        w._cache_process.close.side_effect = [ValueError('close failed'), None]
+        w.player_bar = mock.Mock()
+        self.committer.owner.stop()
+        with mock.patch.object(w._state_repository, 'commit_patch', side_effect=OSError('disk full')), \
+                self.assertLogs('soundbox', level='ERROR'):
+            self.assertIs(MainWindow._finish_shutdown(w), False)
+        self.assertFalse(w._settings_dirty_keys)
+        self.assertTrue(self.committer.preferences_pending)
+        self.assertIsNotNone(self.committer.preferences_error)
+        saved = read_state(w._state_repository.path)['settings']
+        self.assertNotIn('sidebar_width', saved)
+        self.assertEqual(saved['columns_state'], 'Retired')
+        return w
+
+    def test_preference_changed_while_joining_helper_is_saved_before_completion(self):
+        from PySide6.QtCore import QObject, Signal
+
+        class Resize(QObject):
+            changed = Signal()
+
+        w = self.window
+        w._shutting_down = w._shutdown_waiting = True
+        w._state_committer = self.committer
+        w._settings_dirty_keys = set()
+        w._set_status_text = mock.Mock()
+        resize = Resize()
+        observed = threading.Event()
+
+        def update():
+            w.settings['sidebar_width'] = 337
+            MainWindow._schedule_settings_save(w, 'sidebar_width')
+            observed.set()
+
+        def close():
+            resize.changed.emit()
+            if not observed.wait(2):
+                raise ValueError('GUI delivery stopped')
+
+        resize.changed.connect(update, Qt.QueuedConnection)
+        w._cache_process = mock.Mock()
+        w._cache_process.close.side_effect = close
+        MainWindow._finish_shutdown(w)
+        self.assertTrue(observed.is_set())
+        self.assertTrue(w._shutdown_complete)
+        self.assertFalse(w._settings_dirty_keys)
+        self.assertEqual(read_state(w._state_repository.path)['settings']['sidebar_width'], 337)
+
+    def test_helper_retry_requires_deferred_full_save_before_completion(self):
+        w = self.window
+        w._shutting_down = w._shutdown_waiting = True
+        w._state_committer = self.committer
+        w._set_status_text = mock.Mock()
+        w._cache_process = mock.Mock()
+        w._cache_process.close.side_effect = [ValueError('close failed'), None]
+        w.player_bar = mock.Mock()
+        w.titles['song'] = 'Unsaved edit'
+        self.committer.defer_save()
+        with mock.patch.object(w, '_save_state', return_value=False) as save:
+            self.assertIs(MainWindow._finish_shutdown(w), False)
+            self.assertIs(MainWindow.shutdown(w), False)
+            self.assertEqual(save.call_count, 2)
+            w._cache_process.close.assert_not_called()
+            self.assertIn('NOT saved', w._set_status_text.call_args.args[0])
+        self.assertTrue(self.committer.deferred_save)
+        self.assertFalse(w._shutdown_waiting)
+        self.assertFalse(getattr(w, '_shutdown_complete', False))
+        with self.assertLogs('soundbox', level='ERROR'):
+            self.assertIs(MainWindow.shutdown(w), False)
+        self.assertFalse(getattr(w, '_shutdown_complete', False))
+        self.assertEqual(w._cache_process.close.call_count, 1)
+        MainWindow.shutdown(w)
+        self.assertTrue(w._shutdown_complete)
+        self.assertFalse(self.committer.deferred_save)
+        saved = read_state(w._state_repository.path)
+        self.assertEqual(saved['title_overrides']['song'], 'Unsaved edit')
+        self.assertEqual(w._cache_process.close.call_count, 2)
+        w.player_bar.shutdown.assert_called_once()
+
+    def test_helper_retry_flushes_failed_preferences_without_another_gesture(self):
+        w = self.fail_helper_and_preference_shutdown()
+        error = self.committer.preferences_error
+        with mock.patch.object(self.committer, '_pump_preferences', return_value=False):
+            self.assertIs(MainWindow.shutdown(w), False)
+        self.assertIs(self.committer.preferences_error, error)
+        self.assertTrue(self.committer.preferences_pending)
+        with self.assertLogs('soundbox', level='ERROR'):
+            self.assertIs(MainWindow.shutdown(w), False)
+        self.assertFalse(getattr(w, '_shutdown_complete', False))
+        self.assertEqual(w._cache_process.close.call_count, 1)
+        MainWindow.shutdown(w)
+        self.assertTrue(w._shutdown_complete)
+        self.assertFalse(self.committer.preferences_pending)
+        self.assertIsNone(self.committer.preferences_error)
+        saved = read_state(w._state_repository.path)['settings']
+        self.assertEqual(saved['sidebar_width'], 321)
+        self.assertNotIn('columns_state', saved)
+        self.assertEqual(w._cache_process.close.call_count, 2)
+        w.player_bar.shutdown.assert_called_once()
+
+    def test_helper_retry_preserves_newer_width_and_retained_removal(self):
+        w = self.fail_helper_and_preference_shutdown()
+        w.settings['sidebar_width'] = 337
+        w._settings_dirty_keys.add('sidebar_width')
+        with self.assertLogs('soundbox', level='ERROR'):
+            self.assertIs(MainWindow.shutdown(w), False)
+        self.assertFalse(getattr(w, '_shutdown_complete', False))
+        self.assertEqual(w._cache_process.close.call_count, 1)
+        MainWindow.shutdown(w)
+        self.assertTrue(w._shutdown_complete)
+        self.assertFalse(self.committer.preferences_pending)
+        self.assertFalse(w._settings_dirty_keys)
+        self.assertEqual(w.settings['sidebar_width'], 337)
+        saved = read_state(w._state_repository.path)['settings']
+        self.assertEqual(saved['sidebar_width'], 337)
+        self.assertNotIn('columns_state', saved)
+        w.player_bar.shutdown.assert_called_once()
+
+    def test_helper_retry_does_not_mix_restored_epoch_with_new_preferences(self):
+        w = self.fail_helper_and_preference_shutdown()
+        selected = self.root / 'preference-restore'
+        selected.mkdir()
+        (selected / 'library.json').write_text('{"settings":{"columns_state":"Restored"}}')
+        backup.restore_backup(w._state_repository.path.parent, selected)
+        w.settings = w._state_repository.load()['settings']
+        w.settings['waveform_zoom'] = 150
+        w._settings_dirty_keys.add('waveform_zoom')
+        retained = self.committer._preferences.copy()
+        self.assertIs(MainWindow.shutdown(w), False)
+        self.assertFalse(w._shutdown_waiting)
+        self.assertEqual(self.committer._preferences, retained)
+        self.assertIsInstance(self.committer.preferences_error, StateChangedError)
+        self.assertEqual(w._settings_dirty_keys, {'waveform_zoom'})
+        self.assertEqual(read_state(w._state_repository.path)['settings'], {'columns_state': 'Restored'})
+        w.player_bar.shutdown.assert_called_once()
+
     def test_shutdown_flush_of_queued_preferences_runs_durability_only_on_worker(self):
         w=self.window;w.settings['columns_state']='Last size'
         self.assertTrue(self.committer.queue_preferences({'columns_state':'Last size'}))
