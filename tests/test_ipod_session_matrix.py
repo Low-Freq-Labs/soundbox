@@ -17,6 +17,12 @@ from tests import test_ipod_target_integration as integration
 from tests import test_stock_ipod as fixtures
 
 
+def _disk_state(repository):
+    # A preference commit may follow the export ACK while the device is idle.
+    with repository.area.lock:
+        return read_state(repository.path)
+
+
 class IpodSessionMatrix(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -125,7 +131,7 @@ class IpodSessionMatrix(unittest.TestCase):
         fixture.until(lambda: target.request is None and not target.busy and target.result is not None)
         self.assertNotIsInstance(target.result, Exception, fixture.messages)
         self.assertFalse(manager.needs_sync(path))
-        self.assertFalse(read_state(w._state_repository.path)['settings'].get(PENDING))
+        self.assertFalse(_disk_state(w._state_repository)['settings'].get(PENDING))
         catalog = read_ipod(path)
         files = {row['trackID']: Path(*row['location'].strip(':').split(':'))
                  for row in get_ipod_tracks(catalog)}
@@ -159,7 +165,7 @@ class IpodSessionMatrix(unittest.TestCase):
         from soundbox.device_operations import DeviceSessionIdentity
 
         w, manager = fixture.window, fixture.manager
-        pending = read_state(w._state_repository.path)['settings'][PENDING]
+        pending = _disk_state(w._state_repository)['settings'][PENDING]
         root = Path(path)
         firmware = root / '.rockbox'
         parked = root / 'offline-firmware'
@@ -185,7 +191,7 @@ class IpodSessionMatrix(unittest.TestCase):
             self.assertEqual(ready, [None])
             self.assertEqual(manager.needs_sync(path), profile == original)
             self.assertEqual(bool(manager.resume_selection(path)), profile == original)
-            self.assertEqual(read_state(w._state_repository.path)['settings'][PENDING], pending)
+            self.assertEqual(_disk_state(w._state_repository)['settings'][PENDING], pending)
         return manager.get(path)
 
     def _exercise(self, boundary, outcome):
@@ -279,7 +285,7 @@ class IpodSessionMatrix(unittest.TestCase):
             self.assertIsNone(target.native_session.deferred)
             self.assertIsNone(target._device_coordinator.active)
             self.assertFalse(target._exporting)
-            state = read_state(repository.path)['settings'].get(PENDING, {})
+            state = _disk_state(repository)['settings'].get(PENDING, {})
             self.assertEqual(state, window.settings.get(PENDING, {}))
             self.assertEqual([(p['pid'], p['keys']) for row in state.values() for p in row['selection']],
                              [(p.pid, p.keys) for p in pending])
