@@ -862,7 +862,6 @@ class ArtReviewDialog(QDialog):
         self._tasks.start(worker, self._cover_retired)
 
     def _cover_failed(self, row, message):
-        self.tracks.viewport().installEventFilter(self)
         self._snapshot = None
         self._clear_comparison()
         self.title.setText(row[2])
@@ -879,6 +878,9 @@ class ArtReviewDialog(QDialog):
             if (not self._tasks.stopping and not worker._stop
                     and self._cover_generation == selected.generation and self._row == selected.row):
                 if _launch_failed(worker):
+                    # Only a refused launch needs a same-row retry. Ordinary
+                    # cache failures keep the existing selection behavior.
+                    self.tracks.viewport().installEventFilter(self)
                     self._cover_failed(selected.row, "Could not start loading the cover. Select the track again.")
                 elif self.cache is selected.cache and self.cache.selection_current(selected.artwork):
                     cached = self._cached_choices(selected.row[0])
