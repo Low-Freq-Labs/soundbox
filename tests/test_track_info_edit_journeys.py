@@ -36,6 +36,8 @@ for index in (1,2):
     audio.append(path)
 with closing(_connect(source)) as connection:
     for index,path in enumerate(audio,1):connection.execute('UPDATE djmdContent SET FolderPath=? WHERE ID=?',(str(path),str(index)))
+    opening=connection.execute("SELECT Title FROM djmdContent WHERE ID='1'").fetchone()[0]
+    assert opening!='Journey title','Fixture must distinguish a stale title write'
     unrelated=connection.execute("SELECT * FROM djmdContent WHERE ID='2'").fetchone()
     connection.execute("UPDATE djmdContent SET Lyricist='Opening lyricist',Commnt='Opening note',ReleaseYear=0,Rating=0,HotCueAutoLoad='',Analysed=0,TrackInfoUpdated='1' WHERE ID='1'")
 audio_hashes={str(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in audio}
@@ -76,16 +78,41 @@ with (
         comments=dialog.controls['comments'];comments.setFocus();comments.selectAll();QTest.keyClicks(comments,'Journey note')
         save=next(button for button in dialog.findChildren(QPushButton) if button.text()=='Save')
         if mode=='source-change':
+            expected={'title':'Journey title','lyricist':'Journey lyricist','comments':'Journey note'}
+            def check_draft(stage):
+                actual={'title':title.text(),'lyricist':lyricist.text(),'comments':comments.toPlainText()}
+                changed=[key for key in expected if actual[key]!=expected[key]]
+                assert not changed,(stage,changed)
+
+            check_draft('after typing')
             original=window.lib
             window.lib=replace(original,source=root/'other-source.db')
-            QTest.mouseClick(save,Qt.LeftButton);app.processEvents()
+            check_draft('after source change')
+            callback=dialog.save_callback
+            attempts=[]
+            def observe_save(changes):
+                draft={key:changes.get(key) for key in expected}
+                accepted=callback(changes)
+                attempts.append((draft,accepted))
+                return accepted
+
+            with mock.patch.object(dialog,'save_callback',observe_save):
+                QTest.mouseClick(save,Qt.LeftButton);app.processEvents()
+            assert len(attempts)==1,'Expected exactly one Save attempt'
+            draft,accepted=attempts[0]
+            assert draft==expected,'Save did not receive the complete draft'
+            assert accepted is False,'Changed source did not refuse Save'
             assert dialog.isVisible(),'Changed source accepted stale editor'
-            assert title.text()=='Journey title' and comments.toPlainText()=='Journey note','Refusal erased editor draft'
+            check_draft('after refused Save')
             with closing(_connect(source)) as connection:
                 row=connection.execute("SELECT Title,Lyricist,Commnt FROM djmdContent WHERE ID='1'").fetchone()
-            assert row[0]!='Journey title' and row[1:] == ('Opening lyricist','Opening note'),row
+            assert tuple(row)==(opening,'Opening lyricist','Opening note'),'Refusal modified source metadata'
             assert not window.settings.get(KEY) and not window.settings.get(ACKS)
+            assert not controller.admission_pending and not controller.pending,'Refusal queued metadata'
+            settings=read_state(window._data_file)['settings']
+            assert not settings.get(KEY) and not settings.get(ACKS),'Refusal persisted metadata work'
             window.lib=original
+            check_draft('after returning to original source')
             dialog.close()
         else:
             # Force the second playlist gesture through recovery while native
@@ -172,7 +199,10 @@ with (
             old_repository=window._state_repository
             old_library=window.lib
             dialog.close()
-            window.shutdown();window.close();app.processEvents()
+            assert window.shutdown() is not False,'Shutdown refused before reopen'
+            assert window._shutdown_complete,'Shutdown incomplete before reopen'
+            window.close()
+            app.processEvents()
             cold=MainWindow(providers=Providers('public'),isolated_dir=root/'data')
             assert cold._state_repository is not old_repository
             assert read_state(cold._data_file)['settings'].get(KEY,[])==[]

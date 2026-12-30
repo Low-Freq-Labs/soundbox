@@ -143,7 +143,8 @@ class NativePrepJourneys(unittest.TestCase):
 
     def close_window(self):
         if self.window is not None:
-            self.window.shutdown()
+            self.assertIsNot(self.window.shutdown(), False)
+            self.assertTrue(self.window._shutdown_complete)
             self.window.close()
             self.window.deleteLater()
             self.app.processEvents()
@@ -277,6 +278,54 @@ class NativePrepJourneys(unittest.TestCase):
         self.settle()
         self.assertIsNotNone(panel._cues['hot'][0])
 
+    def test_last_cue_fills_grid_history_and_refusals_survive_restart(self):
+        from uuid import UUID
+
+        w = self.window
+        base = w.prep_controller._new(w.lib.tracks_by_id['logical-2'], kind='grid')
+        shifted = prep_edits.operation(base, 'grid', 'shift', 1)
+        restored = prep_edits.operation(shifted, 'grid', 'shift', -1)
+        self.assertEqual(restored['grid'], base['grid'])
+        # Alternate a reversible pair with distinct identities up to the last slot.
+        pair = restored['operations']
+        shifted['operations'] = [dict(pair[i % 2], id=str(UUID(int=i + 1))) for i in range(2047)]
+        prep_edits.validate([shifted])
+        self.close_window()
+        data = read_state(self.repository.path)
+        data['settings'][prep_edits.KEY] = [shifted]
+        self.repository.save(data)
+        self.open_window()
+        w = self.window
+        panel = w.player_bar.cue_panel
+        self.assertTrue(panel.hot_slots[0].isEnabled())
+        QTest.mouseClick(panel.hot_slots[0], Qt.LeftButton)
+        self.assertTrue(w.prep_controller.admission_pending)
+        before = list(w.player_bar.wave._beat_times)
+        message = 'Wait for pending cue/grid edits to finish'
+        release = w._dispatch_keyboard_action('grid.right')
+        release()
+        self.assertEqual(w.status_label.text(), message)
+        self.assertEqual(w.player_bar.wave._beat_times, before)
+        self.wait(lambda: not w.prep_controller.admission_pending)
+        saved, = read_state(self.repository.path)['settings'][prep_edits.KEY]
+        self.assertEqual(saved['operations'][:-1], shifted['operations'])
+        last = saved['operations'][-1]
+        self.assertEqual((last['kind'], last['page'], last['slot'], last['operation']), ('cue', 'hot', 0, 'add'))
+        self.assertEqual(saved['grid'], shifted['grid'])
+        panel.toggle_page()
+        self.assertTrue(panel.memory_slots[0].isEnabled())
+        w._set_status_text('Ready')
+        QTest.mouseClick(panel.memory_slots[0], Qt.LeftButton)
+        self.assertEqual(w.status_label.text(), message)
+        self.assertIsNone(panel._cues['memory'][0])
+        self.assertFalse(w.prep_controller.admission_pending)
+        self.close_window()
+        self.repository = StateRepository(self.root/'app/library.json')
+        self.open_window()
+        self.assertEqual(self.window.prep_controller.pending, [saved])
+        self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY], [saved])
+        self.assert_unrelated_preserved(set())
+
     def test_new_endpoint_refusal_requires_observation_before_yielding_without_restart(self):
         from soundbox.rekordbox_write import WriteProofError
         job = self._restore_double()
@@ -382,17 +431,14 @@ class NativePrepJourneys(unittest.TestCase):
         w._set_status_text('Ready')
         self.assertNotIn('bounds', w.status_label.text())
 
-    def test_cold_prepared_double_and_ready_assignment_drain_with_new_cues(self):
+    def _tag_fixture(self, record_write):
         from copy import deepcopy
-        from threading import Event
-        from desktop.tag_assignment_intents import KEY
         from soundbox.library import LibraryTag
 
-        writes = []
         memberships = {}
 
         def apply_tags(request):
-            writes.append(request)
+            record_write(request)
             for target in request.tracks:
                 assigned = memberships.setdefault((target.track_id, target.source_uuid), set())
                 if request.present:
@@ -419,6 +465,141 @@ class NativePrepJourneys(unittest.TestCase):
                 return result
             controller._loader = readback
 
+        return configure_tags, memberships
+
+    def test_last_tag_admission_retries_storage_failure_and_reopens_full(self):
+        from copy import deepcopy
+        from desktop.tag_assignment_intents import KEY
+
+        writes = []
+        configure_tags, _ = self._tag_fixture(writes.append)
+        # The prepared grid holds native dispatch while local admissions proceed.
+        self._restore_double()
+        w = self.window
+        configure_tags(w, w.lib)
+        controller = w.tag_controller
+        self.assertTrue(controller.request(['logical-2'], '11', True))
+        self.wait(lambda: controller.assignment_reserved)
+        self.close_window()
+        data = read_state(self.repository.path)
+        first, = data['settings'][KEY]
+        jobs = []
+        for index in range(255):
+            job = deepcopy(first)
+            request = job['request']
+            request['operation_id'] = f'{index + 1:032x}'
+            request['present'] = index % 2 == 0
+            request['tracks'][0]['expected_present'] = not request['present']
+            jobs.append(job)
+        data['settings'][KEY] = jobs
+        self.repository.save(data)
+        self.open_window(configure_tags)
+        w = self.window
+        controller = w.tag_controller
+        lane = controller.tag_state_lane
+        ids = ['logical-2']
+        self.assertEqual(controller.selected_tags(ids), [{'11'}])
+        commit = self.repository.commit_patch
+
+        def fail_tag_commit(patch, **kwargs):
+            if ('settings', KEY) in patch.edits()[0]:
+                raise OSError('Generated tag storage failure')
+            return commit(patch, **kwargs)
+
+        with (
+            mock.patch.object(self.repository, 'commit_patch', fail_tag_commit),
+            mock.patch.object(w, '_start_rekordbox_refresh'),
+        ):
+            self.assertTrue(controller.request(ids, '11', False))
+            accepted = deepcopy(lane.queue[0]['job'])
+            self.assertFalse(controller.request(ids, '11', True))
+            self.assertIn('Wait for pending tag changes', controller.reason(ids))
+            self.assertEqual(controller.selected_tags(ids), [set()])
+            self.wait(lambda: not lane.pending)
+            self.assertIn('Generated tag storage failure', controller.footer_status_text)
+            self.assertFalse(controller.request(ids, '11', True))
+            self.assertEqual(read_state(self.repository.path)['settings'][KEY], jobs)
+        self.assertTrue(lane.retry())
+        self.wait(lambda: not lane.pending)
+        self.assertFalse(lane.error)
+        self.assertEqual(read_state(self.repository.path)['settings'][KEY], [*jobs, accepted])
+        self.close_window()
+        self.repository = StateRepository(self.root/'app/library.json')
+        self.open_window(configure_tags)
+        controller = self.window.tag_controller
+        self.assertEqual(controller.pending, [*jobs, accepted])
+        self.assertFalse(controller.request(ids, '11', True))
+        self.assertIn('Wait for pending tag changes', controller.reason(ids))
+        self.assertEqual(controller.selected_tags(ids), [set()])
+        self.assertEqual(writes, [])
+        self.assert_unrelated_preserved(set())
+
+    def test_queued_tags_do_not_mask_restored_prep_failure_during_writer_hold(self):
+        from desktop.tag_assignment_intents import KEY
+
+        writes = []
+        held = True
+
+        def record_write(request):
+            if held:
+                raise writer.WriteProofError('Close rekordbox and its background agent before editing')
+            writes.append(request.operation_id)
+
+        configure_tags, _ = self._tag_fixture(record_write)
+        job = self._restore_double()
+        message = 'Prep edits need attention: ' + job['error']
+
+        def check_footer():
+            w = self.window
+            w._flash_status('Transient', 0)
+            self.assertEqual(w.status_label.text(), 'Transient')
+            self.wait(lambda: w.status_label.text() != 'Transient')
+            self.assertEqual(w.status_label.text(), message)
+
+        w = self.window
+        configure_tags(w, w.lib)
+        self.assertTrue(w.tag_controller.request(['logical-2'], '11', True))
+        self.wait(lambda: w.tag_controller.assignment_reserved)
+        assignment, = read_state(self.repository.path)['settings'][KEY]
+        check_footer()
+        self.close_window()
+        self.repository = StateRepository(self.root/'app/library.json')
+        self.open_window(configure_tags)
+        w = self.window
+        controller = w.tag_controller
+        self.assertTrue(controller.assignment_reserved)
+        check_footer()
+        before = self.dat_path.read_bytes()
+        w.prep_controller._native_owner_not_before = 0
+        w.prep_controller.schedule()
+        self.wait(lambda: controller._tag_waiting)
+        check_footer()
+        self.assertEqual(writes, [])
+        self.assertEqual(self.dat_path.read_bytes(), before)
+        settings = read_state(self.repository.path)['settings']
+        self.assertEqual(settings[KEY], [assignment])
+        self.assertEqual(settings[prep_edits.KEY][0]['prepared'], job['prepared'])
+
+        held = False
+        controller._pump_tag_intent()
+        self.wait(lambda: not controller.pending and not controller.tag_ack_pending)
+        self.assertEqual(writes, [assignment['request']['operation_id']])
+        check_footer()
+        self.assertTrue(w.prep_controller.retry())
+        self.settle()
+        self.assertEqual(grid.read_grid(self.dat_path.read_bytes())[0].tempo, 18000)
+        self.assertFalse(read_state(self.repository.path)['settings'][KEY])
+        w._flash_status('Transient', 0)
+        self.wait(lambda: w.status_label.text() != 'Transient')
+        self.assertNotIn(job['error'], w.status_label.text())
+        self.assertEqual(hashlib.sha256(self.audio.read_bytes()).hexdigest(), self.audio_hash)
+
+    def test_cold_prepared_double_and_ready_assignment_drain_with_new_cues(self):
+        from threading import Event
+        from desktop.tag_assignment_intents import KEY
+
+        writes = []
+        configure_tags, memberships = self._tag_fixture(writes.append)
         self._restore_double()
         w = self.window
         configure_tags(w, w.lib)
@@ -449,6 +630,9 @@ class NativePrepJourneys(unittest.TestCase):
                 w.prep_controller._native_owner_not_before = 0
                 w.prep_controller.schedule()
                 self.wait(entered.is_set)
+                w._flash_status('Transient', 0)
+                self.wait(lambda: w.status_label.text() != 'Transient')
+                self.assertEqual(w.status_label.text(), 'Updating My Tags…')
                 self.assertEqual(writes, [])
                 panel = w.player_bar.cue_panel
                 QTest.mouseClick(panel.hot_slots[0], Qt.LeftButton)
