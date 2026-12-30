@@ -18,7 +18,7 @@ import unicodedata
 from .device_staging import (
     PublicationOwnershipLost, _owned, claim_descriptor, claim_epoch as _epoch, destination_io, destination_write_failed,
     unlink_unchanged_claim,
-    exclusive_rename as _exclusive_move,
+    exclusive_rename,
 )
 
 if TYPE_CHECKING:
@@ -83,14 +83,23 @@ def verify(session: DeviceSession, item: IndexedFile) -> None:
         raise IndexedDeleteError(f'Indexed file changed after confirmation: {item.relative_path}')
 
 
+def _exclusive_move(parent: int, name: str, holding: int, claim_name: str, *,
+                    expected: tuple[int, tuple[int, ...]] | None = None) -> None:
+    if expected is not None:
+        handle, epoch = expected
+        if _epoch(os.fstat(handle)) != epoch or not _owned(parent, name, handle):
+            raise IndexedDeleteError(f'File changed before exclusive move: {name}')
+    exclusive_rename(parent, name, holding, claim_name)
+
+
 def retire(session: DeviceSession, item: IndexedFile, claim: Path, *,
-           before_unlink: Callable[[], None] | None = None) -> None:
+           before_unlink: Callable[[], None] | None = None,
+           protect_claim: bool = False) -> None:
     """Claim without replacement, prove the original open entity, then unlink.
 
-    A foreign leaf arriving after validation is restored without replacement or
-    retained at its recorded claim. It is never disposed as our original file.
-    An optional caller admission check runs again after the claim; failure
-    restores the leaf rather than converting earlier ownership into authority.
+    Rockbox checks custody at each move and stops on any disputed claim,
+    including an ambiguous first observation. Other callers keep their
+    existing exclusive restoration policy.
     """
     with session.parent_fd(item.relative_path) as (parent, name):
         parent_info = os.fstat(parent)
@@ -103,7 +112,11 @@ def retire(session: DeviceSession, item: IndexedFile, claim: Path, *,
                 raise IndexedDeleteError(f'Indexed file changed before cleanup: {item.relative_path}')
             with session.parent_fd(claim, create=True) as (holding, claim_name):
                 session.revalidate()
-                _exclusive_move(parent, name, holding, claim_name)
+                if protect_claim:
+                    _exclusive_move(parent, name, holding, claim_name, expected=(handle, item.epoch))
+                else:
+                    _exclusive_move(parent, name, holding, claim_name)
+                verified = False
                 try:
                     with destination_io(item.relative_path, 'retirement'):
                         moved = os.fstat(handle)
@@ -112,6 +125,7 @@ def retire(session: DeviceSession, item: IndexedFile, claim: Path, *,
                                 or moved.st_mtime_ns != info.st_mtime_ns
                                 or moved.st_mode != info.st_mode):
                             raise IndexedDeleteError(f'Indexed file was replaced during cleanup: {item.relative_path}')
+                        verified = True
                         if before_unlink is not None:
                             before_unlink()
                             if (not _owned(holding, claim_name, handle)
@@ -129,7 +143,20 @@ def retire(session: DeviceSession, item: IndexedFile, claim: Path, *,
                         raise
                     try:
                         with destination_io(item.relative_path, 'restore'):
-                            _exclusive_move(holding, claim_name, parent, name)
+                            if protect_claim:
+                                if not verified or isinstance(error, IndexedDeleteError):
+                                    raise IndexedDeleteError(
+                                        f'Cleanup stopped. Inspect {item.relative_path} and {claim}') from error
+                                _exclusive_move(holding, claim_name, parent, name, expected=(handle, _epoch(moved)))
+                                restored = os.fstat(handle)
+                                if (not _owned(parent, name, handle)
+                                        or restored.st_size != moved.st_size
+                                        or restored.st_mtime_ns != moved.st_mtime_ns
+                                        or restored.st_mode != moved.st_mode):
+                                    raise IndexedDeleteError(
+                                        f'File changed during restoration. Inspect {item.relative_path} and {claim}') from error
+                            else:
+                                _exclusive_move(holding, claim_name, parent, name)
                     except OSError as restore_error:
                         raise IndexedDeleteError(
                             f'{error}; claimed file retained at {claim}: {restore_error}') from restore_error

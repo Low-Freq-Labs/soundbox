@@ -1174,6 +1174,7 @@ def _export_artwork(
     for side, filename in variants:
         path = str(parent / filename)
         previous = rows.get(path) or {}
+        entity = previous.get("published_entity") if previous.get("owned") is True else None
         prepared = rockbox_art_cache.prepare(image, side=side) if side is not None else None
         payload = prepared.payload if prepared else image
         digest = prepared.sha256 if prepared else _sha256(payload)
@@ -1190,11 +1191,13 @@ def _export_artwork(
                 published = session.atomic_copy(payload, cover, expected_sha256=digest,
                                                 replace=present, expected_previous=occupant)
                 _require_install(cover, published)
+                entity = manifest.playlist_entity(published)
                 written_dirs.update(_dirs_up_to(cover.parent, target / "Music"))
         else:
             present = True
         rows[path] = {
             "kind": "artwork",
+            **({"published_entity": entity} if entity else {}),
             "owned": bool(previous.get("owned", True)) if previous else not present,
             "source": str(image), "source_identity": identity,
             "track_id": planned.track_id,
@@ -1271,6 +1274,7 @@ def run(
     concise_playlists: bool | None = None,
     _extension_stream=None,
     volume_uuid: str = "",
+    _sync_prune: bool | None = None,
 ) -> SyncReport:
     """Execute (or simulate, if dry_run) the sync. All writes are under target.
 
@@ -1397,6 +1401,8 @@ def run(
             used_playlist_paths[_destination_key(path)] = row.get('source')
             if row.get('owned') is True and isinstance(row.get('source'), str):
                 saved_paths.setdefault(row['source'], []).append(Path(path.lstrip('/')))
+        if row.get('playlists'):
+            row.pop('pending_sync_cleanup', None)
         row["playlists"] = [
             key for key in (row.get("playlists") or [])
             if key not in selected_keys
@@ -1689,14 +1695,17 @@ def run(
                 conflicts.add(device_path)
                 global_errors.append(f"CONFLICT (kept existing, not overwritten): {tgt}")
             else:
+                entity = previous.get("published_entity") if previous.get("owned") is True else None
                 if not matches and not dry_run:
                     assert session is not None
                     installed = session.atomic_copy(pf.source, tgt, expected_sha256=expected_hash,
                                                     replace=was_present, expected_previous=occupant)
                     _require_install(tgt, installed)
+                    entity = manifest.playlist_entity(installed)
                     written_dirs.update(_dirs_up_to(tgt.parent, music_root))
                 managed_files[device_path] = {
                     "kind": "track",
+                    **({"published_entity": entity} if entity else {}),
                     "owned": (
                         bool(previous.get("owned", True))
                         if previous else not was_present),
@@ -2048,6 +2057,14 @@ def run(
                     continue
             pr.playlist_files.append(str(op))
 
+        if displaced and not dry_run and not pr.errors and playlist_identity not in incomplete:
+            # Membership publication and retirement can be separated by cancellation.
+            successor = '/' + destinations[0].relative_to(target).as_posix()
+            for prior in displaced:
+                old_path = '/' + prior.as_posix()
+                if _destination_key(old_path) != _destination_key(successor):
+                    managed_files[old_path]['superseded_by'] = successor
+
         report.playlists.append(pr)
         published_selected.append(plist)
 
@@ -2071,6 +2088,15 @@ def run(
                     and retained.get('sha256') == old_row.get('sha256')):
                 managed_files[device_path] = remember_retirement(relative, retained)
                 name_retirements[key] = relative, old_row
+    # Only a completed Sync publication can leave removal work for a
+    # no-drift retry. Explicit exports may also leave unused paths behind.
+    if _sync_prune is not None and not cancelled and not incomplete and not global_errors:
+        previous_rows = previous_manifest.get('files', {})
+        for path, row in managed_files.items():
+            if (not row.get('playlists') and row.get('owned') is True
+                    and (_sync_prune or row.get('kind') == 'playlist')
+                    and (previous_rows.get(path) or {}).get('playlists')):
+                row['pending_sync_cleanup'] = True
     report.cancelled = cancelled
     if not dry_run:
         if publication_stopped():
@@ -2195,61 +2221,89 @@ def _verify_playlist_readback(session: DeviceSession, path: Path, expected: byte
     return current
 
 
-class _PlaylistCleanupConflict(RuntimeError):
-    """The current playlist could not be retired under its saved ownership proof."""
+class _CleanupConflict(RuntimeError):
+    """A file could not be retired under its saved ownership proof."""
+
+
+def _has_playlist_successor(rows: dict, path: str, row: dict) -> bool:
+    """Only a distinct, still bound publication can explain an empty old row."""
+    successor = row.get('superseded_by')
+    if not isinstance(successor, str) or _destination_key(successor) == _destination_key(path):
+        return False
+    current = rows.get(successor)
+    return (isinstance(current, dict) and current.get('kind') == 'playlist'
+            and current.get('owned') is True and bool(current.get('published_entity'))
+            and current.get('source') == row.get('source')
+            and current.get('playlists') == [row['source']])
+
+
+def _require_cleanup_memberships(rows: dict, planned: dict[str, set[str]],
+                                 wanted: set[str], changing: set[str], *, published: bool = False) -> None:
+    """An absent or inconsistent membership is never evidence of an orphan."""
+    from .playlist_retirement import PENDING_RETIREMENT
+
+    for path, row in rows.items():
+        if not isinstance(row, dict):
+            raise OSError(f'Invalid managed file record: {path}')
+        members = row.get('playlists')
+        if not isinstance(members, list) or not all(isinstance(key, str) and key for key in members):
+            raise OSError(f'Missing playlist membership: {path}')
+        kind = row.get('kind')
+        if kind == 'playlist':
+            key = row.get('source')
+            if not isinstance(key, str):
+                raise OSError(f'Missing playlist identity: {path}')
+            if (row.get('owned') is True and PENDING_RETIREMENT not in row
+                    and key in wanted and key not in members
+                    and (members or not _has_playlist_successor(rows, path, row))):
+                raise OSError(f'Missing active playlist binding: {path}')
+        elif kind in ('track', 'artwork'):
+            location = _destination_key(path)
+            if kind == 'artwork':
+                location = location.rsplit('/', 1)[0]
+            required = planned.get(location)
+            if required and any(key not in members and (published or key not in changing)
+                                for key in required):
+                raise OSError(f'Missing active media binding: {path}')
 
 
 def _prune_manifest_owned(
         session: DeviceSession, rows: dict[str, dict], *,
-        media: bool) -> int:
-    """Delete only unreferenced paths explicitly owned by manifest v2."""
+        media: bool, retry_only: bool = False, should_cancel: Callable[[], bool] | None = None) -> int:
+    """Retire owned playlists before touching their unreferenced media."""
+    from .playlist_retirement import PENDING_RETIREMENT, retire_media, retire_playlist
+    from .stock_delete import IndexedDeleteError
+
     removed = 0
     emptied: set[Path] = set()
-    from .playlist_retirement import PENDING_RETIREMENT, retire_playlist
-    from .stock_delete import IndexedDeleteError
-    # Validate playlist custody before removing any of its orphaned media.
-    for device_path, row in list(rows.items()):
-        if row.get('kind') != 'playlist' or row.get('playlists') or PENDING_RETIREMENT in row:
-            continue
-        if row.get('owned'):
-            relative = Path(device_path.lstrip('/'))
-            try:
-                with destination_io(relative, 'retirement'):
-                    path = session.guard(relative)
-                    retire_playlist(session, relative, row)
-            except (OSError, IndexedDeleteError) as error:
-                if destination_write_failed(error):
-                    raise
-                raise _PlaylistCleanupConflict(f'Playlist cleanup stopped for {relative}: {error}') from error
-            emptied.add(path.parent)
-            removed += 1
-        rows.pop(device_path)
-    for device_path, row in list(rows.items()) if media else ():
-        # Retained migration evidence has its own exact-byte/claim retirement.
-        # Even an invalid proof must never fall through to generic unlink.
-        if row.get("playlists") or PENDING_RETIREMENT in row:
-            continue
-        path = session.guard(
-            session.target / str(device_path).lstrip("/"))
-        if bool(row.get("owned", False)):
-            try:
-                with destination_io(path, 'retirement'), session.parent_fd(path) as (parent, name):
-                    try:
-                        os.unlink(name, dir_fd=parent)
-                    except FileNotFoundError:
-                        pass
-                session.revalidate()
-                removed += 1
-                emptied.add(path.parent)
-            except FileNotFoundError:
-                session.revalidate()
-            except OSError as error:
-                if destination_write_failed(error):
-                    raise
+    for kind, retire in (('Playlist', retire_playlist), ('Media', retire_media)):
+        if kind == 'Media' and not media:
+            break
+        for device_path, row in list(rows.items()):
+            if row.get('playlists') or PENDING_RETIREMENT in row:
                 continue
-        # An unowned matching file was referenced but never claimed. Forget
-        # the reference without deleting its bytes.
-        rows.pop(device_path, None)
+            if retry_only and row.get('pending_sync_cleanup') is not True:
+                continue
+            if (row.get('kind') == 'playlist') != (kind == 'Playlist'):
+                continue
+            if should_cancel and should_cancel():
+                raise OperationCancelled('Rockbox cleanup cancelled')
+            if row.get('owned') is True:
+                relative = Path(device_path.lstrip('/'))
+                try:
+                    with destination_io(relative, 'retirement'):
+                        path = session.guard(relative)
+                        retire(session, relative, row)
+                except (OSError, IndexedDeleteError) as error:
+                    if destination_write_failed(error):
+                        raise
+                    raise _CleanupConflict(f'{kind} cleanup stopped for {relative}: {error}') from error
+                emptied.add(path.parent)
+                removed += 1
+            # Matching unowned occupants lose only their manifest reference.
+            rows.pop(device_path)
+    if should_cancel and should_cancel():
+        raise OperationCancelled('Rockbox cleanup cancelled')
     for directory in sorted(
             emptied, key=lambda path: len(path.parts), reverse=True):
         for candidate in (directory, directory.parent):
@@ -2356,9 +2410,28 @@ def resync(
     from .rockbox_media import NORMALIZED_MEDIA_PROFILE
     expected_profile = NORMALIZED_MEDIA_PROFILE if rockbox_media_cache is not None else "original"
     prior_files = m.get("files") or {}
+    # A song and its cover folder share the planned playlist references.
+    # Only changed playlists can legitimately acquire new references here.
+    planned_members: dict[str, set[str]] = {}
+    wanted_keys = {manifest.playlist_key(playlist) for playlist in wanted}
+    for index, playlist in enumerate(wanted):
+        key = manifest.playlist_key(playlist)
+        for entry in entries[index]:
+            if entry.device_path is not None:
+                path_key = _destination_key(entry.device_path)
+                planned_members.setdefault(path_key, set()).add(key)
+                planned_members.setdefault(path_key.rsplit('/', 1)[0], set()).add(key)
+    try:
+        _require_cleanup_memberships(prior_files, planned_members, wanted_keys, drifted_keys)
+    except OSError as error:
+        return _playlist_claim_conflict(session, error)
     prior_paths_by_key: dict[str, set[str]] = {}
     prior_playlists = {}
+    pending_cleanup = False
     for path, row in prior_files.items():
+        if (row.get('pending_sync_cleanup') is True and row.get('playlists') == []
+                and (prune or row.get('kind') == 'playlist')):
+            pending_cleanup = True
         if isinstance(row, dict) and row.get("kind") == "track":
             for key in row.get("playlists") or ():
                 prior_paths_by_key.setdefault(key, set()).add(path)
@@ -2400,13 +2473,14 @@ def resync(
     try:
         session.revalidate()
         require_clear_claims(session, retained, replacement_claim, retirement_claim)
-        require_sync_inventory(session, prior_files, {manifest.playlist_key(p) for p in wanted},
+        require_sync_inventory(session, prior_files, wanted_keys,
                                replacing, files.keys(), changed_folders)
     except OSError as error:
         return _playlist_claim_conflict(session, error)
     if not to_export and validate_inputs is not None:
         validate_inputs()
-    if not to_export and not removed_keys:
+    retry_only = not to_export and not removed_keys
+    if retry_only and not pending_cleanup:
         return SyncReport(dry_run=False, cancelled=bool(should_cancel and should_cancel()),
                           mount_identity=session.mount_identity)
 
@@ -2420,7 +2494,7 @@ def resync(
                  art_cache=art_cache,
                  rockbox_media_cache=rockbox_media_cache,
                  rockbox_art_cache=rockbox_art_cache,
-                 reuse_managed_inventory=True,
+                 reuse_managed_inventory=True, _sync_prune=prune,
                  display_rows=display_rows,
                  validate_inputs=validate_inputs,
                  validate_artwork=validate_artwork,
@@ -2453,21 +2527,30 @@ def resync(
         try:
             with destination_io(target, 'retirement'):
                 mm = manifest.load(target, session=session)
+                rows = mm.setdefault("files", {})
+                try:
+                    _require_cleanup_memberships(rows, planned_members, wanted_keys, replacing, published=True)
+                except OSError as error:
+                    raise _CleanupConflict(str(error)) from error
                 for k in removed_keys:
                     mm["playlists"].pop(k, None)
-                for row in (mm.get("files") or {}).values():
+                for row in rows.values():
                     row["playlists"] = [
-                        key for key in (row.get("playlists") or [])
+                        key for key in row["playlists"]
                         if key not in removed_keys
                     ]
-                rows = mm.setdefault("files", {})
-                media_prune = media_prune or any(
+                media_prune = media_prune or prune and any(
                     not row.get("playlists") and row.get("kind") in {"track", "artwork"}
                     for row in rows.values())
-                _prune_manifest_owned(session, rows, media=media_prune)
+                _prune_manifest_owned(session, rows, media=media_prune, retry_only=retry_only,
+                                      should_cancel=should_cancel)
                 session.revalidate()
                 manifest.save(target, mm, session=session)
-        except _PlaylistCleanupConflict as conflict:
+        except OperationCancelled:
+            report.cancelled = True
+            report.publication_complete = False
+            return report
+        except _CleanupConflict as conflict:
             report.publication_complete = False
             report.playlists.append(PlaylistReport(name='Rockbox cleanup', errors=[str(conflict)]))
             return report

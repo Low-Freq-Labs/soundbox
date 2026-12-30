@@ -280,6 +280,31 @@ class DeviceStagingFilesystems(unittest.TestCase):
                 self.assertEqual((target/'transaction/old-catalog').read_bytes(),payload)
                 self.assertEqual(self.stages(target),{})
 
+    def test_rockbox_orphan_cleanup_on_fat32(self):
+        from tests.test_resync import TestResync
+        from soundbox import engine
+
+        mount = next(image['mount'] for image in self.images if image['name'] == 'fat32')
+        for case in ('audio', 'artwork', 'unchanged'):
+            with self.subTest(case=case):
+                fixture = TestResync()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                fixture.dev = mount / ('orphan-' + case)
+                fixture.dev.mkdir()
+                path, kept = fixture._orphan_media(artwork=case != 'audio')
+                if case == 'unchanged':
+                    result = engine.resync_device(fixture._lib(kept), fixture.dev)
+                    self.assertFalse(any(row.errors for row in result.playlists))
+                    self.assertFalse(path.parent.exists())
+                    continue
+                before = path.stat()
+                replacement = fixture.dev / 'arrival'
+                replacement.write_bytes(path.read_bytes() if case == 'audio' else b'x' * before.st_size)
+                os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+                replacement.replace(path)
+                fixture._assert_media_preserved(path, kept)
+
     def test_completed_transaction_payload_retirement_on_private_filesystem_images(self):
         from soundbox import transaction_outcome as outcome
         for filesystem,target,_sources in self.targets():
