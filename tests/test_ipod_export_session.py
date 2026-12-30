@@ -1692,7 +1692,20 @@ class NativeSessionIntegration(unittest.TestCase):
             owner, name = ((w._state_repository, 'commit_patch') if stage in ('admission', 'ack')
                            else (native_export_extension, 'extend_stock_export'))
             original = getattr(owner, name)
+            first_id = target._custody_id
+
             def held(*args, **kwargs):
+                # A queued preference can commit while the copy is held.
+                if stage in ('ack', 'admission'):
+                    additions, removals = args[0].edits()
+                    if stage == 'ack':
+                        matches = ('settings', PENDING, first_id) in removals
+                    else:
+                        matches = any(len(key) == 3 and key[:2] == ('settings', PENDING)
+                                      and key[2] != first_id
+                                      for key in additions)
+                    if not matches:
+                        return original(*args, **kwargs)
                 blocked.set()
                 if not release.wait(6):
                     raise AssertionError('Successor was never released')
@@ -1725,7 +1738,8 @@ class NativeSessionIntegration(unittest.TestCase):
         self.assertFalse(f.manager.owned(path))
         self.assertIsNone(target.native_session.deferred)
         self.assertNotIn(1000, values)
-        pending = read_state(w._state_repository.path)['settings'].get(PENDING, {})
+        with w._state_repository.area.lock:
+            pending = read_state(w._state_repository.path)['settings'].get(PENDING, {})
         if detached:
             from soundbox.operation_control import OperationCancelled
             self.assertIsInstance(target.result, OperationCancelled)

@@ -511,6 +511,12 @@ playlist identity, explicitly export the affected playlist again, then retry
 Sync. If the file changed or ownership is disputed, preserve the files and
 export to a clean destination.
 
+New covers retain the playlists sharing the folder. If an older cover
+record omits a playlist, Sync identifies it for explicit re-export. When
+switching between JPEG and Rockbox BMP covers, Sync checks the replacement
+set in that folder before retiring a verified obsolete cover. An explicit
+export alone does not schedule removal on an unchanged Sync.
+
 SoundBox expects exclusive use during export. Concurrent changes by other
 writers are unsupported. Only the fresh retirement name acquired exclusively
 in private staging belongs to that cleanup. Existing entries are never adopted. A mismatch

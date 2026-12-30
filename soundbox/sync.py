@@ -1149,6 +1149,25 @@ def _artwork_current(rows, parent, source, variants, track_id):
         for _side, filename in variants)
 
 
+def _bind_shared_covers(rows, selected, variants):
+    """Covers belong to a folder, including tracks from earlier and appended selections."""
+    names = {name for _, name in variants}
+    covers = [(path, row) for path, row in rows.items()
+              if row.get('kind') == 'artwork' and path.rsplit('/', 1)[-1] in names
+              and not selected.isdisjoint(row.get('playlists') or ())]
+    if not covers:
+        return
+    folders: dict[str, set[str]] = {_destination_key(path).rsplit('/', 1)[0]: set() for path, _ in covers}
+    for path, row in rows.items():
+        if row.get('kind') == 'track':
+            members = folders.get(_destination_key(path).rsplit('/', 1)[0])
+            if members is not None:
+                members.update(row.get('playlists') or ())
+    for path, row in covers:
+        members = folders[_destination_key(path).rsplit('/', 1)[0]]
+        row['playlists'] = sorted(members.union(row['playlists']))
+
+
 def _export_artwork(
         planned, target, session, rows, memberships, artwork_by_parent,
         art_cache, rockbox_art_cache, exact_sides, written_dirs, *, reuse_inventory,
@@ -2089,6 +2108,8 @@ def run(
                     and retained.get('sha256') == old_row.get('sha256')):
                 managed_files[device_path] = remember_retirement(relative, retained)
                 name_retirements[key] = relative, old_row
+    if not dry_run:
+        _bind_shared_covers(managed_files, selected_keys, _artwork_variants(rockbox_art_cache, exact_art_sides))
     # Only a completed Sync publication can leave removal work for a
     # no-drift retry. Explicit exports may also leave unused paths behind.
     if _sync_prune is not None and not cancelled and not incomplete and not global_errors:
@@ -2297,13 +2318,35 @@ def _verify_membership_repairs(session, rows, previous, entries, wanted, changin
     return omissions
 
 
+def _superseded_cover(rows, path, row, variants, required):
+    """Only a complete replacement format can supersede a managed cover."""
+    folder, _, name = path.rpartition('/')
+    if row.get('owned') is not True:
+        return False
+    if variants == {'cover.jpg'}:
+        match = re.fullmatch(r'cover\.([1-9][0-9]{0,2})x\1\.bmp', name)
+        if name != 'cover.bmp' and (not match or int(match[1]) > 240):
+            return False
+    elif name != 'cover.jpg':
+        return False
+    for filename in variants:
+        current = rows.get(f'{folder}/{filename}')
+        if (not isinstance(current, dict) or current.get('kind') != 'artwork'
+                or not isinstance(current.get('playlists'), list)
+                or not all(isinstance(key, str) and key for key in current['playlists'])
+                or not required.issubset(current['playlists'])):
+            return False
+    return True
+
+
 def _require_cleanup_memberships(rows: dict, planned: dict[str, set[str]],
-                                 wanted: set[str], changing: set[str], *,
+                                 wanted: dict[str, str], changing: set[str], variants: set[str], *,
                                  gaps: set[str] | None = None,
-                                 omissions: set[tuple[str, str]] | None = None) -> None:
+                                 omissions: set[tuple[str, str]] | None = None) -> set[str]:
     """An absent or inconsistent membership is never evidence of an orphan."""
     from .playlist_retirement import PENDING_RETIREMENT
 
+    replaced_folders = set()
     for path, row in rows.items():
         if not isinstance(row, dict):
             raise OSError(f'Invalid managed file record: {path}')
@@ -2326,12 +2369,22 @@ def _require_cleanup_memberships(rows: dict, planned: dict[str, set[str]],
             if kind == 'artwork':
                 location = location.rsplit('/', 1)[0]
             required = planned.get(location)
+            if (kind == 'artwork' and required and not required.issubset(members)
+                    and _superseded_cover(rows, path, row, variants, required)):
+                # Without a saved identity retirement can only drop the row
+                # after proving the old bytes. The legacy cover stays in place.
+                if 'published_entity' in row and not any(key in wanted for key in members):
+                    replaced_folders.add(path.rsplit('/', 1)[0])
+                continue
             for key in required or ():
                 if key in members or key in changing or (omissions and (key, location) in omissions):
                     continue
                 if gaps is None:
+                    if kind == 'artwork':
+                        raise OSError(f'Missing artwork membership: {path}. Export playlist {wanted[key]} again.')
                     raise OSError(f'Missing active media binding: {path}')
                 gaps.add(key)
+    return replaced_folders
 
 
 def _prune_manifest_owned(
@@ -2485,7 +2538,11 @@ def resync(
     # A song and its cover folder share the planned playlist references.
     # Only changed playlists can legitimately acquire new references here.
     planned_members: dict[str, set[str]] = {}
-    wanted_keys = {manifest.playlist_key(playlist) for playlist in wanted}
+    wanted_names = {manifest.playlist_key(playlist): playlist.name for playlist in wanted}
+    wanted_keys = set(wanted_names)
+    art_variants = _artwork_variants(
+        rockbox_art_cache, sorted(_artwork_sides(prior_files), reverse=True))
+    cover_names = {name for _, name in art_variants}
     for index, playlist in enumerate(wanted):
         key = manifest.playlist_key(playlist)
         for entry in entries[index]:
@@ -2495,11 +2552,12 @@ def resync(
                 planned_members.setdefault(path_key.rsplit('/', 1)[0], set()).add(key)
     try:
         gaps: set[str] = set()
-        _require_cleanup_memberships(prior_files, planned_members, wanted_keys, drifted_keys, gaps=gaps)
+        _require_cleanup_memberships(prior_files, planned_members, wanted_names, drifted_keys, cover_names, gaps=gaps)
         if gaps:
             # Only an inconsistent inventory needs the extra catalog proof.
             omissions = _verify_membership_repairs(session, prior_files, prev, entries, wanted, drifted_keys, gaps)
-            _require_cleanup_memberships(prior_files, planned_members, wanted_keys, drifted_keys, omissions=omissions)
+            _require_cleanup_memberships(prior_files, planned_members, wanted_names, drifted_keys, cover_names,
+                                         omissions=omissions)
     except OSError as error:
         return _playlist_claim_conflict(session, error)
     prior_paths_by_key: dict[str, set[str]] = {}
@@ -2517,8 +2575,6 @@ def resync(
             prior_playlists[path] = row['source']
     changed_media_paths: set[str] = set()
     changed_art_paths: set[str] = set()
-    art_variants = _artwork_variants(
-        rockbox_art_cache, sorted(_artwork_sides(prior_files), reverse=True))
     for path, planned in files.items():
         row = prior_files.get(path) or {}
         expected_identity = f"{planned.size}:{planned.source_mtime_ns}:{expected_profile}"
@@ -2606,8 +2662,14 @@ def resync(
                 mm = manifest.load(target, session=session)
                 rows = mm.setdefault("files", {})
                 try:
-                    _require_cleanup_memberships(rows, planned_members, wanted_keys, set())
+                    replaced = _require_cleanup_memberships(rows, planned_members, wanted_names, set(), cover_names)
+                    if prune and replaced:
+                        from .playlist_retirement import verify_cover_set
+                        for folder in replaced:
+                            verify_cover_set(session, folder, cover_names, rows)
                 except OSError as error:
+                    if destination_write_failed(error):
+                        raise
                     raise _CleanupConflict(str(error)) from error
                 for k in removed_keys:
                     mm["playlists"].pop(k, None)

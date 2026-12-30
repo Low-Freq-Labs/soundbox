@@ -231,6 +231,20 @@ def verify_current_playlist(session, relative: Path, row: dict) -> None:
         _require_media_bytes(parent, relative, info, row)
 
 
+def verify_cover_set(session, folder: str, variants: set[str], rows: dict) -> None:
+    """A stale manifest entry alone cannot establish a replacement cover."""
+    directory = Path(folder.lstrip('/'))
+    names = sorted(variants)
+    with destination_io(directory, 'readback'), session.parent_fd(directory / names[0]) as (parent, _):
+        for filename in names:
+            relative = directory / filename
+            row = rows[f'{folder}/{filename}']
+            info = _inventory_stat(parent, relative, session.mount_identity[0])
+            if row.get('owned') is not True or row.get('published_entity') != playlist_entity(info):
+                raise OSError(f'Cannot verify replacement cover: {relative}')
+            _require_media_bytes(parent, relative, info, row)
+
+
 def retire_media(session, relative: Path, row: dict) -> bool:
     """Reusing matching bytes never grants custody of a track or cover."""
     if (row.get('kind') not in ('track', 'artwork') or row.get('owned') is not True

@@ -33,6 +33,149 @@ class TestResync(unittest.TestCase):
     def _music(self):
         return sorted(p.name for p in (self.dev / "Music").glob("*/*") if p.is_dir())
 
+    def _cover_options(self):
+        from PIL import Image
+        from soundbox.rockbox_media import RockboxArtworkCache
+
+        image = self.src / 'art.jpg'
+        Image.new('RGB', (16, 16), (200, 40, 10)).save(image, 'JPEG')
+        cache = mock.Mock()
+        cache.image_path.return_value = image
+        return dict(art_cache=cache), dict(art_cache=cache, rockbox_art_cache=RockboxArtworkCache(self.src / 'bmp'))
+
+    def test_later_cover_keeps_all_shared_playlist_memberships(self):
+        first = Playlist('One', [], ['s'], pid='1')
+        second = Playlist('Two', [], ['s'], pid='2')
+        lib = self._lib(first, second)
+        for options in self._cover_options():
+            with self.subTest(bmp='rockbox_art_cache' in options), tempfile.TemporaryDirectory() as area:
+                self.dev = Path(area)
+                engine.export_playlists(lib, [first], self.dev)
+                engine.export_playlists(lib, [second], self.dev, **options)
+                saved = manifest.load(self.dev)
+                covers = [row for row in saved['files'].values() if row['kind'] == 'artwork']
+                self.assertTrue(covers)
+                for row in covers:
+                    self.assertEqual(row['playlists'], ['1', '2'])
+                self.assertFalse(engine.resync_device(lib, self.dev, **options).playlists)
+                covers[0]['playlists'] = ['2']
+                manifest.save(self.dev, saved)
+                before = manifest.manifest_path(self.dev).read_bytes()
+                refused = engine.resync_device(lib, self.dev, **options)
+                errors = [error for row in refused.playlists for error in row.errors]
+                self.assertTrue(any('One' in error and 'export' in error.lower() for error in errors), errors)
+                self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), before)
+                self.assertTrue(engine.export_playlists(lib, [first], self.dev, **options).publication_complete)
+                self.assertFalse(engine.resync_device(lib, self.dev, **options).playlists)
+
+    def test_cover_format_change_retires_only_obsolete_variants_and_converges(self):
+        jpeg, bmp = self._cover_options()
+        selected = Playlist('One', [], ['a'], pid='1')
+        lib = self._lib(selected)
+        for initial, current in ((jpeg, bmp), (bmp, jpeg)):
+            with self.subTest(to_bmp=current is bmp), tempfile.TemporaryDirectory() as area:
+                self.dev = Path(area)
+                engine.export_playlists(lib, [selected], self.dev, **initial)
+                folder = self.dev / 'Music/Artist/A'
+                old = set(folder.glob('cover.*'))
+                self.assertTrue(old)
+                result = engine.resync_device(lib, self.dev, **current)
+                self.assertFalse([error for row in result.playlists for error in row.errors])
+                self.assertFalse(any(path.exists() for path in old))
+                names = {p.name for p in folder.glob('cover.*')}
+                self.assertEqual(names, {'cover.160x160.bmp', 'cover.116x116.bmp', 'cover.bmp'}
+                                 if current is bmp else {'cover.jpg'})
+                saved = manifest.load(self.dev)
+                self.assertFalse(engine.resync_device(lib, self.dev, **current).playlists)
+                self.assertEqual(manifest.load(self.dev), saved)
+
+    def test_interrupted_cover_migration_requires_every_active_variant(self):
+        from soundbox import sync
+
+        jpeg, bmp = self._cover_options()
+        selected = Playlist('One', [], ['a'], pid='1')
+        lib = self._lib(selected)
+        engine.export_playlists(lib, [selected], self.dev, **jpeg)
+        old = self.dev / 'Music/Artist/A/cover.jpg'
+        original = old.read_bytes()
+        with mock.patch.object(sync, '_prune_manifest_owned', side_effect=sync.OperationCancelled('stop')):
+            self.assertTrue(engine.resync_device(lib, self.dev, **bmp).cancelled)
+        self.assertEqual(old.read_bytes(), original)
+        saved = manifest.load(self.dev)
+        missing = '/Music/Artist/A/cover.116x116.bmp'
+        active = saved['files'].pop(missing)
+        manifest.save(self.dev, saved)
+        self._assert_incomplete_inventory(selected, **bmp)
+        saved['files'][missing] = active
+        manifest.save(self.dev, saved)
+        current = self.dev / missing[1:]
+        retained = self.dev / 'retained'
+        current.rename(retained)
+        self._assert_incomplete_inventory(selected, **bmp)
+        current.write_bytes(retained.read_bytes())
+        self._assert_incomplete_inventory(selected, **bmp)
+        self.assertEqual(old.read_bytes(), original)
+        current.rename(self.dev / 'substituted')
+        retained.rename(current)
+        replacement = self.dev / 'unrelated'
+        replacement.write_bytes(original)
+        replacement.replace(old)
+        self._assert_incomplete_inventory(selected, **bmp)
+        self.assertEqual(old.read_bytes(), original)
+
+    def test_cancelled_cover_change_retries_without_rewriting_active_set(self):
+        from soundbox import sync
+
+        jpeg, bmp = self._cover_options()
+        selected = Playlist('One', [], ['a'], pid='1')
+        lib = self._lib(selected)
+        engine.export_playlists(lib, [selected], self.dev, **jpeg)
+        with mock.patch.object(sync, '_prune_manifest_owned', side_effect=sync.OperationCancelled('stop')):
+            self.assertTrue(engine.resync_device(lib, self.dev, **bmp).cancelled)
+        folder = self.dev / 'Music/Artist/A'
+        active = {p: (p.stat().st_ino, p.read_bytes()) for p in folder.glob('*.bmp')}
+        self.assertTrue((folder / 'cover.jpg').is_file())
+        self.assertEqual(len(active), 3)
+        with mock.patch.object(bmp['rockbox_art_cache'], 'prepare', side_effect=AssertionError('already prepared')):
+            retry = engine.resync_device(lib, self.dev, **bmp)
+            self.assertFalse(any(row.errors for row in retry.playlists))
+            self.assertFalse((folder / 'cover.jpg').exists())
+            self.assertFalse(engine.resync_device(lib, self.dev, **bmp).playlists)
+        self.assertEqual(active, {p: (p.stat().st_ino, p.read_bytes()) for p in folder.glob('*.bmp')})
+
+    def test_explicit_cover_migration_does_not_request_cleanup_on_unchanged_sync(self):
+        jpeg, bmp = self._cover_options()
+        selected = Playlist('One', [], ['a'], pid='1')
+        lib = self._lib(selected)
+        for options in (jpeg, bmp):
+            result = engine.export_playlists(lib, [selected], self.dev, **options)
+            self.assertTrue(result.publication_complete)
+        old = self.dev / 'Music/Artist/A/cover.jpg'
+        before = old.stat().st_ino, old.read_bytes(), manifest.manifest_path(self.dev).read_bytes()
+        self.assertFalse(engine.resync_device(lib, self.dev, **bmp).playlists)
+        self.assertEqual((old.stat().st_ino, old.read_bytes(), manifest.manifest_path(self.dev).read_bytes()), before)
+
+    def test_legacy_cover_sets_do_not_block_an_unrelated_addition(self):
+        jpeg, bmp = self._cover_options()
+        first = Playlist('One', [], ['a'], pid='1')
+        second = Playlist('Two', [], ['b'], pid='2')
+        lib = self._lib(first, second)
+        engine.export_playlists(lib, [first], self.dev, **jpeg)
+        engine.export_playlists(lib, [first, second], self.dev, **bmp)
+        saved = manifest.load(self.dev)
+        for row in saved['files'].values():
+            row.pop('published_entity', None)
+        manifest.save(self.dev, saved)
+        folder = self.dev / 'Music/Artist/A'
+        before = {p: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()}
+        second.keys.append('c')
+        result = engine.resync_device(lib, self.dev, **bmp)
+        self.assertTrue(any('Preserved legacy file' in error for row in result.playlists for error in row.errors))
+        self.assertNotIn('/Music/Artist/A/cover.jpg', manifest.load(self.dev)['files'])
+        self.assertTrue((self.dev / 'Music/Artist/C/C.wav').is_file())
+        self.assertFalse(engine.resync_device(lib, self.dev, **bmp).playlists)
+        self.assertEqual(before, {p: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()})
+
     def test_cleanup_manifest_read_failure_retains_new_copy_and_stops_prune(self):
         from soundbox import sync
         removed = Playlist('Removed', [], ['a'], pid='1')
