@@ -91,7 +91,8 @@ phase/worker logs retain failures. New runs invalidate earlier success before wo
 
 `--verify` runs no tests. It checks that complete passing evidence still matches
 software, environment, native binaries, protected fixtures and actual execution
-reports. Prose-only changes under `docs/`, folder READMEs or CONTRIBUTING receive
+reports. Each phase uses the same parsed report for its digest and execution
+checks. Prose-only changes under `docs/`, folder READMEs or CONTRIBUTING receive
 a fresh layout/link check and update the current documentation receipt, retaining
 the unchanged software's test evidence. Executable Markdown, symlinks, agent
 instructions, tests, policies, workflow configuration and all other software

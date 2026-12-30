@@ -182,9 +182,9 @@ def verify_current():
     reports = []
     for phase in ('offscreen', 'native'):
         path = DIRECTORY / (phase+'.json')
-        if inputs.digest(json.loads(path.read_text())) != record['report_digests'][phase]:
-            raise ValueError('Test report changed: ' + phase)
         report = json.loads(path.read_text())
+        if inputs.digest(report) != record['report_digests'][phase]:
+            raise ValueError('Test report changed: ' + phase)
         require_phase(report, phase, record['run_id'])
         reports.append(report)
     verify_summary(record, reports)
