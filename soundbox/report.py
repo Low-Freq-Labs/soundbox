@@ -48,6 +48,19 @@ class SyncReport:
     # playlist. Pure immutable facts; possession grants no later write authority.
     completed_media: tuple[tuple[str, int, str, str], ...] = ()
     publication_complete: bool = False
+    device_write_interrupted: bool = False
+
+    def interrupt_cleanup(self, error: OSError) -> None:
+        self.interrupt_device(error, 'cleanup')
+
+    def interrupt_device(self, error: OSError, stage: str) -> None:
+        self.device_write_interrupted = True
+        self.publication_complete = False
+        if not self.playlists:
+            name = 'Rockbox cleanup' if stage == 'cleanup' else f'Device {stage}'
+            self.playlists.append(PlaylistReport(name=name))
+        self.playlists[0].errors.append(
+            f'Device {stage} failed: {error}. Eject normally and reconnect before retrying.')
 
     def print(self) -> None:
         mode = "DRY-RUN (nothing written)" if self.dry_run else "SYNC"

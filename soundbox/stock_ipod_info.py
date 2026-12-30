@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import struct
@@ -390,7 +391,9 @@ def read_stock_ipod_snapshot(
     except OSError:
         recovery_count = 0
 
-    return StockIpodSnapshot(
+    stock_format = inspect_stock_write_format(
+        captured.database, captured.artwork_database, usb_family=usb_family, firewire_guid=signing_guid)
+    snapshot = StockIpodSnapshot(
         target=target,
         volume_name=target.name,
         volume_uuid=str(volume_uuid or ""),
@@ -417,8 +420,7 @@ def read_stock_ipod_snapshot(
         tracks=tuple(tracks),
         playlists=_playlist_snapshots(database, raw_tracks),
         artwork_database_sha256=captured.artwork_database_sha256,
-        stock_format=inspect_stock_write_format(captured.database, captured.artwork_database,
-            usb_family=usb_family, firewire_guid=signing_guid),
+        stock_format=stock_format,
         usb_family=usb_family,
         firewire_guid=signing_guid,
         serial_number=str(serial_number or ""),
@@ -432,3 +434,8 @@ def read_stock_ipod_snapshot(
         identity_conflict=identity_conflict,
         play_counts_sha256=captured.play_counts_sha256,
     )
+    logging.getLogger('soundbox').info(
+        'iPod inspection usb_mode=%s signature_required=%s identity_supplied=%s signature_verified=%s',
+        usb_mode if usb_mode in ('apple', 'rockbox') else 'unknown',
+        stock_format.requires_fwid, bool(signing_guid), stock_format.signature_verified)
+    return snapshot

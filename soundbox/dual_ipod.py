@@ -18,6 +18,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 
 from dataclasses import dataclass, field, replace
+import errno
 import hashlib
 import json
 import logging
@@ -43,7 +44,7 @@ from .ipod_policy import pace_classic_usb as _pace_classic_usb
 from .library import Library, Playlist
 from .transaction_outcome import (RecoveryPayloads, begin_recovery, record_outcome,
                                   resume_completed_payload_retirement, _RETIREMENT)
-from .device_staging import DestinationWriteError
+from .device_staging import destination_io, destination_write_failed
 from . import stock_delete
 from .operation_control import (
     checkpoint, cancellation_disabled, CommittedOperationError, OperationCancelled, phase_progress, record_metric,
@@ -67,6 +68,7 @@ from .stock_artwork import StockArtworkCache
 from .stock_ipod_shadow import StockIpodShadowStore
 from .device_manifest_capture import read_device_manifest
 from .stock_ipod import (
+    InterruptedStockCopy,
     StockIpodCommitResult,
     StockIpodSyncPlan,
     commit_stock_ipod_sync,
@@ -230,6 +232,7 @@ class DualFileAdoption:
     sha256: str
     kind: str
     artwork_source: Path | None = None
+    published_entity: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -483,18 +486,43 @@ class InterruptedMediaWrite(DualIpodError):
         super().__init__('The iPod reported a write error. This batch stopped before the catalogs were updated.')
 
 
-def _destination_write_failed(error: BaseException) -> bool:
-    # A failed cleanup or close can mask the original destination fsync.
-    seen: set[int] = set()
-    while id(error) not in seen:
-        if isinstance(error, DestinationWriteError):
-            return True
-        seen.add(id(error))
-        previous = error.__cause__ or error.__context__
-        if previous is None:
-            break
-        error = previous
-    return False
+def _first_export_candidates(session: sync_mod.DeviceSession, local_root: Path,
+                             database_hash: str, identity_key: str) -> dict[tuple[str, int, str], tuple[int, ...]]:
+    """Pair executing first-generation plans with this Mac's completed copies."""
+    from .transaction_outcome import _read_plan, interrupted_observations
+    directory = Path('.soundbox/dual-recovery')
+    try:
+        with session.parent_fd(directory / 'plan.json') as (parent, _):
+            names = os.listdir(parent)
+    except FileNotFoundError:
+        return {}
+    candidates = {}
+    for name in sorted(names):
+        if not name.endswith('-' + database_hash[:12]):
+            continue
+        recovery = directory / name
+        row = interrupted_observations(local_root, session.target, recovery)
+        files = row.get('verified_before_failure')
+        entities = row.get('published_entities')
+        if (not isinstance(files, list) or not files or not isinstance(entities, dict)
+                or row.get('identity_key') != identity_key):
+            continue
+        try:
+            journal = _read_plan(session, recovery)
+        except (FileNotFoundError, ValueError, RecursionError):
+            continue
+        if (journal.get('profile') != DUAL_EXPORT_PROFILE or journal.get('generation') != 1
+                or journal.get('transaction_state') != 'executing'
+                or journal.get('baseline_manifest_sha256', '') is not None
+                or journal.get('baseline_database_sha256') != database_hash):
+            continue
+        for item in files:
+            if (isinstance(item, list) and len(item) == 3 and isinstance(item[0], str)
+                    and type(item[1]) is int and isinstance(item[2], str)):
+                entity = entities.get(item[0])
+                if isinstance(entity, list) and len(entity) == 4 and all(type(v) is int for v in entity):
+                    candidates[item[0], item[1], item[2]] = tuple(entity)
+    return candidates
 
 
 def _matching_interrupted_recovery(
@@ -563,6 +591,7 @@ def _plan_recoverable_file(
     size: int,
     sha256: str,
     kind: str,
+    published_entity: tuple[int, ...] | None = None,
 ) -> DualFileAdoption:
     """Identify a recovery candidate without streaming it during planning.
 
@@ -577,7 +606,7 @@ def _plan_recoverable_file(
         raise DualIpodError(
             f"Interrupted {kind} payload size does not match the fresh plan: "
             f"{live}")
-    return DualFileAdoption(relative_path, size, sha256, kind)
+    return DualFileAdoption(relative_path, size, sha256, kind, published_entity=published_entity)
 
 
 def _read_existing_manifest(
@@ -794,12 +823,15 @@ def _changed_managed_playlist_keys(
     for identity, (device_path, row) in _managed_playlist_rows(manifest).items():
         live = session.guard(_relative_manifest_path(device_path))
         try:
-            if live.is_symlink() or not live.is_file():
+            observed = live.stat(follow_symlinks=False)
+            if not stat_mod.S_ISREG(observed.st_mode):
                 changed.add(identity)
                 continue
-            size = live.stat().st_size
+            size = observed.st_size
             expected = int(row.get("size") or -1)
-        except (OSError, TypeError, ValueError):
+        except (OSError, TypeError, ValueError) as error:
+            if isinstance(error, OSError) and error.errno == errno.EIO:
+                raise
             changed.add(identity)
             continue
         if size != expected:
@@ -843,6 +875,33 @@ def _read_managed_m3u8(payload: bytes, *, playlist_key: str) -> list[str]:
     return output
 
 
+def _read_managed_playlist(session: sync_mod.DeviceSession, device_path: str, identity: str) -> bytes:
+    relative = _relative_manifest_path(device_path)
+    limit = _MAX_MANAGED_PLAYLIST_BYTES
+    try:
+        with session.parent_fd(relative) as (parent, name):
+            # Path predicates hide I/O failures as missing files. Pin both the
+            # directory and the observed regular file before reading any bytes.
+            before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if not stat_mod.S_ISREG(before.st_mode) or before.st_dev != session.mount_identity[0]:
+                raise DualIpodError(f"Managed Rockbox playlist is not a regular file: {device_path}")
+            if before.st_size > limit:
+                raise DualIpodError(f"Rockbox playlist is too large to reconcile safely: {identity}")
+            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(descriptor, 'rb') as handle:
+                if not os.path.samestat(before, os.fstat(descriptor)):
+                    raise DualIpodError(f"Rockbox playlist changed before reading: {identity}")
+                payload = handle.read(limit + 1)
+            if len(payload) > limit:
+                raise DualIpodError(f"Rockbox playlist is too large to reconcile safely: {identity}")
+            after = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if stock_delete._epoch(before) != stock_delete._epoch(after) or len(payload) != before.st_size:
+                raise DualIpodError(f"Rockbox playlist changed while reading: {identity}")
+            return payload
+    except FileNotFoundError as error:
+        raise DualIpodError(f"Managed Rockbox playlist is missing: {device_path}") from error
+
+
 def _read_historical_playlist_identities(
     root: Path, manifest: dict[str, Any], library: Library,
 ) -> tuple[dict[str, bytes], dict[str, str]]:
@@ -858,15 +917,7 @@ def _read_historical_playlist_identities(
     }
     for identity, (device_path, row) in _managed_playlist_rows(manifest).items():
         checkpoint()
-        live = session.guard(_relative_manifest_path(device_path))
-        if live.is_symlink() or not live.is_file():
-            raise DualIpodError(f"Managed Rockbox playlist is missing: {device_path}")
-        if live.stat().st_size > _MAX_MANAGED_PLAYLIST_BYTES:
-            raise DualIpodError(f"Rockbox playlist is too large to reconcile safely: {identity}")
-        with live.open("rb") as handle:
-            payload = handle.read(_MAX_MANAGED_PLAYLIST_BYTES + 1)
-        if len(payload) > _MAX_MANAGED_PLAYLIST_BYTES:
-            raise DualIpodError(f"Rockbox playlist is too large to reconcile safely: {identity}")
+        payload = _read_managed_playlist(session, device_path, identity)
         live_playlists[identity] = payload
         try:
             size = int(row.get("size") or -1)
@@ -2052,6 +2103,12 @@ def plan_dual_ipod_sync(
             "rockbox_playlists": len(effective),
         },
     )
+    first_candidates = (_first_export_candidates(
+        planning_session, rockbox_media_cache.root, stock_plan.database_sha256_before, stock_plan.identity_key)
+        if existing_manifest is None and manifest_hash_before is None else {})
+    if first_candidates:
+        interrupted_verifier = InterruptedFileVerifier(
+            rockbox_media_cache.root, stock_plan.database_sha256_before)
     if stock_plan.adoptions and interrupted_recovery is None:
         raise DualIpodError(
             "Interrupted stock files matched by content, but their recovery "
@@ -2110,14 +2167,18 @@ def plan_dual_ipod_sync(
                     ))
         else:
             live = planning_session.guard(relative)
+            entity = first_candidates.get((str(relative), media_plan.payload_size, payload_hash))
+            recoverable = (interrupted_recovery is not None or
+                           (entity is not None and live.exists() and stock_delete._epoch(live.lstat())[1:5] == entity))
             if (preserve_conflicts and live.exists() and not live.is_symlink() and live.is_file()
-                    and (interrupted_recovery is None or live.stat().st_size != media_plan.payload_size)):
+                    and (not recoverable or live.stat().st_size != media_plan.payload_size)):
                 from .dual_recovery import fresh_media_path
                 relative = fresh_media_path(planning_session, relative, payload_hash, reserved)
                 final_path = '/' + relative.as_posix()
                 live = planning_session.guard(relative)
+                recoverable = False
             if live.exists():
-                if interrupted_recovery is None:
+                if not recoverable:
                     raise DualIpodError(
                         f"Unowned Rockbox media conflict: {live}")
                 file_adoptions.append(_plan_recoverable_file(
@@ -2126,6 +2187,7 @@ def plan_dual_ipod_sync(
                     size=media_plan.payload_size,
                     sha256=payload_hash,
                     kind="rockbox-media",
+                    published_entity=entity,
                 ))
             else:
                 media_copies.append(DualFileCopy(
@@ -2237,7 +2299,9 @@ def plan_dual_ipod_sync(
                             "rockbox-artwork",
                         ))
                 elif planning_session.guard(relative).exists():
-                    if interrupted_recovery is None:
+                    entity = first_candidates.get((str(relative), image.size, image.sha256))
+                    if (interrupted_recovery is None
+                            and (entity is None or stock_delete._epoch(live.lstat())[1:5] != entity)):
                         raise DualIpodError(
                             f"Unowned Rockbox artwork conflict: {live}")
                     adoption = _plan_recoverable_file(
@@ -2246,6 +2310,7 @@ def plan_dual_ipod_sync(
                         size=image.size,
                         sha256=image.sha256,
                         kind="rockbox-artwork",
+                        published_entity=entity,
                     )
                     if preserve_conflicts:
                         adoption = replace(adoption, artwork_source=image.payload)
@@ -2726,6 +2791,7 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                 relative_path=adopted.relative_path,
                 size=adopted.size,
                 sha256=adopted.sha256,
+                published_entity=adopted.published_entity,
             )
         ):
             if (plan.preserve_conflicts and plan.interrupted_verifier is not None
@@ -2740,10 +2806,33 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
             phase_progress('iPod recovery verified', 1, 1, adopted.relative_path.as_posix())
             progress_done += 1
             emit_progress(str(adopted.relative_path))
-            _pace_classic_usb()
+            # Verification made no write that needs a hardware settle interval.
+            checkpoint()
     if conflicts:
         from .dual_recovery import redirect_copies
         plan = redirect_copies(plan, session, conflicts)
+
+    def check_adoptions(*, readback: bool = False) -> None:
+        # Only first-generation adoptions lack an earlier ownership manifest.
+        # Recheck the witnessed file at each catalog boundary. Coarse FAT
+        # timestamps cannot prove bytes, so hash again at terminal readback.
+        for item in plan.file_adoptions:
+            if item.published_entity is None:
+                continue
+            with destination_io(plan.target, 'readback'):
+                live = session.guard(item.relative_path)
+                if readback:
+                    verifier = plan.interrupted_verifier
+                    valid = verifier is not None and verifier.verify(
+                        live, relative_path=item.relative_path, size=item.size,
+                        sha256=item.sha256, published_entity=item.published_entity)
+                else:
+                    info = live.lstat()
+                    valid = stat_mod.S_ISREG(info.st_mode) and item.published_entity == (
+                        info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                if not valid:
+                    raise DualIpodError(f"First export adopted file changed: {item.relative_path}")
+
     songs = IpodSongProgress(len(plan.stock.copies) + len(plan.stock.rewrites)
         + sum(item.kind == 'rockbox-media' for item in plan.media_copies + plan.file_rewrites))
     source_refresh = (admitted, plan) if plan is not admitted and not conflicts else None
@@ -2894,11 +2983,18 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
     deleted_orphans = 0
     deleted_orphan_bytes = 0
     deleted_orphan_items: list[DualOrphanDelete] = []
+
+    def remember_copy(item: DualFileCopy, destination: Path, receipt: sync_mod.VerifiedCopyReceipt) -> None:
+        copied_entities[destination] = stock_delete.capture_verified_copy(
+            session, item.relative_path, receipt, size=item.size, sha256=item.sha256)
+        copied.append(destination)
+
     staging_new_files = False
     try:
         journal = {
             **plan.summary(),
             "baseline_manifest_sha256": plan.manifest_sha256_before,
+            "baseline_database_sha256": plan.stock.database_sha256_before,
             "intended_manifest_sha256": hashlib.sha256(
                 plan.manifest_payload).hexdigest(),
             "transaction_state": "executing",
@@ -2973,11 +3069,7 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                     with session.atomic_copy_verified(copy_source, destination,
                             expected_size=file_item.size, expected_sha256=file_item.sha256,
                             on_progress=songs.work if file_item.kind == 'rockbox-media' else None) as receipt:
-                        entity = stock_delete.capture(session, file_item.relative_path)
-                        receipt.require_current(session, destination, size=file_item.size, sha256=file_item.sha256)
-                        if entity is None:raise DualIpodError(f'New dual copy disappeared: {destination}')
-                        copied_entities[destination] = entity
-                        copied.append(destination)
+                        remember_copy(file_item, destination, receipt)
                 finally:
                     if prepared is not None:
                         assert plan.rockbox_media_cache is not None
@@ -2988,9 +3080,9 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                     progress_done += 1
                     emit_progress(str(file_item.relative_path))
                     _pace_classic_usb()
-            staging_new_files = False
             for rewrite_item in plan.file_rewrites:
                 checkpoint()
+                staging_new_files = False
                 if rewrite_item.kind == 'rockbox-media':
                     songs.start(rewrite_item.source)
                 destination = session.guard(rewrite_item.relative_path)
@@ -3030,7 +3122,6 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                     _pace_classic_usb()
             checkpoint()
         except OperationCancelled:
-            staging_new_files = False
             if not (should_finalize_partial and should_finalize_partial()):
                 raise
             from .ipod_partial_export import partial_dual_plan
@@ -3046,6 +3137,9 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
             if partial is None:
                 raise
             plan, partial_receipt = partial
+            # Cancel narrows the intended catalog. Only an actual rewrite
+            # changes whether the existing catalogs still stand on their own.
+            staging_new_files = not rewritten
             require_finalization_current()
             changed_playlists = [item for item in plan.playlists if item.changed]
             for item in plan.artwork_copies:
@@ -3054,19 +3148,21 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                 destination = session.guard(item.relative_path)
                 with session.atomic_copy_verified(item.source, destination,
                         expected_size=item.size, expected_sha256=item.sha256) as receipt:
-                    entity = stock_delete.capture(session, item.relative_path)
-                    receipt.require_current(session, destination, size=item.size, sha256=item.sha256)
-                    if entity is None:
-                        raise DualIpodError('Partial artwork lost its publication owner')
-                    copied_entities[destination] = entity
-                    copied.append(destination)
+                    remember_copy(item, destination, receipt)
+                verified_media_paths.add(item.relative_path)
             journal['intended_manifest_sha256'] = plan.manifest_digest
-            session.atomic_write(recovery / 'plan.json', json.dumps(journal, sort_keys=True).encode('utf-8'))
             from .transaction_outcome import write_partial_export_receipt
+            with destination_io(recovery_abs, 'partial_receipt'):
+                session.atomic_write(recovery / 'plan.json', json.dumps(journal, sort_keys=True).encode('utf-8'))
             reference = write_partial_export_receipt(session, recovery, partial_receipt)
             from .ipod_partial_export import bind_partial_reference
             plan = replace(plan, stock=bind_partial_reference(plan.stock, reference))
         require_finalization_current()
+        if plan.stock.requires_commit:
+            check_adoptions()
+        # Either firmware can publish first. From here the catalog owner
+        # determines which changes require reconciliation.
+        staging_new_files = False
         if plan.stock.requires_commit:
             try:
                 stock_result = commit_stock_ipod_sync(
@@ -3190,20 +3286,32 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
             display_publication = display_update.publish(session)
         if not plan.catalog_only:
             require_finalization_current()
-            session.atomic_write(manifest_path, plan.manifest_payload)
+            if any(item.published_entity is not None for item in plan.file_adoptions):
+                session.atomic_write(manifest_path, plan.manifest_payload, before_publish=check_adoptions)
+            else:
+                session.atomic_write(manifest_path, plan.manifest_payload)
             manifest_published = True
             if _sha256(manifest_path) != plan.manifest_digest:
                 raise DualIpodError("Dual manifest failed verification")
+            check_adoptions(readback=True)
         session.revalidate()
     except Exception as original_exc:
         with cancellation_disabled():
-            if (staging_new_files and plan.manifest_sha256_before is not None
-                    and _destination_write_failed(original_exc)):
+            stock_interrupted = isinstance(original_exc, InterruptedStockCopy)
+            if ((staging_new_files and destination_write_failed(original_exc))
+                    or (stock_interrupted and not rewritten and not stock_committed)):
                 # Only new, unindexed files have landed. The executing journal
                 # is already durable. Do not issue a rollback storm to a failed
                 # device. Fresh plans must still verify every candidate byte.
-                record_outcome(session, recovery, 'recovery required', error=str(original_exc),
-                               local_root=plan.rockbox_media_cache.root, local_only=True)
+                if plan.rockbox_media_cache is not None:
+                    verified = tuple((str(item.relative_path), item.size, item.sha256)
+                                     for item in plan.media_copies + plan.artwork_copies
+                                     if item.relative_path in verified_media_paths)
+                    record_outcome(session, recovery, 'recovery required', error=str(original_exc),
+                                   local_root=plan.rockbox_media_cache.root, local_only=True,
+                                   verified_files=verified, identity_key=plan.stock.identity_key,
+                                   verified_entities={str(item.relative_path): item.epoch[1:5]
+                                                      for item in copied_entities.values()})
                 raise InterruptedMediaWrite(recovery_abs) from original_exc
             failures: list[str] = []
             if getattr(original_exc, 'recovery_status', '') == 'recovery required':
@@ -3365,6 +3473,9 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                 database_sha256=plan.stock.database_sha256_before,
                 committed_plan=plan.stock,
             )
+        record_metric('dual_committed_copy_bytes',
+                      sum(item.size for item in plan.media_copies + plan.file_rewrites)
+                      + sum(item.size for item in plan.stock.copies + plan.stock.rewrites))
         written_paths = {
             *(item.relative_path for item in plan.media_copies),
             *(item.relative_path for item in plan.artwork_copies),

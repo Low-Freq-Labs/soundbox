@@ -5,6 +5,7 @@ from unittest import mock
 
 from desktop.workers import ExportWorker
 from soundbox.library import Library, Playlist, Track
+from soundbox.report import SyncReport
 
 
 class ExportBatchingTests(unittest.TestCase):
@@ -19,7 +20,7 @@ class ExportBatchingTests(unittest.TestCase):
         events = []
         worker.progress.connect(lambda done, total, _label: events.append((done, total)))
         with mock.patch('desktop.workers.engine.export_playlists',
-                        return_value=mock.Mock(written_dirs=set(), cancelled=False, playlists=[])) as export, \
+                        return_value=SyncReport(dry_run=False)) as export, \
                 mock.patch('desktop.workers.engine.clean_device'):
             worker.run()
         self.assertEqual([call.args[0].tracks_by_id['one'].name for call in export.call_args_list], ['Before', 'After'])
@@ -39,7 +40,7 @@ class ExportBatchingTests(unittest.TestCase):
         source.name = 'Later'; playlist.keys.clear(); titles['one'] = 'Later'
         library.tracks_by_id.clear()
         with mock.patch('desktop.workers.engine.export_playlists',
-                        return_value=mock.Mock(written_dirs=set(), cancelled=False, playlists=[])) as export, \
+                        return_value=SyncReport(dry_run=False)) as export, \
                 mock.patch('desktop.workers.engine.clean_device'):
             worker.run()
         frozen, selected = export.call_args.args[:2]
@@ -68,7 +69,7 @@ class ExportBatchingTests(unittest.TestCase):
                 worker.add("/synthetic/USB", [b])
                 kwargs["on_progress"](1, 2, "one")
                 kwargs["on_progress"](2, 2, "two")
-            return mock.Mock(written_dirs=set(), cancelled=False, playlists=[])
+            return SyncReport(dry_run=False)
 
         with mock.patch("desktop.workers.engine.export_playlists", side_effect=export), \
                 mock.patch("desktop.workers.engine.clean_device"):
@@ -78,6 +79,21 @@ class ExportBatchingTests(unittest.TestCase):
         self.assertEqual(a.keys, ["one", "two"])
         self.assertEqual(b.keys, ["one"])
 
+    def test_interrupted_report_without_playlist_errors_stops_later_work_and_cleanup(self):
+        library = Library(tracks_by_id={}, playlists=[], source='fixture')
+        worker = ExportWorker(library)
+        playlist = Playlist('Empty', [], [], pid='empty')
+        for _ in range(2):
+            worker.add('/synthetic/USB', [playlist])
+        interrupted = SyncReport(dry_run=False, mount_identity=(1, 2),
+                                 written_dirs={'/synthetic/USB/Playlists'}, device_write_interrupted=True)
+        with mock.patch('desktop.workers.engine.export_playlists', return_value=interrupted) as export, \
+                mock.patch('desktop.workers.engine.clean_device') as clean:
+            worker.run()
+        export.assert_called_once()
+        clean.assert_not_called()
+        self.assertIs(worker.result[0][1], interrupted)
+
     def test_different_device_jobs_keep_fifo_boundaries(self):
         library = Library(tracks_by_id={}, playlists=[], source="fixture")
         playlist = Playlist("Empty", [], [], pid="empty")
@@ -85,7 +101,7 @@ class ExportBatchingTests(unittest.TestCase):
         for device in ("/synthetic/A", "/synthetic/B", "/synthetic/A"):
             worker.add(device, [playlist])
         with mock.patch("desktop.workers.engine.export_playlists",
-                        return_value=mock.Mock(written_dirs=set(), cancelled=False, playlists=[])) as export, \
+                        return_value=SyncReport(dry_run=False)) as export, \
                 mock.patch("desktop.workers.engine.clean_device"):
             worker.run()
         self.assertEqual([call.args[2] for call in export.call_args_list],

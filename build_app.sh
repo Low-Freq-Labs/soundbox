@@ -28,6 +28,8 @@ if [[ -n "$LOCAL_BUILD_NUMBER" ]]; then
   STAMP_ARGS=(--build-number "$LOCAL_BUILD_NUMBER")
 fi
 
+./.venv/bin/python -c 'from scripts.validation import require_release_python; require_release_python()'
+
 # Compile the arm64 CoreAudio + Metal deck before PyInstaller collects it.
 ./build_native.sh
 ./build_cdj.sh

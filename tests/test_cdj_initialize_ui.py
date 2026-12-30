@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from desktop.devices import DeviceFacts
 from soundbox.device_operations import DeviceSessionIdentity
@@ -39,6 +39,122 @@ class CdjInitializeUI(unittest.TestCase):
     def deliver(self,host):
         worker=host.started[-1][0];self.workers.append(worker);worker.run();worker.finished.emit()
         return worker
+
+    def test_suspended_attachment_cannot_initialize_or_start_recovery(self):
+        host, proof = self.host()
+        self.addCleanup(host.deleteLater)
+        host._cdj_write_failures = {host.dev: host._device_coordinator.mounts[host.dev]}
+        host._begin_cdj_initialize(host.dev, expected_setup=proof)
+        host._recover_cdj(host.dev)
+        self.assertFalse(host.started)
+        self.prepare.assert_not_called()
+        self.commit.assert_not_called()
+
+    def test_explicit_recovery_restores_catalogs_and_keeps_verified_assets_for_retry(self):
+        import errno
+        import uuid
+        from soundbox import cdj_transaction as tx
+        from soundbox.cdj_usb import DATABASE_FILES
+
+        host, _ = self.host()
+        self.addCleanup(host.deleteLater)
+        target = Path(host.dev)
+        target.mkdir()
+        token = target.stat().st_dev
+        volume = str(uuid.uuid4())
+        host._device_mount_tokens[host.dev] = token
+        host._device_coordinator.mounts[host.dev] = DeviceSessionIdentity(host.dev, token)
+        self.facts_mock.return_value = DeviceFacts(volume_uuid=volume, writable=True)
+        root = host._data_file.parent / 'cdj-recovery'
+        candidate = self.root / 'candidate'
+        profile = 'PIONEER/MYSETTING.DAT'
+        originals = (*DATABASE_FILES, profile)
+        assets = ('Contents/Artist/track.wav', 'PIONEER/USBANLZ/P001/00000001/ANLZ0000.DAT')
+        for name in (*originals, *assets):
+            (candidate / name).parent.mkdir(parents=True, exist_ok=True)
+            (candidate / name).write_bytes(b'new ' + name.encode())
+            if name in originals:
+                (target / name).parent.mkdir(parents=True, exist_ok=True)
+                (target / name).write_bytes(b'old ' + name.encode())
+
+        def plan():
+            session = tx.CdjSession(target, [], token=token, volume_uuid=volume)
+            return tx.make_plan(session, candidate, selection=[{'key': 'test'}], db_id=42,
+                                view={'tracks': 1, 'playlists': [{'folder': False}]},
+                                recovery_root=root, allowed_profile_changes={profile})
+
+        interrupted = plan()
+        with (mock.patch.object(tx, '_verify_published', side_effect=OSError(errno.EIO, 'offline')),
+              self.assertRaises(OSError) as raised):
+            tx._commit(interrupted, should_cancel=lambda: False, on_progress=lambda *_: None)
+        self.assertTrue(tx.destination_write_failed(raised.exception))
+        self.assertTrue((target / tx.JOURNAL).is_file())
+        inodes = {name: (target / name).stat().st_ino for name in assets}
+        with mock.patch('desktop.cdj.QMessageBox.question', return_value=QMessageBox.Yes) as question:
+            host._recover_cdj(host.dev)
+            preview = self.deliver(host)
+            self.assertEqual(preview.result['state'], 'executing')
+            question.assert_called_once()
+            self.assertIsNone(self.deliver(host).result)
+        self.warning.assert_not_called()
+        self.assertFalse((target / tx.JOURNAL).exists())
+        self.assertFalse((target / tx.MANIFEST).exists())
+        for name in originals:
+            self.assertEqual((target / name).read_bytes(), b'old ' + name.encode())
+        for name in assets:
+            self.assertTrue((target / name).is_file(), name)
+            self.assertEqual((target / name).stat().st_ino, inodes[name])
+            self.assertEqual((target / name).read_bytes(), (candidate / name).read_bytes())
+        session = tx.CdjSession(target, [], token=token, volume_uuid=volume)
+        proof = tx.reusable_proof(session, root)
+        self.assertEqual(set(proof['files']), set(assets))
+        retry = plan()
+        self.assertFalse(set(assets).intersection(change.path for change in retry.changes))
+        for name in assets:
+            self.assertTrue(retry.manifest['files'][name]['owned'])
+
+        # The retry has no asset changes. A second rollback must still
+        # preserve the paired evidence for the original verified copies.
+        with (mock.patch.object(tx, '_verify_published', side_effect=OSError(errno.EIO, 'offline')),
+              self.assertRaises(OSError)):
+            tx._commit(retry, should_cancel=lambda: False, on_progress=lambda *_: None)
+        with mock.patch('desktop.cdj.QMessageBox.question', return_value=QMessageBox.Yes):
+            host._recover_cdj(host.dev)
+            self.assertEqual(self.deliver(host).result['state'], 'executing')
+            self.assertIsNone(self.deliver(host).result)
+        self.warning.assert_not_called()
+        repeated = plan()
+        for name in assets:
+            self.assertTrue(repeated.manifest['files'][name]['owned'])
+            self.assertEqual((target / name).stat().st_ino, inodes[name])
+
+    def test_recovery_confirmation_cannot_authorize_a_failed_or_replaced_mount(self):
+        for failed in (True, False):
+            with self.subTest(failed=failed):
+                host, _ = self.host()
+                self.addCleanup(host.deleteLater)
+                self.warning.reset_mock()
+
+                def confirm(*args):
+                    mounts = host._device_coordinator.mounts
+                    if failed:
+                        host._cdj_write_failures = {host.dev: mounts[host.dev]}
+                    else:
+                        mounts[host.dev] = DeviceSessionIdentity(host.dev, 7)
+                    return QMessageBox.Yes
+
+                preview = {'state': 'executing', 'files': 1}
+                with (mock.patch('soundbox.cdj_transaction.CdjSession') as session,
+                      mock.patch('soundbox.cdj_transaction.recover', return_value=preview) as recover,
+                      mock.patch('desktop.cdj.QMessageBox.question', side_effect=confirm) as question):
+                    host._recover_cdj(host.dev)
+                    self.deliver(host)
+                    question.assert_called_once()
+                    self.assertEqual(len(host.started), 1)
+                    recover.assert_called_once_with(session.return_value, mock.ANY, dry_run=True)
+                    self.assertFalse(host._exporting)
+                    self.warning.assert_called_once_with(host, 'CDJ USB operation stopped', mock.ANY)
+                    self.assertEqual(host._flash_status.call_args.args[0], 'CDJ USB operation stopped')
 
     def test_generic_usb_configure_only_empty_native_assets_without_source_capture_or_format(self):
         for role in ('generic_usb','ipod_usb'):

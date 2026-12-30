@@ -22,7 +22,7 @@ class PartialCdjExportTests(unittest.TestCase):
         case.extra_track('18')
         case.playlist.keys=['17','18','17']
 
-    def cancel_after_ready(self, plan, *, reason=CancellationReason.USER_CANCEL, first_id='17'):
+    def cancel_after_ready(self, plan, *, reason=CancellationReason.USER_CANCEL, first_id='17', destination_failed=lambda:False):
         event=CancellationEvent()
         # Audio and its analysis/artwork must all finish before a song qualifies.
         from soundbox.cdj_incremental import referenced_files
@@ -36,7 +36,7 @@ class PartialCdjExportTests(unittest.TestCase):
         with operation_scope(event), mock.patch('soundbox.cdj_source.capture_metadata',
                 side_effect=AssertionError('Partial finalization reread source metadata')):
             with self.assertRaises(OperationCancelled) as caught:
-                tx.commit(plan,on_progress=completed)
+                tx.commit(plan, on_progress=completed, destination_failed=destination_failed)
         return caught.exception
 
     def partially_copied_playlist(self):
@@ -158,6 +158,56 @@ class PartialCdjExportTests(unittest.TestCase):
         other=next(row for row in native.playlists if row.title=='Other')
         self.assertEqual(len(other.entries),1)
         self.assertEqual({song.source_id for song in native.songs},{'17','18'})
+
+    def test_addition_failure_during_partial_asset_readback(self):
+        self._interrupt_partial('asset')
+
+    def test_addition_failure_during_partial_publication(self):
+        self._interrupt_partial('publication')
+
+    def test_addition_failure_during_partial_catalog_readback(self):
+        self._interrupt_partial('catalog')
+
+    def _interrupt_partial(self, stage):
+        from threading import Event
+
+        plan = self.case.selected([self.case.playlist])
+        failed = Event()
+        verify = tx._verify_published
+        copy = tx.CdjSession.atomic_copy
+
+        def readback(session, relative, expected):
+            result = verify(session, relative, expected)
+            if stage == 'catalog' and relative == tx.DATABASE_FILES[-1]:
+                failed.set()
+            if stage == 'asset' and relative.startswith('Contents/'):
+                failed.set()
+            return result
+
+        def publish(session, source, destination, **kwargs):
+            result = copy(session, source, destination, **kwargs)
+            if stage == 'publication' and destination == self.case.target / tx.DATABASE_FILES[0]:
+                failed.set()
+            return result
+
+        with (
+            mock.patch.object(tx, '_verify_published', side_effect=readback),
+            mock.patch.object(tx.CdjSession, 'atomic_copy', publish),
+            mock.patch.object(tx, 'recover', wraps=tx.recover) as recovery,
+        ):
+            result = self.cancel_after_ready(plan, destination_failed=failed.is_set)
+        self.assertTrue(failed.is_set())
+        self.assertNotIsInstance(result, PartialExportCommitted)
+        # Only the initial Cancel may recover, before narrowing the selection.
+        self.assertEqual(recovery.call_count, 1)
+        self.assertFalse((self.case.target / tx.MANIFEST).exists())
+        if stage == 'asset':
+            # Reused audio is checked before the partial transaction starts.
+            self.assertFalse((self.case.target / tx.JOURNAL).exists())
+            self.assertTrue((self.case.target / '.soundbox-cdj/reusable.json').is_file())
+        else:
+            self.assertEqual(result.recovery_status, 'recovery required')
+            self.assertTrue((self.case.target / tx.JOURNAL).is_file())
 
     def test_partial_manifest_failure_restores_previous_catalogs(self):
         case=self.case

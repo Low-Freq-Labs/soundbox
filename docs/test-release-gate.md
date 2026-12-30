@@ -91,12 +91,20 @@ phase/worker logs retain failures. New runs invalidate earlier success before wo
 
 `--verify` runs no tests. It checks that complete passing evidence still matches
 software, environment, native binaries, protected fixtures and actual execution
-reports. Prose-only changes under `docs/`, folder READMEs or CONTRIBUTING receive
+reports. Each phase uses the same parsed report for its digest and execution
+checks. Prose-only changes under `docs/`, folder READMEs or CONTRIBUTING receive
 a fresh layout/link check and update the current documentation receipt, retaining
 the unchanged software's test evidence. Executable Markdown, symlinks, agent
 instructions, tests, policies, workflow configuration and all other software
 inputs require a complete fresh gate. This avoids repeating thousands of runtime
 checks after writing handoff notes without hiding a changed test/program input.
+
+When a native cadence assertion fails, the test keeps the original timing-only
+`frames.csv` and `window.json` under a private `build/check/cadence-*` directory.
+Match the run and case with the native report and receipt. The window records
+monotonic bounds and the measured count, FPS and maximum gap in milliseconds.
+The CSV includes warmup and trailing frames. Target times and actual presentation
+times can cross different window edges. Keep these files local.
 
 ## Oracles and fixtures
 
@@ -152,7 +160,9 @@ APFS fallback or skip replaces required filesystem evidence.
 
 ## Protected offline inputs
 
-Use `.venv`, Python 3.14 and pinned `requirements.txt`. Package metadata verifies
+Release, receipt verification and packaging require Python 3.14.10 in `.venv`
+before creating outputs. Follow [setup](getting-started.md) to rebuild it with
+the pinned requirements. Portable PR checks remain separate. Package metadata verifies
 installed pins/dependencies; pip need not be installed. Native checks need Apple
 Silicon macOS 14+, Apple build tools, CMake, pinned Rust 1.99, FFmpeg/ffprobe and
 configured fixture encoders. Cocoa needs a logged-in GUI session. Unavailable

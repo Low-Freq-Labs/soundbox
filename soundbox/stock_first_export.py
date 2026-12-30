@@ -12,7 +12,7 @@ import stat
 import struct
 
 from .device_readiness import stock_filesystem_supported
-from .device_staging import new_file_output
+from .device_staging import destination_io, new_file_output
 from .stock_ipod_capture import MissingStockDatabase, StockIpodNativeCapture, capture_stock_ipod_native
 from .stock_ipod_signing import StockSigningContext, normalize_firewire_guid, sign_stock_database
 
@@ -143,12 +143,15 @@ class FirstStockExport:
             _require(revalidate is not None)
         with new_file_output(path, session.parent_fd, revalidate or session.revalidate) as publication:
             publication.output.write(self.native.database)
-            _require(_empty_layout(root, self.guid, dual=self.dual, staging=publication.temporary,
-                                   recovery=recovery) == self.folders)
+            with destination_io(path, 'identity'):
+                _require(_empty_layout(root, self.guid, dual=self.dual, staging=publication.temporary,
+                                       recovery=recovery) == self.folders)
             publication.publish()
-            os.fsync(publication.parent)
-            actual = capture_stock_ipod_native(root, include_artwork=True)
-            _require(actual == self.native)
+            with destination_io(path, 'directory_flush'):
+                os.fsync(publication.parent)
+            with destination_io(path, 'readback'):
+                actual = capture_stock_ipod_native(root, include_artwork=True)
+                _require(actual == self.native)
             publication.accept()
 
 
@@ -239,12 +242,13 @@ def publish_first_artwork(session, relative: Path, chunks, expected: str, entiti
             checkpoint()
             publication.output.write(chunk)
         publication.publish()
-        publication.output.seek(0)
-        _require(hashlib.file_digest(publication.output, 'sha256').hexdigest() == expected)
-        entity = stock_delete.capture(session, relative)
-        if entity is None:
-            raise RuntimeError('New artwork disappeared before verification')
-        publication.require_current()
-        stock_delete.verify(session, entity)
+        with destination_io(relative, 'readback'):
+            publication.output.seek(0)
+            _require(hashlib.file_digest(publication.output, 'sha256').hexdigest() == expected)
+            entity = stock_delete.capture(session, relative)
+            if entity is None:
+                raise RuntimeError('New artwork disappeared before verification')
+            publication.require_current()
+            stock_delete.verify(session, entity)
         publication.accept()
         entities[relative] = entity

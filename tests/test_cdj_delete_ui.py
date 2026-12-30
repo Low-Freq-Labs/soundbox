@@ -82,6 +82,37 @@ class CdjDeleteUI(unittest.TestCase):
         worker=host.started[-1][0];self.workers.append(worker)
         worker.run();worker.finished.emit();return worker
 
+    def test_delete_destination_failure_blocks_follow_on_operations(self):
+        import errno
+        from soundbox.device_staging import DestinationWriteError
+        host = self.host()
+        self.commit.side_effect = DestinationWriteError(errno.EIO, 'offline')
+        host._begin_cdj_delete(host.dev, ['11'])
+        for _ in range(3):
+            self.deliver(host)
+        self.commit.assert_called_once()
+        self.reader.assert_called_once()
+        self.assertEqual(host._cdj_write_failures[host.dev], host._device_coordinator.mounts[host.dev])
+        host._begin_cdj_delete(host.dev, ['11'])
+        host._recover_cdj(host.dev)
+        self.assertEqual(len(host.started), 3)
+        self.assertNotIn(host.dev, host._usb_view_requests)
+
+    def test_late_failure_cannot_suspend_replacement_at_same_path(self):
+        import errno
+        from desktop.cdj import suspend_cdj_failure
+        from soundbox.device_operations import DeviceSessionIdentity
+        from soundbox.device_staging import DestinationWriteError
+        host = self.host()
+        previous = host._device_coordinator.mounts[host.dev]
+        replacement = DeviceSessionIdentity(host.dev, previous.mount_token)
+        host._device_coordinator.mounts[host.dev] = replacement
+        suspend_cdj_failure(host, previous, DestinationWriteError(errno.EIO, 'old attachment'))
+        suspend_cdj_failure(host, replacement, OSError(errno.EIO, 'source error'))
+        host._begin_cdj_delete(host.dev, ['11'])
+        self.assertEqual(len(host.started), 1)
+        self.workers.append(host.started[0][0])
+
     def test_generic_usb_read_fresh_confirm_once_then_plan_and_commit_captured_delete(self):
         for role in ('generic_usb','ipod_usb'):
             with self.subTest(role=role):

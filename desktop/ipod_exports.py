@@ -629,7 +629,18 @@ class IpodTarget(QWidget):
                 self._retain_native_result(result)
         self.manager.changed(self)
 
+    def _suspend_failed_attachment(self, dev):
+        if dev == self.path and self.current():
+            # Remember the exact attachment. Eject and unrelated devices stay
+            # available, and a fresh mount must acquire its own identity.
+            self.host.__dict__.setdefault('_ipod_write_failures', {})[dev] = self.identity
+            self._stock_view_pending.pop(dev, None)
+            self._discard_stock_view_callbacks(dev, 'Reconnect the iPod after the write failure before refreshing.')
+            self.requests.clear()
+
     def _retain_native_result(self, result):
+        if getattr(result, 'device_write_interrupted', False):
+            self._suspend_failed_attachment(self.path)
         self.result = result
         if not isinstance(result, Exception):
             outcome = adapter_result(DeviceCommand(self.identity, 'commit', domain='ipod'), result)
@@ -647,13 +658,6 @@ class IpodTarget(QWidget):
 
     def _on_dual_ipod_commit(self, dev, result, *args, **kwargs):
         from .app import MainWindow
-        if getattr(result, 'device_write_interrupted', False) and self.current():
-            # Remember the exact attachment. Eject and unrelated devices stay
-            # available, and a fresh mount must acquire its own identity.
-            self.host.__dict__.setdefault('_ipod_write_failures', {})[dev] = self.identity
-            self._stock_view_pending.pop(dev, None)
-            self._discard_stock_view_callbacks(dev, 'Reconnect the iPod after the write failure before refreshing.')
-            self.requests.clear()
         self._retain_native_result(result)
         callback = lambda: MainWindow._on_dual_ipod_commit(self, dev, result, *args, **kwargs)
         if self.native_session is None or not self.native_session.committed(result, callback):
@@ -661,6 +665,10 @@ class IpodTarget(QWidget):
 
     def _on_export_done(self, result):
         from .app import MainWindow
+        if isinstance(result, list):
+            for dev, report in result:
+                if getattr(report, 'device_write_interrupted', False):
+                    self._suspend_failed_attachment(dev)
         self.result = result
         self._device_coordinator.last_result = adapter_result(
             DeviceCommand(self.identity, 'export', domain='ipod'), result)

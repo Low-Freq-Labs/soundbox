@@ -134,13 +134,13 @@ class ExportCancelIO(unittest.TestCase):
                         bind_coordinator=cancellation!='worker-unbound')
                     copies = []
                     readers = []
-                    def held_copy(source, output):
+                    def held_copy(source, output, **kwargs):
                         copies.append(source.name)
                         if len(copies) == 2:
                             reader = _HeldReader(source, self.entered, self.release)
                             readers.append(reader)
-                            return copy_stream(reader, output)
-                        return copy_stream(source, output)
+                            return copy_stream(reader, output, **kwargs)
+                        return copy_stream(source, output, **kwargs)
                     with mock.patch.object(sync, 'copy_stream', side_effect=held_copy):
                         worker.start()
                         try:

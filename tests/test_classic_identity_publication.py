@@ -208,6 +208,11 @@ class ClassicIdentityPublication(unittest.TestCase):
             tree = pages.detail_trees['Identity']
             rows = {tree.topLevelItem(i).text(0): tree.topLevelItem(i).text(1)
                     for i in range(tree.topLevelItemCount())}
+            self.assertEqual(tuple(pages.overview.device.rows), (
+                'Model', 'iPod firmware', 'DAC / codec', 'Serial number'))
+            self.assertEqual(tuple(rows), (
+                'Name', 'Family', 'Generation', 'Model', 'iPod firmware', 'DAC / codec',
+                'Serial number', 'Connection', 'Library persistent ID', 'Volume UUID'))
             self.assertEqual(rows['Model'], 'MC297')
             self.assertEqual(rows['Family'], 'iPod Classic')
             self.assertEqual(rows['Serial number'], '8K1134H59ZU')

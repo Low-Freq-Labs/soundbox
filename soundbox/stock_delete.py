@@ -1,27 +1,28 @@
-"""Metadata-only entity guards for explicitly confirmed native iPod deletion.
+"""File identity guards for device copy custody and confirmed removal.
 
 These primitives prove current file entities; callers independently admit their
-retirement. Native deletion requires its indexed selection. Playlist-name
-migration separately requires exact manifest ownership and text-byte proof.
+retirement. Native deletion requires its indexed selection. Rockbox playlist
+retirement separately requires exact manifest ownership and text-byte proof.
 No audio payload is read here.
 """
 from __future__ import annotations
 
 from collections.abc import Callable
-import ctypes
 from dataclasses import dataclass
-from functools import lru_cache
 import os
 from pathlib import Path
 import stat
-import sys
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 import unicodedata
 
-from .device_staging import _owned
+from .device_staging import (
+    PublicationOwnershipLost, _owned, claim_descriptor, claim_epoch as _epoch, destination_io, destination_write_failed,
+    unlink_unchanged_claim,
+    exclusive_rename as _exclusive_move,
+)
 
 if TYPE_CHECKING:
-    from .sync import DeviceSession
+    from .sync import DeviceSession, VerifiedCopyReceipt
 
 
 class IndexedDeleteError(RuntimeError):
@@ -30,11 +31,6 @@ class IndexedDeleteError(RuntimeError):
 
 def path_key(value: str | Path) -> str:
     return unicodedata.normalize('NFD', str(value).replace('\\', '/')).casefold()
-
-
-def _epoch(info: os.stat_result) -> tuple[int, ...]:
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-            info.st_ctime_ns, info.st_mode, info.st_nlink)
 
 
 def _regular(info: os.stat_result, device: int) -> bool:
@@ -69,27 +65,22 @@ def capture(session: DeviceSession, relative: Path, *,
         return None
 
 
+def capture_verified_copy(session: DeviceSession, relative: Path, receipt: VerifiedCopyReceipt,
+                          *, size: int, sha256: str) -> IndexedFile:
+    """Establish cleanup custody while the original verified descriptor is live."""
+    destination = session.target / relative
+    with destination_io(destination, 'identity'):
+        item = capture(session, relative)
+        receipt.require_current(session, destination, size=size, sha256=sha256)
+        if item is None:
+            raise PublicationOwnershipLost('Verified new media disappeared before ownership capture')
+        return item
+
+
 def verify(session: DeviceSession, item: IndexedFile) -> None:
     current = capture(session, item.relative_path, dbids=item.dbids)
     if current != item:
         raise IndexedDeleteError(f'Indexed file changed after confirmation: {item.relative_path}')
-
-
-@lru_cache(maxsize=1)
-def _rename_call() -> Callable[[int, bytes, int, bytes, int], int]:
-    if sys.platform != 'darwin':
-        raise OSError('Native indexed deletion requires macOS exclusive rename')
-    call = ctypes.CDLL(None, use_errno=True).renameatx_np
-    call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
-                     ctypes.c_char_p, ctypes.c_uint]
-    call.restype = ctypes.c_int
-    return cast(Callable[[int, bytes, int, bytes, int], int], call)
-
-
-def _exclusive_move(parent: int, name: str, target_parent: int, target_name: str) -> None:
-    if _rename_call()(parent, os.fsencode(name), target_parent, os.fsencode(target_name), 4):
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code), name)
 
 
 def retire(session: DeviceSession, item: IndexedFile, claim: Path, *,
@@ -106,7 +97,7 @@ def retire(session: DeviceSession, item: IndexedFile, claim: Path, *,
         if (parent_info.st_dev, parent_info.st_ino) != item.parent_identity:
             raise IndexedDeleteError(f'Indexed parent changed: {item.relative_path}')
         handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        try:
+        with claim_descriptor(handle):
             info = os.fstat(handle)
             if not _regular(info, session.mount_identity[0]) or _epoch(info) != item.epoch:
                 raise IndexedDeleteError(f'Indexed file changed before cleanup: {item.relative_path}')
@@ -114,29 +105,34 @@ def retire(session: DeviceSession, item: IndexedFile, claim: Path, *,
                 session.revalidate()
                 _exclusive_move(parent, name, holding, claim_name)
                 try:
-                    moved = os.fstat(handle)
-                    if (not _owned(holding, claim_name, handle)
-                            or moved.st_size != info.st_size
-                            or moved.st_mtime_ns != info.st_mtime_ns
-                            or moved.st_mode != info.st_mode):
-                        raise IndexedDeleteError(f'Indexed file was replaced during cleanup: {item.relative_path}')
-                    if before_unlink is not None:
-                        before_unlink()
+                    with destination_io(item.relative_path, 'retirement'):
+                        moved = os.fstat(handle)
                         if (not _owned(holding, claim_name, handle)
-                                or _epoch(os.fstat(handle)) != _epoch(moved)):
-                            raise IndexedDeleteError(f'Claimed file changed during cleanup admission: {item.relative_path}')
-                    with session.parent_fd(item.relative_path) as (current, _):
-                        current_info = os.fstat(current)
-                        if (current_info.st_dev, current_info.st_ino) != item.parent_identity:
-                            raise IndexedDeleteError(f'Indexed parent changed during cleanup: {item.relative_path}')
-                    session.revalidate()
-                    os.unlink(claim_name, dir_fd=holding)
+                                or moved.st_size != info.st_size
+                                or moved.st_mtime_ns != info.st_mtime_ns
+                                or moved.st_mode != info.st_mode):
+                            raise IndexedDeleteError(f'Indexed file was replaced during cleanup: {item.relative_path}')
+                        if before_unlink is not None:
+                            before_unlink()
+                            if (not _owned(holding, claim_name, handle)
+                                    or _epoch(os.fstat(handle)) != _epoch(moved)):
+                                raise IndexedDeleteError(f'Claimed file changed during cleanup admission: {item.relative_path}')
+                        with session.parent_fd(item.relative_path) as (current, _):
+                            current_info = os.fstat(current)
+                            if (current_info.st_dev, current_info.st_ino) != item.parent_identity:
+                                raise IndexedDeleteError(f'Indexed parent changed during cleanup: {item.relative_path}')
+                        session.revalidate()
+                        if unlink_unchanged_claim(holding, claim_name, handle, moved):
+                            return
                 except Exception as error:
+                    if destination_write_failed(error):
+                        raise
                     try:
-                        _exclusive_move(holding, claim_name, parent, name)
+                        with destination_io(item.relative_path, 'restore'):
+                            _exclusive_move(holding, claim_name, parent, name)
                     except OSError as restore_error:
                         raise IndexedDeleteError(
-                            f'{error}; claimed file retained at {claim}: {restore_error}') from error
+                            f'{error}; claimed file retained at {claim}: {restore_error}') from restore_error
                     raise
-        finally:
-            os.close(handle)
+                # A later replacement has no authority to take the original name.
+                raise IndexedDeleteError(f'Claim changed during final cleanup. Evidence retained at {claim}')

@@ -15,12 +15,13 @@ from soundbox.cdj_usb import DISPLAY_FIELDS
 from soundbox.device_operations import adapter_result
 from soundbox.export_snapshot import source_paths
 from soundbox.operation_control import OperationCancelled
-from .cdj import CdjWorker,_format_paths_owned
+from .cdj import CdjWorker, cdj_suspended, suspend_cdj_failure, _format_paths_owned
 from .devices import device_facts,device_target_profile
 from .source_intent_admission import SourceIntentAdmission,SourceQueueAcknowledgement
 from .usb_device_view import UsbDevicePages,UsbSnapshot
 
 QUEUE='usb_settings_edits'
+_WAITING_FOR_LIBRARY = 'USB settings are waiting for a failed save in another library.'
 _KEYS={'operation_id','device','role','uuid','token','mount_epoch','source','source_kind',
        'library_id','repository_generation','changes','error'}
 
@@ -66,6 +67,52 @@ def _merge(before,after):
     return result
 
 
+def _settings_owner(job):
+    return job['uuid'], job['role'], (job['source'], job['source_kind'], job['library_id'])
+
+
+def _volume_heads(queue):
+    """Generation counters reset on restart. Only FIFO position establishes recency."""
+    heads = {}
+    fenced = set()
+    for index, job in enumerate(queue):
+        volume = job['uuid']
+        if volume in fenced:
+            continue
+        head = queue[heads.setdefault(volume, index)]
+        if _settings_owner(head) != _settings_owner(job):
+            # A different library cannot supersede this library's edits.
+            fenced.add(volume)
+        elif head['repository_generation'] != job['repository_generation']:
+            heads[volume] = index
+    return heads
+
+
+def _remaining_changes(previous, verified):
+    """Subtract verified leaves only. Ordered lists are one preference."""
+    remaining = {}
+    for key, value in previous.items():
+        if key not in verified:
+            remaining[key] = value
+        elif isinstance(value, dict):
+            fields = _remaining_changes(value, verified[key])
+            if fields:
+                remaining[key] = fields
+    return remaining
+
+
+def _acknowledged_prefix(prefix, owner, verified):
+    retained = []
+    for row in prefix:
+        if not row['error'] or _settings_owner(row) != owner:
+            retained.append(row)
+            continue
+        changes = _remaining_changes(row['changes'], verified)
+        if changes:
+            retained.append({**row, 'changes': validate_changes(changes)})
+    return retained
+
+
 def _verified(snapshot,job,changes):
     if (not isinstance(snapshot,UsbSnapshot) or snapshot.error or snapshot.notice or snapshot.native is None
             or str(snapshot.target)!=job['device'] or snapshot.mount_token!=job['token']
@@ -98,6 +145,7 @@ class UsbSettingsController(QObject):
         self.facts=facts_factory or (lambda dev:device_facts(dev,cached_only=True))
         self.closing=False;self._captures={};self._completed=None;self._active=None
         self._not_before=0.0
+        self._renewing = None
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.timeout.connect(self.pump)
         self.admission=SourceIntentAdmission(self,QUEUE,self._admission_changed,current_owner=self._owner)
         self.ack=SourceQueueAcknowledgement(self,QUEUE)
@@ -141,7 +189,9 @@ class UsbSettingsController(QObject):
             queue=self.window.settings.get(QUEUE,[])
             if type(queue) is not list or len(queue)+len(self.admission.staged)>256:raise ValueError()
             seen=set()
-            for job in self.pending:
+            # Admission.rows overlays transient storage errors for display.
+            # Only the saved and staged jobs are durable queue candidates.
+            for job in (*queue, *self.admission.staged):
                 if type(job) is not dict or set(job)!=_KEYS:raise ValueError()
                 for key in ('operation_id','device','role','uuid','mount_epoch','source','source_kind','library_id','error'):
                     if type(job[key]) is not str or len(job[key])>4096:raise ValueError()
@@ -180,6 +230,8 @@ class UsbSettingsController(QObject):
         w=self.window
         try:
             mount=w._device_coordinator.mounts.get(job['device'])
+            if mount is None or cdj_suspended(w, job['device']):
+                return False
             profile=device_target_profile(w._device_profiles.get(job['device']),'' if job['role']=='generic_usb' else job['role'])
             facts=self.facts(job['device'])
             active=w._device_coordinator.state_for(getattr(w,'_usb_settings_worker',None))
@@ -218,19 +270,56 @@ class UsbSettingsController(QObject):
         self._not_before=monotonic()+.25
         self.admission.pump();self._actions_changed();self.schedule();return True
 
+    def _present_local_error(self):
+        # A page switch can hide the original local failure while its exact
+        # acknowledgement or admission still owns the queue.
+        if self.ack.error:
+            if self._completed is not None:
+                jobs = self._completed[0]
+                message = 'USB settings acknowledgement needs retry — '
+            else:
+                jobs = [self._renewing] if self._renewing is not None else []
+                message = 'USB retry NOT saved — '
+            message += self.ack.error
+        elif self.admission.error:
+            jobs = self.admission.staged
+            message = 'USB setting NOT saved — ' + self.admission.error
+        else:
+            return
+        self._present_scoped_error(jobs, message)
+
+    def _present_scoped_error(self, jobs, message):
+        pages = vars(self.window).get('usb_device_pages')
+        if isinstance(pages, UsbDevicePages) and pages._unadmitted_settings:
+            return
+        binding = self._visible_binding()
+        if not isinstance(binding, tuple) or len(binding) != 2 or not isinstance(binding[0], UsbSnapshot):
+            return
+        snapshot, role = binding
+        visible = [row for row in jobs if row['uuid'] == snapshot.facts.volume_uuid and row['role'] == role]
+        if visible:
+            if not any(self._current_scope(row) for row in visible):
+                message = _WAITING_FOR_LIBRARY
+            self._attention(message, binding)
+
     def _admission_changed(self,outcome):
-        if outcome=='failed':self._attention('USB setting NOT saved — '+self.admission.error,self._binding())
+        if outcome=='failed':self._present_local_error()
         else:self.schedule()
         self._actions_changed()
 
     def _actions_changed(self):
         self.window._update_device_action_state()
 
+    def _visible_binding(self):
+        pages = vars(self.window).get('usb_device_pages')
+        if isinstance(pages, UsbDevicePages):
+            return pages._settings_binding()
+        return getattr(pages, 'settings_binding', None)
+
     def _binding(self,job=None):
         job=job or (self.pending[0] if self.pending else None)
         if not isinstance(job,dict):return None
-        pages=vars(self.window).get('usb_device_pages')
-        current=getattr(pages,'settings_binding',None) if pages is not None else None
+        current = self._visible_binding()
         if (isinstance(current,tuple) and len(current)==2 and isinstance(current[0],UsbSnapshot)
                 and current[1]==job.get('role') and current[0].facts.volume_uuid==job.get('uuid')):
             # Attention can offer a fresh same-USB Retry after remount. This
@@ -247,7 +336,7 @@ class UsbSettingsController(QObject):
     def _attention(self,message,binding):
         pages=vars(self.window).get('usb_device_pages')
         if pages is None or not isinstance(binding,tuple) or len(binding)!=2:return
-        current=getattr(pages,'settings_binding',None)
+        current = self._visible_binding()
         if not isinstance(current,tuple) or len(current)!=2:return
         snapshot,role=binding;visible,visible_role=current
         if (not isinstance(snapshot,UsbSnapshot) or not isinstance(visible,UsbSnapshot)
@@ -262,9 +351,52 @@ class UsbSettingsController(QObject):
             delay=0 if self._completed is not None else max(0,round((self._not_before-monotonic())*1000))
             self.timer.start(delay)
 
+    def _current_scope(self, job):
+        scope = self._scope()
+        return (_settings_owner(job)[2] == scope[0]
+                and job['repository_generation'] == scope[2])
+
+    def _present_failure(self, queue, heads):
+        pages = vars(self.window).get('usb_device_pages')
+        if isinstance(pages, UsbDevicePages) and pages._unadmitted_settings:
+            return
+        binding = self._visible_binding()
+        if not isinstance(binding, tuple) or len(binding) != 2 or not isinstance(binding[0], UsbSnapshot):
+            return
+        snapshot, role = binding
+        volume = snapshot.facts.volume_uuid
+        start = heads.get(volume)
+        if start is None:
+            return
+        blocker = queue[start]
+        if not blocker['error']:
+            return
+        if blocker['role'] == role and self._current_scope(blocker):
+            self._attention(blocker['error'], binding)
+        elif any(row['uuid'] == volume and row['role'] == role and not row['error']
+                 and self._current_scope(row) for row in queue[start + 1:]):
+            # The waiting library cannot see or retry the other library's failure.
+            self._attention(_WAITING_FOR_LIBRARY, binding)
+        elif isinstance(pages, UsbDevicePages) and pages.settings_error.text():
+            self._attention('', binding)
+
+    def _next_job(self, queue, *, present=False):
+        heads = _volume_heads(queue)
+        if present:
+            self._present_failure(queue, heads)
+        for index, job in enumerate(queue):
+            active = heads[job['uuid']]
+            if index <= active and not job['error']:
+                # Unfinished predecessors must record failure before advancing.
+                return index, index < active
+        return len(queue), False
+
     def pump(self):
         w=self.window
-        if self.closing or not self._owner() or self._active or self.admission_pending:return
+        if self.closing or not self._owner() or self._active:return
+        if self.admission_pending:
+            self._present_local_error()
+            return
         error=self.queue_error()
         if error:
             pages=vars(w).get('usb_device_pages')
@@ -272,8 +404,15 @@ class UsbSettingsController(QObject):
         if self._completed is not None:
             self._acknowledge();return
         if not self.pending:return
-        queue=deepcopy(w.settings.get(QUEUE,[]));head=queue[0]
-        if head['error']:self._attention(head['error'],self._binding(head));return
+        queue = deepcopy(w.settings.get(QUEUE, []))
+        start, stale = self._next_job(queue, present=True)
+        if stale:
+            self._fail(queue[start:start + 1], 'USB mount or library session changed; use Retry on the original USB')
+            return
+        queue = queue[start:]
+        if not queue:
+            return
+        head = queue[0]
         captured=self._captures.get(head['operation_id'])
         if captured is None or not self._guard(head,captured):
             self._fail(queue[:1],'USB mount or library session changed; use Retry on the original USB');return
@@ -325,6 +464,7 @@ class UsbSettingsController(QObject):
         if active is None or active[0] is not worker:return
         _worker,batch,captured,changes=active;w=self.window
         result=worker.result;command=getattr(worker,'device_command',None)
+        suspend_cdj_failure(w, captured['mount'], result)
         if command is not None:w._device_coordinator.publish(worker,adapter_result(command,result))
         # The canonical ACK and cache publication occur only after this join.
         w._finish_worker('_usb_settings_worker',worker)
@@ -336,21 +476,31 @@ class UsbSettingsController(QObject):
         error=str(result) if isinstance(result,Exception) else ''
         if not error and (not self._guard(batch[0],captured) or not _verified(result,batch[0],changes)):
             error='USB settings completed in an older session; refresh and retry the original USB'
-        self._completed=(batch,None if error else result,error,captured)
+        self._completed = (batch, None if error else result, error, captured, changes)
         self.schedule()
 
     def _fail(self,batch,message):
         captured=self._captures.get(batch[0]['operation_id'])
-        self._completed=(batch,None,str(message)[:4096],captured)
+        self._completed = (batch, None, str(message), captured, {})
         self._acknowledge()
 
     def _acknowledge(self):
-        batch,result,error,captured=self._completed;w=self.window
+        batch, result, error, captured, changes = self._completed
+        w = self.window
+        # Only a joined, verified snapshot authorizes retirement. Exceptions
+        # from construction or startup can have an empty message.
+        if result is None:
+            error = error.strip()[:4096] or 'USB settings could not be saved'
         previous=deepcopy(w.settings.get(QUEUE,[]))
-        if previous[:len(batch)]!=batch:
+        start, _ = self._next_job(previous)
+        end = start + len(batch)
+        if previous[start:end] != batch:
             self._attention('USB settings queue changed; saved intentions need review',self._binding(batch[0]));return
-        if error:desired=[{**job,'error':error} for job in previous[:len(batch)]]+previous[len(batch):]
-        else:desired=previous[len(batch):]
+        retained = [{**job, 'error': error} for job in batch] if error else []
+        prefix = previous[:start]
+        if result is not None and prefix:
+            prefix = _acknowledged_prefix(prefix, _settings_owner(batch[0]), changes)
+        desired = prefix + retained + previous[end:]
         original_scope=self._scope()
         def current():
             # The joined worker already verified its original USB readback.
@@ -360,40 +510,65 @@ class UsbSettingsController(QObject):
         def committed():
             self._completed=None
             try:
-                if error:self._attention(error,self._binding(batch[0]))
+                if error:self._present_failure(desired, _volume_heads(desired))
                 else:
                     if captured is not None and self._guard(batch[0],captured):
                         w._usb_view_cache[batch[0]['device']]=result
                         role=getattr(w,'_current_device_role','') or 'generic_usb'
                         if getattr(w,'_current_device_path','')==batch[0]['device'] and role==batch[0]['role']:
                             w._present_usb_device(batch[0]['device'])
-                        self._attention('',(result,batch[0]['role']))
-                    for job in batch:self._captures.pop(job['operation_id'],None)
+                    self._attention('', self._binding(batch[0]))
+                    for job in previous[:end]:
+                        if _settings_owner(job) == _settings_owner(batch[0]):
+                            self._captures.pop(job['operation_id'], None)
             finally:self._actions_changed();self.schedule()
-        def failed(failure):self._attention('USB settings acknowledgement needs retry — '+str(failure),self._binding(batch[0]))
+        def failed(failure):
+            self._present_scoped_error(batch, 'USB settings acknowledgement needs retry — ' + str(failure))
         self.ack.start(previous,desired,committed,failed,current=current)
 
     def retry(self,binding):
-        if self.closing or self.queue_error() or not self.pending:return False
+        if self.closing or self.queue_error() or not self.pending or self._active:
+            return False
         captured=self._capture(binding)
         if captured is None:return False
-        head=self.pending[0];snapshot,role=binding;scope=captured['scope']
-        if (head['uuid']!=snapshot.facts.volume_uuid or head['role']!=role
-                or (head['source'],head['source_kind'],head['library_id'])!=scope[0]):return False
-        if self.ack.pending:return self.ack.retry()
-        if self.admission.pending:return self.admission.retry()
-        previous=deepcopy(self.window.settings.get(QUEUE,[]));head=previous[0]
+        snapshot, role = binding
+        volume = snapshot.facts.volume_uuid
+
+        def matches(job):
+            return (job['uuid'] == volume and job['role'] == role
+                    and self._current_scope(job))
+
+        # A joined result or renewal owns its local acknowledgement even
+        # when an unrelated volume has an earlier failed intention.
+        if self.ack.pending:
+            owner = self._completed[0][0] if self._completed is not None else self._renewing
+            return owner is not None and matches(owner) and self.ack.retry()
+        if self._completed is not None:
+            return False
+        if self.admission.pending:
+            return any(matches(row) for row in self.admission.rows) and self.admission.retry()
+
+        previous = deepcopy(self.window.settings.get(QUEUE, []))
+        start = _volume_heads(previous).get(volume)
+        if start is None or not matches(previous[start]):
+            return False
+        if any(row['uuid'] == volume and not row['error'] for row in previous[:start]):
+            return False
+        head = previous[start]
         renewed=[]
-        for job in previous:
-            if any(job[key]!=head[key] for key in ('uuid','role','source','source_kind','library_id')):break
+        for job in previous[start:]:
+            if not matches(job):break
             renewed.append({**job,'device':str(snapshot.target),'token':snapshot.mount_token,
-                 'mount_epoch':captured['mount'].mount_epoch,'repository_generation':scope[2],'error':''})
+                 'mount_epoch':captured['mount'].mount_epoch,'error':''})
         if not self._guard(renewed[0],captured,check_paths=False):return False
         def committed():
+            self._renewing = None
             for job in renewed:self._captures[job['operation_id']]=captured
-            self._completed=None;self._not_before=monotonic()+.25;self.schedule()
-        return self.ack.start(previous,[*renewed,*previous[len(renewed):]],committed,
-            lambda error:self._attention('USB retry NOT saved — '+str(error),binding))
+            self._not_before=monotonic()+.25;self.schedule()
+        self._renewing = head
+        desired = previous[:start] + renewed + previous[start + len(renewed):]
+        return self.ack.start(previous,desired,committed,
+            lambda error:self._present_scoped_error([head], 'USB retry NOT saved — ' + str(error)))
 
     def stop(self):
         self.closing=True;self.timer.stop();self.admission.stop();self.ack.stop()
