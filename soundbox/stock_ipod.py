@@ -116,7 +116,7 @@ from .stock_ipod_format import StockWriteFormat, inspect_stock_write_format, sto
 from .stock_ipod_signing import verified_stock_signing_context, sign_stock_database
 from .stock_ipod_native_preserve import preserve_native_catalog
 from .stock_ithmb_transaction import hash_existing_segment, require_file_baseline, publish_new_segments
-from .sync import DeviceSession, VerifiedCopyReceipt, assert_target_safe
+from .sync import DeviceSession, VerifiedCopyReceipt, _destination_payload, assert_target_safe
 from .device_staging import (PublicationOwnershipLost, claim_descriptor, destination_io,
                              destination_write_failed, new_file_output)
 from .device_plan_selection import StockContentIndex
@@ -3938,6 +3938,16 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
                 f"Managed media changed after dry-run: {delete_item.relative_path}")
         preflight.advance(label=str(delete_item.relative_path))
     before_by_path = {item.relative_path: item for item in plan.artwork_before}
+    # The outer composite transaction already stages artwork it will remove.
+    # Keep the inner copy if Cancel could publish a partial selection.
+    outer_artwork: dict[Path, stock_delete.IndexedFile] = {}
+    if (plan.defer_cleanup and plan.final_track_count == 0
+            and not plan.source_device_dbids and plan.rendered_artwork is None):
+        for relative in plan.artwork_delete_paths:
+            entity = stock_delete.capture(session, relative)
+            if entity is None:
+                raise StockIpodError(f"Missing managed artwork: {relative}")
+            outer_artwork[relative] = entity
     for relative in plan.artwork_delete_paths:
         before = before_by_path.get(relative)
         live = session.guard(relative)
@@ -4016,7 +4026,8 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
     recovery_bytes = len(original_database) + len(plan.rendered_database)
     if plan.first_export is not None:
         recovery_bytes += len(original_database)
-    recovery_bytes += sum(item.size for item in plan.artwork_before)
+    recovery_bytes += sum(item.size for item in plan.artwork_before
+                          if item.relative_path not in outer_artwork)
     if not plan.dual_boot:
         recovery_bytes += sum(item.size_before for item in plan.rewrites)
     if original_play_counts is not None:
@@ -4045,6 +4056,12 @@ def _commit_stock_ipod_sync(plan, on_track_committed, *, song_progress,
         payload_paths.append(recovery / 'Play Counts.before')
     for artwork_item in plan.artwork_before:
         source = session.guard(artwork_item.relative_path)
+        if artwork_item.relative_path in outer_artwork:
+            _, matches = _destination_payload(source, artwork_item.size, artwork_item.sha256)
+            if not matches:
+                raise StockIpodError(f"Managed artwork changed during staging: {source}")
+            stock_delete.verify(session, outer_artwork[artwork_item.relative_path])
+            continue
         destination = recovery / "artwork" / (
             artwork_item.relative_path.name + ".before")
         session.atomic_copy(source, session.guard(destination), expected_sha256=artwork_item.sha256)

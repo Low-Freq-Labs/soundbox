@@ -2568,7 +2568,7 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertFalse(shadow.artwork)
         self.assertIsNone(engine.device_drift(self.library, self.ipod))
 
-    def test_composite_sync_to_zero_removes_shared_media_and_stock_artwork(self):
+    def _plan_sync_to_zero(self):
         capabilities = capabilities_for_family_gen("iPod Video", "5.5th Gen")
         self.assertIsNotNone(capabilities)
         existing_media = self.ipod / "iPod_Control/Music/F00/AAAA.wav"
@@ -2618,6 +2618,55 @@ class DualIpodSyncTests(unittest.TestCase):
             usb_family='iPod Video',
         )
 
+        return plan, managed_media
+
+    def test_composite_sync_to_zero_stops_on_late_artwork_change(self):
+        plan, media = self._plan_sync_to_zero()
+        artwork = plan.target / plan.stock.artwork_delete_paths[0]
+        before = {path: _hash(path) for path in media + [
+            plan.target / "iPod_Control/iTunes/iTunesDB",
+            plan.target / ".soundbox/manifest.json",
+        ]}
+        replacement = b"x" * artwork.stat().st_size
+        write = DeviceSession.atomic_write
+
+        def replace_artwork(session, destination, data, **kwargs):
+            result = write(session, destination, data, **kwargs)
+            if Path(destination).name == "iTunesDB.before":
+                artwork.write_bytes(replacement)
+            return result
+
+        with mock.patch.object(DeviceSession, "atomic_write", replace_artwork):
+            with self.assertRaisesRegex(stock_ipod.StockIpodError, "Managed artwork changed"):
+                commit_dual_ipod_sync(plan)
+        self.assertEqual(artwork.read_bytes(), replacement)
+        for path, expected in before.items():
+            self.assertEqual(_hash(path), expected, path)
+
+    def test_composite_sync_to_zero_restores_artwork_on_manifest_failure(self):
+        plan, media = self._plan_sync_to_zero()
+        artwork = [plan.target / path for path in plan.stock.artwork_delete_paths]
+        self.assertEqual(len(artwork), 3)
+        before = {path: _hash(path) for path in artwork + media + [
+            plan.target / "iPod_Control/iTunes/iTunesDB",
+            plan.target / ".soundbox/manifest.json",
+        ]}
+        write = DeviceSession.atomic_write
+
+        def fail_manifest(session, destination, data, **kwargs):
+            if Path(destination).name == "manifest.json":
+                self.assertTrue(all(not path.exists() for path in artwork))
+                raise OSError("injected manifest failure")
+            return write(session, destination, data, **kwargs)
+
+        with mock.patch.object(DeviceSession, "atomic_write", fail_manifest):
+            with self.assertRaisesRegex(OSError, "injected manifest failure"):
+                commit_dual_ipod_sync(plan)
+        for path, expected in before.items():
+            self.assertEqual(_hash(path), expected, path)
+
+    def test_composite_sync_to_zero_removes_shared_media_and_stock_artwork(self):
+        plan, managed_media = self._plan_sync_to_zero()
         self.assertEqual(plan.stock.removed_track_count, 1)
         self.assertEqual(plan.stock.final_track_count, 0)
         self.assertEqual(len(plan.stock.media_deletes), 1)
@@ -2628,12 +2677,23 @@ class DualIpodSyncTests(unittest.TestCase):
             item.kind == "stock-artwork" for item in plan.file_deletes), 3)
         progress = []
         self.assertEqual(plan.progress_total, 2)
-        result = commit_dual_ipod_sync(
-            plan,
-            on_progress=lambda done, total, _label: progress.append(
-                (done, total)),
-        )
+        artwork_paths = {plan.target / path for path in plan.stock.artwork_delete_paths}
+        staged = []
+        copy = DeviceSession.atomic_copy
 
+        def observe_copy(session, source, destination, **kwargs):
+            if source in artwork_paths:
+                staged.append(source)
+            return copy(session, source, destination, **kwargs)
+
+        with mock.patch.object(DeviceSession, "atomic_copy", observe_copy):
+            result = commit_dual_ipod_sync(
+                plan,
+                on_progress=lambda done, total, _label: progress.append(
+                    (done, total)),
+            )
+
+        self.assertCountEqual(staged, artwork_paths)
         self.assertEqual(get_ipod_tracks(read_ipod(self.ipod)), [])
         self.assertEqual(progress, [(0, 2), (1, 2), (2, 2)])
         self.assertTrue(all(not path.exists() for path in managed_media))
