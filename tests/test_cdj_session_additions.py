@@ -36,6 +36,9 @@ class ExpandableCdjController(unittest.TestCase):
         case.lib.source_playlist_catalog={'nodes':[dict(ID=row.pid,UUID='uuid-'+row.pid,rb_local_deleted=0)
             for row in case.lib.playlists]}
         self.host=host=LaneHost(case.root);host.lib=case.lib
+        case.lib.source = str(case.root / 'db' / 'master.db')
+        host.tag_controller.data_root = case.root / 'state'
+        host.tag_controller.data_root.mkdir(exist_ok=True)
         host.titles={};host.overrides={};host.art_cache=None;host._exporting=False
         host._current_device_path=str(case.target);host._current_device_role='generic_usb'
         host._data_file=case.root/'state'/'library.json';host._flash_status=lambda *_:None

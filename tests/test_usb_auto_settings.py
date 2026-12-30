@@ -310,6 +310,12 @@ class UsbAutoSettings(unittest.TestCase):
         self.assertEqual(read_state(self.window._state_repository.path)['settings'][QUEUE], [old])
 
     def test_restored_ack_preserves_unverified_nested_fields_and_other_volumes(self):
+        self._nested_ack(tempo="wide")
+
+    def test_incomplete_native_profile_readback_retains_both_intentions(self):
+        self._nested_ack(tempo="six")
+
+    def _nested_ack(self, *, tempo):
         from soundbox import my_settings
         profile = {'MYSETTING.DAT': {'tempo_range': 'six', 'auto_cue': 'on'}}
         prior = {'colors': {'1': 'Old', '2': 'Keep'}, 'my_settings': profile, 'categories': [1, 2]}
@@ -320,18 +326,46 @@ class UsbAutoSettings(unittest.TestCase):
         controller = self._reload_settings(1)
         changes = {'colors': {'1': 'Latest'}, 'categories': [2, 1],
                    'my_settings': {'MYSETTING.DAT': {'tempo_range': 'wide'}}}
-        files = tuple(my_settings.new_files(changes['my_settings']).items())
-        preferences = {'colors': [(1, 'Latest'), (2, 'Keep')],
-                       'categories': [('A', 1, None, 2, True), ('B', 2, None, 1, True)]}
+        files = tuple(my_settings.new_files(profile).items())
+        preferences = {'colors': [(1, 'Old'), (2, 'Keep')],
+                       'categories': [('A', 1, None, 1, True), ('B', 2, None, 2, True)]}
         snapshot, role = self.binding
         native = replace(snapshot.native, files=files, preferences=preferences)
         updated = replace(snapshot, native=native)
         self.window._usb_view_cache[str(snapshot.target)] = updated
-        self.assertTrue(controller.enqueue((updated, role), changes))
-        self.wait(lambda: self.written and self.settled() and len(controller.pending) == 2)
+        controller.factory = controller._operation
+        self.window._data_file = self.root / 'state/library.json'
+        observed = {'MYSETTING.DAT': {'tempo_range': tempo, 'auto_cue': 'on'}}
+        readback = replace(snapshot, native=replace(
+            snapshot.native, files=tuple(my_settings.new_files(observed).items()),
+            preferences={'colors': [(1, 'Latest'), (2, 'Keep')],
+                         'categories': [('A', 1, None, 2, True), ('B', 2, None, 1, True)]}))
+        with (
+            mock.patch('soundbox.cdj_export.plan_settings') as plan,
+            mock.patch('soundbox.cdj_transaction.commit') as commit,
+            mock.patch('desktop.usb_device_view.read_native_usb_snapshot', return_value=readback) as read,
+        ):
+            self.assertTrue(controller.enqueue((updated, role), changes))
+            self.wait(lambda: read.called and self.settled() and not controller.busy)
+        plan.assert_called_once()
+        self.assertEqual(plan.call_args.args, (str(snapshot.target), changes))
+        commit.assert_called_once()
+        self.assertIs(commit.call_args.args[0], plan.return_value)
+        read.assert_called_once_with(str(snapshot.target), snapshot.mount_token, snapshot.facts)
+        plan.return_value.close.assert_called_once_with()
+        if tempo != 'wide':
+            durable = read_state(self.window._state_repository.path)['settings'][QUEUE]
+            self.assertEqual(durable, controller.pending)
+            self.assertEqual(len(durable), 3)
+            self.assertEqual(durable[:2], [old, other])
+            self.assertEqual(durable[2]['changes'], changes)
+            self.assertIn('readback did not match', durable[2]['error'])
+            self.assertIs(self.window._usb_view_cache[str(snapshot.target)], updated)
+            return
         expected = {'colors': {'2': 'Keep'}, 'my_settings': {'MYSETTING.DAT': {'auto_cue': 'on'}}}
         self.assertEqual(controller.pending, [{**old, 'changes': expected}, other])
-        self.assertEqual(self.written, [changes])
+        self.assertEqual(read_state(self.window._state_repository.path)['settings'][QUEUE], controller.pending)
+        self.assertIs(self.window._usb_view_cache[str(snapshot.target)], readback)
 
     def test_restored_readback_before_lost_ack_cannot_replay_old_name_on_restart(self):
         old = self._failed_settings({'device_name': 'Old'}, 'original error')
@@ -570,13 +604,54 @@ class UsbAutoSettings(unittest.TestCase):
         self.failure='';self.assertTrue(c.retry(self.binding));self.wait(lambda:not c.pending)
         self.assertEqual(w._usb_view_cache[str(self.binding[0].target)].native.name,'Chosen')
 
+    def _show_usb_settings(self):
+        from desktop.usb_device_view import UsbDevicePages
+        w = self.window
+        dev = str(self.binding[0].target)
+        w.usb_device_pages = UsbDevicePages(w)
+        w.usb_device_pages.set_snapshot(self.binding[0], name='Generated', profile=w._device_profiles[dev],
+                                        free=500, drift=None, attachment=w._device_coordinator.mounts[dev])
+
+    def _check_local_failure_scope(self, detail):
+        w = self.window
+        controller = self.controller
+        before = controller.pending
+        writes = list(self.written)
+        original = w.lib
+        pages = w.usb_device_pages
+        self.assertIn(detail, pages.settings_error.text())
+        w.lib = replace(original, source=str(self.root / 'source-B.xml'))
+        controller.schedule()
+        self.wait(lambda: not controller.timer.isActive())
+        message = pages.settings_error.text()
+        binding = pages._settings_error_binding
+        self.assertIn('waiting', message)
+        self.assertNotIn(detail, message)
+        self.assertEqual(binding, self.binding)
+        self.assertFalse(controller.retry(binding))
+        self.assertEqual(controller.pending, before)
+        self.assertEqual(self.written, writes)
+        w.lib = original
+        controller.schedule()
+        self.wait(lambda: not controller.timer.isActive())
+        self.assertIn(detail, pages.settings_error.text())
+        draft = {'device_name': 'Unsaved'}
+        pages.retain_unadmitted_settings(binding, draft, controller._scope())
+        notice = pages.settings_error.text()
+        controller.schedule()
+        self.wait(lambda: not controller.timer.isActive())
+        self.assertEqual(pages.settings_error.text(), notice)
+        self.assertEqual(pages._unadmitted_settings, [(binding, draft, controller._scope())])
+
     def test_admission_storage_failure_preserves_ram_intention_without_writing_usb(self):
+        self._show_usb_settings()
         c=self.controller;w=self.window
         with mock.patch.object(w._state_repository,'commit_patch',side_effect=OSError('No space for intent')):
             self.assertTrue(c.enqueue(self.binding,{'device_name':'Chosen'}))
             self.wait(lambda:bool(c.admission_error))
         self.assertEqual(c.pending[0]['changes'],{'device_name':'Chosen'})
         self.assertFalse(self.started);self.assertNotIn(QUEUE,read_state(w._state_repository.path)['settings'])
+        self._check_local_failure_scope('No space for intent')
         self.assertFalse(c.flush_admission())
         self.assertTrue(c.retry(self.binding));self.wait(lambda:not c.pending and not c.admission_pending)
         self.assertEqual(self.written,[{'device_name':'Chosen'}])
@@ -639,6 +714,7 @@ class UsbAutoSettings(unittest.TestCase):
         self.assertTrue(all(reference() is None for reference in workers))
 
     def test_failed_joined_success_ack_retries_without_second_usb_write_and_has_quit_proof(self):
+        self._show_usb_settings()
         c=self.controller;w=self.window;original=w._state_repository.commit_patch
         def commit(patch):
             replacements,_=patch.edits()
@@ -649,6 +725,7 @@ class UsbAutoSettings(unittest.TestCase):
             self.wait(lambda:bool(c.ack.error))
         self.assertIsNone(w._usb_settings_worker);self.assertFalse(w._device_coordinator.busy)
         self.assertEqual(self.written,[{'device_name':'Chosen'}])
+        self._check_local_failure_scope('ACK disk failure')
         captured=c.ack.retention_capture();self.assertIsNotNone(captured)
         self.assertTrue(c.ack.retention_current(captured))
         w._state_repository.verify_selected_values({('settings',QUEUE):captured['before']})

@@ -16,6 +16,51 @@ class RemovalSourceTurn(unittest.TestCase):
         host._fair_source_turn=lambda _kind:False
         return host
 
+    def test_foreground_review_yields_only_a_proven_disjoint_selected_turn(self):
+        from unittest.mock import Mock
+        host = self.host(object())
+        host.prep_priority = False
+        host.foreground_waiting = True
+        host._run_source_job = Mock(return_value=True)
+        removal = SimpleNamespace(independent_targets=lambda targets: targets == ('other',))
+        host._tag_intent_owner = SimpleNamespace(removal_controller=removal)
+        submit = TagController.run_analysis_job
+        self.assertFalse(submit(host, None, None, targets=('other',)))
+        host._fair_source_turn = lambda requested: requested == 'analysis'
+        self.assertFalse(submit(host, None, None))
+        self.assertFalse(submit(host, None, None, targets=('held',)))
+        host._run_source_job.assert_not_called()
+        host.source_ack_pending = False
+        host._source_ack_tokens.clear()
+        self.assertTrue(submit(host, None, None, targets=('other',)))
+        host._run_source_job.assert_called_once_with('analysis', None, None)
+
+    def test_unrelated_targets_must_exclude_aliases_outputs_and_confirmed_removal(self):
+        from pathlib import Path
+        from desktop.removal import KEY, REVIEW, RemovalController
+        def track(name, native):
+            path = Path('/generated')/name
+            return SimpleNamespace(native_id=native, source_uuid='uuid-' + native, path=path, native_path=path)
+        lib = SimpleNamespace(source_binding_issues={}, tracks_by_id={
+            'held': track('original.mp3', '1'), 'alias': track('alias.mp3', '1'),
+            'output': track('original.wav', '2'), 'other': track('independent.wav', '3')})
+        w = SimpleNamespace(lib=lib, settings={REVIEW: [dict(ids=['held'])]})
+        removal = SimpleNamespace(window=w, preparing=False, admission_pending=False, _matches_source=lambda _: True)
+        def independent(*targets):
+            return RemovalController.independent_targets(removal, targets)
+        self.assertTrue(independent('other'))
+        for tid in ('held', 'alias', 'output', 'unknown'):
+            self.assertFalse(independent(tid, 'other'))
+        lib.tracks_by_id['held'] = track('café.mp3', '1')
+        for alias in ('sub/../café.mp3', 'cafe\u0301.mp3', 'CAFÉ.wav'):
+            lib.tracks_by_id['alias'] = track(alias, '2')
+            self.assertFalse(independent('alias'))
+        lib.tracks_by_id['other'].native_path = lib.tracks_by_id['held'].path
+        self.assertFalse(independent('other'))
+        lib.tracks_by_id['other'] = track('independent.wav', '3')
+        w.settings[KEY] = dict(ids=['held'])
+        self.assertFalse(independent('other'))
+
     def test_owned_prepared_turn_proceeds_while_other_track_edits_wait(self):
         token=object();host=self.host(token);calls=[]
         host._run_source_job=lambda *args,**kwargs:calls.append((args,kwargs)) or True

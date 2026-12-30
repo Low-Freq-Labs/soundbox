@@ -152,7 +152,9 @@ APFS fallback or skip replaces required filesystem evidence.
 
 ## Protected offline inputs
 
-Use `.venv`, Python 3.14 and pinned `requirements.txt`. Package metadata verifies
+Release, receipt verification and packaging require Python 3.14.10 in `.venv`
+before creating outputs. Follow [setup](getting-started.md) to rebuild it with
+the pinned requirements. Portable PR checks remain separate. Package metadata verifies
 installed pins/dependencies; pip need not be installed. Native checks need Apple
 Silicon macOS 14+, Apple build tools, CMake, pinned Rust 1.99, FFmpeg/ffprobe and
 configured fixture encoders. Cocoa needs a logged-in GUI session. Unavailable

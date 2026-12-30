@@ -273,6 +273,11 @@ class MetadataController(QObject):
         except (ValueError,TypeError,KeyError,WriteProofError):return 'Saved metadata receipt retirements need attention'
         return ''
 
+    @staticmethod
+    def _worker_failure(error, operation):
+        # Empty text means success or eligibility to resume a saved plan.
+        return str(error).strip() or f'{operation} failed'
+
     def _resume_receipt_retirement(self):
         w=self.window;ledger=w.settings.get(ACKS,[])
         if (self.closing or w._shutting_down or w._state_maintenance or getattr(w,'_state_publication',False)
@@ -293,7 +298,7 @@ class MetadataController(QObject):
         if self._retirement_ack is not None:
             captured,result=self._retirement_ack;self._retirement_ack=None
             if ledger[0]!=captured:return
-            error=str(result) if isinstance(result,Exception) else ''
+            error = self._worker_failure(result, 'Metadata receipt retirement') if isinstance(result, Exception) else ''
             updated=[{**captured,'error':error},*ledger[1:]] if error else ledger[1:]
             before=w.settings;w.settings={**before,ACKS:updated}
             def committed():
@@ -317,17 +322,20 @@ class MetadataController(QObject):
                 count=0
                 for index,row in enumerate(captured):
                     try:save_jobs.retire_receipt(self,row['entry'],index)
-                    except Exception as exc:return count,str(exc)
+                    except Exception as exc:
+                        return count, self._worker_failure(exc, 'Metadata receipt retirement')
                     count+=1
                 return count,''
             worker=OneShotTask(retire,log_label='Acknowledged metadata group receipt retirement')
             def completed(task):
                 if self._truth_epoch()!=epoch or w.settings.get(ACKS,[])[:len(captured)]!=captured:return
-                count,error=(0,str(task.result)) if isinstance(task.result,Exception) else task.result
+                count, error = ((0, self._worker_failure(task.result, 'Metadata receipt retirement'))
+                                if isinstance(task.result, Exception) else task.result)
                 self._retirement_group_ack=(captured,count,error)
                 if self._background_state_busy() or getattr(w,'_state_publication',False):self.schedule()
                 else:self._resume_receipt_retirement()
-            self.tasks.adopt(worker,completed);worker.start();return
+            self.tasks.start(worker, completed)
+            return
         captured=deepcopy(ledger[0]);entry=captured['entry']
         worker=OneShotTask(lambda:save_jobs.retire_receipt(self,entry,0),
                            log_label='Acknowledged metadata receipt retirement')
@@ -337,7 +345,7 @@ class MetadataController(QObject):
             self._retirement_ack=(captured,task.result)
             if self._background_state_busy() or getattr(w,'_state_publication',False):self.schedule()
             else:self._resume_receipt_retirement()
-        self.tasks.adopt(worker,completed);worker.start()
+        self.tasks.start(worker, completed)
 
     def _background_state_busy(self):
         w=self.window
@@ -569,7 +577,10 @@ class MetadataController(QObject):
             if (self.closing or w._shutting_down or not w.lib or source_truth.scope(w.lib)!=scope
                     or getattr(w,'_state_publication',False)):return
             if self.background_paused:self.status(BACKGROUND_PAUSED_STATUS);return
-            if isinstance(task.result,Exception):self.status(str(task.result),attention=True);self.timer.start(2000);return
+            if isinstance(task.result, Exception):
+                self.status(self._worker_failure(task.result, 'Metadata derivation'), attention=True)
+                self.timer.start(2000)
+                return
             if w.settings.get(alias_intents.NEXT) is not None:self.schedule();return
             if (self._derived_context is not context_owner or
                     policy!=(tuple(w.settings.get('title_rules_off',())),tuple(w.settings.get('title_words',())),
@@ -625,7 +636,8 @@ class MetadataController(QObject):
                 self.status('')
             self.schedule()
         worker=OneShotTask(build,log_label='Changed native metadata derivation')
-        self.tasks.adopt(worker,completed);worker.start();return True
+        self.tasks.start(worker, completed)
+        return True
 
     def bulk_in_progress(self):
         """Cheap interaction hint only. Never used for save admission."""
@@ -817,7 +829,8 @@ class MetadataController(QObject):
                 self._truth_observed_epoch=epoch;self._truth_error_epoch=None;self._truth_error_progress=None
                 self._truth_observed_progress=progress
             self.schedule()
-        self.tasks.adopt(worker,completed);worker.start();return False
+        self.tasks.start(worker, completed)
+        return False
 
     def _migration_error(self):
         pause_error=self._pause_error()
@@ -940,7 +953,11 @@ class MetadataController(QObject):
             if self.background_paused:self.status(BACKGROUND_PAUSED_STATUS);return
             if self._migration_error():self.status(self._migration_error(),attention=True);return
             if isinstance(task.result,Exception):
-                w.settings[source_truth.MIGRATION]={**current,'error':str(task.result)};w._save_state();self.status(str(task.result),attention=True);return
+                message = self._worker_failure(task.result, 'Frozen metadata plan')
+                w.settings[source_truth.MIGRATION] = {**current, 'error': message}
+                w._save_state()
+                self.status(message, attention=True)
+                return
             descriptor,targets,origins=task.result
             for row in targets.values():
                 edits=current.get('edits',{}).get(row['local_id'])
@@ -976,7 +993,7 @@ class MetadataController(QObject):
             self._commit_background_state({'settings':before},
                 {('settings',key):value for key,value in plan.items()},
                 committed=saved,failed=failed,message=message)
-        self.tasks.adopt(worker,completed);worker.start()
+        self.tasks.start(worker, completed)
 
     @property
     def admission_pending(self):
@@ -1241,7 +1258,11 @@ class MetadataController(QObject):
             if self.background_paused:self.status(BACKGROUND_PAUSED_STATUS);return
             if self._migration_error():self.status(self._migration_error(),attention=True);return
             if isinstance(task.result,Exception):
-                w.settings[alias_intents.NEXT]={**current,'error':str(task.result)};w._save_state();self.status(str(task.result),attention=True);return
+                message = self._worker_failure(task.result, 'Artist alias plan')
+                w.settings[alias_intents.NEXT] = {**current, 'error': message}
+                w._save_state()
+                self.status(message, attention=True)
+                return
             descriptor,targets,origins=task.result
             alias_intents.apply_edits(descriptor,targets,current['edits'])
             before=w.settings
@@ -1263,7 +1284,7 @@ class MetadataController(QObject):
             reload=getattr(w,'_reload_current_view',None)
             if reload:reload()
             self.schedule()
-        self.tasks.adopt(worker,completed);worker.start()
+        self.tasks.start(worker, completed)
 
     def _promote_alias(self):
         w=self.window;next_plan=w.settings.get(alias_intents.NEXT)
@@ -1963,6 +1984,11 @@ class MetadataController(QObject):
             return
         self._dispatch_legacy_field(turn, window)
 
+    def _prep_reserved(self, job):
+        prep = getattr(self.window, 'prep_controller', None)
+        return prep is not None and prep.reserves_native_row(
+            job['source'], job['library_id'], job['native_id'])
+
     def _admit_queue_turn(self, window) -> MetadataQueueTurn | None:
         """Evaluate guards lazily in priority order before capturing a job.
 
@@ -1973,10 +1999,18 @@ class MetadataController(QObject):
         w = window
         if self.closing or w._shutting_down or self._state_commit_pending:
             return
+        group = self._readback_group
+        if (self.tags.prep_priority and group is not None and group.applied
+                and group.library is None and not group.staging and self._owns_group_source()
+                and not w._state_maintenance and not getattr(w, '_state_publication', False)):
+            # Prep cannot run while this group holds the ACK. At the joined
+            # boundary every applied field still has its exact request and
+            # receipt. Release only the RAM continuation before waking prep.
+            self._release_readback_group()
+            return
         if self.admission.pending:
             self.admission.schedule()
             return
-        group = self._readback_group
         if (group is not None
                 and not group.current(self.pending, self._truth_epoch(), self._truth_source_context())):
             self._release_readback_group()
@@ -2042,6 +2076,13 @@ class MetadataController(QObject):
         if failed_job is not None:
             self.status('Metadata save needs attention — ' + failed_job['error'], attention=True)
             return
+        if group is not None and any(self._prep_reserved(job) for job in group.jobs):
+            # Keep durable requests and receipts, but rebuild the RAM prefix.
+            self._release_readback_group()
+            group = None
+        if self._prep_reserved(self.pending[0]):
+            # Prep completion wakes this queue via the shared idle signal.
+            return
         if self._path_change_pending(self.pending[0]['local_id']):
             self.timer.start(2000)
             return
@@ -2072,7 +2113,8 @@ class MetadataController(QObject):
             jobs=[]
             limit = self.cleanup_batch_size if self.migration_pending else self.batch_size
             for candidate in batch_prefix(self.pending,limit):
-                if self._path_change_pending(candidate['local_id']):break
+                if self._prep_reserved(candidate) or self._path_change_pending(candidate['local_id']):
+                    break
                 jobs.append(candidate)
             if len(jobs)>1:
                 group=MetadataReadbackGroup(jobs,self._truth_epoch(),self._truth_source_context())

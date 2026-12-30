@@ -21,6 +21,7 @@ from .source_intent_admission import SourceIntentAdmission,SourceQueueAcknowledg
 from .usb_device_view import UsbDevicePages,UsbSnapshot
 
 QUEUE='usb_settings_edits'
+_WAITING_FOR_LIBRARY = 'USB settings are waiting for a failed save in another library.'
 _KEYS={'operation_id','device','role','uuid','token','mount_epoch','source','source_kind',
        'library_id','repository_generation','changes','error'}
 
@@ -272,22 +273,34 @@ class UsbSettingsController(QObject):
     def _present_local_error(self):
         # A page switch can hide the original local failure while its exact
         # acknowledgement or admission still owns the queue.
+        if self.ack.error:
+            if self._completed is not None:
+                jobs = self._completed[0]
+                message = 'USB settings acknowledgement needs retry — '
+            else:
+                jobs = [self._renewing] if self._renewing is not None else []
+                message = 'USB retry NOT saved — '
+            message += self.ack.error
+        elif self.admission.error:
+            jobs = self.admission.staged
+            message = 'USB setting NOT saved — ' + self.admission.error
+        else:
+            return
+        self._present_scoped_error(jobs, message)
+
+    def _present_scoped_error(self, jobs, message):
         pages = vars(self.window).get('usb_device_pages')
         if isinstance(pages, UsbDevicePages) and pages._unadmitted_settings:
             return
-        if self.ack.error:
-            if self._completed is not None:
-                job = self._completed[0][0]
-                message = 'USB settings acknowledgement needs retry — '
-            else:
-                job = self._renewing
-                message = 'USB retry NOT saved — '
-            if job is not None and self._current_scope(job):
-                self._attention(message + self.ack.error, self._binding(job))
-        elif self.admission.error:
-            for job in self.admission.staged:
-                if self._current_scope(job):
-                    self._attention('USB setting NOT saved — ' + self.admission.error, self._binding(job))
+        binding = self._visible_binding()
+        if not isinstance(binding, tuple) or len(binding) != 2 or not isinstance(binding[0], UsbSnapshot):
+            return
+        snapshot, role = binding
+        visible = [row for row in jobs if row['uuid'] == snapshot.facts.volume_uuid and row['role'] == role]
+        if visible:
+            if not any(self._current_scope(row) for row in visible):
+                message = _WAITING_FOR_LIBRARY
+            self._attention(message, binding)
 
     def _admission_changed(self,outcome):
         if outcome=='failed':self._present_local_error()
@@ -363,7 +376,7 @@ class UsbSettingsController(QObject):
         elif any(row['uuid'] == volume and row['role'] == role and not row['error']
                  and self._current_scope(row) for row in queue[start + 1:]):
             # The waiting library cannot see or retry the other library's failure.
-            self._attention('USB settings are waiting for a failed save in another library.', binding)
+            self._attention(_WAITING_FOR_LIBRARY, binding)
         elif isinstance(pages, UsbDevicePages) and pages.settings_error.text():
             self._attention('', binding)
 
@@ -497,7 +510,7 @@ class UsbSettingsController(QObject):
         def committed():
             self._completed=None
             try:
-                if error:self._attention(error,self._binding(batch[0]))
+                if error:self._present_failure(desired, _volume_heads(desired))
                 else:
                     if captured is not None and self._guard(batch[0],captured):
                         w._usb_view_cache[batch[0]['device']]=result
@@ -510,7 +523,7 @@ class UsbSettingsController(QObject):
                             self._captures.pop(job['operation_id'], None)
             finally:self._actions_changed();self.schedule()
         def failed(failure):
-            self._attention('USB settings acknowledgement needs retry — ' + str(failure), self._binding(batch[0]))
+            self._present_scoped_error(batch, 'USB settings acknowledgement needs retry — ' + str(failure))
         self.ack.start(previous,desired,committed,failed,current=current)
 
     def retry(self,binding):
@@ -555,7 +568,7 @@ class UsbSettingsController(QObject):
         self._renewing = head
         desired = previous[:start] + renewed + previous[start + len(renewed):]
         return self.ack.start(previous,desired,committed,
-            lambda error:self._attention('USB retry NOT saved — ' + str(error), self._binding(head)))
+            lambda error:self._present_scoped_error([head], 'USB retry NOT saved — ' + str(error)))
 
     def stop(self):
         self.closing=True;self.timer.stop();self.admission.stop();self.ack.stop()

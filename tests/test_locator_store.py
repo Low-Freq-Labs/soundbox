@@ -9,7 +9,6 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
-from uuid import uuid4
 
 from tests.support.native_library import source_fixture
 from tests.support.audio import wave
@@ -32,8 +31,9 @@ class LocatorWrites(unittest.TestCase):
         for obj in (cues,tags):self.enterContext(mock.patch.object(obj,'_installed_version',return_value=tags.NATIVE_VERSION))
         self.authority=locator.LocatorAuthority(str(self.source/'master.db'),'123',schema,'0'*64,('1',))
         self.writer=locator.LocatorStore(self.authority,self.root/'data')
-        self.tracks=[dict(id='1',uuid='uuid-one',before_path='/never/open.wav',target=str(self.target),original=str(self.original),
-            before_sha256=locator._sha(self.original),after_sha256=locator._sha(self.target))]
+        old, media = self.missing_recording()
+        self.tracks=[dict(id='1',uuid='uuid-one',before_path=str(old),target=media.path,
+                          reconnect=asdict(media),sample_rate=self.writer._sample_rate(media))]
 
     def missing_recording(self):
         from soundbox.native_media import capture_media
@@ -66,6 +66,22 @@ class LocatorWrites(unittest.TestCase):
             if table not in ('agentRegistry', 'djmdContent'):
                 self.assertEqual(after['tables'][table], value)
         self.assertFalse(old.exists())
+
+    def test_reconnect_refuses_private_stages_before_preparing_sql(self):
+        from soundbox.native_media import capture_media
+        from uuid import uuid4
+        snapshot = self.snapshot()
+        for kind in ('media', 'wave'):
+            with self.subTest(kind=kind):
+                stage = self.root / f'.soundbox-{kind}-{uuid4()}.wav'
+                stage.write_bytes(self.target.read_bytes())
+                media = capture_media(stage, self.root)
+                track = dict(self.tracks[0], target=str(stage), reconnect=asdict(media))
+                with self.assertRaisesRegex(ConflictError, 'Recovery audio'):
+                    self.writer.prepare([track])
+                self.assertFalse(self.writer.journal.exists())
+                self.assertEqual(self.snapshot(), snapshot)
+                self.assertEqual(stage.read_bytes(), self.target.read_bytes())
 
     def test_returned_original_and_replaced_candidate_block_reconnect(self):
         old, media = self.missing_recording()
@@ -115,61 +131,25 @@ class LocatorWrites(unittest.TestCase):
         try:return _state(conn)
         finally:conn.close()
 
-    def test_existing_track_is_updated_without_new_identity_or_musical_or_playlist_changes(self):
-        before=self.snapshot();xml=self.writer.xml.read_bytes();raw=self.target.read_bytes()
-        plan=self.writer.prepare(self.tracks);self.assertEqual(self.snapshot(),before)
-        self.assertEqual(self.writer.apply(plan),'committed');after=self.snapshot()
-        self.assertEqual({k:v for k,v in before['tables'].items() if k not in ('djmdContent','agentRegistry')},
-                         {k:v for k,v in after['tables'].items() if k not in ('djmdContent','agentRegistry')})
-        conn=_connect(self.source/'master.db',readonly=True)
-        try:
-            row=locator.encoded_row(conn,'djmdContent','1');self.assertEqual(row['UUID'],'uuid-one')
-            self.assertEqual((row['FolderPath'],row['FileNameL'],row['FileType'],row['rb_file_id']),
-                             (str(self.target),'song.wav',11,str(self.target.stat().st_ino)))
-        finally:conn.close()
-        self.assertEqual(self.writer.xml.read_bytes(),xml);self.assertEqual(self.target.read_bytes(),raw)
-        self.assertEqual(self.writer.apply(plan),'committed');self.assertFalse(self.writer.journal.exists())
-
-    def test_changed_row_audio_or_authority_blocks_before_source_sql(self):
-        plan=self.writer.prepare(self.tracks);before=self.snapshot();self.target.write_bytes(b'user replacement')
-        with mock.patch.object(self.writer.lease,'_connect') as connection,self.assertRaises(ConflictError):self.writer.apply(plan)
-        connection.assert_not_called();self.assertEqual(self.snapshot(),before)
-        with self.assertRaises(Exception):locator.LocatorAuthority(str(self.source/'master.db'),'123',self.authority.schema_sha256,'0'*64)
-
-    def conversion_receipt(self):
-        return dict(operation_id=str(uuid4()),path='/canonical/original.flac',target=str(self.target),
-            native=[dict(id='1',uuid='uuid-one')],native_paths={'1':'/never/open.wav'},original=str(self.original),
-            before_sha256=locator._sha(self.original),after_sha256=locator._sha(self.target))
-
-    def test_conversion_uses_exact_per_id_raw_before_path_and_checks_it_on_replay(self):
-        receipt=self.conversion_receipt();before=self.snapshot();xml=self.writer.xml.read_bytes()
-        self.writer.relocate_conversion(receipt);after=self.snapshot()
-        self.assertEqual(locator.LocatorStore(self.authority,self.root/'data').relocate_conversion(receipt),receipt)
-        self.assertEqual(self.snapshot(),after)
-        self.assertEqual({k:v for k,v in before['tables'].items() if k not in ('djmdContent','agentRegistry')},
-                         {k:v for k,v in after['tables'].items() if k not in ('djmdContent','agentRegistry')})
-        self.assertEqual(self.writer.xml.read_bytes(),xml)
-        changed={**receipt,'native_paths':{'1':'/different/raw-alias.flac'}}
-        with self.assertRaisesRegex(ConflictError,'exact conversion native paths'):self.writer.relocate_conversion(changed)
-        self.assertEqual(self.snapshot(),after)
-
-    def test_legacy_conversion_receipt_retains_exact_canonical_before_path_without_guessing_aliases(self):
-        receipt=self.conversion_receipt();receipt.pop('native_paths');before=self.snapshot()
-        with self.assertRaisesRegex(ConflictError,'track identity'):self.writer.relocate_conversion(receipt)
-        self.assertEqual(self.snapshot(),before)
-        # Failed preparation retains evidence under its operation ID. A separate
-        # legacy request with the exact actual raw path retains its old API.
-        receipt.update(operation_id=str(uuid4()),path='/never/open.wav')
-        self.assertEqual(self.writer.relocate_conversion(receipt),receipt)
-
-    def test_conversion_refuses_malformed_or_incomplete_raw_path_maps_before_sql(self):
+    def test_legacy_locator_is_neither_prepared_nor_replayed(self):
+        legacy=dict(id='1',uuid='uuid-one',before_path='/never/open.wav',target=str(self.target),
+                    original=str(self.original),before_sha256=locator._sha(self.original),
+                    after_sha256=locator._sha(self.target))
         before=self.snapshot()
-        for paths in ({},{'1':'relative.flac'},{'1':'/bad\0name'},{'1':'/never/open.wav','2':'/unselected.flac'},[]):
-            with self.subTest(paths=paths):
-                receipt=self.conversion_receipt();receipt['native_paths']=paths
-                with mock.patch.object(self.writer,'prepare') as prepare,self.assertRaises(WriteProofError):
-                    self.writer.relocate_conversion(receipt)
-                prepare.assert_not_called();self.assertEqual(self.snapshot(),before)
+        original=self.original.read_bytes()
+        target=self.target.read_bytes()
+        with self.assertRaises(RecoveryRequired):
+            self.writer.prepare([legacy])
+        record=dict(format=locator.FORMAT,tracks=[legacy])
+        self.writer.journal.write_text(json.dumps(record))
+        with mock.patch.object(self.writer.lease,'_connect') as sql:
+            with self.assertRaisesRegex(RecoveryRequired,'Legacy conversion'):
+                self.writer.recover()
+            sql.assert_not_called()
+        self.assertEqual(self.snapshot(),before)
+        self.assertEqual(self.original.read_bytes(),original)
+        self.assertEqual(self.target.read_bytes(),target)
+        self.assertEqual(self.writer.journal.read_bytes(),json.dumps(record).encode())
 
     def test_changed_source_row_is_preserved_and_sql_cannot_touch_musical_fields(self):
         plan=self.writer.prepare(self.tracks);conn=_connect(self.source/'master.db')
@@ -188,7 +168,7 @@ class LocatorWrites(unittest.TestCase):
         for phase,mode in (('journal','delete'),('sql','delete'),('committed','delete'),('receipt','delete'),('sql','wal'),('committed','wal')):
             with self.subTest(phase=phase,mode=mode):
                 conn=_connect(self.source/'master.db')
-                try:conn.execute("UPDATE djmdContent SET FolderPath='/never/open.wav',FileType=5,FileNameL='song.flac',rb_file_id=NULL WHERE ID='1'")
+                try:conn.execute("UPDATE djmdContent SET FolderPath=?,FileType=11,FileNameL='song.flac',rb_file_id=NULL WHERE ID='1'",(self.tracks[0]['before_path'],))
                 finally:conn.close()
                 plan=self.writer.prepare(self.tracks);before=self.snapshot()
                 path=self.root/'child.json';path.write_text(json.dumps(dict(authority=asdict(self.authority),data=str(self.root/'data'),plan=plan,phase=phase,mode=mode)))

@@ -92,8 +92,9 @@ same source checks as ordinary planning. The planner checks those receipts
 against current file identity and display metadata. A failed read stays
 ineligible for transfer. A bounded set of read-only handles can reduce
 repeat downloads. The provider controls caching and bandwidth. Each
-transfer still requires fresh source checks and exact audio verification. Background discovery never starts these requests. Legacy conversion
-recovery and confirmed Collection disposal are separate operations.
+transfer still requires fresh source checks and exact audio verification. Background discovery
+never starts these requests. Device export cannot resume legacy conversion
+work or authorize Collection disposal.
 
 ## CDJ USB
 
@@ -246,9 +247,11 @@ musical values or incompatible images still stop publication.
 ### Stock media and artwork publication
 
 The stock route validates MP3 or stereo PCM16/44.1-kHz WAV and native database
-fields before publication. Media conversion for a destination produces separate
-outputs; it does not rewrite the desktop original. Existing device-owned playback
-history and unknown native fields remain intact.
+fields before publication. Export preserves desktop originals byte-for-byte
+and never transcodes the audio. Rockbox and dual-boot device copies can omit
+embedded pictures and carry the selected title and artist. SoundBox verifies
+that the audio content survives these changes and prepares cover art separately.
+Existing device-owned playback history and unknown native fields remain intact.
 
 A destination I/O failure while staging new, unindexed stock tracks stops
 publication and retains the executing recovery plan. This includes checking

@@ -170,3 +170,129 @@ class ReconnectSearch(unittest.TestCase):
             self.assertTrue(file_locations.recording_matches(path, **facts))
             for change in (dict(title='Different'), dict(seconds=2), dict(sample_rate='48000')):
                 self.assertFalse(file_locations.recording_matches(path, **{**facts, **change}))
+
+
+class OriginalAudioMoves(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.old = self.root / 'missing.wav'
+        self.new = self.root / 'moved.wav'
+        self.new.write_bytes(b'audio')
+        self.data = self.root / 'state'
+        self.data.mkdir()
+        self.records = {'song': dict(path=str(self.old), size=5, file_bookmark='owned')}
+        self.resolve = self.enterContext(mock.patch.object(file_locations, 'resolve_bookmark', return_value=self.new))
+        self.create = self.enterContext(mock.patch.object(file_locations, 'create_bookmark', return_value='new'))
+        self.enterContext(mock.patch.object(file_locations, 'spotlight_matches', return_value={}))
+
+    def test_backup_alias_and_private_stages_cannot_become_active_recordings(self):
+        backup = self.data / 'wave-conversion-originals' / 'original.wav'
+        backup.parent.mkdir()
+        backup.hardlink_to(self.new)
+        with self.assertRaises(ValueError):
+            file_locations.require_safe_move(self.old, self.new, self.data)
+        for prefix in ('.soundbox-wave-', '.soundbox-media-'):
+            stage = self.root / (prefix + 'stage.wav')
+            stage.write_bytes(b'audio')
+            with self.assertRaises(ValueError):
+                file_locations.require_safe_move(self.old, stage, self.data)
+        self.assertEqual(backup.read_bytes(), b'audio')
+
+    def test_unreadable_original_is_never_replaced_by_a_bookmark(self):
+        import errno
+        real = Path.lstat
+        for code in (errno.EIO, errno.EACCES):
+            def fault(path):
+                if path == self.old:
+                    raise OSError(code, 'Cannot inspect original')
+                return real(path)
+            with self.subTest(code=code), mock.patch.object(Path, 'lstat', fault):
+                self.assertFalse(file_locations.repair_locations(self.records).updates)
+                with self.assertRaises(ValueError):
+                    file_locations.require_safe_move(self.old, self.new, self.data)
+        self.resolve.assert_not_called()
+
+    def test_wrong_size_and_dangling_link_are_occupied(self):
+        self.old.write_bytes(b'other bytes')
+        self.assertFalse(file_locations.repair_locations(self.records).updates)
+        self.old.unlink()
+        self.old.symlink_to(self.root / 'absent')
+        self.assertFalse(file_locations.repair_locations(self.records).updates)
+        self.resolve.assert_not_called()
+
+    def test_backup_even_through_directory_alias_cannot_become_active(self):
+        for name in ('media-conversion-originals', 'wave-conversion-originals'):
+            folder = self.data / name / 'operation'
+            folder.mkdir(parents=True)
+            backup = folder / 'original.wav'
+            backup.write_bytes(b'audio')
+            alias = self.root / name
+            alias.symlink_to(folder, target_is_directory=True)
+            for candidate in (backup, alias / backup.name):
+                with self.subTest(candidate=candidate):
+                    self.resolve.return_value = candidate
+                    result = file_locations.repair_locations(self.records, data_root=self.data)
+                    self.assertFalse(result.updates)
+                    with self.assertRaises(ValueError):
+                        file_locations.require_safe_move(self.old, candidate, self.data)
+            self.assertEqual(backup.read_bytes(), b'audio')
+        self.create.assert_not_called()
+
+    def test_missing_parent_allows_clean_move_but_broken_parent_does_not(self):
+        parent = self.root / 'renamed'
+        file_locations.require_safe_move(parent / self.old.name, self.new, self.data)
+        parent.symlink_to(self.root / 'missing', target_is_directory=True)
+        with self.assertRaises(ValueError):
+            file_locations.require_safe_move(parent / self.old.name, self.new, self.data)
+
+    def publish(self, settings, *, candidate=None, before_save=None):
+        from types import SimpleNamespace
+        from desktop.app import MainWindow
+        candidate = candidate or self.new
+        self.resolve.return_value = candidate
+        result = file_locations.repair_locations(self.records)
+        self.assertEqual(result.moved_count, 1)
+        if before_save:
+            before_save()
+        window = SimpleNamespace(_shutting_down=False, _state_maintenance=False, lib=None,
+            _relink_scope_current=lambda *_: True, imported=self.records, settings=settings,
+            tag_controller=SimpleNamespace(data_root=self.data), _save_state=mock.Mock(return_value=True),
+            _flash_status=mock.Mock())
+        MainWindow._on_import_locations_repaired(window, result, expected={'records': self.records})
+        return window
+
+    def assert_refused(self, window):
+        window._save_state.assert_not_called()
+        window._flash_status.assert_not_called()
+        self.assertIs(window.imported, self.records)
+        self.assertEqual(self.records['song']['path'], str(self.old))
+
+    def test_original_reappears_after_worker_observation(self):
+        self.assert_refused(self.publish({}, before_save=lambda: self.old.write_bytes(b'audio')))
+        self.assertEqual(self.old.read_bytes(), b'audio')
+
+    def test_publication_rejects_recovery_alias_even_without_pending_rows(self):
+        folder = self.data / 'media-conversion-originals' / 'operation'
+        folder.mkdir(parents=True)
+        backup = folder / 'displaced.wav'
+        backup.write_bytes(b'audio')
+        alias = self.root / 'alias'
+        alias.symlink_to(folder, target_is_directory=True)
+        self.assert_refused(self.publish({}, candidate=alias / backup.name))
+        self.assertEqual(backup.read_bytes(), b'audio')
+
+    def test_pending_import_and_legacy_output_keep_original_keys(self):
+        from types import SimpleNamespace
+        from uuid import uuid4
+        from soundbox import shared_imports, media_conversion_jobs
+        library = SimpleNamespace(source=self.root / 'master.db', source_library_id='456')
+        pending = shared_imports.admit([], library, [SimpleNamespace(track_id='song', path=self.old)],
+                                       {'kind': 'collection'}, {})
+        self.assert_refused(self.publish({shared_imports.KEY: pending}))
+        other = dict(id=str(uuid4()), source=str(library.source), library_id='456', ids=['other'],
+                     path=str(self.new.with_suffix('.flac')), native=[], error='')
+        self.assert_refused(self.publish({media_conversion_jobs.KEY: [other]}))
+        other['path'] = str(self.root / 'elsewhere.flac')
+        window = self.publish({media_conversion_jobs.KEY: [other]})
+        window._save_state.assert_called_once_with()
+        self.assertEqual(window.imported['song']['path'], str(self.new))
