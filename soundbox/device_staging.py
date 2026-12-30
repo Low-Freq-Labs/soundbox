@@ -162,7 +162,7 @@ def staged_output(
     verify_previous: Callable[[int, os.stat_result], None] | None = None,
     after_publish: Callable[[int], None] | None = None, mode: int = 0o666,
     expected_previous: os.stat_result | None = None,
-    replace: bool = True,
+    replace: bool = True, destination_failed: Callable[[], bool] = lambda: False,
 ) -> Iterator[BinaryIO]:
     """Keep one exclusively created file open through publication and cleanup.
 
@@ -205,7 +205,7 @@ def staged_output(
                     with destination_io(destination, 'directory_flush'):
                         after_publish(fd)
         except BaseException as error:
-            if not destination_write_failed(error):
+            if not destination_write_failed(error) and not destination_failed():
                 try:
                     with destination_io(destination, 'cleanup'):
                         if _owned(fd, temporary, handle):

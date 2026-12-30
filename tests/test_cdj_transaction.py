@@ -467,6 +467,73 @@ class CdjTransactionTests(unittest.TestCase):
                 tx.recover(fresh, self.root/'receipts')
                 self.assert_old_generation()
 
+    def test_addition_failure_during_rollback_keeps_journal(self):
+        from threading import Event
+        from soundbox.device_staging import DestinationWriteError
+
+        plan = self.plan()
+        failed = Event()
+        digest = tx._recovery_digest
+
+        def interrupt(path):
+            value = digest(path)
+            if path.name == Path(plan.changes[-1].path).name and 'transactions' in path.parts:
+                failed.set()
+            return value
+
+        def cancel(*_):
+            raise tx.OperationCancelled('cancel after first copy')
+
+        with mock.patch.object(tx, '_recovery_digest', side_effect=interrupt), \
+                self.assertRaises(DestinationWriteError):
+            tx.commit(plan, on_progress=cancel, destination_failed=failed.is_set)
+        self.assertTrue(failed.is_set())
+        self.assertTrue((self.target / tx.JOURNAL).is_file())
+        self.assertFalse((self.target / '.soundbox-cdj/reusable.json').exists())
+        self.assertTrue(tx._receipt_path(plan.recovery_root, self.volume, plan.manifest['generation']).is_file())
+
+    def test_held_source_read_cannot_write_after_addition_failure(self):
+        import io
+        from threading import Event
+        from soundbox.device_staging import DestinationWriteError
+
+        failed = Event()
+        session = tx.CdjSession(self.target, [], token=self.token, volume_uuid=self.volume,
+                                destination_failed=failed.is_set)
+
+        source = io.BytesIO(b'late bytes')
+        original = source.read
+
+        def finish_read(size):
+            failed.set()
+            return original(size)
+
+        source.read = finish_read
+        with self.assertRaises(DestinationWriteError):
+            session._publish(source, self.target / 'late.bin')
+        stage, = self.target.glob('*.sbpart')
+        self.assertEqual(stage.stat().st_size, 0)
+
+    def test_addition_failure_during_copy_preserves_stage(self):
+        from threading import Event
+
+        plan = self.plan()
+        failed = Event()
+        check = tx._check_cancel
+
+        def interrupt(should_cancel=lambda:False, message='CDJ operation cancelled'):
+            if message == 'CDJ publication cancelled' and (self.target / tx.JOURNAL).exists():
+                failed.set()
+                raise tx.OperationCancelled('addition failed')
+            check(should_cancel, message)
+
+        with mock.patch.object(tx, '_check_cancel', side_effect=interrupt), \
+                self.assertRaises(tx.OperationCancelled):
+            tx.commit(plan, destination_failed=failed.is_set)
+        self.assertTrue(failed.is_set())
+        self.assertTrue((self.target / tx.JOURNAL).is_file())
+        self.assertEqual(len(list(self.target.rglob('*.sbpart'))), 1)
+
     def test_candidate_read_eio_still_recovers_on_healthy_destination(self):
         import errno
         plan = self.plan()

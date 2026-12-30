@@ -22,7 +22,7 @@ import uuid
 
 from .cdj_usb import DATABASE_FILES, PROFILE_FILES, CdjReadSession, assert_no_database_journals, _identity,digest
 from .sync import DeviceSession, _destination_stat
-from .device_staging import claim_descriptor, destination_io, destination_write_failed, staged_output
+from .device_staging import DestinationWriteError, claim_descriptor, destination_io, destination_write_failed, staged_output
 from .operation_control import (CommittedOperationError, OperationCancelled,
                                 cancellation_disabled, checkpoint, measure_io, phase_progress, record_metric)
 
@@ -64,7 +64,10 @@ def _relative(path):
 
 
 class CdjSession(DeviceSession):
-    def __init__(self, target, sources, *, token, volume_uuid, target_role='generic_usb'):
+    def __init__(self, target, sources, *, token, volume_uuid, target_role='generic_usb',
+                 destination_failed=lambda:False):
+        self.destination_failed = destination_failed
+        self._require_destination()
         if not volume_uuid:
             raise ValueError('A verified USB volume identity is required')
         if target_role != 'generic_usb':
@@ -97,8 +100,14 @@ class CdjSession(DeviceSession):
             if observed:
                 raise ValueError('CDJ export requires a generic USB without iPod, Rockbox or hidden libraries')
 
+    def _require_destination(self):
+        # Recovery disables ordinary cancellation, but never a known USB failure.
+        if self.destination_failed():
+            raise DestinationWriteError('USB failed during concurrent export planning')
+
     @destination_io(None, 'identity')
     def revalidate(self):
+        self._require_destination()
         super().revalidate()
         self._validate_layout()
 
@@ -212,10 +221,11 @@ class CdjSession(DeviceSession):
         with staged_output(destination, self.parent_fd, self.revalidate,
                            before_publish=before_publish, verify_previous=verify_previous,
                            expected_previous=expected_previous, after_publish=acknowledge,
-                           mode=0o600, replace=replace) as output:
+                           mode=0o600, replace=replace, destination_failed=self.destination_failed) as output:
             while True:
                 _check_cancel(should_cancel, 'CDJ publication cancelled')
                 block = stream.read(1024*1024)
+                self._require_destination()
                 if not block:break
                 with destination_io(destination, 'write'):
                     output.write(block)
@@ -557,7 +567,8 @@ def commit(plan, *, should_cancel=lambda:False, on_progress=lambda *_:None, dest
             from .cdj_partial_export import finalize_partial
             with cancellation_disabled():
                 return finalize_partial(plan, completed, on_progress=on_progress,
-                    current=lambda:cancellation_context.run(user_cancelled))
+                    current=lambda:cancellation_context.run(user_cancelled),
+                    destination_failed=destination_failed)
     finally:
         record_metric('cdj_commit_elapsed_ns',time.perf_counter_ns()-started)
 
@@ -600,7 +611,7 @@ def _commit(plan, *, should_cancel, on_progress, completed=None, verify_assets=(
     preflight_started=time.perf_counter_ns()
     _check_cancel(should_cancel, 'CDJ export cancelled before publication')
     session = CdjSession(plan.target, [], token=plan.mount_identity[0], volume_uuid=plan.volume_uuid,
-                         target_role=plan.target_role)
+                         target_role=plan.target_role, destination_failed=destination_failed)
     if session.mount_identity != plan.mount_identity:
         raise ValueError('USB identity changed after approval')
     if session.ipod_control_identity!=plan.ipod_control_identity:

@@ -122,6 +122,24 @@ class CdjExportLaneLifecycle(unittest.TestCase):
         self.assertIs(lane.result, failure)
         self.assertIn('reconnect', lane.caption)
 
+    def test_prior_commit_keeps_interrupted_successor_recovery(self):
+        from soundbox.export_session import ExportSession
+        lane = self.lane()
+        lane.session = ExportSession(lane.request.source, (lane.path, lane.request.identity.mount_token), 'cdj')
+        lane.last_manifest = {'db_id': 42, 'view': {'track_rows': []}, 'files': {}}
+        lane.request.destination_failed.set()
+        self.host._cdj_write_failures = {lane.path: lane.request.identity}
+        stopped = OperationCancelled('USB failed while publishing next playlist')
+        stopped.recovery_status = 'recovery required'
+        self.controller._start(lane, lambda *_: stopped, Phase.EXECUTING,
+                               lambda result: self.controller._finish(lane, result))
+        self.until(lambda: self.controller.tasks.pending == 0)
+        outcome = self.host._device_coordinator.last_results[lane.path, 'cdj']
+        self.assertTrue(outcome.committed)
+        self.assertFalse(outcome.cancelled)
+        self.assertEqual(outcome.recovery, 'recovery required')
+        self.assertIs(lane.result.result, lane.last_manifest)
+
     def test_failing_mount_stays_suspended_after_join(self):
         import errno
         from soundbox.device_staging import DestinationWriteError

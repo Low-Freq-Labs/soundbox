@@ -262,7 +262,7 @@ class CdjExports(QObject):
         return tuple(output)
 
     def current(self, request):
-        if request is None or cdj_suspended(self.host, request.identity.path):
+        if request is None or request.destination_failed.is_set() or cdj_suspended(self.host, request.identity.path):
             return False
         if request.volume_uuid:
             current=device_facts(request.identity.path,cached_only=True).volume_uuid
@@ -637,7 +637,10 @@ class CdjExports(QObject):
             current = lane.worker is captured and lane.request is request and self.current(request)
             if lane.worker is captured:
                 lane.worker = None
-            if not current:
+            if phase == Phase.EXECUTING and request.destination_failed.is_set():
+                # Suspension must not discard a joined generation or its recovery status.
+                self._finish(lane, captured.result)
+            elif not current:
                 result = captured.result
                 close = getattr(result, 'close', None)
                 if close is not None:
@@ -740,7 +743,7 @@ class CdjExports(QObject):
             _require_cdj_originals(result)
             outcome = commit(result, should_cancel=cancel, on_progress=progress,
                              destination_failed=request.destination_failed.is_set)
-            if not request.destination_failed.is_set() and self.current(request):
+            if self.current(request):
                 from .usb_device_view import read_native_usb_snapshot
                 try:
                     result_snapshot = read_native_usb_snapshot(lane.path, request.identity.mount_token, facts)
@@ -846,6 +849,7 @@ class CdjExports(QObject):
         if lane.state is not None:lane.state.phase=Phase.READY
         if isinstance(result,Exception):
             if lane.last_manifest is not None and not getattr(result,'committed',False):
+                recovery = getattr(result, 'recovery_status', None)
                 if isinstance(result,OperationCancelled):
                     from soundbox.cdj_partial_export import PartialExportCommitted
                     saved,total=self._saved_counts(lane,lane.last_manifest)
@@ -853,6 +857,8 @@ class CdjExports(QObject):
                 else:
                     from soundbox.operation_control import CommittedOperationError
                     result=CommittedOperationError('Export saved; a later addition stopped — '+str(result),lane.last_manifest)
+                if recovery is not None:
+                    result.recovery_status = recovery
             lane.pending_terminal=result
             if lane.delta_worker is not None:
                 reason=CancellationReason.USER_CANCEL if isinstance(result,OperationCancelled) else CancellationReason.FAILURE
@@ -883,6 +889,16 @@ class CdjExports(QObject):
 
     def _finish_now(self, lane, result, *, unchanged=False):
         finished_request=lane.request
+        if finished_request.destination_failed.is_set() and isinstance(result, OperationCancelled):
+            from soundbox.device_staging import DestinationWriteError
+            from soundbox.operation_control import CommittedOperationError
+            message = 'USB I/O failed during export addition'
+            if getattr(result, 'committed', False):
+                failure = CommittedOperationError(message, result.manifest)
+            else:
+                failure = DestinationWriteError(message)
+            failure.recovery_status = getattr(result, 'recovery_status', 'recovery required')
+            result = failure
         if lane.state is not None:
             coordinator = self.host._device_coordinator
             coordinator.publish(lane.state.worker, adapter_result(lane.state.command, result))

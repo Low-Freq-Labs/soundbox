@@ -150,12 +150,15 @@ def _merge(root, baseline, output, nodes, tracks, *, partial=None, selected=Fals
     return run_renderer('merge', root, path)
 
 
-def finalize_partial(plan, completed, *, on_progress, current):
+def finalize_partial(plan, completed, *, on_progress, current, destination_failed=lambda:False):
     from . import cdj_transaction as tx
     from .cdj_incremental import referenced_files, artwork_id, unreferenced_files
     from .cdj_usb import DATABASE_FILES, PROFILE_FILES
 
-    if not current():
+    def stopped():
+        return destination_failed() or not current()
+
+    if stopped():
         raise OperationCancelled('Partial export lost its captured cancellation owner')
 
     requested = set(plan.partial_track_ids)
@@ -226,7 +229,8 @@ def finalize_partial(plan, completed, *, on_progress, current):
     removed = unreferenced_files({'track_rows':partial_view.pop('removed_track_rows',[])}, needed)
     removed = {path for path in removed if (old_manifest or {}).get('files',{}).get(path,{}).get('owned')}
     session = tx.CdjSession(plan.target, [], token=plan.mount_identity[0],
-                            volume_uuid=plan.volume_uuid, target_role=plan.target_role)
+                            volume_uuid=plan.volume_uuid, target_role=plan.target_role,
+                            destination_failed=destination_failed)
     if session.mount_identity != plan.mount_identity:
         raise ValueError('USB identity changed before partial finalization')
     # Catalog reconciliation is local. The ordinary transaction guards freshly
@@ -237,7 +241,7 @@ def finalize_partial(plan, completed, *, on_progress, current):
         db_id=plan.manifest['db_id'], view=partial_view, recovery_root=plan.recovery_root,
         retained_files=retained, expected_manifest=plan.old_manifest, removed_files=removed,
         allowed_asset_changes={path for path in present if path.startswith('PIONEER/USBANLZ/')},
-        should_cancel=lambda:not current())
+        should_cancel=stopped)
     proof = tx.reusable_proof(session, plan.recovery_root)
     receipt = dict(kind='cdj-partial-export', schema=1, volume_uuid=plan.volume_uuid,
                    partial_manifest_sha256=tx.digest(tx._json(partial.manifest)),
@@ -257,8 +261,8 @@ def finalize_partial(plan, completed, *, on_progress, current):
     required_assets=set()
     for identity in usable:
         required_assets.update(referenced_files({'track_rows':[rows[identity]]}))
-    tx._commit(partial, should_cancel=lambda:not current(), on_progress=on_progress,
-               verify_assets=required_assets)
+    tx._commit(partial, should_cancel=stopped, on_progress=on_progress,
+               verify_assets=required_assets, destination_failed=destination_failed)
     try:
         _acknowledge_private_receipt(local_session,local_entity,receipt,partial.manifest['generation'])
     except Exception as error:
