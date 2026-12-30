@@ -514,6 +514,27 @@ class CdjTransactionTests(unittest.TestCase):
         stage, = self.target.glob('*.sbpart')
         self.assertEqual(stage.stat().st_size, 0)
 
+    def test_addition_failure_during_backup_flush_retains_journal(self):
+        from threading import Event
+
+        plan = self.plan()
+        failed = Event()
+        flush = tx.CdjSession._flush_directory
+        calls = []
+
+        def interrupt(fd):
+            flush(fd)
+            if any(not (self.target / path).exists() for path in self.original):
+                calls.append(fd)
+                failed.set()
+
+        with mock.patch.object(tx.CdjSession, '_flush_directory', staticmethod(interrupt)), \
+                self.assertRaises(tx.DestinationWriteError) as caught:
+            tx.commit(plan, destination_failed=failed.is_set)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(caught.exception.recovery_status, 'recovery required')
+        self.assertTrue((self.target / tx.JOURNAL).is_file())
+
     def test_addition_failure_during_copy_preserves_stage(self):
         from threading import Event
 

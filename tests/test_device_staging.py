@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+from threading import Event
 import unittest
 from unittest import mock
 
@@ -21,6 +22,131 @@ from soundbox.sync import clean_applefiles
 
 
 class DeviceStaging(unittest.TestCase):
+    def test_cdj_short_write_stops_at_failed_destination(self):
+        for boundary in ('healthy', 'prefix', 'final', 'flush', 'identity'):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as area:
+                root = Path(area).resolve()
+                failed = Event()
+                session = CdjSession(root, [], token=root.stat().st_dev, volume_uuid='fixture',
+                                     destination_failed=failed.is_set)
+                path = root / 'payload'
+                path.write_bytes(b'original')
+                calls = []
+                owned = device_staging._owned
+
+                class FaultyFile(io.FileIO):
+                    def write(self, data):
+                        calls.append(bytes(data))
+                        count = super().write(data[:2] if len(calls) == 1 else data)
+                        if boundary == ('prefix' if len(calls) == 1 else 'final'):
+                            failed.set()
+                        return count
+
+                    def flush(self):
+                        super().flush()
+                        if boundary == 'flush':
+                            failed.set()
+
+                def check_identity(*args):
+                    result = owned(*args)
+                    if boundary == 'identity':
+                        failed.set()
+                    return result
+
+                def opened(fd, mode, *, buffering, closefd):
+                    self.assertEqual(buffering, 0)
+                    return FaultyFile(fd, mode, closefd=closefd)
+
+                source = io.BytesIO(b'example')
+                with mock.patch.object(os, 'fdopen', opened), \
+                        mock.patch.object(os, 'fsync', wraps=os.fsync) as sync_file, \
+                        mock.patch.object(source, 'read', wraps=source.read) as read, \
+                        mock.patch.object(device_staging, '_owned', check_identity):
+                    if boundary == 'healthy':
+                        session._publish(source, path)
+                        self.assertEqual(path.read_bytes(), b'example')
+                        self.assertFalse(list(root.glob('*.sbpart')))
+                        self.assertEqual(sync_file.call_count, 2)
+                    else:
+                        with self.assertRaises(device_staging.DestinationWriteError):
+                            session._publish(source, path)
+                        self.assertEqual(calls, [b'example'] if boundary == 'prefix' else [b'example', b'ample'])
+                        self.assertEqual(path.read_bytes(), b'original')
+                        stage, = root.glob('*.sbpart')
+                        self.assertEqual(stage.read_bytes(), b'ex' if boundary == 'prefix' else b'example')
+                        self.assertEqual(sync_file.call_count, int(boundary == 'identity'))
+                        if boundary in ('prefix', 'final'):
+                            self.assertEqual(read.call_count, 1)
+                if boundary == 'healthy':
+                    self.assertEqual(calls, [b'example', b'ample'])
+
+    def test_cdj_failure_during_claim_cleanup_keeps_original(self):
+        with tempfile.TemporaryDirectory() as area:
+            root = Path(area).resolve()
+            failed = Event()
+            session = CdjSession(root, [], token=root.stat().st_dev, volume_uuid='fixture',
+                                 destination_failed=failed.is_set)
+            path = root / 'payload'
+            path.write_bytes(b'original')
+            claim = root / device_staging.previous_claim(path.name)
+            owned = device_staging._owned
+
+            published = False
+
+            def interrupt(fd, name, handle):
+                nonlocal published
+                result = owned(fd, name, handle)
+                if name == path.name and result:
+                    published = True
+                if name == claim.name and published:
+                    failed.set()
+                return result
+
+            with mock.patch.object(device_staging, '_owned', interrupt), \
+                    self.assertRaises(device_staging.DestinationWriteError):
+                session.atomic_write(path, b'new', verify_previous=lambda *_: None)
+            self.assertEqual(path.read_bytes(), b'new')
+            self.assertEqual(claim.read_bytes(), b'original')
+
+    def test_cdj_failure_during_cleanup_keeps_verified_stage(self):
+        with tempfile.TemporaryDirectory() as area:
+            root = Path(area).resolve()
+            failed = Event()
+            session = CdjSession(root, [], token=root.stat().st_dev, volume_uuid='fixture',
+                                 destination_failed=failed.is_set)
+            owned = device_staging._owned
+
+            def interrupt(*args):
+                result = owned(*args)
+                failed.set()
+                return result
+
+            with mock.patch.object(device_staging, '_owned', interrupt), self.assertRaises(OSError):
+                with device_staging.staged_output(root / 'payload', session.parent_fd, session.revalidate,
+                                                  destination_failed=failed.is_set) as output:
+                    output.write(b'partial')
+                    raise OSError('source failed')
+            self.assertTrue(failed.is_set())
+            stage, = root.glob('*.sbpart')
+            self.assertEqual(stage.read_bytes(), b'partial')
+
+    def test_cdj_failure_during_parent_creation_stops_descendants(self):
+        with tempfile.TemporaryDirectory() as area:
+            root = Path(area).resolve()
+            failed = Event()
+            session = CdjSession(root, [], token=root.stat().st_dev, volume_uuid='fixture',
+                                 destination_failed=failed.is_set)
+            mkdir = os.mkdir
+
+            def interrupt(*args, **kwargs):
+                mkdir(*args, **kwargs)
+                failed.set()
+
+            with mock.patch.object(os, 'mkdir', interrupt), self.assertRaises(device_staging.DestinationWriteError):
+                session.atomic_write(root / 'first/second/payload', b'example')
+            self.assertTrue((root / 'first').is_dir())
+            self.assertFalse((root / 'first/second').exists())
+
     def test_final_parent_check_cannot_authorize_disposal_of_a_changed_claim(self):
         from soundbox import stock_delete
         for indexed in (True, False):

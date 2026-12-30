@@ -19,6 +19,7 @@ from .operation_control import cancellation_enabled, checkpoint, measure_io, rec
 @contextmanager
 def open_parent(
     root: Path, identity: tuple[int, int], relative: Path, *, create: bool = False,
+    require_destination: Callable[[], None] = lambda: None,
     observe: Callable[[Path, str], ContextManager[None]] | None = None,
 ) -> Iterator[tuple[int, str]]:
     """Walk only real directories on the pinned filesystem, without path reopens."""
@@ -32,6 +33,7 @@ def open_parent(
             raise RuntimeError('Device root changed before publication')
         for component in relative.parts[:-1]:
             if create:
+                require_destination()
                 try:
                     os.mkdir(component, dir_fd=fd)
                 except FileExistsError:
@@ -77,10 +79,12 @@ def claim_epoch(info: os.stat_result) -> tuple[int, ...]:
             info.st_ctime_ns, info.st_mode, info.st_nlink)
 
 
-def unlink_unchanged_claim(parent: int, name: str, handle: int, moved: os.stat_result) -> bool:
+def unlink_unchanged_claim(parent: int, name: str, handle: int, moved: os.stat_result,
+                           *, require_destination: Callable[[], None] = lambda: None) -> bool:
     """Check the post-move descriptor and name after all caller admission work."""
     if claim_epoch(os.fstat(handle)) != claim_epoch(moved) or not _owned(parent, name, handle):
         return False
+    require_destination()
     os.unlink(name, dir_fd=parent)
     return True
 
@@ -130,7 +134,8 @@ def _open_stage(parent: int, destination: Path, mode: int) -> tuple[str, int]:
 class _DeviceOutput:
     """Keep full-write semantics without a buffer that retries EIO on close."""
 
-    def __init__(self, raw: BinaryIO, destination: Path):
+    def __init__(self, raw: BinaryIO, destination: Path, require_destination: Callable[[], None]):
+        self.require_destination = require_destination
         self.raw = raw
         self.destination = destination
 
@@ -142,17 +147,20 @@ class _DeviceOutput:
         size = len(remaining)
         with destination_io(self.destination, 'write'):
             while remaining:
+                self.require_destination()
                 count = self.raw.write(remaining)
                 if type(count) is not int or not 0 < count <= len(remaining):
                     raise OSError(errno.EIO, 'Invalid device write count')
                 remaining = remaining[count:]
+            self.require_destination()
         return size
 
 
 @contextmanager
-def device_output(handle: int, destination: Path, mode: Literal['w+b', 'r+b'], *, closefd: bool) -> Iterator[BinaryIO]:
+def device_output(handle: int, destination: Path, mode: Literal['w+b', 'r+b'], *, closefd: bool,
+                  require_destination: Callable[[], None] = lambda: None) -> Iterator[BinaryIO]:
     with os.fdopen(handle, mode, buffering=0, closefd=closefd) as raw:
-        yield cast(BinaryIO, _DeviceOutput(raw, destination))
+        yield cast(BinaryIO, _DeviceOutput(raw, destination, require_destination))
 
 
 @contextmanager
@@ -170,15 +178,23 @@ def staged_output(
     Recheck both the parent and temporary inode before publishing; cleanup uses
     the original directory descriptor even if a mount/path has been replaced.
     """
+    def require_destination() -> None:
+        if destination_failed():
+            raise DestinationWriteError('USB failed during concurrent export planning')
+
     with _publication_parent(destination, parent_fd) as (fd, name, identity):
+        require_destination()
         temporary, handle = _open_stage(fd, destination, mode)
         try:
             # Keep the raw descriptor through cleanup too, including exceptions
             # raised while writing or flushing the file.
-            with device_output(handle, destination, 'w+b', closefd=False) as output:
+            with device_output(handle, destination, 'w+b', closefd=False,
+                               require_destination=require_destination) as output:
                 yield output
                 with destination_io(destination, 'flush'), measure_io('device_file_flush'):
+                    require_destination()
                     output.flush()
+                    require_destination()
                     os.fsync(output.fileno())
                 revalidate()
                 if before_publish is not None:
@@ -190,15 +206,18 @@ def staged_output(
                         def check_parent() -> None:
                             revalidate()
                             _require_parent(destination, parent_fd, identity, name)
-                        _replace_verified(fd, name, temporary, handle, verify_previous, check_parent)
+                        _replace_verified(fd, name, temporary, handle, verify_previous, check_parent,
+                                          require_destination)
                     elif replace:
                         if expected_previous is not None:
                             current = os.stat(name, dir_fd=fd, follow_symlinks=False)
                             if (claim_epoch(current) != claim_epoch(expected_previous)
                                     or current.st_uid != expected_previous.st_uid):
                                 raise OSError(f'Destination changed before replacement: {name}')
+                        require_destination()
                         os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
                     else:
+                        require_destination()
                         _rename_new(fd, temporary, name)
                     record_metric('device_publication_renames')
                 if after_publish is not None:
@@ -209,6 +228,7 @@ def staged_output(
                 try:
                     with destination_io(destination, 'cleanup'):
                         if _owned(fd, temporary, handle):
+                            require_destination()
                             os.unlink(temporary, dir_fd=fd)
                 except DestinationWriteError:
                     raise
@@ -292,7 +312,8 @@ def claim_descriptor(handle: int) -> Iterator[None]:
 
 
 def _replace_verified(parent: int, name: str, temporary: str, handle: int,
-                      verify: Callable[[int, os.stat_result], None], revalidate: Callable[[], None]) -> None:
+                      verify: Callable[[int, os.stat_result], None], revalidate: Callable[[], None],
+                      require_destination: Callable[[], None]) -> None:
     """Keep the prior occupant until the flushed replacement owns the live name."""
     # A retry can locate a prior claim without scanning the directory. The
     # name is only a lookup key. The manifest must still prove its identity.
@@ -305,6 +326,7 @@ def _replace_verified(parent: int, name: str, temporary: str, handle: int,
         try:
             old = os.open(claim, flags, dir_fd=parent)
         except FileNotFoundError:
+            require_destination()
             _rename_new(parent, temporary, name)
             return
         resume = True
@@ -315,6 +337,7 @@ def _replace_verified(parent: int, name: str, temporary: str, handle: int,
         verify(old, before)
         if not resume:
             revalidate()
+            require_destination()
             _rename_new(parent, name, claim)
             record_metric('device_claim_renames')
 
@@ -335,6 +358,7 @@ def _replace_verified(parent: int, name: str, temporary: str, handle: int,
                 require_claim()
                 if not _owned(parent, temporary, handle):
                     raise OSError(f'Staged file changed before publishing {name}')
+                require_destination()
                 _rename_new(parent, temporary, name)
         except Exception as error:
             # On a failed device retain both leaves for recovery. Otherwise
@@ -343,13 +367,17 @@ def _replace_verified(parent: int, name: str, temporary: str, handle: int,
                 raise
             try:
                 require_claim()
+                require_destination()
                 _rename_new(parent, claim, name)
                 record_metric('device_restore_renames')
+            except DestinationWriteError:
+                raise
             except OSError as restore:
                 raise OSError(restore.errno, f'Previous file retained at {claim}') from error
             raise
         moved = require_claim()
-        if not _owned(parent, name, handle) or not unlink_unchanged_claim(parent, claim, old, moved):
+        if not _owned(parent, name, handle) or not unlink_unchanged_claim(
+                parent, claim, old, moved, require_destination=require_destination):
             raise OSError(f'Publication changed. Previous file retained at {claim}')
 
 

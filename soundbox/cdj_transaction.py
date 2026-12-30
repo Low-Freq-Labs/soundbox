@@ -110,6 +110,7 @@ class CdjSession(DeviceSession):
         self._require_destination()
         super().revalidate()
         self._validate_layout()
+        self._require_destination()
 
     def _directory_names(self, parent, info):
         if not stat.S_ISDIR(info.st_mode) or info.st_dev != self.mount_identity[0]:
@@ -200,6 +201,11 @@ class CdjSession(DeviceSession):
             if exc.errno != errno.EINVAL:
                 raise
 
+    def _sync_directory(self, fd):
+        self._require_destination()
+        self._flush_directory(fd)
+        self._require_destination()
+
     def _publish(self, stream, destination, should_cancel=lambda:False, expected_sha256=None, *,
                  replace=True, before_publish=None, verify_previous=None, expected_previous=None) -> os.stat_result:
         import hashlib
@@ -215,7 +221,7 @@ class CdjSession(DeviceSession):
 
         def acknowledge(parent: int) -> None:
             nonlocal published
-            self._flush_directory(parent)
+            self._sync_directory(parent)
             published = os.fstat(output.fileno())
 
         with staged_output(destination, self.parent_fd, self.revalidate,
@@ -258,8 +264,8 @@ class CdjSession(DeviceSession):
             with self.parent_fd(destination, create=True) as (target_fd, target_name):
                 self.revalidate()
                 os.replace(source_name, target_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
-                self._flush_directory(source_fd)
-                self._flush_directory(target_fd)
+                self._sync_directory(source_fd)
+                self._sync_directory(target_fd)
 
     def unlink(self, path, *, missing_ok=False):
         with destination_io(path, 'unlink'), self.parent_fd(path) as (fd, name):
@@ -269,7 +275,7 @@ class CdjSession(DeviceSession):
             except FileNotFoundError:
                 if not missing_ok:
                     raise
-            self._flush_directory(fd)
+            self._sync_directory(fd)
 
     @destination_io(None, 'readback')
     def read_optional(self, path, *, limit=64*1024*1024):

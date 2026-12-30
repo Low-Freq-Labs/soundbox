@@ -307,11 +307,15 @@ class DeviceSession:
                 f"{candidate}")
         return candidate
 
+    def _require_destination(self) -> None:
+        """Sessions with concurrent writers can veto further device mutations."""
+
     @contextmanager
     def parent_fd(self, path: Path, *, create: bool = False) -> Iterator[tuple[int, str]]:
         target = self.guard(path)
         relative = target.relative_to(self.target)
-        with open_parent(self.target, self.mount_identity, relative, create=create, observe=self._observe) as parent:
+        with open_parent(self.target, self.mount_identity, relative, create=create,
+                         observe=self._observe, require_destination=self._require_destination) as parent:
             self.revalidate()
             yield parent
 
