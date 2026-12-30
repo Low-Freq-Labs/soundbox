@@ -99,6 +99,13 @@ instructions, tests, policies, workflow configuration and all other software
 inputs require a complete fresh gate. This avoids repeating thousands of runtime
 checks after writing handoff notes without hiding a changed test/program input.
 
+When a native cadence assertion fails, the test keeps the original timing-only
+`frames.csv` and `window.json` under a private `build/check/cadence-*` directory.
+Match the run and case with the native report and receipt. The window records
+monotonic bounds and the measured count, FPS and maximum gap in milliseconds.
+The CSV includes warmup and trailing frames. Target times and actual presentation
+times can cross different window edges. Keep these files local.
+
 ## Oracles and fixtures
 
 Choose the smallest check that proves the behavior at risk, then connect the
