@@ -528,6 +528,41 @@ class ReviewUI(unittest.TestCase):
         self.assertEqual(self.calls, calls)
         self.assertEqual(self.cache.cover_snapshot("1"), self.before)
 
+    def test_failed_snapshot_keeps_current_row_gestures_idle_until_reselection(self):
+        from PySide6.QtCore import Qt, QPoint
+        from PySide6.QtTest import QTest
+
+        dialog = self.dialog
+        self.wait_idle()
+        dialog.show()
+        self.addCleanup(dialog.hide)
+        tracks = dialog.tracks
+        tracks.setCurrentRow(-1)
+        with patch.object(self.cache, "review_snapshot", side_effect=OSError("Unavailable")):
+            tracks.setCurrentRow(0)
+            self.wait_idle()
+        self.assertEqual(dialog.status.text(), "Unavailable")
+        generation = dialog._cover_generation
+        point = tracks.visualItemRect(tracks.currentItem()).center()
+        viewport = tracks.viewport()
+        for modifier in (Qt.NoModifier, Qt.ShiftModifier, Qt.ControlModifier, Qt.MetaModifier, Qt.AltModifier):
+            with self.subTest(modifier=modifier):
+                QTest.mouseClick(viewport, Qt.LeftButton, modifier, point)
+                self.wait_idle()
+                self.assertEqual(dialog._cover_generation, generation)
+        QTest.mousePress(viewport, Qt.LeftButton, pos=point)
+        QTest.mouseMove(viewport, QPoint(-10, -10))
+        QTest.mouseRelease(viewport, Qt.LeftButton, pos=QPoint(-10, -10))
+        QTest.mouseDClick(viewport, Qt.LeftButton, pos=point)
+        self.wait_idle()
+        self.assertIsNone(dialog._snapshot)
+        self.assertEqual(dialog._cover_generation, generation)
+        self.assertEqual(dialog.status.text(), "Unavailable")
+        tracks.setCurrentRow(-1)
+        tracks.setCurrentRow(0)
+        self.wait_idle()
+        self.assertEqual(dialog._snapshot, self.before)
+
     def test_new_row_launch_refusal_does_not_retry_on_mouse_release(self):
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest
