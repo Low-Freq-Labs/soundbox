@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+from threading import Event
 import time
 
 from PySide6.QtCore import QObject, QTimer
@@ -22,7 +23,10 @@ from soundbox.device_operations import DeviceCommand, Phase, adapter_result
 from soundbox.export_snapshot import capture_export
 from soundbox.operation_control import CancellationReason, OperationCancelled, request_cancel
 from soundbox.export_session import ExportSession, ExportIntent, ExportAsset
-from .cdj import CdjWorker, _cdj_media_guard, _require_cdj_originals, _source_edits_error, _source_edits_pending
+from .cdj import (
+    CdjWorker, _cdj_media_guard, _require_cdj_originals, _source_edits_error,
+    _source_edits_pending, cdj_suspended, suspend_cdj_failure,
+)
 from .devices import device_facts, device_target_profile
 from .task_owner import TaskOwner
 from .export_session_presentation import ExportSessionPresentation
@@ -53,6 +57,7 @@ class CdjRequest:
     native_uuids: dict
     capture: object = None
     volume_uuid: str = ''
+    destination_failed: Event = field(default_factory=Event, compare=False, repr=False)
 
 
 @dataclass
@@ -151,6 +156,9 @@ class CdjExports(QObject):
             return False
         coordinator = host._device_coordinator
         identity = coordinator.mounts.get(path)
+        if cdj_suspended(host, path):
+            host._flash_status('USB I/O failed. Eject normally and reconnect before exporting.', 15)
+            return False
         facts = device_facts(path, cached_only=True)
         from .devices import physical_device_key
         coordinator.bind_physical(path, physical_device_key(path, getattr(host, '_mount_snapshot', ())))
@@ -254,7 +262,8 @@ class CdjExports(QObject):
         return tuple(output)
 
     def current(self, request):
-        if request is None:return False
+        if request is None or request.destination_failed.is_set() or cdj_suspended(self.host, request.identity.path):
+            return False
         if request.volume_uuid:
             current=device_facts(request.identity.path,cached_only=True).volume_uuid
             if current and current!=request.volume_uuid:return False
@@ -380,15 +389,15 @@ class CdjExports(QObject):
 
     def _kick_session(self,lane):
         if lane.request is None:return
+        if lane.pending_terminal is not None:
+            if lane.worker is None and lane.delta_worker is None:
+                self._finish_now(lane,lane.pending_terminal)
+            return
         if not self.current(lane.request):
             if lane.state is not None:
                 request_cancel(lane.state.cancellation,CancellationReason.STALE)
             if lane.worker is None:
                 self._finish(lane,OperationCancelled('USB or source changed; export outcome needs review'))
-            return
-        if lane.pending_terminal is not None:
-            if lane.worker is None and lane.delta_worker is None:
-                self._finish_now(lane,lane.pending_terminal)
             return
         if lane.latest_plan is not None and lane.delta_worker is None:
             ticket=lane.delta_ticket or lane.session.take_delta()
@@ -476,17 +485,30 @@ class CdjExports(QObject):
 
     def _extend(self,lane,ticket,groups):
         from soundbox.cdj_export import extend_export
-        base=lane.latest_plan
-        request=lane.request
+        from soundbox.device_staging import destination_write_failed
+
+        base = lane.latest_plan
+        request = lane.request
+        stop = lane.state.cancellation
         prepare_export = _cdj_media_guard(self.host)
-        def prepare(cancel,progress):
-            if cancel() or not self.current(request):raise OperationCancelled('Source changed or addition was cancelled before preparation')
-            inputs=self._materialize(ticket,groups)
-            return prepare_export(inputs, extend_export, base, inputs.library, inputs.playlists, predecessor=base,
-                titles=inputs.titles,artists=inputs.artists,art_cache=self.host.art_cache,
-                standalone=inputs.standalone,should_cancel=cancel,on_progress=progress)
-        worker=CdjWorker(prepare)
-        worker.stop=lane.state.cancellation
+
+        def prepare(cancel, progress):
+            try:
+                if cancel() or not self.current(request):
+                    raise OperationCancelled('Source changed or addition was cancelled before preparation')
+                inputs = self._materialize(ticket, groups)
+                return prepare_export(inputs, extend_export, base, inputs.library, inputs.playlists,
+                    predecessor=base, titles=inputs.titles, artists=inputs.artists, art_cache=self.host.art_cache,
+                    standalone=inputs.standalone, should_cancel=cancel, on_progress=progress)
+            except Exception as error:
+                if destination_write_failed(error):
+                    # The publisher can reach rollback before Qt delivers the joined result.
+                    request.destination_failed.set()
+                    request_cancel(stop, CancellationReason.FAILURE)
+                raise
+
+        worker = CdjWorker(prepare)
+        worker.stop = stop
         lane.delta_worker=worker
         lane.delta_base=base
         def retired(captured):
@@ -495,7 +517,10 @@ class CdjExports(QObject):
             lane.delta_base=None
             lane.delta_ticket=None
             result=captured.result
-            if lane.pending_terminal is not None or not self.current(request) or lane.state.cancellation.is_set():
+            if isinstance(result, Exception) and destination_write_failed(result):
+                suspend_cdj_failure(self.host, request.identity, result)
+                lane.session.reject_delta(ticket, result)
+            elif lane.pending_terminal is not None or not self.current(request) or lane.state.cancellation.is_set():
                 close=getattr(result,'close',None)
                 if close is not None:close()
             elif isinstance(result,Exception):
@@ -612,7 +637,10 @@ class CdjExports(QObject):
             current = lane.worker is captured and lane.request is request and self.current(request)
             if lane.worker is captured:
                 lane.worker = None
-            if not current:
+            if phase == Phase.EXECUTING and request.destination_failed.is_set():
+                # Suspension must not discard a joined generation or its recovery status.
+                self._finish(lane, captured.result)
+            elif not current:
                 result = captured.result
                 close = getattr(result, 'close', None)
                 if close is not None:
@@ -713,7 +741,8 @@ class CdjExports(QObject):
             if not self.current(request):
                 raise OperationCancelled('USB or source changed before publication')
             _require_cdj_originals(result)
-            outcome = commit(result, should_cancel=cancel, on_progress=progress)
+            outcome = commit(result, should_cancel=cancel, on_progress=progress,
+                             destination_failed=request.destination_failed.is_set)
             if self.current(request):
                 from .usb_device_view import read_native_usb_snapshot
                 try:
@@ -813,12 +842,14 @@ class CdjExports(QObject):
         return key is not None or previous != (lane.preparation, lane.finalizing, lane.caption)
 
     def _finish(self,lane,result,*,unchanged=False):
+        suspend_cdj_failure(self.host, lane.request.identity, result)
         if lane.session is None:
             self._finish_now(lane,result,unchanged=unchanged)
             return
         if lane.state is not None:lane.state.phase=Phase.READY
         if isinstance(result,Exception):
             if lane.last_manifest is not None and not getattr(result,'committed',False):
+                recovery = getattr(result, 'recovery_status', None)
                 if isinstance(result,OperationCancelled):
                     from soundbox.cdj_partial_export import PartialExportCommitted
                     saved,total=self._saved_counts(lane,lane.last_manifest)
@@ -826,6 +857,8 @@ class CdjExports(QObject):
                 else:
                     from soundbox.operation_control import CommittedOperationError
                     result=CommittedOperationError('Export saved; a later addition stopped — '+str(result),lane.last_manifest)
+                if recovery is not None:
+                    result.recovery_status = recovery
             lane.pending_terminal=result
             if lane.delta_worker is not None:
                 reason=CancellationReason.USER_CANCEL if isinstance(result,OperationCancelled) else CancellationReason.FAILURE
@@ -856,6 +889,16 @@ class CdjExports(QObject):
 
     def _finish_now(self, lane, result, *, unchanged=False):
         finished_request=lane.request
+        if finished_request.destination_failed.is_set() and isinstance(result, OperationCancelled):
+            from soundbox.device_staging import DestinationWriteError
+            from soundbox.operation_control import CommittedOperationError
+            message = 'USB I/O failed during export addition'
+            if getattr(result, 'committed', False):
+                failure = CommittedOperationError(message, result.manifest)
+            else:
+                failure = DestinationWriteError(message)
+            failure.recovery_status = getattr(result, 'recovery_status', 'recovery required')
+            result = failure
         if lane.state is not None:
             coordinator = self.host._device_coordinator
             coordinator.publish(lane.state.worker, adapter_result(lane.state.command, result))
@@ -878,7 +921,10 @@ class CdjExports(QObject):
                         lane.session.verify_asset(key)
         if lane.session is not None and isinstance(result,Exception):
             lane.session.stop(cancelled=cancelled,error='' if cancelled else str(result))
-        if cancelled and committed:
+        interrupted = vars(self.host).get('_cdj_write_failures', {}).get(lane.path) == finished_request.identity
+        if interrupted:
+            lane.caption = 'USB I/O failed. Eject and reconnect for recovery.'
+        elif cancelled and committed:
             saved,total=(self._saved_counts(lane,result.manifest) if lane.session is not None
                          else (result.saved,result.total))
             lane.caption = f'Cancelled — {saved} of {total} songs saved'
@@ -899,7 +945,7 @@ class CdjExports(QObject):
         lane.ready_plans.clear()
         if isinstance(result, Exception):lane.queued.clear()
         lane.request = None
-        if committed and not unchanged and self.current(finished_request):
+        if committed and not interrupted and not unchanged and self.current(finished_request):
             from .usb_device_view import UsbSnapshot
             previous = self.host._usb_view_cache.get(lane.path)
             snapshot = lane.refreshed

@@ -94,6 +94,69 @@ class CdjExportLaneLifecycle(unittest.TestCase):
         self.assertTrue(plan.closed)
         self.assertNotEqual(lane.value,1000)
 
+    def test_queued_export_stops_before_planning_after_another_writer_fails(self):
+        lane = self.lane()
+        controller = self.controller
+        with mock.patch.object(controller, '_plan') as plan:
+            with mock.patch.object(self.host._device_coordinator, 'owned', return_value=True):
+                controller.kick()
+                self.assertEqual(lane.caption, 'Waiting for USB ownership')
+            self.host._cdj_write_failures = {lane.path: lane.request.identity}
+            controller.kick()
+            plan.assert_not_called()
+        self.assertIsNone(lane.request)
+        self.assertIn('reconnect', lane.caption)
+
+    def test_suspension_keeps_pending_device_failure_when_addition_retires(self):
+        import errno
+        from soundbox.device_staging import DestinationWriteError
+        lane = self.lane()
+        lane.session = mock.Mock()
+        lane.delta_worker = mock.Mock()
+        failure = DestinationWriteError(errno.EIO, 'offline')
+        self.controller._finish(lane, failure)
+        self.assertIs(lane.pending_terminal, failure)
+        lane.delta_worker = None
+        with mock.patch.object(self.controller, 'present'):
+            self.controller.kick()
+        self.assertIs(lane.result, failure)
+        self.assertIn('reconnect', lane.caption)
+
+    def test_prior_commit_keeps_interrupted_successor_recovery(self):
+        from soundbox.export_session import ExportSession
+        lane = self.lane()
+        lane.session = ExportSession(lane.request.source, (lane.path, lane.request.identity.mount_token), 'cdj')
+        lane.last_manifest = {'db_id': 42, 'view': {'track_rows': []}, 'files': {}}
+        lane.request.destination_failed.set()
+        self.host._cdj_write_failures = {lane.path: lane.request.identity}
+        stopped = OperationCancelled('USB failed while publishing next playlist')
+        stopped.recovery_status = 'recovery required'
+        self.controller._start(lane, lambda *_: stopped, Phase.EXECUTING,
+                               lambda result: self.controller._finish(lane, result))
+        self.until(lambda: self.controller.tasks.pending == 0)
+        outcome = self.host._device_coordinator.last_results[lane.path, 'cdj']
+        self.assertTrue(outcome.committed)
+        self.assertFalse(outcome.cancelled)
+        self.assertEqual(outcome.recovery, 'recovery required')
+        self.assertIs(lane.result.result, lane.last_manifest)
+
+    def test_failing_mount_stays_suspended_after_join(self):
+        import errno
+        from soundbox.device_staging import DestinationWriteError
+        lane = self.lane()
+        identity = lane.request.identity
+        failure = DestinationWriteError(errno.EIO, 'flush failed')
+        self.controller._start(lane, lambda *_: failure, Phase.EXECUTING,
+            lambda result: self.controller._finish(lane, result))
+        self.until(lambda: self.controller.tasks.pending == 0)
+        self.assertEqual(self.host._cdj_write_failures, {lane.path: identity})
+        self.assertIn('reconnect', lane.caption)
+        self.assertFalse(self.host._device_coordinator.owned(lane.path))
+        self.host._flash_status = mock.Mock()
+        with mock.patch('desktop.cdj_exports.device_facts', side_effect=AssertionError('probe')):
+            self.assertFalse(self.controller.enqueue(lane.path))
+        self.host._flash_status.assert_called_once()
+
     def test_one_lane_failure_does_not_cancel_other_real_worker(self):
         from threading import Event
         first=self.lane('First');second=self.lane('Second');entered=Event();release=Event()

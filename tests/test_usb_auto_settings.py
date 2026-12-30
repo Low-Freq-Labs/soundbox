@@ -61,6 +61,7 @@ class UsbAutoSettings(unittest.TestCase):
                 self.entered.set()
                 if not self.release.wait(4):raise RuntimeError('Held owned fixture timed out')
                 if cancel() or not guard():raise RuntimeError('Captured session changed')
+                if isinstance(self.failure, Exception):raise self.failure
                 if self.failure:raise OSError(self.failure)
                 current=w._usb_view_cache[job['device']]
                 self.written.append(deepcopy(job['changes']))
@@ -110,6 +111,398 @@ class UsbAutoSettings(unittest.TestCase):
         with mock.patch.object(self.window._state_repository,'commit_patch',side_effect=commit):
             try:yield entered,release
             finally:release.set();self.wait(self.settled)
+
+    def test_settings_io_failure_suspends_only_its_original_mount(self):
+        import errno
+        from soundbox.device_staging import DestinationWriteError
+        dev = str(self.binding[0].target)
+        controller = self.controller
+        self.failure = DestinationWriteError(errno.EIO, 'offline')
+        self.assertTrue(controller.enqueue(self.binding, {'device_name': 'Chosen'}))
+        self.wait(lambda: bool(controller.pending and controller.pending[0]['error']) and self.settled())
+        self.assertEqual(self.window._cdj_write_failures[dev], self.window._device_coordinator.mounts[dev])
+        self.assertFalse(controller.retry(self.binding))
+        self.assertEqual(len(self.started), 1)
+        self.assertFalse(self.written)
+
+    def _failed_head_with_second_usb(self):
+        import errno
+        from soundbox.device_staging import DestinationWriteError
+        controller = self.controller
+        self.failure = DestinationWriteError(errno.EIO, 'offline')
+        self.assertTrue(controller.enqueue(self.binding, {'device_name': 'First'}))
+        self.wait(lambda: bool(controller.pending and controller.pending[0]['error']) and self.settled())
+        self.failure = ''
+        self.entered.clear()
+        return self.attach('USB-B', 'uuid-B', 8)
+
+    def _two_failed_volumes(self):
+        import errno
+        from soundbox.device_staging import DestinationWriteError
+        other = self._failed_head_with_second_usb()
+        controller = self.controller
+        self.failure = DestinationWriteError(errno.EIO, 'second offline')
+        self.assertTrue(controller.enqueue(other, {'device_name': 'Other'}))
+        self.wait(lambda: len(controller.pending) == 2 and all(row['error'] for row in controller.pending)
+                  and self.settled())
+        self.failure = ''
+        fresh = self.attach('USB-B', 'uuid-B', 9)
+        self.window.usb_device_pages.settings_binding = fresh
+        return fresh
+
+    def test_reconnected_second_usb_retries_without_first_after_both_failed(self):
+        fresh = self._two_failed_volumes()
+        controller = self.controller
+        first = controller.pending[0]
+        self.assertTrue(controller.retry(fresh))
+        self.wait(lambda: controller.pending == [first] and self.settled())
+        self.assertEqual(self.written, [{'device_name': 'Other'}])
+        self.assertEqual(read_state(self.window._state_repository.path)['settings'][QUEUE], [first])
+
+    def test_reconnected_second_usb_shows_its_own_error_when_selected(self):
+        fresh = self._two_failed_volumes()
+        attention = self.window.usb_device_pages.set_settings_error
+        attention.reset_mock()
+        self.controller.pump()
+        attention.assert_called_once_with(self.controller.pending[1]['error'], fresh)
+
+    def test_retry_does_not_rebind_a_job_across_repository_generation(self):
+        self._failed_head_with_second_usb()
+        controller = self.controller
+        before = controller.pending
+        fresh = self.attach('USB-A', 'uuid-A', 9)
+        with mock.patch.object(self.window._state_repository, 'generation',
+                               before[0]['repository_generation'] + 1):
+            self.assertFalse(controller.retry(fresh))
+        self.assertEqual(controller.pending, before)
+        self.assertFalse(self.written)
+
+    def test_foreign_library_barrier_explains_wait_only_on_blocked_usb(self):
+        controller = self.controller
+        old = self._failed_settings({'device_name': 'A'}, 'private source A error')
+        w = self.window
+        w.lib = replace(w.lib, source=str(self.root / 'source-B.xml'))
+        fresh = self.attach('remounted', 'uuid-A', 9)
+        w.usb_device_pages.settings_binding = fresh
+        attention = w.usb_device_pages.set_settings_error
+        attention.reset_mock()
+        controller.pump()
+        attention.assert_not_called()
+        self.assertTrue(controller.enqueue(fresh, {'device_name': 'B'}))
+        self.wait(self.settled)
+        attention.reset_mock()
+        controller.pump()
+        attention.assert_called_once()
+        message, binding = attention.call_args.args
+        self.assertIn('waiting', message)
+        self.assertNotIn(old['error'], message)
+        self.assertEqual(binding, fresh)
+        self.assertFalse(controller.retry(fresh))
+        self.assertFalse(self.written)
+        pending = controller.pending
+        self.assertEqual(pending[0], old)
+        self.assertEqual(len(pending), 2)
+        other = self.attach('USB-B', 'uuid-B', 10)
+        w.usb_device_pages.settings_binding = other
+        attention.reset_mock()
+        self.assertTrue(controller.enqueue(other, {'device_name': 'Independent'}))
+        self.wait(lambda: self.settled() and self.written and controller.pending == pending)
+        self.assertEqual(self.written, [{'device_name': 'Independent'}])
+        self.assertFalse(any(call.args[0] for call in attention.call_args_list))
+
+    def _reload_settings(self, generation):
+        """Reopen the canonical queue without any live mount captures."""
+        w = self.window
+        previous = self.controller
+        repository = w._state_repository
+        repository.area.generation = generation
+        w._state_repository = StateRepository(repository.path)
+        w.settings = w._state_repository.load()['settings']
+        previous.stop()
+        self.controller = w.usb_settings_controller = UsbSettingsController(
+            w, operation_factory=self.factory, facts_factory=lambda dev: self.facts[dev])
+        self.binding = self.attach('USB-A', 'uuid-A', self.binding[0].mount_token + 1)
+        w.usb_device_pages.settings_binding = self.binding
+        return self.controller
+
+    def _failed_settings(self, changes, reason):
+        self.failure = reason
+        self.assertTrue(self.controller.enqueue(self.binding, changes))
+        self.wait(lambda: self.settled() and self.controller.pending
+                  and self.controller.pending[-1]['error'] == reason)
+        self.failure = ''
+        return self.controller.pending[-1]
+
+    def test_restored_settings_retry_owns_only_current_generation_and_cold_ack(self):
+        old = self._failed_settings({'device_name': 'Old'}, 'original error')
+        controller = self._reload_settings(1)
+        current = self._failed_settings({'device_name': 'Current'}, 'current error')
+        self.assertEqual(controller.pending, [old, current])
+        self.window.usb_device_pages.set_settings_error.reset_mock()
+        controller.pump()
+        self.window.usb_device_pages.set_settings_error.assert_called_once_with('current error', self.binding)
+        self.assertTrue(controller.retry(self.binding))
+        self.wait(lambda: self.settled() and not controller.pending)
+        cold = self._reload_settings(0)
+        self.assertFalse(cold.retry(self.binding))
+        self.assertFalse(cold.pending)
+        self.assertEqual(self.written, [{'device_name': 'Current'}])
+
+    def test_cold_retry_cannot_select_old_generation_before_dispatch(self):
+        old = self._failed_settings({'device_name': 'Old'}, 'original error')
+        controller = self._reload_settings(1)
+        with mock.patch.object(controller, 'schedule'):
+            self.assertTrue(controller.enqueue(self.binding, {'device_name': 'Current'}))
+            self.wait(self.settled)
+        before = controller.pending
+        self.assertEqual(before[0], old)
+        cold = self._reload_settings(0)
+        self.assertFalse(cold.retry(self.binding))
+        self.assertEqual(cold.pending, before)
+        self.assertFalse(self.started[1:])
+        self.wait(lambda: self.settled() and all(row['error'] for row in cold.pending))
+        self.assertFalse(cold.retry(self.binding))
+        self.assertTrue(cold.enqueue(self.binding, {'device_name': 'Fresh'}))
+        self.wait(lambda: self.settled() and not cold.pending)
+        self.assertEqual(self.written, [{'device_name': 'Fresh'}])
+
+    def test_failed_restored_ack_preserves_exact_queue_and_never_repeats_usb_write(self):
+        old = self._failed_settings({'device_name': 'Old', 'background_plus': 2}, 'original error')
+        controller = self._reload_settings(1)
+        repository = self.window._state_repository
+        original = repository.commit_patch
+        residual = {**old, 'changes': {'background_plus': 2}}
+
+        def commit(patch):
+            replacements, _ = patch.edits()
+            if replacements.get(('settings', QUEUE)) == [residual]:
+                raise OSError('held ACK')
+            return original(patch)
+
+        with mock.patch.object(repository, 'commit_patch', side_effect=commit):
+            self.assertTrue(controller.enqueue(self.binding, {'device_name': 'Current'}))
+            self.wait(lambda: controller.ack.error)
+        durable = read_state(repository.path)['settings'][QUEUE]
+        self.assertEqual(durable, controller.pending)
+        self.assertEqual(durable[0], old)
+        self.assertEqual(durable[1]['changes'], {'device_name': 'Current'})
+        self.assertTrue(controller.retry(self.binding))
+        self.wait(lambda: self.settled() and controller.pending == [residual])
+        self.assertEqual(self.written, [{'device_name': 'Current'}])
+        cold = self._reload_settings(0)
+        self.assertEqual(cold.pending, [residual])
+        self.assertTrue(cold.retry(self.binding))
+        self.wait(lambda: self.settled() and not cold.pending)
+        self.assertEqual(self.written, [{'device_name': 'Current'}, {'background_plus': 2}])
+
+    def test_restored_disjoint_request_keeps_old_failure_and_same_generation_fifo(self):
+        old = self._failed_settings({'device_name': 'Old'}, 'original error')
+        controller = self._reload_settings(1)
+        first = self._failed_settings({'background_plus': 1}, 'current error')
+        self.assertTrue(controller.enqueue(self.binding, {'background_plus': 2}))
+        self.wait(self.settled)
+        controller.pump()
+        self.assertEqual(controller.pending[:2], [old, first])
+        self.assertFalse(self.written)
+        self.assertTrue(controller.retry(self.binding))
+        self.wait(lambda: self.settled() and controller.pending == [old])
+        self.assertEqual(self.written, [{'background_plus': 2}])
+        self.assertEqual(read_state(self.window._state_repository.path)['settings'][QUEUE], [old])
+
+    def test_restored_ack_preserves_unverified_nested_fields_and_other_volumes(self):
+        self._nested_ack(tempo="wide")
+
+    def test_incomplete_native_profile_readback_retains_both_intentions(self):
+        self._nested_ack(tempo="six")
+
+    def _nested_ack(self, *, tempo):
+        from soundbox import my_settings
+        profile = {'MYSETTING.DAT': {'tempo_range': 'six', 'auto_cue': 'on'}}
+        prior = {'colors': {'1': 'Old', '2': 'Keep'}, 'my_settings': profile, 'categories': [1, 2]}
+        old = self._failed_settings(prior, 'old')
+        self.binding = self.attach('USB-B', 'uuid-B', 8)
+        other = self._failed_settings(prior, 'other')
+        self.binding = self.attach('USB-A', 'uuid-A', 9)
+        controller = self._reload_settings(1)
+        changes = {'colors': {'1': 'Latest'}, 'categories': [2, 1],
+                   'my_settings': {'MYSETTING.DAT': {'tempo_range': 'wide'}}}
+        files = tuple(my_settings.new_files(profile).items())
+        preferences = {'colors': [(1, 'Old'), (2, 'Keep')],
+                       'categories': [('A', 1, None, 1, True), ('B', 2, None, 2, True)]}
+        snapshot, role = self.binding
+        native = replace(snapshot.native, files=files, preferences=preferences)
+        updated = replace(snapshot, native=native)
+        self.window._usb_view_cache[str(snapshot.target)] = updated
+        controller.factory = controller._operation
+        self.window._data_file = self.root / 'state/library.json'
+        observed = {'MYSETTING.DAT': {'tempo_range': tempo, 'auto_cue': 'on'}}
+        readback = replace(snapshot, native=replace(
+            snapshot.native, files=tuple(my_settings.new_files(observed).items()),
+            preferences={'colors': [(1, 'Latest'), (2, 'Keep')],
+                         'categories': [('A', 1, None, 2, True), ('B', 2, None, 1, True)]}))
+        with (
+            mock.patch('soundbox.cdj_export.plan_settings') as plan,
+            mock.patch('soundbox.cdj_transaction.commit') as commit,
+            mock.patch('desktop.usb_device_view.read_native_usb_snapshot', return_value=readback) as read,
+        ):
+            self.assertTrue(controller.enqueue((updated, role), changes))
+            self.wait(lambda: read.called and self.settled() and not controller.busy)
+        plan.assert_called_once()
+        self.assertEqual(plan.call_args.args, (str(snapshot.target), changes))
+        commit.assert_called_once()
+        self.assertIs(commit.call_args.args[0], plan.return_value)
+        read.assert_called_once_with(str(snapshot.target), snapshot.mount_token, snapshot.facts)
+        plan.return_value.close.assert_called_once_with()
+        if tempo != 'wide':
+            durable = read_state(self.window._state_repository.path)['settings'][QUEUE]
+            self.assertEqual(durable, controller.pending)
+            self.assertEqual(len(durable), 3)
+            self.assertEqual(durable[:2], [old, other])
+            self.assertEqual(durable[2]['changes'], changes)
+            self.assertIn('readback did not match', durable[2]['error'])
+            self.assertIs(self.window._usb_view_cache[str(snapshot.target)], updated)
+            return
+        expected = {'colors': {'2': 'Keep'}, 'my_settings': {'MYSETTING.DAT': {'auto_cue': 'on'}}}
+        self.assertEqual(controller.pending, [{**old, 'changes': expected}, other])
+        self.assertEqual(read_state(self.window._state_repository.path)['settings'][QUEUE], controller.pending)
+        self.assertIs(self.window._usb_view_cache[str(snapshot.target)], readback)
+
+    def test_restored_readback_before_lost_ack_cannot_replay_old_name_on_restart(self):
+        old = self._failed_settings({'device_name': 'Old'}, 'original error')
+        controller = self._reload_settings(1)
+        repository = self.window._state_repository
+        original = repository.commit_patch
+
+        def commit(patch):
+            replacements, _ = patch.edits()
+            if replacements.get(('settings', QUEUE)) == []:
+                raise OSError('lost ACK')
+            return original(patch)
+
+        with mock.patch.object(repository, 'commit_patch', side_effect=commit):
+            self.assertTrue(controller.enqueue(self.binding, {'device_name': 'Current'}))
+            self.wait(lambda: controller.ack.error)
+        self.assertEqual(self.written, [{'device_name': 'Current'}])
+        cold = self._reload_settings(0)
+        self.assertEqual(cold.pending[0], old)
+        self.assertFalse(cold.retry(self.binding))
+        self.wait(lambda: self.settled() and all(job['error'] for job in cold.pending))
+        self.assertFalse(cold.retry(self.binding))
+        self.assertEqual(self.written, [{'device_name': 'Current'}])
+
+    def _assert_launch_failure(self, factory):
+        old = self._failed_settings({'device_name': 'Old'}, 'original error')
+        controller = self._reload_settings(1)
+        w = self.window
+        attention = w.usb_device_pages.set_settings_error
+        attention.reset_mock()
+        owner, attribute = (controller, 'factory') if factory else (w, '_start_device_worker')
+        with mock.patch.object(owner, attribute, side_effect=RuntimeError('' if factory else '  ')) as launch:
+            self.assertTrue(controller.enqueue(self.binding, {'device_name': 'Current'}))
+            self.wait(lambda: launch.called and self.settled())
+        rows = read_state(w._state_repository.path)['settings'][QUEUE]
+        self.assertEqual(rows, controller.pending)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0], old)
+        self.assertEqual(rows[1]['changes'], {'device_name': 'Current'})
+        self.assertTrue(rows[1]['error'].strip())
+        attention.assert_any_call(rows[1]['error'], self.binding)
+        self.assertIs(w._usb_view_cache[str(self.binding[0].target)], self.binding[0])
+        self.assertFalse(self.written)
+
+    def test_blank_factory_exception_never_acknowledges_restored_settings(self):
+        self._assert_launch_failure(True)
+
+    def test_blank_start_exception_never_acknowledges_restored_settings(self):
+        self._assert_launch_failure(False)
+
+    def test_long_worker_error_keeps_retryable_queue(self):
+        self.failure = RuntimeError('failed ' + 'x' * 4500)
+        self.assertTrue(self.controller.enqueue(self.binding, {'device_name': 'New'}))
+        self.wait(lambda: self.controller.pending and self.controller.pending[0]['error'] and self.settled())
+        self.assertFalse(self.controller.queue_error())
+        self.assertEqual(self.controller.pending[0]['error'], str(self.failure)[:4096])
+        self.assertFalse(self.written)
+
+    def test_restored_ack_keeps_later_same_field_gesture_during_worker(self):
+        old = self._failed_settings({'device_name': 'Old'}, 'original error')
+        controller = self._reload_settings(1)
+        self.entered.clear()
+        self.release.clear()
+        try:
+            self.assertTrue(controller.enqueue(self.binding, {'device_name': 'Current'}))
+            self.wait(self.entered.is_set)
+            self.assertTrue(controller.enqueue(self.binding, {'device_name': 'Later'}))
+            self.wait(self.settled)
+            rows = read_state(self.window._state_repository.path)['settings'][QUEUE]
+            self.assertEqual(rows[0], old)
+            self.assertEqual([row['changes']['device_name'] for row in rows], ['Old', 'Current', 'Later'])
+        finally:
+            self.release.set()
+        self.wait(lambda: self.settled() and not controller.pending)
+        self.assertEqual(self.written, [{'device_name': 'Current'}, {'device_name': 'Later'}])
+
+    def test_reconnected_head_cannot_preempt_another_settings_worker(self):
+        other = self._failed_head_with_second_usb()
+        controller = self.controller
+        self.release.clear()
+        try:
+            self.assertTrue(controller.enqueue(other, {'device_name': 'Other'}))
+            self.wait(self.entered.is_set)
+            fresh = self.attach('USB-A', 'uuid-A', 9)
+            self.assertFalse(controller.retry(fresh))
+        finally:
+            self.release.set()
+        self.wait(lambda: len(controller.pending) == 1 and self.settled())
+        self.assertTrue(controller.retry(fresh))
+        self.wait(lambda: not controller.pending and self.settled())
+        self.assertEqual(self.written, [{'device_name': 'Other'}, {'device_name': 'First'}])
+
+    def test_nonhead_ack_failure_retries_only_from_its_own_usb_without_rewriting(self):
+        other = self._failed_head_with_second_usb()
+        controller = self.controller
+        failed = controller.pending
+        repository = self.window._state_repository
+        original = repository.commit_patch
+
+        def commit(patch):
+            replacements, _ = patch.edits()
+            if replacements.get(('settings', QUEUE)) == failed:
+                raise OSError('Second USB ACK failure')
+            return original(patch)
+
+        with mock.patch.object(repository, 'commit_patch', side_effect=commit):
+            self.assertTrue(controller.enqueue(other, {'device_name': 'Other'}))
+            self.wait(lambda: bool(controller.ack.error))
+        self.assertFalse(controller.retry(self.binding))
+        self.assertTrue(controller.retry(other))
+        self.wait(lambda: controller.pending == failed and self.settled())
+        self.assertEqual(self.written, [{'device_name': 'Other'}])
+        self.assertEqual(read_state(repository.path)['settings'][QUEUE], failed)
+
+    def test_failed_settings_stay_durable_while_another_usb_completes(self):
+        other = self._failed_head_with_second_usb()
+        controller = self.controller
+        failed = controller.pending[0]
+        self.assertTrue(controller.enqueue(other, {'device_name': 'Other'}))
+        self.wait(lambda: self.written and self.settled() and len(controller.pending) == 1)
+        self.assertEqual(self.written, [{'device_name': 'Other'}])
+        self.assertEqual([job['uuid'] for job, _ in self.started], ['uuid-A', 'uuid-B'])
+        self.assertEqual(read_state(self.window._state_repository.path)['settings'][QUEUE], [failed])
+        self.assertFalse(controller.retry(self.binding))
+
+    def test_failed_attachment_cannot_start_settings_recovery(self):
+        w = self.window
+        dev = str(self.binding[0].target)
+        w._cdj_write_failures = {dev: w._device_coordinator.mounts[dev]}
+        self.assertFalse(self.controller.enqueue(self.binding, {'device_name': 'Refused'}))
+        self.assertFalse(self.started)
+        self.assertFalse(self.controller.pending)
+        other = self.attach('USB-B', 'uuid-B', 8)
+        self.assertTrue(self.controller.enqueue(other, {'device_name': 'Other'}))
+        self.release.set()
+        self.wait(lambda: bool(self.written))
+        self.assertEqual(self.written, [{'device_name': 'Other'}])
 
     def test_admission_precedes_usb_work_and_ack_follows_join_without_footer(self):
         w=self.window;c=self.controller;self.release.clear()
@@ -211,13 +604,54 @@ class UsbAutoSettings(unittest.TestCase):
         self.failure='';self.assertTrue(c.retry(self.binding));self.wait(lambda:not c.pending)
         self.assertEqual(w._usb_view_cache[str(self.binding[0].target)].native.name,'Chosen')
 
+    def _show_usb_settings(self):
+        from desktop.usb_device_view import UsbDevicePages
+        w = self.window
+        dev = str(self.binding[0].target)
+        w.usb_device_pages = UsbDevicePages(w)
+        w.usb_device_pages.set_snapshot(self.binding[0], name='Generated', profile=w._device_profiles[dev],
+                                        free=500, drift=None, attachment=w._device_coordinator.mounts[dev])
+
+    def _check_local_failure_scope(self, detail):
+        w = self.window
+        controller = self.controller
+        before = controller.pending
+        writes = list(self.written)
+        original = w.lib
+        pages = w.usb_device_pages
+        self.assertIn(detail, pages.settings_error.text())
+        w.lib = replace(original, source=str(self.root / 'source-B.xml'))
+        controller.schedule()
+        self.wait(lambda: not controller.timer.isActive())
+        message = pages.settings_error.text()
+        binding = pages._settings_error_binding
+        self.assertIn('waiting', message)
+        self.assertNotIn(detail, message)
+        self.assertEqual(binding, self.binding)
+        self.assertFalse(controller.retry(binding))
+        self.assertEqual(controller.pending, before)
+        self.assertEqual(self.written, writes)
+        w.lib = original
+        controller.schedule()
+        self.wait(lambda: not controller.timer.isActive())
+        self.assertIn(detail, pages.settings_error.text())
+        draft = {'device_name': 'Unsaved'}
+        pages.retain_unadmitted_settings(binding, draft, controller._scope())
+        notice = pages.settings_error.text()
+        controller.schedule()
+        self.wait(lambda: not controller.timer.isActive())
+        self.assertEqual(pages.settings_error.text(), notice)
+        self.assertEqual(pages._unadmitted_settings, [(binding, draft, controller._scope())])
+
     def test_admission_storage_failure_preserves_ram_intention_without_writing_usb(self):
+        self._show_usb_settings()
         c=self.controller;w=self.window
         with mock.patch.object(w._state_repository,'commit_patch',side_effect=OSError('No space for intent')):
             self.assertTrue(c.enqueue(self.binding,{'device_name':'Chosen'}))
             self.wait(lambda:bool(c.admission_error))
         self.assertEqual(c.pending[0]['changes'],{'device_name':'Chosen'})
         self.assertFalse(self.started);self.assertNotIn(QUEUE,read_state(w._state_repository.path)['settings'])
+        self._check_local_failure_scope('No space for intent')
         self.assertFalse(c.flush_admission())
         self.assertTrue(c.retry(self.binding));self.wait(lambda:not c.pending and not c.admission_pending)
         self.assertEqual(self.written,[{'device_name':'Chosen'}])
@@ -280,6 +714,7 @@ class UsbAutoSettings(unittest.TestCase):
         self.assertTrue(all(reference() is None for reference in workers))
 
     def test_failed_joined_success_ack_retries_without_second_usb_write_and_has_quit_proof(self):
+        self._show_usb_settings()
         c=self.controller;w=self.window;original=w._state_repository.commit_patch
         def commit(patch):
             replacements,_=patch.edits()
@@ -290,6 +725,7 @@ class UsbAutoSettings(unittest.TestCase):
             self.wait(lambda:bool(c.ack.error))
         self.assertIsNone(w._usb_settings_worker);self.assertFalse(w._device_coordinator.busy)
         self.assertEqual(self.written,[{'device_name':'Chosen'}])
+        self._check_local_failure_scope('ACK disk failure')
         captured=c.ack.retention_capture();self.assertIsNotNone(captured)
         self.assertTrue(c.ack.retention_current(captured))
         w._state_repository.verify_selected_values({('settings',QUEUE):captured['before']})

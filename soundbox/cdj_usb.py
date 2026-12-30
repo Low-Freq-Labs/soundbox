@@ -7,6 +7,7 @@ Both library formats, shared payloads and display settings form one generation.
 from __future__ import annotations
 
 import binascii
+import errno
 from dataclasses import dataclass, field as dataclass_field
 import hashlib
 import json
@@ -96,8 +97,8 @@ class CdjReadSession:
 
     def close(self):
         if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
+            previous, self.fd = self.fd, None
+            os.close(previous)
 
     def revalidate(self):
         now = os.stat(self.target, follow_symlinks=False)
@@ -114,8 +115,8 @@ class CdjReadSession:
         try:
             for part in parts[:-1]:
                 child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
-                os.close(fd)
-                fd = child
+                previous, fd = fd, child
+                os.close(previous)
                 if os.fstat(fd).st_dev != self.initial.st_dev:
                     raise ValueError('CDJ metadata crosses the USB boundary')
             child = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -142,7 +143,8 @@ class CdjReadSession:
         try:
             for part in parts[:-1]:
                 child=os.open(part,os.O_RDONLY|os.O_NOFOLLOW|os.O_DIRECTORY,dir_fd=fd)
-                os.close(fd);fd=child
+                previous, fd = fd, child
+                os.close(previous)
                 if os.fstat(fd).st_dev!=self.initial.st_dev:raise ValueError('CDJ metadata crosses the USB boundary')
             info=os.stat(parts[-1],dir_fd=fd,follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode) or info.st_dev!=self.initial.st_dev:raise ValueError('Unsupported CDJ metadata path')
@@ -206,7 +208,8 @@ def _setup_stamp(session,relative,cache,*,directory=False):
             if found!=[part]:raise ValueError('Ambiguous FAT spelling in CDJ setup path')
             if index<len(parts)-1:
                 child=os.open(part,os.O_RDONLY|os.O_NOFOLLOW|os.O_DIRECTORY,dir_fd=fd)
-                os.close(fd);fd=child
+                previous, fd = fd, child
+                os.close(previous)
                 if os.fstat(fd).st_dev!=session.initial.st_dev:raise ValueError('CDJ setup crosses its mount')
             else:
                 info=os.stat(part,dir_fd=fd,follow_symlinks=False)
@@ -491,7 +494,9 @@ def assert_no_database_journals(target, token):
                 session.read(DATABASE_FILES[2]+suffix,limit=0)
             except FileNotFoundError:
                 continue
-            except (OSError,ValueError):
+            except (OSError,ValueError) as error:
+                if isinstance(error, OSError) and error.errno == errno.EIO:
+                    raise
                 raise ValueError('USB database has active or unreconciled SQLite files; finish/close rekordbox before retrying') from None
             raise ValueError('USB database has active or unreconciled SQLite files; finish/close rekordbox before retrying')
     finally:

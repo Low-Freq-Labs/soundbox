@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from .sync import DeviceSession
@@ -69,6 +70,22 @@ class CompositePlaylistStatus:
 
     entries: dict[str, tuple[str, ...]]
     changed_keys: frozenset[str]
+
+
+def playlist_entity(info: os.stat_result) -> str:
+    """Bind playlist custody across remounts without depending on st_dev."""
+    # macOS Python exposes birth time in seconds. ctime changes on rename,
+    # including the move to a recovery claim on the same volume.
+    birth = getattr(info, 'st_birthtime_ns', None)
+    if birth is None:
+        seconds = getattr(info, 'st_birthtime', None)
+        birth = info.st_ctime_ns if seconds is None else round(seconds * 1_000_000_000)
+    return f'{info.st_ino}:{birth}:{info.st_mtime_ns}'
+
+
+def require_playlist_owner(row: dict, info: os.stat_result) -> None:
+    if 'published_entity' in row and row['published_entity'] != playlist_entity(info):
+        raise OSError('Playlist ownership changed. The replacement was preserved.')
 
 
 def manifest_path(device_root) -> Path:
@@ -340,7 +357,8 @@ def composite_playlist_entries(
     return status.entries
 
 
-def save(device_root, manifest: dict, *, session: DeviceSession | None = None) -> None:
+def save(device_root, manifest: dict, *, session: DeviceSession | None = None,
+         before_publish: Callable[[], None] | None = None) -> None:
     p, session = _guarded_manifest_path(device_root, create=True, session=session)
     output = manifest
     if isinstance(manifest.get("files"), dict):
@@ -353,7 +371,10 @@ def save(device_root, manifest: dict, *, session: DeviceSession | None = None) -
         }
     encoded = json.dumps(
         output, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
-    session.atomic_write(p, encoded)
+    if before_publish is None:
+        session.atomic_write(p, encoded)
+    else:
+        session.atomic_write(p, encoded, before_publish=before_publish)
 
 
 def playlist_key(playlist) -> str:
@@ -423,11 +444,29 @@ def entry_for(playlist, hidden=frozenset(), removals=None, *,
     return entry
 
 
+def disown_playlist(session: DeviceSession, payload: bytes, path: Path) -> None:
+    """Withdraw only this generation's disputed claim, never a successor's."""
+    current = parse(payload)
+    row = current['files']['/' + path.relative_to(session.target).as_posix()]
+    row['owned'] = False
+    current['playlists'][row['source']]['sig'] = 'partial'
+    current['generation'] += 1
+
+    def check_generation():
+        from .device_staging import destination_io
+        with destination_io(session.target, 'manifest'):
+            if read_device_manifest(session.target, session=session) != payload:
+                raise ManifestPublicationConflict('Playlist ownership changed during readback')
+
+    save(session.target, current, session=session, before_publish=check_generation)
+
+
 def record_export(device_root, playlists, incomplete=(), hidden=frozenset(),
                   removals=None, *, managed_files: dict | None = None,
                   completed: bool = True,
                   playlist_entries: dict | None = None,
                   expected_payload=_UNCAPTURED,
+                  before_publish: Callable[[], None] | None = None,
                   session: DeviceSession | None = None) -> dict:
     """After an export, upsert the exported playlists into the device's manifest
     (accumulates — never clobbers entries for other playlists).
@@ -467,7 +506,7 @@ def record_export(device_root, playlists, incomplete=(), hidden=frozenset(),
     if completed and not inc:
         m["completed_generation"] = generation
     m["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    save(device_root, m, session=session)
+    save(device_root, m, session=session, before_publish=before_publish)
     return m
 
 

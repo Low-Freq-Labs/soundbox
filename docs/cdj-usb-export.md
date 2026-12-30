@@ -114,6 +114,25 @@ restores only transaction-owned affected objects. Unknown or mismatched journals
 preserve evidence. A later coherent native export supersedes an older interrupted
 catalog generation; recovery must not roll it back over the newer native library.
 
+Local metrics separate baseline and candidate reads, publication, catalog
+readback, flushes and recovery. Approval, preflight and the last check before
+moving an original can observe different generations. Each still checks
+actual bytes. Read-only recovery preview uses its bounded catalog capture
+once, and a subsequent repair independently checks the current files.
+
+If the USB reports an I/O error while writing or flushing staged files,
+moving an original or reading back a published catalog, SoundBox leaves
+the journal and local receipt for fresh verification. Eject normally and
+check the connection before reconnecting. Recovery checks the actual journal
+decision and affected bytes before restoring originals or finishing cleanup.
+Both explicit recovery and export retry keep verified new audio and analysis
+from an interrupted export. Reuse requires matching local and USB receipts
+and fresh verification of the files. On repeated rollback, only unchanged
+assets approved by both the prior receipt and the interrupted plan can
+carry forward after a fresh read through a pinned descriptor. Catalogs and player settings revert to
+their prior state when rolling back an uncommitted generation.
+A local candidate failure still runs normal recovery on a healthy target.
+
 `CommittedCleanupPending` means output was committed but affected-object retirement
 is unfinished. It is not a failed export to roll back. Completed retirement
 reclaims affected recovery space; unfinished recovery survives shutdown. Device
@@ -129,6 +148,18 @@ and order their native lists while keeping mandatory entries. Column selects the
 native default column; Color edits eight comment titles. Preference gestures use
 the shared durable queue, retain failed drafts for Retry/Discard and prevent an
 older ACK from overwriting a newer edit. Playlist sorting changes the view only.
+
+A failed settings request holds later requests for the same USB in its library
+generation until Retry. Restore can change that generation. For the same USB,
+role and source, the queue uses admission order to identify the latest group
+because generation numbers can repeat after restart. Retry never transfers
+older edits into another generation. Only after verified USB readback does
+the local acknowledgement also clear superseded fields in older failed
+requests. Unrelated fields stay pending. Color comments and player settings
+are independent fields, while each browse order is a single preference.
+If another library's failed save blocks this USB, its waiting library sees
+the reason in the existing settings error area without private error details.
+Only the original library can retry that save.
 
 My Settings edits 44 player/mixer fields. Global settings seed once from a
 recognized USB. Save to Global promotes a saved USB profile; Load Global

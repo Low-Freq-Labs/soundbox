@@ -34,7 +34,7 @@ from mutagen.id3 import ID3, TIT2, TPE1
 from mutagen.mp4 import MP4
 from mutagen.mp3 import MP3
 
-from .operation_control import OperationCancelled, checkpoint, phase_progress, record_metric
+from .operation_control import OperationCancelled, checkpoint, measure_io, phase_progress, record_metric
 from . import artencode
 from .cache_locks import cache_lock, source_index_rows
 
@@ -96,6 +96,7 @@ class InterruptedFileVerifier:
             raise RockboxMediaError(
                 "Interrupted verification requires an exact manifest SHA-256")
         self.baseline_sha256 = baseline
+        self._opened: set[Path] = set()
 
     def verify(
             self,
@@ -104,18 +105,27 @@ class InterruptedFileVerifier:
             relative_path: Path,
             size: int,
             sha256: str,
+            published_entity: tuple[int, ...] | None = None,
     ) -> bool:
         checkpoint()
         before = live.lstat()
+        if published_entity is not None and published_entity != (
+                before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns):
+            return False
         if not stat_mod.S_ISREG(before.st_mode) or before.st_size != size:
             return False
         digest = hashlib.sha256()
         read = 0
         phase_progress("Verifying interrupted file", 0, size, str(relative_path))
+        if relative_path in self._opened:
+            record_metric('interrupted_repeated_opens')
+        else:
+            self._opened.add(relative_path)
+            record_metric('interrupted_unique_candidates')
         record_metric("interrupted_verification_reads")
         # Refuse a last-component symlink substituted between lstat and open.
-        descriptor = os.open(live, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(descriptor, "rb") as handle:
+        with measure_io('interrupted_read'), os.fdopen(
+                os.open(live, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
             opened = os.fstat(handle.fileno())
             while True:
                 checkpoint()

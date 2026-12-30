@@ -106,6 +106,15 @@ class UsbReorder(unittest.TestCase):
         worker.finished.emit()
         worker.deleteLater()
 
+    def test_failure_during_order_debounce_stops_before_planning(self):
+        host = self.host()
+        self.assertTrue(self.move('One', 'Two'))
+        host._cdj_write_failures = {host.dev: self.mount}
+        self.assertIsNone(self.save())
+        self.plan.assert_not_called()
+        host._refresh_devices.assert_not_called()
+        self.assertFalse(host._usb_order_pending())
+
     def test_nested_and_root_moves_coalesce_while_device_is_polled(self):
         host = self.host()
         self.item('One').setSelected(True)

@@ -38,6 +38,60 @@ class VerifiedNewCopy(unittest.TestCase):
 
     def stages(self): return list(self.session.target.rglob('.soundbox-*.sbpart'))
 
+    def _copy_to(self, destination, verified):
+        if verified:
+            with self.session.atomic_copy_verified(self.source, destination,
+                    expected_size=len(self.payload), expected_sha256=self.sha):
+                pass
+        else:
+            self.session.atomic_copy(self.source, destination, expected_sha256=self.sha, replace=False)
+
+    def test_copy_descriptor_eio_stops_without_publication_or_cleanup(self):
+        import errno
+        for verified in (False, True):
+            for fault in ('fstatvfs', 'fchmod', 'utime'):
+                with self.subTest(verified=verified, fault=fault):
+                    destination = self.destination.with_name(f'{verified}-{fault}.wav')
+                    before = set(self.stages())
+                    with (mock.patch.object(os, fault, side_effect=OSError(errno.EIO, fault)) as fail,
+                          mock.patch.object(os, 'fsync', wraps=os.fsync) as flush,
+                          mock.patch.object(os, 'unlink', wraps=os.unlink) as unlink,
+                          self.assertRaises(device_staging.DestinationWriteError)):
+                        self._copy_to(destination, verified)
+                    fail.assert_called_once()
+                    flush.assert_not_called()
+                    unlink.assert_not_called()
+                    self.assertFalse(destination.exists())
+                    self.assertEqual(len(set(self.stages()) - before), 1)
+
+    def test_copy_metadata_unsupported_on_fat_still_publishes(self):
+        import errno
+        for verified in (False, True):
+            for fault in ('fchmod', 'utime'):
+                with self.subTest(verified=verified, fault=fault):
+                    destination = self.destination.with_name(f'{verified}-{fault}.wav')
+                    with mock.patch.object(os, fault, side_effect=OSError(errno.ENOTSUP, fault)) as fail:
+                        self._copy_to(destination, verified)
+                    fail.assert_called_once()
+                    self.assertEqual(destination.read_bytes(), self.payload)
+                    self.assertFalse(self.stages())
+
+    def test_source_stat_eio_does_not_suspend_the_destination(self):
+        import errno
+        lstat = Path.lstat
+        for verified in (False, True):
+            with self.subTest(verified=verified):
+                def observe(path, *args, **kwargs):
+                    if path == self.source:
+                        raise OSError(errno.EIO, 'source failure')
+                    return lstat(path, *args, **kwargs)
+                with mock.patch.object(Path, 'lstat', observe), self.assertRaises(OSError) as caught:
+                    self._copy_to(self.destination, verified)
+                self.assertEqual(caught.exception.errno, errno.EIO)
+                self.assertFalse(device_staging.destination_write_failed(caught.exception))
+                self.assertFalse(self.destination.exists())
+                self.assertFalse(self.stages())
+
     def test_one_source_copy_and_one_original_fd_readback_without_any_hash_reopen(self):
         reads = {'source': 0, 'device': 0}; fdopen = os.fdopen
         class Observed(FileWrapper):

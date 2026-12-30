@@ -103,3 +103,39 @@ class DeviceManifestCaptureTests(unittest.TestCase):
             with self.assertRaises(OperationCancelled):
                 capture.read_device_manifest(self.root)
         opened.assert_not_called()
+
+    def test_display_reuse_expires_and_cannot_affect_writer_capture(self):
+        from soundbox.engine import capture_device_drift_manifest
+        from soundbox.sync import DeviceSession
+        read = mock.Mock(wraps=capture_device_drift_manifest)
+        def observe(previous, attachment='first'):
+            return capture.observe_drift(self.root, attachment, previous, read)
+        first = observe(None)
+        self.assertIs(observe(first), first)
+        self.assertEqual(read.call_count, 1)
+        second = observe(first, 'remount')
+        self.assertEqual(read.call_count, 2)
+        changed = b'{"exact": "other"}\n'
+        self.assertEqual(len(changed), len(second.capture[1]))
+        self.path.write_bytes(changed)
+        with mock.patch.object(capture, '_display_epoch', return_value=second.epoch):
+            session = DeviceSession(self.root, [], create=False)
+            self.assertEqual(capture.read_device_manifest(self.root, session=session), changed)
+            with mock.patch.object(capture.time, 'monotonic', return_value=second.observed_at + 21):
+                self.assertEqual(observe(second, 'remount').capture[1], changed)
+        self.assertEqual(read.call_count, 3)
+
+    def test_display_same_size_replacement_and_link_invalidate_poll(self):
+        from soundbox.engine import capture_device_drift_manifest
+        first = capture.observe_drift(self.root, 1, None, capture_device_drift_manifest)
+        replacement = self.path.with_name('replacement')
+        replacement.write_bytes(first.capture[1].replace(b'bytes', b'other'))
+        before = self.path.stat()
+        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+        replacement.replace(self.path)
+        current = capture.observe_drift(self.root, 1, first, capture_device_drift_manifest)
+        self.assertEqual(current.capture[1], self.path.read_bytes())
+        self.path.rename(replacement)
+        self.path.symlink_to(replacement)
+        with self.assertRaises(capture.ManifestCaptureError):
+            capture.observe_drift(self.root, 1, current, capture_device_drift_manifest)

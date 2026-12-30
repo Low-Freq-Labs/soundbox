@@ -316,6 +316,66 @@ class DeviceStagingFilesystems(unittest.TestCase):
                 self.assertEqual(manifest.load(target, session=session)['playlists'], payload['playlists'])
                 self.assertEqual(self.stages(target), {})
 
+    def test_display_poll_rechecks_same_size_manifest_and_preserved_timestamp(self):
+        from soundbox.device_manifest_capture import observe_drift, read_device_manifest
+        from soundbox.engine import capture_device_drift_manifest
+        for filesystem, target, _sources in self.targets():
+            with self.subTest(filesystem=filesystem):
+                state = target / '.soundbox'
+                state.mkdir()
+                path = state / 'manifest.json'
+                path.write_bytes(b'{"playlists": {}, "updated": "a"}')
+                first = observe_drift(target, 1, None, capture_device_drift_manifest)
+                before = path.stat()
+                updated = first.capture[1].replace(b'"a"', b'"b"')
+                path.write_bytes(updated)
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                self.assertEqual(read_device_manifest(target), updated)
+                with mock.patch('soundbox.device_manifest_capture.time.monotonic',
+                                return_value=first.observed_at + 21):
+                    checked = observe_drift(target, 1, first, capture_device_drift_manifest)
+                self.assertEqual(checked.capture[1], updated)
+                self.assertEqual(observe_drift(target, 2, first, capture_device_drift_manifest).capture[1], updated)
+
+    def test_cdj_catalog_flush_failure_requires_fresh_recovery(self):
+        import uuid
+        from soundbox import cdj_transaction as tx
+        from soundbox.cdj_usb import DATABASE_FILES
+        for filesystem, target, sources in self.targets():
+            if filesystem not in ('fat32', 'exfat'):
+                continue
+            with self.subTest(filesystem=filesystem):
+                candidate = sources / 'candidate'
+                for path in DATABASE_FILES:
+                    for root, data in ((target, b'original'), (candidate, b'next')):
+                        (root / path).parent.mkdir(parents=True, exist_ok=True)
+                        (root / path).write_bytes(data)
+                volume_uuid = str(uuid.uuid4())
+                def connect():
+                    return CdjSession(target, [], token=target.stat().st_dev,
+                                      volume_uuid=volume_uuid)
+                receipts = sources / 'receipts'
+                plan = tx.make_plan(connect(), candidate, selection=[{'key': 'selected'}],
+                    db_id=42, view={'tracks': 1, 'playlists': [{'folder': False}]}, recovery_root=receipts)
+                copy = CdjSession.atomic_copy
+                attempts = []
+                def interrupt(session, source, destination, **kwargs):
+                    attempts.append(destination)
+                    if len(attempts) == 1:
+                        return copy(session, source, destination, **kwargs)
+                    with mock.patch.object(os, 'fsync', side_effect=OSError(errno.EIO, 'offline')):
+                        return copy(session, source, destination, **kwargs)
+                with mock.patch.object(CdjSession, 'atomic_copy', interrupt), \
+                        mock.patch.object(tx, 'recover', side_effect=AssertionError('premature rollback')):
+                    with self.assertRaises(device_staging.DestinationWriteError):
+                        tx.commit(plan)
+                self.assertEqual(len(attempts), 2)
+                self.assertTrue((target / tx.JOURNAL).exists())
+                tx.recover(connect(), receipts)
+                self.assertFalse((target / tx.JOURNAL).exists())
+                for path in DATABASE_FILES:
+                    self.assertEqual((target / path).read_bytes(), b'original')
+
     def test_cdj_write_and_copy_use_real_filesystem_publication(self):
         for filesystem, target, sources in self.targets():
             with self.subTest(filesystem=filesystem):

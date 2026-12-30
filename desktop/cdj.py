@@ -14,6 +14,19 @@ from .devices import device_facts, device_target_profile
 from .device_progress import CopyAverage
 
 
+def cdj_suspended(host, path):
+    failed = vars(host).get('_cdj_write_failures', {}).get(path)
+    return failed is not None and host._device_coordinator.mounts.get(path) == failed
+
+
+def suspend_cdj_failure(host, mount, result):
+    """A joined failure belongs only to the attachment that started the operation."""
+    from soundbox.device_staging import destination_write_failed
+    if (mount is not None and isinstance(result, Exception) and destination_write_failed(result)
+            and host._device_coordinator.mounts.get(mount.path) == mount):
+        vars(host).setdefault('_cdj_write_failures', {})[mount.path] = mount
+
+
 def _cdj_progress_bar(host, done=None, total=0):
     """Show known song-copy work; other CDJ phases have no overall percentage."""
     host.progress.setTextVisible(False)
@@ -285,6 +298,8 @@ class CdjDeleteRequest:
 
     def current(self,host):
         try:
+            if cdj_suspended(host, self.device):
+                return False
             facts=device_facts(self.device,cached_only=True)
             profile=device_target_profile(host._device_profiles.get(self.device),
                                           '' if self.role=='generic_usb' else self.role)
@@ -321,6 +336,8 @@ class CdjInitializeRequest:
 
     def current(self,host):
         try:
+            if cdj_suspended(host, self.device):
+                return False
             facts=device_facts(self.device,cached_only=True)
             profile=device_target_profile(host._device_profiles.get(self.device),
                                           '' if self.role=='generic_usb' else self.role)
@@ -518,6 +535,9 @@ class CdjDeviceMixin:
                           standalone=(), target_role='generic_usb'):
         from soundbox import cdj_export
         if self._shutting_down or self.lib is None:
+            return
+        if cdj_suspended(self, dev):
+            self._flash_status('USB I/O failed. Eject normally and reconnect before exporting.', 15)
             return
         if from_drop and drop_target is None:
             drop_target = (self._device_mount_tokens.get(dev,0),device_facts(dev,cached_only=True).volume_uuid)
@@ -1049,6 +1069,9 @@ class CdjDeviceMixin:
         from soundbox import cdj_transaction
         if self._device_operation_owned():
             return
+        if cdj_suspended(self, dev):
+            self._flash_status('USB I/O failed. Eject normally and reconnect before recovery.', 15)
+            return
         if self._defer_device_operation_until_scan_finishes(lambda:self._recover_cdj(dev,target_role=target_role)):
             return
         facts = device_facts(dev,cached_only=True)
@@ -1057,7 +1080,13 @@ class CdjDeviceMixin:
         sources = [t.path for t in self.lib.tracks_by_id.values()] if self.lib else []
         self._exporting = True
         self._release_eject_ready()
+        attachment = self._device_coordinator.mounts.get(dev)
+        def require_current():
+            if (attachment is None or self._device_coordinator.mounts.get(dev) != attachment
+                    or cdj_suspended(self, dev)):
+                raise RuntimeError('USB changed or failed. Reconnect before recovery.')
         def inspect(_cancel,_progress):
+            require_current()
             session = cdj_transaction.CdjSession(dev,sources,token=token,volume_uuid=facts.volume_uuid, target_role=target_role)
             return cdj_transaction.recover(session,root,dry_run=True)
         worker = CdjWorker(inspect)
@@ -1077,14 +1106,21 @@ class CdjDeviceMixin:
                     QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
                 self._finish_cdj(dev,None,cancelled=True)
                 return
+            try:
+                require_current()
+            except RuntimeError as error:
+                self._finish_cdj(dev, error)
+                return
             def apply(_cancel,_progress):
                 from soundbox.cdj_usb import digest
+                require_current()
                 session = cdj_transaction.CdjSession(dev,sources,token=token,volume_uuid=facts.volume_uuid, target_role=target_role)
                 if session.mount_identity != tuple(result['mount_identity']):
                     raise ValueError('USB was remounted after recovery review')
                 if digest(session.read_optional(cdj_transaction.JOURNAL,limit=8*1024*1024)) != result['journal_sha256']:
                     raise ValueError('USB recovery journal changed after review')
-                cdj_transaction.recover(session,root)
+                require_current()
+                cdj_transaction.recover(session, root, retain_new=True)
             current = CdjWorker(apply)
             self._cdj_worker = current
             current.finished.connect(lambda w=current:self._finish_device_result_worker(

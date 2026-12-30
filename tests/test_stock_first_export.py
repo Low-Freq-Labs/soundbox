@@ -196,6 +196,166 @@ class ClassicFirstExport(unittest.TestCase):
         self.assertEqual(len(list((self.control / 'Music').rglob('*.wav'))), 1)
         self.assertTrue((result.recovery_directory / 'partial-export.json').is_file())
 
+    def test_first_catalog_directory_eio_preserves_installed_empty_database(self):
+        self._assert_first_publication_interrupted('directory')
+
+    def test_first_artwork_capture_eio_preserves_unindexed_artwork(self):
+        self._assert_first_publication_interrupted('artwork')
+
+    def test_first_populated_catalog_flush_eio_keeps_empty_catalog_and_copies(self):
+        self._assert_first_publication_interrupted('flush')
+
+    def test_first_populated_catalog_lost_install_ack_keeps_installed_generation(self):
+        self._assert_first_publication_interrupted('install')
+
+    def test_first_catalog_read_eio_survives_secondary_close_failure(self):
+        self._assert_first_publication_interrupted('read-close')
+
+    def test_first_catalog_mount_eio_after_install_keeps_installed_generation(self):
+        self._assert_first_publication_interrupted('mount')
+
+    def _assert_first_publication_interrupted(self, fault):
+        import errno
+        import json
+        import os
+        import stat
+        from pathlib import Path
+        from unittest import mock
+        from soundbox import stock_delete
+        from soundbox.sync import DeviceSession
+
+        first = self.first()
+        plan = self.plan(first)
+        database = self.root / plan.database_relative_path
+        artwork = self.control / 'Artwork/ArtworkDB'
+        catalog_parent = database.parent.stat()
+        fsync = os.fsync
+        replace_file = os.replace
+        require_catalog = stock_ipod._require_copy_cleanup_catalog
+        resolve = Path.resolve
+        installed = False
+        closes = []
+        capture = stock_delete.capture
+        retire = stock_delete.retire
+        write = DeviceSession.atomic_write
+        faults = []
+        later = []
+
+        def interrupt():
+            faults.append(fault)
+            raise OSError(errno.EIO, 'first export interrupted')
+
+        def flush(handle):
+            info = os.fstat(handle)
+            if fault == 'directory' and os.path.samestat(info, catalog_parent) and database.exists():
+                interrupt()
+            if (fault == 'flush' and stat.S_ISREG(info.st_mode) and artwork.exists()
+                    and info.st_size == len(plan.rendered_database)
+                    and os.pread(handle, info.st_size, 0) == plan.rendered_database):
+                interrupt()
+            return fsync(handle)
+
+        def install(source, destination, **kwargs):
+            nonlocal installed
+            replace_file(source, destination, **kwargs)
+            if destination == database.name and kwargs.get('dst_dir_fd') is not None:
+                installed = True
+                if fault == 'install':
+                    interrupt()
+
+        def resolve_mount(path, *args, **kwargs):
+            if fault == 'mount' and installed and not faults and path == plan.target and kwargs.get('strict'):
+                interrupt()
+            return resolve(path, *args, **kwargs)
+
+        def check_catalog(*args):
+            if fault != 'read-close' or faults:
+                return require_catalog(*args)
+            close = os.close
+            failed = []
+
+            def read(handle, size):
+                failed.append(handle)
+                interrupt()
+
+            def release(handle):
+                close(handle)
+                if handle in failed:
+                    failed.remove(handle)
+                    closes.append(handle)
+                    raise OSError(errno.EBADF, 'secondary close failure')
+
+            with mock.patch.object(os, 'read', read), mock.patch.object(os, 'close', release):
+                return require_catalog(*args)
+
+        def inspect(session, relative, **kwargs):
+            if fault == 'artwork' and relative.name == 'ArtworkDB' and artwork.exists():
+                interrupt()
+            return capture(session, relative, **kwargs)
+
+        def save(session, path, data, **kwargs):
+            if session.target == plan.target and faults:
+                later.append(path)
+            return write(session, path, data, **kwargs)
+
+        def remove(session, item, claim, **kwargs):
+            if session.target == plan.target and faults:
+                later.append(item.relative_path)
+            return retire(session, item, claim, **kwargs)
+
+        with (mock.patch.object(os, 'fsync', flush), mock.patch.object(os, 'replace', install),
+              mock.patch.object(Path, 'resolve', resolve_mount),
+              mock.patch.object(stock_ipod, '_require_copy_cleanup_catalog', check_catalog),
+              mock.patch.object(stock_delete, 'capture', inspect), mock.patch.object(stock_delete, 'retire', remove),
+              mock.patch.object(DeviceSession, 'atomic_write', save),
+              self.assertRaises(stock_ipod.InterruptedStockCopy) as caught):
+            stock_ipod.commit_stock_ipod_sync(plan)
+        self.assertEqual(faults, [fault])
+        self.assertEqual(later, [])
+        self.assertTrue(caught.exception.device_write_interrupted)
+        self.assertEqual(len(closes), int(fault == 'read-close'))
+        self.assertEqual(installed, fault in ('install', 'mount'))
+        self.assertEqual(database.read_bytes(), plan.rendered_database if installed else first.native.database)
+        if fault != 'directory':
+            self.assertEqual(artwork.read_bytes(), plan.rendered_artwork.artwork_db)
+            for copy in plan.copies:
+                self.assertEqual(stock_ipod._sha256(self.root / copy.relative_path), copy.sha256)
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+
+    def test_first_export_receipt_eio_keeps_signed_empty_catalog_and_media(self):
+        import errno
+        import json
+        from unittest import mock
+        from soundbox.sync import DeviceSession
+
+        first = self.first()
+        plan = self.plan(first)
+        cancel = Event()
+        write = DeviceSession.atomic_write
+        writes = []
+
+        def fail(session, path, data, **kwargs):
+            if session.target == plan.target and cancel.is_set():
+                writes.append(path.name)
+                if path.name == 'partial-export.json':
+                    raise OSError(errno.EIO, 'receipt unavailable')
+            return write(session, path, data, **kwargs)
+
+        with (operation_scope(cancel), mock.patch.object(DeviceSession, 'atomic_write', fail),
+              self.assertRaises(stock_ipod.InterruptedStockCopy) as caught):
+            stock_ipod.commit_stock_ipod_sync(plan, lambda _: cancel.set(),
+                                               should_finalize_partial=cancel.is_set)
+        self.assertEqual(writes, ['plan.json', 'partial-export.json'])
+        snapshot = self.snapshot()
+        self.assertTrue(snapshot.stock_format.signature_verified)
+        self.assertEqual(snapshot.database_sha256, first.native.database_sha256)
+        self.assertFalse(snapshot.tracks)
+        copied = plan.copies[0]
+        self.assertEqual(stock_ipod._sha256(self.root / copied.relative_path), copied.sha256)
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+
     def test_cancel_while_initial_journal_is_written_allows_retry(self):
         first = self.first()
         plan = self.plan(first)

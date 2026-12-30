@@ -30,6 +30,121 @@ class StockPartialExport(unittest.TestCase):
             art_cache=f.art_cache, stock_art_cache=f.stock_art_cache,
             identity_key='partial-fixture', shadow_store=self.shadow)
 
+    def test_stock_parent_lookup_eio_after_first_copy_suspends_publication(self):
+        import errno
+        import os
+        from pathlib import Path
+        from unittest import mock
+        from soundbox.sync import DeviceSession
+
+        plan = self.plan()
+        first, second = plan.copies[:2]
+        parent = (plan.target / second.relative_path).parent
+        database = plan.target / plan.database_relative_path
+        before = database.read_bytes()
+        completed = []
+        faults = []
+        later = []
+        write = DeviceSession.atomic_write
+
+        def intercept(original):
+            def inspect(path, *args, **kwargs):
+                if completed and not faults and isinstance(path, (str, Path)) and Path(path) == parent:
+                    faults.append(path)
+                    raise OSError(errno.EIO, 'parent observation unavailable')
+                return original(path, *args, **kwargs)
+            return inspect
+
+        def save(session, path, data, **kwargs):
+            if session.target == plan.target and faults:
+                later.append(path)
+            return write(session, path, data, **kwargs)
+
+        with (mock.patch.object(os, 'stat', intercept(os.stat)),
+              mock.patch.object(os, 'lstat', intercept(os.lstat)),
+              mock.patch.object(DeviceSession, 'atomic_write', save),
+              self.assertRaises(stock_ipod.InterruptedStockCopy) as caught):
+            stock_ipod.commit_stock_ipod_sync(plan, completed.append)
+        self.assertEqual(len(faults), 1)
+        self.assertEqual(completed, [first.relative_path])
+        self.assertEqual(later, [])
+        self.assertEqual(stock_ipod._sha256(plan.target / first.relative_path), first.sha256)
+        self.assertFalse((plan.target / second.relative_path).exists())
+        self.assertEqual(database.read_bytes(), before)
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+
+    def test_stock_copy_custody_eio_preserves_verified_media(self):
+        self._assert_interrupted('custody')
+
+    def test_stock_cancel_plan_eio_preserves_verified_media(self):
+        self._assert_interrupted('plan.json')
+
+    def test_stock_cancel_receipt_eio_preserves_verified_media(self):
+        self._assert_interrupted('partial-export.json')
+
+    def test_stock_cancel_seal_ack_eio_preserves_verified_media(self):
+        self._assert_interrupted('plan.json', occurrence=2)
+
+    def _assert_interrupted(self, fault, occurrence=1):
+        import errno
+        from pathlib import Path
+        from unittest import mock
+        from soundbox import stock_delete
+        from soundbox.sync import DeviceSession
+
+        plan = self.plan()
+        self.assertFalse(plan.rewrites)
+        first, second = plan.copies[:2]
+        media = plan.target / first.relative_path
+        database = plan.target / plan.database_relative_path
+        before = database.read_bytes()
+        cancel = Event()
+        attempts = []
+        later = []
+        capture = stock_delete.capture
+        retire = stock_delete.retire
+        write = DeviceSession.atomic_write
+
+        def observe(kind):
+            if len(attempts) == occurrence:
+                later.append(kind)
+            elif kind == fault:
+                attempts.append(kind)
+                if len(attempts) == occurrence:
+                    raise OSError(errno.EIO, 'stock destination unavailable')
+
+        def inspect(session, relative, **kwargs):
+            if session.target == plan.target and relative == first.relative_path and media.exists():
+                if not attempts:
+                    observe('custody')
+            return capture(session, relative, **kwargs)
+
+        def save(session, path, data, **kwargs):
+            if session.target == plan.target and (cancel.is_set() or attempts):
+                observe(Path(path).name)
+            return write(session, path, data, **kwargs)
+
+        def remove(session, item, claim, **kwargs):
+            if session.target == plan.target:
+                observe('retire')
+            return retire(session, item, claim, **kwargs)
+
+        with (operation_scope(cancel), mock.patch.object(stock_delete, 'capture', inspect),
+              mock.patch.object(stock_delete, 'retire', remove),
+              mock.patch.object(DeviceSession, 'atomic_write', save),
+              self.assertRaises(stock_ipod.InterruptedStockCopy) as caught):
+            stock_ipod.commit_stock_ipod_sync(plan, lambda _path: cancel.set(),
+                should_finalize_partial=cancel.is_set)
+        self.assertEqual(attempts, [fault] * occurrence)
+        self.assertEqual(later, [])
+        self.assertTrue(caught.exception.device_write_interrupted)
+        self.assertEqual(stock_ipod._sha256(media), first.sha256)
+        self.assertFalse((plan.target / second.relative_path).exists())
+        self.assertEqual(database.read_bytes(), before)
+        journal = caught.exception.recovery_directory / 'plan.json'
+        self.assertEqual(json.loads(journal.read_bytes())['transaction_state'], 'executing')
+
     def test_cancel_after_one_completed_copy_keeps_usable_subset_and_full_intention(self):
         f = self.fixture
         plan = self.plan()

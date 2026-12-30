@@ -153,6 +153,7 @@ def export_playlists(
     validate_artwork: Callable[[str], None] | None = None,
     expected_manifest_payload: bytes | None = None,
     expected_manifest_absent: bool = False,
+    volume_uuid: str = "",
     _extension_stream=None,
 ):
     """Export already-resolved Playlist objects (rekordbox OR custom SoundBox).
@@ -175,15 +176,19 @@ def export_playlists(
         validate_inputs=validate_inputs,
         validate_artwork=validate_artwork,
         expected_manifest_payload=expected_manifest_payload,
+        volume_uuid=volume_uuid,
         expected_manifest_absent=expected_manifest_absent,
         **({'_extension_stream': _extension_stream} if _extension_stream is not None else {}),
     )
-    if (not dry_run and clean and not report.cancelled
+    if (not dry_run and clean and not report.cancelled and not report.device_write_interrupted
             and not any(row.errors for row in report.playlists)):
         if report.mount_identity is None:
             raise RuntimeError('Export has no captured device identity for cleanup')
-        sync_mod.clean_applefiles(target, report.written_dirs,
-                                 expected_mount_identity=report.mount_identity)
+        try:
+            sync_mod.clean_applefiles(target, report.written_dirs,
+                                      expected_mount_identity=report.mount_identity)
+        except sync_mod.DestinationWriteError as error:
+            report.interrupt_cleanup(error)
     return report
 
 
@@ -346,6 +351,7 @@ def resync_device(
     validate_artwork: Callable[[str], None] | None = None,
     expected_manifest_payload: bytes | None = None,
     expected_manifest_absent: bool = False,
+    volume_uuid: str = "",
 ):
     """Bring a device in line with rekordbox (see sync.resync). Writes only under target.
 
@@ -358,4 +364,5 @@ def resync_device(
         rockbox_art_cache=rockbox_art_cache, extra=extra, display_rows=display_rows,
         validate_inputs=validate_inputs, validate_artwork=validate_artwork,
         expected_manifest_payload=expected_manifest_payload,
+        volume_uuid=volume_uuid,
         expected_manifest_absent=expected_manifest_absent)
