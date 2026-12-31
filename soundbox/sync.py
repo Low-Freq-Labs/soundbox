@@ -1437,7 +1437,10 @@ def run(
             used_playlist_paths[_destination_key(path)] = row.get('source')
             if row.get('owned') is True and isinstance(row.get('source'), str):
                 saved_paths.setdefault(row['source'], []).append(Path(path.lstrip('/')))
-        if row.get('playlists'):
+        # Explicit repair of a legacy playlist cannot renew deletion
+        # authority for an old name whose binding is missing.
+        if row.get('playlists') or (_sync_prune is None and row.get('kind') == 'playlist'
+                                    and row.get('source') in selected_keys and 'published_entity' not in row):
             row.pop('pending_sync_cleanup', None)
         row["playlists"] = [
             key for key in (row.get("playlists") or [])
@@ -2162,10 +2165,20 @@ def run(
                 name_retirements[key] = relative, old_row
     if not dry_run:
         _bind_shared_covers(managed_files, selected_keys, _artwork_variants(rockbox_art_cache, exact_art_sides))
-    # Only a completed Sync publication can leave removal work for a
-    # no-drift retry. Explicit exports may also leave unused paths behind.
-    if _sync_prune is not None and not cancelled and not incomplete and not global_errors:
-        previous_rows = previous_manifest.get('files', {})
+    # A partial manifest leaves cover verification pending. Keep
+    # verifying even a previously recovered variant reused without a write.
+    previous_rows = previous_manifest.get('files', {})
+    if cancelled or incomplete:
+        for path, row in managed_files.items():
+            if row.get('kind') != 'artwork':
+                continue
+            prior_cover = previous_rows.get(path) or {}
+            if path in installed_covers or (prior_cover.get('published_entity')
+                                            and 'source_identity' not in prior_cover):
+                row.pop('source_identity', None)
+    # Even partial Sync can publish a last-reference removal. The marker
+    # schedules verification on retry and never authorizes deletion by itself.
+    if _sync_prune is not None:
         for path, row in managed_files.items():
             if (not row.get('playlists') and row.get('owned') is True
                     and (_sync_prune or row.get('kind') == 'playlist')

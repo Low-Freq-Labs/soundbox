@@ -263,6 +263,79 @@ class TestResync(unittest.TestCase):
                 self.assertFalse(retry.publication_complete)
                 self.assertTrue(any('recovery cover' in e for row in retry.playlists for e in row.errors))
 
+    def test_interrupted_cover_retry_keeps_guard_until_commit(self):
+        from PIL import Image
+        from soundbox import sync
+
+        for first_error, repeat in ((False, False), (False, True), (True, True)):
+            with self.subTest(first_error=first_error, repeat=repeat), tempfile.TemporaryDirectory() as area:
+                self.dev = Path(area)
+                jpeg, bmp = self._cover_options()
+                selected = Playlist('One', [], ['a'], pid='1')
+                lib = self._lib(selected)
+                engine.export_playlists(lib, [selected], self.dev, **jpeg)
+                folder = self.dev / 'Music/Artist/A'
+                cache = bmp['rockbox_art_cache']
+                prepare = cache.prepare
+
+                def interrupt(local_error):
+                    calls = []
+
+                    def stop(image, *, side):
+                        calls.append(side)
+                        if len(calls) == 2:
+                            if local_error:
+                                raise OSError('local preparation failed')
+                            raise sync.OperationCancelled('cancel second cover')
+                        return prepare(image, side=side)
+
+                    with mock.patch.object(cache, 'prepare', side_effect=stop):
+                        result = engine.resync_device(lib, self.dev, **bmp,
+                            should_cancel=lambda: not local_error and len(calls) == 2)
+                    self.assertEqual(result.cancelled, not local_error)
+                    self.assertEqual(any(row.errors for row in result.playlists), local_error)
+
+                interrupt(first_error)
+                if repeat:
+                    interrupt(False)
+                cover, = folder.glob('*.bmp')
+                old = cover.read_bytes()
+                cover.rename(cover.with_suffix('.saved'))
+                cover.write_bytes(old if repeat else b'x' * len(old))
+                arrival = cover.stat()
+                Image.new('RGB', (16, 16), (10, 20, 30)).save(self.src / 'art.jpg', 'JPEG')
+                retry = engine.resync_device(lib, self.dev, **bmp)
+                self.assertTrue(os.path.samestat(arrival, cover.stat()))
+                self.assertEqual(cover.read_bytes(), old if repeat else b'x' * len(old))
+                self.assertEqual(cover.with_suffix('.saved').read_bytes(), old)
+                self.assertFalse(retry.publication_complete)
+                self.assertTrue(any('recovery cover' in e for row in retry.playlists for e in row.errors))
+
+    def test_cancelled_membership_loss_survives_another_cancel_before_cleanup(self):
+        from soundbox import sync
+
+        initial = Playlist('One', [], ['a', 'b'], pid='1')
+        wanted = Playlist('One', [], ['b', 'c'], pid='1')
+        engine.export_playlists(self._lib(initial), [initial], self.dev)
+        lib = self._lib(wanted)
+        ticks = []
+        partial = engine.resync_device(lib, self.dev, on_progress=lambda done, *_: ticks.append(done),
+                                       should_cancel=lambda: 1 in ticks)
+        self.assertTrue(partial.cancelled)
+        song = self.dev / 'Music/Artist/A/A.wav'
+        self.assertTrue(song.is_file())
+        self.assertEqual(manifest.load(self.dev)['files']['/Music/Artist/A/A.wav']['playlists'], [])
+        with mock.patch.object(sync, '_prune_manifest_owned', side_effect=sync.OperationCancelled('stop')):
+            self.assertTrue(engine.resync_device(lib, self.dev).cancelled)
+        self.assertTrue(song.is_file())
+        current = manifest.load(self.dev)
+        self.assertNotEqual(current['playlists']['1']['sig'], 'partial')
+        self.assertFalse(any(row.errors for row in engine.resync_device(lib, self.dev).playlists))
+        self.assertFalse(song.exists())
+        self.assertEqual(self._music(), ['B', 'C'])
+        self.assertNotIn('/Music/Artist/A/A.wav', manifest.load(self.dev)['files'])
+        self.assertFalse(engine.resync_device(lib, self.dev).playlists)
+
     def test_cancelled_cover_change_retries_without_rewriting_active_set(self):
         from soundbox import sync
 
