@@ -628,3 +628,236 @@ class JournalRetirement(unittest.TestCase):
             self.assertEqual((root / 'library.json').read_bytes(), b'new library')
             self.assertEqual((root / 'art' / 'index.json').read_bytes(), b'new art')
             self.assertFalse(area.retired.exists())
+
+
+class JournalIOErrors(unittest.TestCase):
+    def test_missing_staged_replacement_is_not_a_delete(self):
+        from soundbox import state_io
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            area = StateArea(root)
+            current = root / 'library.json'
+            current.write_bytes(b'old')
+            write = state_io.atomic_bytes
+
+            def lose_replacement(path, data):
+                write(path, data)
+                if path == area.journal / 'old-0':
+                    (area.journal / 'new-0').unlink()
+
+            with mock.patch.object(state_io, 'atomic_bytes', lose_replacement):
+                with self.assertRaises(FileNotFoundError):
+                    area.publish({'library.json': b'new', '.native-acks/ticket': b'proof'})
+            StateArea(root)
+            self.assertEqual(current.read_bytes(), b'old')
+            self.assertFalse((root / ".native-acks/ticket").exists())
+
+    def test_stat_failure_never_changes_the_commit_decision(self):
+        import errno
+        from soundbox import state_io
+        for name in ('library.json', 'journal.json', 'old-0', 'committed'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                area = StateArea(root)
+                current = root / 'library.json'
+                current.write_bytes(b'old')
+                target = current if name == current.name else area.journal / name
+                write, stat = state_io.atomic_bytes, os.stat
+                armed = failed = False
+
+                def cut(path, data):
+                    nonlocal armed
+                    if path == area.journal / 'committed' and name != 'committed':
+                        armed = True
+                        raise OSError(errno.ENOSPC, 'commit failed')
+                    write(path, data)
+                    if (name == current.name and path == area.journal / 'new-0') or path == area.journal / 'committed':
+                        armed = True
+
+                def unreadable(path, *args, **kwargs):
+                    nonlocal failed
+                    if armed and not failed and path == target:
+                        failed = True
+                        raise OSError(errno.EIO, 'stat failed')
+                    return stat(path, *args, **kwargs)
+
+                with mock.patch.object(state_io, 'atomic_bytes', cut), mock.patch.object(os, 'stat', unreadable):
+                    if name == 'committed':
+                        area.publish({'library.json': b'new', '.native-acks/ticket': b'proof'})
+                    else:
+                        with self.assertRaises(OSError):
+                            area.publish({'library.json': b'new', '.native-acks/ticket': b'proof'})
+                self.assertTrue(failed)
+                StateArea(root)
+                self.assertEqual(current.read_bytes(), b'new' if name == 'committed' else b'old')
+                ticket = root / ".native-acks/ticket"
+                if name == "committed":
+                    self.assertEqual(ticket.read_bytes(), b"proof")
+                else:
+                    self.assertFalse(ticket.exists())
+                self.assertFalse(area.journal.exists())
+
+    def test_unknown_target_type_never_moves_the_live_file_as_a_directory(self):
+        import errno
+        from soundbox import state_io
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            area = StateArea(root)
+            current = root / 'library.json'
+            current.write_bytes(b'old')
+            write, stat, replace = state_io.atomic_bytes, os.stat, os.replace
+            armed = failed = False
+
+            def prepare(path, data):
+                nonlocal armed
+                write(path, data)
+                if path == area.journal / 'journal.json':
+                    armed = True
+
+            def unreadable(path, *args, **kwargs):
+                nonlocal failed
+                if armed and not failed and path == current:
+                    failed = True
+                    raise OSError(errno.EIO, 'unknown target type')
+                return stat(path, *args, **kwargs)
+
+            def observe(source, target):
+                self.assertNotEqual(source, current)
+                return replace(source, target)
+
+            with (mock.patch.object(state_io, 'atomic_bytes', prepare),
+                  mock.patch.object(os, 'stat', unreadable), mock.patch.object(os, 'replace', observe),
+                  self.assertRaises(OSError) as error):
+                area.publish({'library.json': b'new'})
+            self.assertTrue(failed)
+            self.assertEqual(error.exception.errno, errno.EIO)
+            self.assertEqual(current.read_bytes(), b'old')
+            self.assertFalse(area.journal.exists())
+
+    def test_unknown_staging_directory_type_cannot_skip_sync(self):
+        import errno
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            area = StateArea(root)
+            selected = root / 'selected'
+            selected.mkdir()
+            staged = area.journal / 'new-0'
+            stat = os.stat
+            failed = False
+
+            def unreadable(path, *args, **kwargs):
+                nonlocal failed
+                if not failed and path == staged:
+                    failed = True
+                    raise OSError(errno.EIO, 'unknown staging directory type')
+                return stat(path, *args, **kwargs)
+
+            with mock.patch.object(os, 'stat', unreadable), self.assertRaises(OSError) as error:
+                area.publish({'art': selected})
+            self.assertTrue(failed)
+            self.assertEqual(error.exception.errno, errno.EIO)
+            self.assertFalse((root / 'art').exists())
+            self.assertFalse(area.journal.exists())
+
+    def test_staged_parent_sync_does_not_depend_on_a_best_effort_scan(self):
+        import errno
+        from soundbox import state_io
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            area = StateArea(root)
+            selected = root / 'selected'
+            leaf = Path('outer/inner/art.jpg')
+            (selected / leaf.parent).mkdir(parents=True)
+            (selected / leaf).write_bytes(b'image')
+            staged = area.journal / 'new-0'
+            scan, sync = os.scandir, state_io.sync_dir
+            synced = []
+
+            def unreadable(path):
+                if not isinstance(path, int) and Path(path) == staged:
+                    raise OSError(errno.EIO, 'unavailable directory listing')
+                return scan(path)
+
+            def observe(path):
+                synced.append(path)
+                sync(path)
+
+            with mock.patch.object(os, 'scandir', unreadable), mock.patch.object(state_io, 'sync_dir', observe):
+                area.publish({'art': selected})
+            self.assertEqual((root / 'art' / leaf).read_bytes(), b'image')
+            self.assertLess(synced.index(staged / leaf.parent), synced.index(staged / 'outer'))
+            self.assertLess(synced.index(staged / 'outer'), synced.index(staged))
+
+    def test_uncertain_commit_retains_both_versions_and_fences_retry_until_restart(self):
+        import errno
+        from soundbox import state_io
+        for failure in ('unlink', 'sync-after-unlink'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                area = StateArea(root)
+                library = root / 'library.json'
+                library.write_bytes(b'pending')
+                ticket = root / '.native-acks/one'
+                marker = area.journal / 'committed'
+                old = area.journal / 'old-0'
+                events = []
+                sync, unlink = state_io.sync_dir, os.unlink
+
+                def interrupt(path):
+                    if path == area.journal:
+                        if not events and marker.exists():
+                            events.append('marker')
+                            raise OSError(errno.EIO, 'marker sync failed')
+                        if events == ['marker', 'unlink']:
+                            events.append('resync')
+                            raise OSError(errno.ENOSPC, 'marker removal sync failed')
+                    sync(path)
+
+                def refuse(path, *args, **kwargs):
+                    if path == marker:
+                        events.append('unlink')
+                        if failure == 'unlink':
+                            raise OSError(errno.EACCES, 'marker removal refused')
+                    unlink(path, *args, **kwargs)
+
+                with (mock.patch.object(state_io, 'sync_dir', interrupt), mock.patch.object(os, 'unlink', refuse),
+                      self.assertRaises(OSError) as error):
+                    area.publish({'library.json': b'saved', '.native-acks/one': b'proof'})
+                visible = failure == 'unlink'
+                self.assertEqual(events, ['marker', 'unlink'] + ([] if visible else ['resync']))
+                self.assertEqual(old.read_bytes(), b'pending')
+                self.assertEqual(library.read_bytes(), b'saved')
+                self.assertEqual(ticket.read_bytes(), b'proof')
+                self.assertEqual(marker.exists(), visible)
+                self.assertIsInstance(error.exception, state_io.StateRecoveryRequired)
+                with self.assertRaises(state_io.StateRecoveryRequired):
+                    area.publish({'library.json': b'retry'})
+                self.assertEqual(old.read_bytes(), b'pending')
+                StateArea(root)
+                self.assertEqual(library.read_bytes(), b'saved' if visible else b'pending')
+                self.assertEqual(ticket.exists(), visible)
+                self.assertFalse(area.journal.exists())
+
+    def test_cold_owner_requires_valid_durable_marker_before_discarding_original(self):
+        from soundbox import state_io
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            area = StateArea(root)
+            area.journal.mkdir()
+            (area.journal / 'journal.json').write_text('[{"path":"library.json","existed":true}]')
+            (root / 'library.json').write_bytes(b'saved')
+            old = area.journal / 'old-0'
+            old.write_bytes(b'pending')
+            marker = area.journal / 'committed'
+            marker.write_bytes(b'?')
+            with self.assertRaises(OSError):
+                StateArea(root)
+            self.assertEqual(old.read_bytes(), b'pending')
+            marker.write_bytes(b'1')
+            with (mock.patch.object(state_io, 'sync_dir', side_effect=OSError('storage unavailable')),
+                  self.assertRaises(OSError)):
+                StateArea(root)
+            self.assertEqual(old.read_bytes(), b'pending')
+            StateArea(root)
+            self.assertFalse(area.journal.exists())
+            self.assertEqual((root / 'library.json').read_bytes(), b'saved')
