@@ -269,6 +269,8 @@ class CdjSession(DeviceSession):
             try:
                 with self._claims.open('ab') as claims:
                     claims.write(_json([name, binding, self._restoring]))
+                    claims.flush()
+                    os.fsync(claims.fileno())
             except OSError as exc:
                 raise _Interference('Local publication evidence unavailable; preserve the USB') from exc
             self._bindings[destination] = binding
@@ -1200,8 +1202,14 @@ def _recover(session, recovery_root, *, dry_run=False, retain_new=False):
         session._finish_journal()
         return
     manifest = session.target/MANIFEST
-    session._bindings[manifest] = published.get(MANIFEST, value['manifest_entity'])
-    session._check_name(manifest, _destination_stat(manifest))
+    observed_manifest = _destination_stat(manifest)
+    # A first export can stop after rollback removed its manifest but before
+    # journal cleanup. Bind absence so a later arrival still blocks unlink.
+    if value['state'] == 'executing' and value['old_manifest'] is None and observed_manifest is None:
+        session._bindings[manifest] = None
+    else:
+        session._bindings[manifest] = published.get(MANIFEST, value['manifest_entity'])
+    session._check_name(manifest, observed_manifest)
     # Validate the whole recovery set before changing any member.
     actions = []
     for change in value['changes']:

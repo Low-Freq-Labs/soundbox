@@ -363,6 +363,7 @@ class DeviceStagingFilesystems(unittest.TestCase):
                 self.assertEqual(observe_drift(target, 2, first, capture_device_drift_manifest).capture[1], updated)
 
     def test_cdj_catalog_flush_failure_requires_fresh_recovery(self):
+        import stat
         import uuid
         from soundbox import cdj_transaction as tx
         from soundbox.cdj_usb import DATABASE_FILES
@@ -384,17 +385,28 @@ class DeviceStagingFilesystems(unittest.TestCase):
                     db_id=42, view={'tracks': 1, 'playlists': [{'folder': False}]}, recovery_root=receipts)
                 copy = CdjSession.atomic_copy
                 attempts = []
+                sync = os.fsync
+                device = target.stat().st_dev
+                failures = []
+                def fail_catalog_flush(fd):
+                    info = os.fstat(fd)
+                    # exFAT records a local claim before flushing the USB file.
+                    if info.st_dev == device and stat.S_ISREG(info.st_mode):
+                        failures.append(info.st_size)
+                        raise OSError(errno.EIO, 'offline')
+                    return sync(fd)
                 def interrupt(session, source, destination, **kwargs):
                     attempts.append(destination)
                     if len(attempts) == 1:
                         return copy(session, source, destination, **kwargs)
-                    with mock.patch.object(os, 'fsync', side_effect=OSError(errno.EIO, 'offline')):
+                    with mock.patch.object(os, 'fsync', fail_catalog_flush):
                         return copy(session, source, destination, **kwargs)
                 with mock.patch.object(CdjSession, 'atomic_copy', interrupt), \
                         mock.patch.object(tx, 'recover', side_effect=AssertionError('premature rollback')):
                     with self.assertRaises(device_staging.DestinationWriteError):
                         tx.commit(plan)
                 self.assertEqual(len(attempts), 2)
+                self.assertEqual(failures, [len(b'next')])
                 self.assertTrue((target / tx.JOURNAL).exists())
                 tx.recover(connect(), receipts)
                 self.assertFalse((target / tx.JOURNAL).exists())

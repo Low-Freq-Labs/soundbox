@@ -530,6 +530,33 @@ class CdjTransactionTests(unittest.TestCase):
         tx.recover(fresh, receipts)
         self.assert_old_generation()
 
+    def test_local_claim_sync_failure_stops_before_next_publication(self):
+        import errno
+        import os
+        plan = self.plan()
+        claims = tx._receipt_path(plan.recovery_root, self.volume, plan.manifest['generation']).with_suffix('.claims')
+        sync = os.fsync
+        observed = []
+
+        def fail(fd):
+            if claims.exists() and os.path.samestat(os.fstat(fd), claims.stat()):
+                rows = [tx.json.loads(line) for line in claims.read_bytes().splitlines()]
+                observed.append(rows[-1][0])
+                if len(rows) == 2:
+                    raise OSError(errno.EIO, 'local sync failed')
+            return sync(fd)
+
+        with mock.patch.object(os, 'fsync', fail), self.assertRaisesRegex(ValueError, 'Local publication') as caught:
+            tx.commit(plan)
+        self.assertEqual(observed, [tx.JOURNAL, plan.changes[0].path])
+        self.assertFalse(tx.destination_write_failed(caught.exception))
+        self.assertEqual(caught.exception.recovery_status, 'recovery required')
+        self.assertEqual(tx.json.loads((self.target/tx.JOURNAL).read_bytes())['state'], 'executing')
+        self.assertEqual((self.target/plan.changes[0].path).read_bytes(), (self.candidate/plan.changes[0].path).read_bytes())
+        for name, payload in self.original.items():
+            if name != plan.changes[0].path:
+                self.assertEqual((self.target/name).read_bytes(), payload)
+
     def test_local_claim_failure_keeps_pending_journal_and_live_file(self):
         import errno
         plan = self.plan()
@@ -689,6 +716,56 @@ class CdjTransactionTests(unittest.TestCase):
         backup = self.target / '.soundbox-cdj/transactions' / plan.manifest['generation']
         for name, data in self.original.items():
             self.assertEqual((backup/name).read_bytes(), data)
+
+    def _interrupt_after_manifest(self):
+        plan = self.plan()
+        with mock.patch.object(tx.CdjSession, '_require_manifest', side_effect=SimulatedCrash), self.assertRaises(SimulatedCrash):
+            tx.commit(plan)
+        self.assertEqual((self.target/tx.MANIFEST).read_bytes(), tx._json(plan.manifest))
+        self.assertEqual(tx.json.loads((self.target/tx.JOURNAL).read_bytes())['state'], 'executing')
+
+    def _fresh_recovery(self, **options):
+        session = tx.CdjSession(self.target, [], token=self.token, volume_uuid=self.volume)
+        return tx.recover(session, self.root/'receipts', **options)
+
+    def test_resume_rollback_after_first_manifest_was_removed(self):
+        self._interrupt_after_manifest()
+        with mock.patch.object(tx.CdjSession, '_finish_journal', side_effect=SimulatedCrash), self.assertRaises(SimulatedCrash):
+            self._fresh_recovery()
+        self.assertFalse((self.target/tx.MANIFEST).exists())
+        snapshot = self._device_snapshot()
+        self.assertEqual(self._fresh_recovery(dry_run=True)['state'], 'executing')
+        self.assertEqual(snapshot, self._device_snapshot())
+        self._fresh_recovery()
+        self.assert_old_generation()
+
+    def _assert_manifest_dispute(self):
+        snapshot = self._device_snapshot()
+        for preview in (True, False):
+            with self.assertRaisesRegex(ValueError, 'manifest.json'):
+                self._fresh_recovery(dry_run=preview)
+            self.assertEqual(snapshot, self._device_snapshot())
+
+    def test_recovery_rejects_identical_manifest_substitute(self):
+        self._interrupt_after_manifest()
+        manifest = self.target/tx.MANIFEST
+        replacement = self.target/'arrival'
+        replacement.write_bytes(manifest.read_bytes())
+        replacement.replace(manifest)
+        self._assert_manifest_dispute()
+
+    def test_recovery_requires_manifest_when_predecessor_existed(self):
+        tx.commit(self.plan())
+        self.put(self.candidate / DATABASE_FILES[0], b'changed catalog')
+        self._interrupt_after_manifest()
+        (self.target/tx.MANIFEST).unlink()
+        self._assert_manifest_dispute()
+
+    def test_recovery_requires_committed_manifest(self):
+        with mock.patch.object(tx.CdjSession, '_finish_journal', side_effect=SimulatedCrash), self.assertRaises(SimulatedCrash):
+            tx.commit(self.plan())
+        (self.target/tx.MANIFEST).unlink()
+        self._assert_manifest_dispute()
 
     def test_approved_manifest_substitution_stops_before_first_write(self):
         import os
