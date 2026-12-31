@@ -36,11 +36,11 @@ class DualCancellationRecovery(unittest.TestCase):
         self.assertTrue(any(item.changed for item in changed.playlists))
         event = threading.Event();write = DeviceSession.atomic_write
 
-        def cancel_at_manifest(session, destination, data):
+        def cancel_at_manifest(session, destination, data, **kwargs):
             if Path(destination) == manifest_path:
                 event.set()
                 raise OperationCancelled('Generated cancellation before manifest publication')
-            return write(session, destination, data)
+            return write(session, destination, data, **kwargs)
 
         with operation_scope(event), mock.patch.object(DeviceSession, 'atomic_write', cancel_at_manifest):
             with self.assertRaisesRegex(OperationCancelled, 'Generated cancellation') as failure:
