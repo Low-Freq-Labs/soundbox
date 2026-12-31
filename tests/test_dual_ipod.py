@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -527,6 +528,193 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertEqual(len(plan.media_plans), 2)
         self.assertEqual(len(plan.playlists), 20)
 
+    def test_playlist_order_uses_identity_from_initial_read(self):
+        initial = self._plan()
+        commit_dual_ipod_sync(initial)
+        leaf = initial.target / initial.playlists[0].relative_path
+        old = leaf.stat().st_mtime - 600
+        os.utime(leaf, (old, old))
+        read = dual_ipod._read_historical_playlist_identities
+
+        def substitute(*args, **kwargs):
+            result = read(*args, **kwargs)
+            saved = leaf.rename(leaf.with_suffix('.saved'))
+            leaf.write_bytes(saved.read_bytes())
+            os.utime(leaf, (old, old))
+            return result
+
+        with mock.patch.object(dual_ipod, '_read_historical_playlist_identities', substitute):
+            plan = self._plan(reconcile=True)
+        before = leaf.stat()
+        with self.assertRaisesRegex(DualIpodError, 'playlist changed'):
+            commit_dual_ipod_sync(plan)
+        self.assertTrue(os.path.samestat(before, leaf.stat()))
+        self.assertEqual(before.st_mtime_ns, leaf.stat().st_mtime_ns)
+
+    def test_historical_playlist_rejects_hard_link(self):
+        plan = self._plan()
+        commit_dual_ipod_sync(plan)
+        leaf = plan.target / plan.playlists[0].relative_path
+        os.link(leaf, plan.target / 'other.m3u8')
+        with self.assertRaisesRegex(DualIpodError, 'regular file'):
+            self._plan(reconcile=True)
+
+    def _check_playlist_order_conflict(self, kind, phase):
+        initial = self._plan()
+        leaf = initial.target / initial.playlists[0].relative_path
+        manifest = device_manifest.manifest_path(initial.target)
+        if phase == 'published':
+            plan = initial
+        else:
+            commit_dual_ipod_sync(initial)
+            old = leaf.stat().st_mtime - 600
+            os.utime(leaf, (old, old))
+            plan = self._plan(reconcile=True)
+            item, = plan.playlists
+            self.assertTrue(item.order_changed)
+            self.assertFalse(item.changed)
+
+        other = plan.target / 'other.m3u8'
+        saved = plan.target / 'saved.m3u8'
+        original = plan.playlists[0].payload
+        arrivals = []
+        def arrive():
+            if kind == 'hardlink':
+                os.link(leaf, other)
+            else:
+                other.write_bytes(original)
+                leaf.rename(saved)
+                if kind == 'identical':
+                    os.utime(other, ns=(saved.stat().st_mtime_ns,) * 2)
+                    other.rename(leaf)
+                else:
+                    leaf.symlink_to(os.path.relpath(other, leaf.parent))
+            if kind != 'identical':
+                self.assertTrue(leaf.samefile(other))
+            arrivals.append(leaf.stat())
+
+        write = DeviceSession.atomic_write
+        def publish(session, path, data, **options):
+            if phase == 'rollback' and path == manifest:
+                arrive()
+                raise OSError('manifest failure')
+            result = write(session, path, data, **options)
+            if phase == 'published' and path == leaf:
+                arrive()
+            return result
+
+        if phase == 'planned':
+            arrive()
+        with mock.patch.object(DeviceSession, 'atomic_write', publish):
+            with self.assertRaises(DualIpodError) as caught:
+                commit_dual_ipod_sync(plan)
+        before, = arrivals
+        self.assertTrue(os.path.samestat(before, leaf.stat()))
+        self.assertEqual(before.st_mtime_ns, leaf.stat().st_mtime_ns)
+        self.assertEqual(leaf.read_bytes(), original)
+        if phase != 'planned':
+            self.assertEqual(caught.exception.recovery_status, 'recovery required')
+
+    def test_playlist_order_rejects_identical_arrival(self):
+        self._check_playlist_order_conflict('identical', 'planned')
+
+    def test_playlist_order_rejects_hard_link(self):
+        self._check_playlist_order_conflict('hardlink', 'planned')
+
+    def test_playlist_order_rejects_symlink(self):
+        self._check_playlist_order_conflict('symlink', 'planned')
+
+    def test_playlist_order_rollback_preserves_identical_arrival(self):
+        self._check_playlist_order_conflict('identical', 'rollback')
+
+    def test_playlist_order_rollback_preserves_hard_link(self):
+        self._check_playlist_order_conflict('hardlink', 'rollback')
+
+    def test_playlist_order_rollback_preserves_symlink(self):
+        self._check_playlist_order_conflict('symlink', 'rollback')
+
+    def test_playlist_order_preserves_replaced_publication(self):
+        self._check_playlist_order_conflict('identical', 'published')
+
+    def _check_failed_timestamp(self, kind):
+        initial = self._plan()
+        manifest = device_manifest.manifest_path(initial.target)
+        leaf = initial.target / initial.playlists[0].relative_path
+        plan = initial
+        if kind != 'new':
+            commit_dual_ipod_sync(initial)
+            if kind == 'order':
+                old = int(leaf.stat().st_mtime) - 600
+                os.utime(leaf, (old, old))
+            else:
+                self.playlist.keys = ['unsafe', 'safe']
+            plan = self._plan(reconcile=True)
+        item, = plan.playlists
+        self.assertTrue(item.order_changed)
+        self.assertEqual(item.changed, kind != 'order')
+        previous = (leaf.read_bytes(), leaf.stat().st_mtime_ns) if leaf.exists() else None
+        prior_manifest = manifest.read_bytes() if manifest.exists() else None
+        update = os.utime
+        stat_fd = os.fstat
+        calls = []
+        failures = []
+        def interrupted(fd):
+            if (kind in ('transient', 'persistent') and len(calls) == 1 and fd == calls[0][0]
+                    and len(failures) < (2 if kind == 'persistent' else 1)):
+                failures.append(fd)
+                raise OSError(errno.EAGAIN, 'transient stat')
+            return stat_fd(fd)
+
+        def shifted(fd, times=None, **options):
+            if not calls and isinstance(fd, int) and os.path.samestat(os.fstat(fd), leaf.stat()):
+                update(fd, times if kind in ('transient', 'persistent') else (times[0], times[1] - 30))
+                if kind == 'edited':
+                    leaf.write_bytes(b'x' * len(item.payload))
+                elif kind == 'substituted':
+                    leaf.rename(leaf.with_suffix('.moved'))
+                    leaf.write_bytes(item.payload)
+                calls.append((fd, leaf.stat()))
+                return
+            return update(fd, **options) if times is None else update(fd, times, **options)
+
+        with mock.patch.object(os, 'utime', shifted), mock.patch.object(os, 'fstat', interrupted), self.assertRaises(
+                (DualIpodError, OSError)) as caught:
+            commit_dual_ipod_sync(plan)
+        (_, changed), = calls
+        error = caught.exception
+        cause = error.__cause__ or error
+        self.assertRegex(str(cause), 'transient stat' if failures else 'timestamp failed verification')
+        self.assertEqual(manifest.read_bytes() if manifest.exists() else None, prior_manifest)
+        if kind in ('edited', 'substituted', 'persistent'):
+            self.assertEqual(error.recovery_status, 'recovery required')
+            self.assertTrue(os.path.samestat(changed, leaf.stat()))
+            self.assertEqual(leaf.stat().st_mtime_ns, changed.st_mtime_ns)
+            self.assertEqual(leaf.read_bytes(), b'x' * len(item.payload) if kind == 'edited' else item.payload)
+        else:
+            self.assertEqual(caught.exception.recovery_status, 'rolled back')
+            self.assertEqual((leaf.read_bytes(), leaf.stat().st_mtime_ns) if leaf.exists() else None, previous)
+
+    def test_failed_timestamp_restores_order(self):
+        self._check_failed_timestamp('order')
+
+    def test_failed_timestamp_restores_rewrite(self):
+        self._check_failed_timestamp('rewrite')
+
+    def test_failed_timestamp_retires_new_file(self):
+        self._check_failed_timestamp('new')
+
+    def test_failed_timestamp_preserves_same_inode_edit(self):
+        self._check_failed_timestamp('edited')
+
+    def test_failed_timestamp_preserves_same_bytes_arrival(self):
+        self._check_failed_timestamp('substituted')
+
+    def test_failed_timestamp_restores_after_transient_stat(self):
+        self._check_failed_timestamp('transient')
+
+    def test_failed_timestamp_preserves_unverified_file(self):
+        self._check_failed_timestamp('persistent')
+
     def test_historical_playlist_stat_fault_is_not_reported_as_missing(self):
         import errno
         commit_dual_ipod_sync(self._plan())
@@ -640,10 +828,11 @@ class DualIpodSyncTests(unittest.TestCase):
         stop = Event()
         real_write = DeviceSession.atomic_write
 
-        def write(session, destination, data):
-            real_write(session, destination, data)
+        def write(session, destination, data, **kwargs):
+            result = real_write(session, destination, data, **kwargs)
             if destination.name == "manifest.json":
                 stop.set()
+            return result
 
         with mock.patch.object(DeviceSession, "atomic_write", write), operation_scope(stop):
             result = commit_dual_ipod_sync(plan)
@@ -1702,13 +1891,13 @@ class DualIpodSyncTests(unittest.TestCase):
         plan = self._plan()
         real_write = DeviceSession.atomic_write
 
-        def fail_manifest(session, destination, data):
+        def fail_manifest(session, destination, data, **kwargs):
             if Path(destination).name == "manifest.json":
                 saved=list((self.ipod/'.soundbox/stock-ipod-recovery').glob('*/iTunesDB.before'))
                 self.assertTrue(saved,'Inner stock rollback must survive until the entire composite commit')
                 self.assertTrue(any(_hash(path)==before_database for path in saved))
                 raise OSError("injected manifest failure")
-            return real_write(session, destination, data)
+            return real_write(session, destination, data, **kwargs)
 
         with mock.patch.object(DeviceSession, "atomic_write", fail_manifest):
             with self.assertRaisesRegex(OSError, "injected manifest failure"):
@@ -1789,12 +1978,12 @@ class DualIpodSyncTests(unittest.TestCase):
     def test_late_foreign_replacement_is_retained_and_reports_incomplete_rollback(self):
         plan=self._plan();wanted=self.ipod/plan.media_copies[0].relative_path
         original=DeviceSession.atomic_write
-        def fail_manifest(session,destination,data):
+        def fail_manifest(session,destination,data,**kwargs):
             if Path(destination).name=='manifest.json':
                 replacement=wanted.with_suffix('.foreign');replacement.write_bytes(b'foreign replacement')
                 replacement.replace(wanted)
                 raise OSError('Generated late manifest failure')
-            return original(session,destination,data)
+            return original(session,destination,data,**kwargs)
         with mock.patch.object(DeviceSession,'atomic_write',fail_manifest):
             with self.assertRaises(DualIpodError) as error:commit_dual_ipod_sync(plan)
         self.assertEqual(error.exception.recovery_status,'recovery required')
@@ -2083,9 +2272,9 @@ class DualIpodSyncTests(unittest.TestCase):
         old_playlists={p.name:p.read_bytes() for p in (self.ipod/'Playlists').iterdir() if p.is_file()}
         plan=self._plan([second,self.playlist],reconcile=True,respect_selected_order=True,playlist_order_only=True)
         write=DeviceSession.atomic_write
-        def fail(session,path,data):
+        def fail(session,path,data,**kwargs):
             if Path(path).name=='manifest.json':raise OSError('Generated order publication refusal')
-            return write(session,path,data)
+            return write(session,path,data,**kwargs)
         with mock.patch.object(DeviceSession,'atomic_write',new=fail):
             with self.assertRaisesRegex(OSError,'Generated order publication refusal'):commit_dual_ipod_sync(plan)
         self.assertEqual(database.read_bytes(),native_before)
@@ -2181,6 +2370,54 @@ class DualIpodSyncTests(unittest.TestCase):
         final = device_manifest.load_composite(self.ipod)
         self.assertEqual(final["playlist_order"], ["dual-test"])
 
+    def _check_playlist_rollback_arrival(self, case_only):
+        initial = self._plan()
+        commit_dual_ipod_sync(initial)
+        leaf = initial.target / initial.playlists[0].relative_path
+        manifest = device_manifest.manifest_path(initial.target)
+        before = manifest.read_bytes()
+        if case_only:
+            self.playlist.name = 'DUAL TEST'
+        else:
+            self.playlist.keys = ['unsafe', 'safe']
+        plan = self._plan(reconcile=True)
+        item, = plan.playlists
+        self.assertTrue(item.changed)
+        self.assertEqual(item.relative_path_before is not None, case_only)
+        write, copy = DeviceSession.atomic_write, DeviceSession.atomic_copy
+        arrivals = []
+
+        def fail_manifest(session, destination, data, **kwargs):
+            if destination == manifest:
+                raise OSError('manifest failure')
+            return write(session, destination, data, **kwargs)
+
+        def replace_before_restore(session, source, destination, **kwargs):
+            if destination == leaf:
+                self.assertEqual(leaf.exists(), not case_only)
+                if not case_only:
+                    leaf.rename(leaf.with_suffix('.retained'))
+                leaf.write_bytes(item.payload)
+                arrivals.append(leaf.stat())
+            return copy(session, source, destination, **kwargs)
+
+        with (mock.patch.object(DeviceSession, 'atomic_write', fail_manifest),
+              mock.patch.object(DeviceSession, 'atomic_copy', replace_before_restore),
+              self.assertRaises(DualIpodError) as caught):
+            commit_dual_ipod_sync(plan)
+        arrival, = arrivals
+        self.assertEqual(caught.exception.recovery_status, 'recovery required')
+        self.assertTrue(os.path.samestat(leaf.stat(), arrival))
+        self.assertEqual(leaf.stat().st_mtime_ns, arrival.st_mtime_ns)
+        self.assertEqual(leaf.read_bytes(), item.payload)
+        self.assertEqual(manifest.read_bytes(), before)
+
+    def test_playlist_rollback_preserves_late_replacement(self):
+        self._check_playlist_rollback_arrival(case_only=False)
+
+    def test_case_rename_rollback_preserves_late_arrival(self):
+        self._check_playlist_rollback_arrival(case_only=True)
+
     def test_incremental_playlist_rewrite_rolls_back_on_manifest_failure(self):
         commit_dual_ipod_sync(self._plan())
         manifest_path = self.ipod / ".soundbox/manifest.json"
@@ -2195,10 +2432,10 @@ class DualIpodSyncTests(unittest.TestCase):
         self.assertEqual(sum(item.changed for item in changed.playlists), 1)
         real_write = DeviceSession.atomic_write
 
-        def fail_manifest(session, destination, data):
+        def fail_manifest(session, destination, data, **kwargs):
             if Path(destination).name == "manifest.json":
                 raise OSError("injected later-generation manifest failure")
-            return real_write(session, destination, data)
+            return real_write(session, destination, data, **kwargs)
 
         with mock.patch.object(DeviceSession, "atomic_write", fail_manifest):
             with self.assertRaisesRegex(
@@ -2421,10 +2658,10 @@ class DualIpodSyncTests(unittest.TestCase):
         plan = self._plan(reconcile=True)
         real_write = DeviceSession.atomic_write
 
-        def fail_manifest(session, destination, data):
+        def fail_manifest(session, destination, data, **kwargs):
             if Path(destination).name == "manifest.json":
                 raise OSError("injected case-rename manifest failure")
-            return real_write(session, destination, data)
+            return real_write(session, destination, data, **kwargs)
 
         with mock.patch.object(DeviceSession, "atomic_write", fail_manifest):
             with self.assertRaisesRegex(
@@ -3575,10 +3812,10 @@ class DualIpodSyncTests(unittest.TestCase):
         )
         real_write = DeviceSession.atomic_write
 
-        def fail_manifest(session, destination, data):
+        def fail_manifest(session, destination, data, **kwargs):
             if Path(destination).name == "manifest.json":
                 raise OSError("injected orphan manifest failure")
-            return real_write(session, destination, data)
+            return real_write(session, destination, data, **kwargs)
 
         with mock.patch.object(DeviceSession, "atomic_write", fail_manifest):
             with self.assertRaisesRegex(OSError, "orphan manifest failure"):
@@ -3660,10 +3897,10 @@ class DualIpodSyncTests(unittest.TestCase):
         new_playlist = self.ipod / plan.playlists[0].relative_path
         real_write = DeviceSession.atomic_write
 
-        def fail_manifest(session, destination, data):
+        def fail_manifest(session, destination, data, **kwargs):
             if Path(destination).name == "manifest.json":
                 raise OSError("injected reconcile manifest failure")
-            return real_write(session, destination, data)
+            return real_write(session, destination, data, **kwargs)
 
         with mock.patch.object(DeviceSession, "atomic_write", fail_manifest):
             with self.assertRaisesRegex(

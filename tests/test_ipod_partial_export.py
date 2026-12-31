@@ -379,10 +379,10 @@ class DualPartialExport(unittest.TestCase):
             if 'iPod_Control' in name:
                 event.set()
         write = DeviceSession.atomic_write
-        def fail_manifest(session, path, data):
+        def fail_manifest(session, path, data, **kwargs):
             if session.guard(path) == plan.target / '.soundbox/manifest.json':
                 raise OSError('generated partial manifest failure')
-            return write(session, path, data)
+            return write(session, path, data, **kwargs)
         with operation_scope(event), mock.patch.object(DeviceSession, 'atomic_write', fail_manifest):
             with self.assertRaisesRegex(OSError, 'generated partial manifest failure'):
                 commit_dual_ipod_sync(plan, progress, should_finalize_partial=event.is_set)

@@ -151,10 +151,10 @@ class CapturedIpodLifecycle(unittest.TestCase):
         plan = self.plan()
         original = DeviceSession.atomic_write
 
-        def fail_manifest(session, path, data):
+        def fail_manifest(session, path, data, **kwargs):
             if path.name == 'manifest.json':
                 raise OSError('injected publication failure')
-            return original(session, path, data)
+            return original(session, path, data, **kwargs)
 
         with mock.patch.object(DeviceSession, 'atomic_write', fail_manifest):
             with self.assertRaisesRegex(Exception, 'injected publication failure'):
@@ -220,10 +220,11 @@ class CapturedIpodLifecycle(unittest.TestCase):
         stop = Event()
         original = DeviceSession.atomic_write
 
-        def cancel(session, path, data):
-            original(session, path, data)
+        def cancel(session, path, data, **kwargs):
+            result = original(session, path, data, **kwargs)
             if path.name == 'manifest.json':
                 stop.set()
+            return result
 
         with mock.patch.object(DeviceSession, 'atomic_write', cancel), operation_scope(stop):
             result = dual_ipod.commit_dual_ipod_sync(plan)

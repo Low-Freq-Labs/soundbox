@@ -332,11 +332,11 @@ class QueuedExportJourneys(unittest.TestCase):
             finally:
                 second_active = False
 
-        def write(session, destination, data):
+        def write(session, destination, data, **kwargs):
             if second_active and destination.name == 'iTunesDB' and not fault_paths:
                 fault_paths.append(destination)
                 raise OSError('Injected second queued catalog publication failure')
-            return actual_write(session, destination, data)
+            return actual_write(session, destination, data, **kwargs)
 
         def begin(session, directory):
             recovery = actual_begin(session, directory)

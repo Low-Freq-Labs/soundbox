@@ -279,6 +279,7 @@ class DualPlaylistWrite:
     mtime_before: float | None = None
     order_changed: bool = True
     relative_path_before: Path | None = None
+    epoch_before: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -473,6 +474,7 @@ class DualIpodCommitResult:
     source_refresh: tuple[DualIpodSyncPlan, DualIpodSyncPlan] | None = field(
         default=None, repr=False, compare=False)
     resolved_plan: DualIpodSyncPlan | None = field(default=None, repr=False, compare=False)
+    playlist_epochs: Mapping[Path, tuple[int, ...]] = field(default_factory=dict, repr=False, compare=False)
 
 
 class InterruptedMediaWrite(DualIpodError):
@@ -875,7 +877,74 @@ def _read_managed_m3u8(payload: bytes, *, playlist_key: str) -> list[str]:
     return output
 
 
-def _read_managed_playlist(session: sync_mod.DeviceSession, device_path: str, identity: str) -> bytes:
+def _require_playlist_binding(path: Path, expected: tuple[int, ...] | None) -> os.stat_result | None:
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        if expected is None:
+            return None
+    else:
+        if stock_delete._epoch(current) == expected:
+            return current
+    raise DualIpodError(f"Managed playlist changed after dry-run: {path}")
+
+
+def _set_playlist_order(
+    session: sync_mod.DeviceSession,
+    relative: Path,
+    expected: tuple[int, ...],
+    timestamp: float,
+    *,
+    rollback: tuple[dict[Path, tuple[int, ...]], bytes] | None = None,
+) -> tuple[int, ...]:
+    """Change only the approved file, and bind its new epoch for rollback."""
+    with destination_io(relative, 'metadata'), session.parent_fd(relative) as (parent, name):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if (not stock_delete._regular(info, session.mount_identity[0])
+                    or stock_delete._epoch(info) != expected):
+                raise DualIpodError(f"Playlist changed before updating order: {relative}")
+            os.utime(fd, (timestamp, timestamp))
+            try:
+                updated = os.fstat(fd)
+                live = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except OSError as error:
+                if rollback is None or error.errno not in (errno.EAGAIN, errno.EINTR):
+                    raise
+                failure: Exception = error
+            else:
+                failure = DualIpodError(f"Rockbox playlist order timestamp failed verification: {relative}")
+                if updated.st_nlink != 1 or stock_delete._epoch(updated) != stock_delete._epoch(live):
+                    raise failure
+                if abs(updated.st_mtime - timestamp) <= _PLAYLIST_MTIME_TOLERANCE:
+                    return stock_delete._epoch(updated)
+            # Only a fresh proof of the exact published bytes can authorize
+            # rollback. Keep the original timestamp failure visible.
+            if rollback is not None:
+                epochs, payload = rollback
+                current = os.fstat(fd)
+                epoch = stock_delete._epoch(current)
+                if (os.path.samestat(info, current) and current.st_nlink == 1
+                        and os.pread(fd, len(payload) + 1, 0) == payload
+                        and stock_delete._epoch(os.fstat(fd)) == epoch
+                        and stock_delete._epoch(os.stat(name, dir_fd=parent, follow_symlinks=False)) == epoch
+                        and stock_delete._epoch(session.guard(relative).lstat()) == epoch):
+                    epochs[relative] = epoch
+            raise failure
+        finally:
+            os.close(fd)
+
+
+@dataclass(frozen=True)
+class _PlaylistCapture:
+    payload: bytes
+    info: os.stat_result
+
+
+def _read_managed_playlist(
+    session: sync_mod.DeviceSession, device_path: str, identity: str,
+) -> _PlaylistCapture:
     relative = _relative_manifest_path(device_path)
     limit = _MAX_MANAGED_PLAYLIST_BYTES
     try:
@@ -883,13 +952,14 @@ def _read_managed_playlist(session: sync_mod.DeviceSession, device_path: str, id
             # Path predicates hide I/O failures as missing files. Pin both the
             # directory and the observed regular file before reading any bytes.
             before = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            if not stat_mod.S_ISREG(before.st_mode) or before.st_dev != session.mount_identity[0]:
+            if not stock_delete._regular(before, session.mount_identity[0]):
                 raise DualIpodError(f"Managed Rockbox playlist is not a regular file: {device_path}")
             if before.st_size > limit:
                 raise DualIpodError(f"Rockbox playlist is too large to reconcile safely: {identity}")
             descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             with os.fdopen(descriptor, 'rb') as handle:
-                if not os.path.samestat(before, os.fstat(descriptor)):
+                opened = os.fstat(descriptor)
+                if not os.path.samestat(before, opened) or opened.st_nlink != 1:
                     raise DualIpodError(f"Rockbox playlist changed before reading: {identity}")
                 payload = handle.read(limit + 1)
             if len(payload) > limit:
@@ -897,16 +967,16 @@ def _read_managed_playlist(session: sync_mod.DeviceSession, device_path: str, id
             after = os.stat(name, dir_fd=parent, follow_symlinks=False)
             if stock_delete._epoch(before) != stock_delete._epoch(after) or len(payload) != before.st_size:
                 raise DualIpodError(f"Rockbox playlist changed while reading: {identity}")
-            return payload
+            return _PlaylistCapture(payload, after)
     except FileNotFoundError as error:
         raise DualIpodError(f"Managed Rockbox playlist is missing: {device_path}") from error
 
 
 def _read_historical_playlist_identities(
     root: Path, manifest: dict[str, Any], library: Library,
-) -> tuple[dict[str, bytes], dict[str, str]]:
+) -> tuple[dict[str, _PlaylistCapture], dict[str, str]]:
     """Authenticate old path/ID pairs without requiring old Mac paths to exist."""
-    live_playlists: dict[str, bytes] = {}
+    live_playlists: dict[str, _PlaylistCapture] = {}
     historical_ids: dict[str, str] = {}
     session = sync_mod.DeviceSession(root, [], create=False)
     owned_media = {
@@ -917,8 +987,8 @@ def _read_historical_playlist_identities(
     }
     for identity, (device_path, row) in _managed_playlist_rows(manifest).items():
         checkpoint()
-        payload = _read_managed_playlist(session, device_path, identity)
-        live_playlists[identity] = payload
+        live_playlists[identity] = _read_managed_playlist(session, device_path, identity)
+        payload = live_playlists[identity].payload
         try:
             size = int(row.get("size") or -1)
         except (TypeError, ValueError) as exc:
@@ -1000,7 +1070,7 @@ def _merge_recognized_rockbox_additions(
     manifest: dict[str, Any],
     *,
     adoptable_playlist_keys: set[str],
-    playlist_baselines: tuple[dict[str, bytes], dict[str, str]] | None = None,
+    playlist_baselines: tuple[dict[str, _PlaylistCapture], dict[str, str]] | None = None,
 ) -> tuple[
     tuple[DualPlaylistAddition, ...],
     dict[str, tuple[Path, int, str]],
@@ -1073,7 +1143,7 @@ def _merge_recognized_rockbox_additions(
     removals = getattr(library, "removed_by_playlist", {}) or {}
     for identity, (device_path, row) in _managed_playlist_rows(manifest).items():
         relative = _relative_manifest_path(device_path)
-        payload = live_playlists[identity]
+        payload = live_playlists[identity].payload
         size = len(payload)
         digest = hashlib.sha256(payload).hexdigest()
         try:
@@ -1492,7 +1562,7 @@ def _playlist_writes(
     *,
     reconcile: bool = False,
     approved_external: dict[str, tuple[Path, int, str]] | None = None,
-    captured_playlists: dict[str, bytes] | None = None,
+    captured_playlists: dict[str, _PlaylistCapture] | None = None,
 ) -> tuple[list[DualPlaylistWrite], list[DualFileDelete]]:
     output: list[DualPlaylistWrite] = []
     used: dict[str, str] = {}
@@ -1513,7 +1583,7 @@ def _playlist_writes(
         relative = _relative_manifest_path(prior[0])
         session.guard(relative)
         row = prior[1]
-        payload = captured_playlists[identity]
+        payload = captured_playlists[identity].payload
         digest = hashlib.sha256(payload).hexdigest()
         if (not row.get("owned") or len(payload) != int(row.get("size") or -1)
                 or digest != row.get("sha256")):
@@ -1553,6 +1623,7 @@ def _playlist_writes(
         hash_before: str | None = None
         mtime_before: float | None = None
         order_changed = True
+        epoch_before = None
         relative_path_before: Path | None = None
         if prior is not None:
             approved_before = approved_external.get(identity)
@@ -1563,7 +1634,12 @@ def _playlist_writes(
                 if relative_before != _relative_manifest_path(prior[0]):
                     raise DualIpodError(
                         f"Approved Rockbox playlist path changed: {identity}")
-            mtime_before = (target / relative_before).stat().st_mtime
+            capture = captured_playlists.get(identity) if captured_playlists else None
+            prior_info = capture.info if capture else (target / relative_before).lstat()
+            if not stock_delete._regular(prior_info, session.mount_identity[0]):
+                raise DualIpodError(f"Managed playlist is not a unique regular file: {relative_before}")
+            mtime_before = prior_info.st_mtime
+            epoch_before = stock_delete._epoch(prior_info)
             if relative_before != relative:
                 same_fat_path = (
                     sync_mod._destination_key(str(relative_before))
@@ -1586,6 +1662,7 @@ def _playlist_writes(
                             f"exists: {live}")
                     size_before = None
                     hash_before = None
+                    epoch_before = None
             else:
                 changed = not (
                     size_before == len(payload) and hash_before == payload_hash)
@@ -1608,6 +1685,7 @@ def _playlist_writes(
             mtime_before,
             order_changed,
             relative_path_before,
+            epoch_before,
         ))
     desired_by_identity = {
         item.playlist_key: item.relative_path for item in output}
@@ -2891,25 +2969,15 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
             or playlist_item.relative_path
         )
         destination = session.guard(baseline_relative)
-        if not playlist_item.changed:
-            if (
-                not destination.is_file()
-                or destination.stat().st_size != len(playlist_item.payload)
-                or _sha256(destination) != playlist_item.sha256
-            ):
-                raise DualIpodError(
-                    f"Managed playlist changed after dry-run: "
-                    f"{playlist_item.relative_path}")
-        elif playlist_item.sha256_before is None:
+        if playlist_item.sha256_before is None:
             if destination.exists():
                 raise DualIpodError(
                     f"Planned playlist destination is no longer free: "
                     f"{playlist_item.relative_path}")
-        elif (
-            not destination.is_file()
-            or destination.stat().st_size != playlist_item.size_before
-            or _sha256(destination) != playlist_item.sha256_before
-        ):
+            continue
+        prior = _require_playlist_binding(destination, playlist_item.epoch_before)
+        if (prior is None or prior.st_size != playlist_item.size_before
+                or _sha256(destination) != playlist_item.sha256_before):
             raise DualIpodError(
                 f"Managed playlist changed after dry-run: "
                 f"{playlist_item.relative_path}")
@@ -2933,6 +3001,8 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
             f"Not enough free space for Rockbox phase: needs {required}, has {free}")
 
     emit_progress()
+    playlist_epochs = {item.relative_path: item.epoch_before for item in plan.playlists
+                       if item.epoch_before is not None and not item.changed}
     if not plan.requires_commit:
         witness, witness_warning = committed_stock_export_witness(plan.stock, session)
         identity_warning = portable_identity_warning(session, plan.stock.stock_format,
@@ -2958,6 +3028,7 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
             recovered_artwork=0,
             playlists=0,
             manifest_sha256=plan.manifest_digest,
+            playlist_epochs=playlist_epochs,
             source_refresh=source_refresh,
         )
 
@@ -3223,9 +3294,19 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                 # exposes the owned entry under its prior spelling.  Recovery
                 # already contains the exact old bytes, so remove that one
                 # verified entry before the atomic write publishes the rename.
+                _require_playlist_binding(previous, playlist_item.epoch_before)
                 previous.unlink()
                 rewritten_playlists.append(playlist_item)
-            session.atomic_write(destination, playlist_item.payload)
+            expected = None if playlist_item.relative_path_before is not None else playlist_item.epoch_before
+
+            def check_previous(path=destination, epoch=expected) -> None:
+                _require_playlist_binding(path, epoch)
+
+            published = session.atomic_write(
+                destination, playlist_item.payload, before_publish=check_previous)
+            if published is None:
+                raise DualIpodError(f"Missing playlist publication identity: {destination}")
+            playlist_epochs[playlist_item.relative_path] = stock_delete._epoch(published)
             if playlist_item.sha256_before is None:
                 new_playlist_paths.append(destination)
             elif playlist_item.relative_path_before is None:
@@ -3236,19 +3317,16 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
         for playlist_item in plan.playlists:
             if not playlist_item.order_changed:
                 continue
-            destination = session.guard(playlist_item.relative_path)
-            retimestamped_playlists.append(playlist_item)
-            os.utime(
-                destination,
-                (playlist_item.desired_mtime, playlist_item.desired_mtime),
-            )
-            if (
-                abs(destination.stat().st_mtime - playlist_item.desired_mtime)
-                > _PLAYLIST_MTIME_TOLERANCE
-            ):
-                raise DualIpodError(
-                    "Rockbox playlist order timestamp failed verification: "
-                    f"{destination}")
+            relative = playlist_item.relative_path
+            expected = playlist_epochs.get(relative, playlist_item.epoch_before)
+            if expected is None:
+                raise DualIpodError(f"Missing playlist order identity: {relative}")
+            if not playlist_item.changed:
+                retimestamped_playlists.append(playlist_item)
+                playlist_epochs[relative] = expected
+            playlist_epochs[relative] = _set_playlist_order(
+                session, relative, expected, playlist_item.desired_mtime,
+                rollback=(playlist_epochs, playlist_item.payload))
         for delete_item in plan.file_deletes:
             destination = session.guard(delete_item.relative_path)
             destination.unlink()
@@ -3339,34 +3417,33 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                     saved = session.guard(
                         recovery / "playlists" / baseline_relative.parent
                         / (baseline_relative.name + ".before"))
+                    relative = changed_playlist.relative_path
+                    current = session.guard(relative)
+                    occupant = _require_playlist_binding(current, playlist_epochs.get(relative))
                     if changed_playlist.relative_path_before is not None:
-                        session.guard(
-                            changed_playlist.relative_path
-                        ).unlink(missing_ok=True)
-                    session.atomic_copy(saved, destination)
+                        current.unlink(missing_ok=True)
+                        occupant = _require_playlist_binding(destination, None)
+                    restored = session.atomic_copy(saved, destination, replace=occupant is not None,
+                                                   expected_previous=occupant)
+                    if changed_playlist.mtime_before is not None:
+                        _set_playlist_order(session, baseline_relative, stock_delete._epoch(restored),
+                                            changed_playlist.mtime_before)
                 except Exception as exc:  # noqa: BLE001 - preserve all failures
                     failures.append(
                         f"playlist {changed_playlist.relative_path}: {exc}")
             for path in reversed(new_playlist_paths):
                 try:
-                    session.guard(path).unlink(missing_ok=True)
-                except OSError as exc:
+                    _require_playlist_binding(session.guard(path), playlist_epochs[path.relative_to(plan.target)])
+                    path.unlink()
+                except (OSError, RuntimeError) as exc:
                     failures.append(f"playlist {path}: {exc}")
             for playlist_item in reversed(retimestamped_playlists):
                 if playlist_item.mtime_before is None:
                     continue
                 try:
-                    destination = session.guard(
-                        playlist_item.relative_path_before
-                        or playlist_item.relative_path
-                    )
-                    if destination.exists():
-                        os.utime(
-                            destination,
-                            (playlist_item.mtime_before,
-                             playlist_item.mtime_before),
-                        )
-                except OSError as exc:
+                    relative = playlist_item.relative_path
+                    _set_playlist_order(session, relative, playlist_epochs[relative], playlist_item.mtime_before)
+                except (OSError, RuntimeError) as exc:
                     failures.append(
                         f"playlist order {playlist_item.relative_path}: {exc}")
             for orphan in reversed(deleted_orphan_items):
@@ -3539,6 +3616,7 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                 if item.kind == "rockbox-artwork"),
             playlists=len(changed_playlists),
             manifest_sha256=plan.manifest_digest,
+            playlist_epochs=playlist_epochs,
             source_refresh=source_refresh,
             resolved_plan=plan if conflicts and partial_receipt is None else None,
             deleted_orphans=deleted_orphans,

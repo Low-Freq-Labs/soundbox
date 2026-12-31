@@ -535,4 +535,13 @@ def bind_dual_successor(plan, predecessor_result):
                 if row.get('kind') in {'shared-stock-media', 'rockbox-media'}}
     media = tuple(replace(item, retained_from_manifest=True) if str(item.source) in retained else item
                   for item in plan.media_plans)
-    return replace(plan, stock=stock, media_plans=media)
+    # A queued plan precedes publication. Only its predecessor can bind those files.
+    playlists = []
+    for item in plan.playlists:
+        if item.sha256_before is not None:
+            epoch = predecessor_result.playlist_epochs.get(item.relative_path)
+            if epoch is None:
+                raise DualIpodError('Missing predecessor playlist identity')
+            item = replace(item, epoch_before=epoch)
+        playlists.append(item)
+    return replace(plan, stock=stock, media_plans=media, playlists=tuple(playlists))

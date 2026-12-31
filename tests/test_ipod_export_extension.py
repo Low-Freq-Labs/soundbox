@@ -135,6 +135,22 @@ class DualExportExtension(unittest.TestCase):
         self.assertEqual(media.call_args.args[0].name, 'extra24.wav')
         return successor
 
+    def test_successor_rejects_identical_playlist_substitution(self):
+        successor = self.extend()
+        result = dual_ipod.commit_dual_ipod_sync(self.base)
+        leaf = self.base.target / self.base.playlists[0].relative_path
+        saved = leaf.rename(leaf.with_suffix('.saved'))
+        leaf.write_bytes(saved.read_bytes())
+        replacement = leaf.stat()
+        before = (self.base.target / '.soundbox/manifest.json').read_bytes()
+        bound = bind_dual_successor(successor, result)
+        with self.assertRaisesRegex(dual_ipod.DualIpodError, 'playlist changed'):
+            dual_ipod.commit_dual_ipod_sync(bound)
+        self.assertEqual(leaf.stat().st_ino, replacement.st_ino)
+        self.assertEqual(leaf.stat().st_mtime_ns, replacement.st_mtime_ns)
+        self.assertEqual(leaf.read_bytes(), saved.read_bytes())
+        self.assertEqual((self.base.target / '.soundbox/manifest.json').read_bytes(), before)
+
     def test_composite_successor_has_union_and_only_new_media_work(self):
         f = self.f
         successor = self.extend()
