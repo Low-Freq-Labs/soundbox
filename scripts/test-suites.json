@@ -942,6 +942,7 @@
       "description": "Canonical records, sparse commits, backup/restore, worker ownership and shutdown/cancellation.",
       "quick": [
         "test_state_persistence",
+        "test_state_retention",
         "test_state_patch",
         "test_state_records",
         "test_state_verification",

@@ -1,6 +1,6 @@
 """Portable library/artwork backup and guarded in-app restore.
 
-The archive contains materialized canonical state, rotating library history and
+The archive contains materialized canonical state, existing library history and
 artwork, including scoped source/song ownership and managed default photos,
 plus bounded source-bound historical song identities.
 It is not a complete AppData, source-media or rekordbox database backup; separate
@@ -72,12 +72,12 @@ def _copy_library(source: Path, target: Path) -> None:
         copy_state(source, target)
 
 
-def _validate_bundle(root: Path) -> None:
+def _validate_bundle(root: Path, *, existing_history=()) -> None:
     try:
         read_state(root / "library.json")
     except (OSError, ValueError) as exc:
         raise ValueError(f"No valid library.json in {root}: {exc}") from exc
-    files = []
+    files = list(existing_history)
     for item in _ITEMS:
         path = root / item
         if path.exists() or path.is_symlink():
@@ -248,6 +248,48 @@ def _prepare_legacy_art_restore(selected: Path, staged: Path, current: Path) -> 
                            source_identity=source, track_identities=identities)
 
 
+def _present(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _stage_history(area, old, root, staged):
+    """Keep exact existing files and stage only missing history members."""
+    source = root / "backups"
+    for folder in (source, old):
+        if _present(folder) and not stat.S_ISDIR(folder.lstat().st_mode):
+            raise ValueError('Backup history must be a directory')
+    existing_history = plain_tree(old) if _present(old) else []
+    names = {}
+    if _present(source):
+        for entry in plain_tree(source):
+            if entry.name == '.DS_Store':
+                continue
+            name = entry.relative_to(root).as_posix()
+            existing = area.path(name)
+            try:
+                info = existing.lstat()
+            except FileNotFoundError:
+                copy_state(entry, staged / name)
+                continue
+            parent = existing.parent
+            if parent not in names:
+                names[parent] = set(os.listdir(parent))
+            if not stat.S_ISREG(info.st_mode) or existing.name not in names[parent]:
+                raise ValueError('Ambiguous backup history path')
+            with existing.open('rb') as left, entry.open('rb') as right:
+                while True:
+                    block = left.read(1024 * 1024)
+                    if block != right.read(1024 * 1024):
+                        raise ValueError('Backup history conflicts with existing evidence')
+                    if not block:
+                        break
+    return existing_history
+
+
 def restore_backup(data_dir, src) -> dict:
     """Stage/validate first; publish library, history and artwork as one unit.
 
@@ -258,7 +300,14 @@ def restore_backup(data_dir, src) -> dict:
     data_dir, src = Path(data_dir), Path(src)
     area = state_area(data_dir)
     with tempfile.TemporaryDirectory(prefix="soundbox_restore_") as td:
-        root = _backup_root(src, Path(td) / "input")
+        root = Path(td) / "input"
+        if (src.suffix.lower() == '.json' and src.parent.resolve() == area.path('backups')
+                and not src.is_symlink() and stat.S_ISREG(src.lstat().st_mode)):
+            # Selecting a local snapshot must never import its siblings.
+            with area.lock:
+                atomic_bytes(root / 'library.json', portable_state(src))
+        else:
+            root = _backup_root(src, root)
         _validate_bundle(root)
         staged = Path(td) / "merged"
         staged.mkdir()
@@ -268,10 +317,13 @@ def restore_backup(data_dir, src) -> dict:
             for item in _ITEMS:
                 if item==graveyard_history.DIRECTORY:continue
                 old = data_dir / item
-                if old.exists():
+                if item == 'backups':
+                    existing_history = _stage_history(area, old, root, staged)
+                    continue
+                if item != 'library.json' and _present(old):
                     copy_state(old, staged / item)
                 source = root / item
-                if source.exists():
+                if item == 'library.json' or _present(source):
                     if item == 'library.json':
                         _copy_library(source, staged / item)
                     else:
@@ -286,26 +338,23 @@ def restore_backup(data_dir, src) -> dict:
                 else:payload=(selected_history.get(name) or current_history[name])[0]
                 atomic_bytes(staged/graveyard_history.DIRECTORY/name,payload)
             _prepare_legacy_art_restore(root, staged, data_dir)
-            _validate_bundle(staged)
+            _validate_bundle(staged, existing_history=existing_history)
             current = data_dir / "library.json"
             # A validated selected backup must be able to repair malformed live
             # JSON or missing/corrupt per-song records. Preserve exact physical
             # evidence instead of requiring that broken state to materialize.
             live_specifications: dict = {}
-            if current.exists():
+            if _present(current):
                 checkpoint = f"pre-restore-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
                 try:
-                    portable = portable_state(current)
                     from .state_repository import _read_document
                     _, _, live_specifications, _, _, _ = _read_document(current)
-                except (OSError, ValueError):
+                except (FileNotFoundError, ValueError):
                     damaged = staged / 'backups' / f'{checkpoint}-damaged'
-                    atomic_bytes(damaged / 'library.json', current.read_bytes())
+                    atomic_bytes(damaged / 'library.json', _capture_state_file(current)[0])
                     records = data_dir / _RECORD_DIRECTORY
-                    if records.exists():
+                    if _present(records):
                         copy_state(records, damaged / _RECORD_DIRECTORY)
-                else:
-                    atomic_bytes(staged / 'backups' / f'{checkpoint}.json', portable)
             data = read_state(staged / "library.json")
             restored = {"overrides": len(data.get("artist_overrides", {}))
                         + len(data.get("title_overrides", {})),
@@ -313,7 +362,16 @@ def restore_backup(data_dir, src) -> dict:
                         "history": len(list((root / "backups").glob("*.json"))),
                         "art_files": len(plain_tree(root / "art")) if (root / "art").exists() else 0}
             changes: dict[str, bytes | Path | None] = {
-                item: staged / item for item in _ITEMS if (staged / item).exists()}
+                item: staged / item for item in _ITEMS
+                if item == 'library.json' or (item != 'backups' and _present(staged / item))}
+            # Never replace or redate historical evidence. Even equal contents
+            # must retain their original identity and recovery ordering.
+            if _present(staged / 'backups'):
+                for entry in plain_tree(staged / 'backups'):
+                    name = entry.relative_to(staged).as_posix()
+                    if _present(area.path(name)):
+                        raise ValueError('New backup occupant appeared during restore')
+                    changes[name] = entry
             # The restored standalone JSON supersedes the previous manifest.
             # Retire only its verified referenced files, preserving unrelated or
             # damaged historical payloads rather than sweeping the directory.

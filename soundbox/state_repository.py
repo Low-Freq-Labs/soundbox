@@ -392,8 +392,7 @@ def portable_state(path: Path) -> bytes:
 
 @dataclass(frozen=True)
 class Recovery:
-    damaged: Path
-    backup: Path | None
+    damaged: Path | None
 
 
 class StateRepository:
@@ -450,6 +449,17 @@ class StateRepository:
                 self._revision += 1
                 self._clear_compiled_record_patches()
 
+    def _has_recovery_evidence(self) -> bool:
+        for folder in ('backups', state_records.DIRECTORY, '.native-acks'):
+            path = self.area.path(folder)
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(mode) or any(p.name != '.DS_Store' for p in path.iterdir()):
+                return True
+        return any(p.name.startswith('library.corrupt-') for p in self.area.root.iterdir())
+
     def _load(self) -> dict:
         with self.area.lock:
             self._verification_leaves.clear()
@@ -462,37 +472,35 @@ class StateRepository:
             self._storage_active = False
             self._publication_stale = False
             self.recovery = None
-            self.writable = True
-            if not self.path.exists():
+            self.writable = False
+            try:
+                self.path.lstat()
+            except FileNotFoundError:
                 self._document = {}
+                if self._has_recovery_evidence():
+                    self.recovery = Recovery(None)
+                else:
+                    self.writable = True
                 return {}
             try:
                 (data, self._record_epochs, self._record_specs, self._storage_active,
                  self._saved_payload, self._saved_identity) = _read_document(self.path)
-            except (OSError, ValueError):
-                damaged = self.path.with_name(f'library.corrupt-{time.strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex[:8]}.json')
-                # Preserve the exact damaged bytes; never rename away the only
-                # library before a recoverable replacement has been selected.
-                atomic_bytes(damaged, self.path.read_bytes())
+            except (FileNotFoundError, ValueError):
+                # History may precede years of edits. Only an explicit restore
+                # may replace the current state, regardless of snapshot mtime.
+                original, _ = state_records.capture_file(self.path)
+                damaged = self.area.path(f'library.corrupt-{hashlib.sha256(original).hexdigest()}.json')
+                try:
+                    damaged.lstat()
+                except FileNotFoundError:
+                    atomic_bytes(damaged, original)
+                else:
+                    if state_records.capture_file(damaged)[0] != original:
+                        raise StateChangedError('Conflicting damaged library evidence')
+                self.recovery = Recovery(damaged)
                 data = {}
-                chosen = None
-                candidates = sorted((self.path.parent / 'backups').glob('*.json'),
-                                    key=lambda p: p.stat().st_mtime_ns, reverse=True)
-                for candidate in candidates:
-                    try:
-                        payload = portable_state(candidate)
-                        data = _validate_state(json.loads(payload))
-                    except (OSError, ValueError):
-                        continue
-                    chosen = candidate
-                    self.area.publish({'library.json': payload})
-                    self._saved_identity = self._published_identity(payload)
-                    self._saved_payload = payload
-                    break
-                self.recovery = Recovery(damaged, chosen)
-                # No usable backup: allow explicit restore, but forbid ordinary
-                # UI autosaves from burying a damaged library with empty state.
-                self.writable = chosen is not None
+            else:
+                self.writable = True
             self._document = data
             self._namespace_costs = {
                 namespace: (4 if spec['entries'] else 0) + sum(
@@ -502,43 +510,50 @@ class StateRepository:
             self._publication_stale = False
             return copy.deepcopy(data)
 
-    def backup(self) -> None:
-        self._backup()
+    def _validated_current(self) -> bytes:
+        """Check existing standalone state even when no snapshot is requested."""
+        if self.path.stat().st_size > _MAX_STATE_BYTES:
+            raise InvalidState('Library JSON exceeds the 64 MiB safety limit')
+        current = self.path.read_bytes()
+        if len(current) > _MAX_STATE_BYTES:
+            raise InvalidState('Library JSON exceeds the 64 MiB safety limit')
+        if current != self._saved_payload:
+            validate_state(json.loads(current.decode('utf-8')))
+        return current
 
-    def _backup(self, *, records_checked: bool = False) -> None:
+    def _has_current(self) -> bool:
+        try:
+            state_records.identity(self.path)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def _check_existing(self) -> None:
+        # Standalone JSON still needs the previous corruption check. For a
+        # record manifest both guards validate ownership and all record epochs.
+        if not self._storage_active and self._has_current():
+            self._validated_current()
+
+    def backup(self) -> None:
+        """Explicit local snapshot only. Never rotate or remove historical files."""
         with self.area.lock:
-            if not self.path.exists():
+            if not self._has_current():
                 return
-            if self.path.stat().st_size > _MAX_STATE_BYTES:
-                raise InvalidState('Library JSON exceeds the 64 MiB safety limit')
             if self._storage_active:
                 self._assert_record_base()
-                if not records_checked:
-                    self._record_epochs = state_records.validate_epochs(self.path, self._record_epochs)
-                directory = self.path.parent / 'backups'
-                old = sorted(directory.glob('library-*.json'))
-                if old and time.time() - old[-1].stat().st_mtime < 3600:
-                    return
+                self._record_epochs = state_records.validate_epochs(self.path, self._record_epochs)
                 current = portable_state(self.path)
             else:
-                current = self.path.read_bytes()
-            if len(current) > _MAX_STATE_BYTES:
-                raise InvalidState('Library JSON exceeds the 64 MiB safety limit')
-            # The last published payload was fully validated. Reuse that pure
-            # result only after reading and comparing every current byte; a
-            # changed/corrupt file still takes the complete validation path.
-            if current != self._saved_payload and not self._storage_active:
-                validate_state(json.loads(current.decode('utf-8')))
-            directory = self.path.parent / 'backups'
+                current = self._validated_current()
+            directory = self.area.path('backups')
             directory.mkdir(parents=True, exist_ok=True)
-            old = sorted(directory.glob('library-*.json'))
-            if old and (time.time() - old[-1].stat().st_mtime < 3600
-                        or old[-1].read_bytes() == current):
-                return
-            dest = directory / f'library-{time.strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex[:8]}.json'
-            atomic_bytes(dest, current)
-            for path in sorted(directory.glob('library-*.json'))[:-10]:
-                path.unlink()
+            dest = directory / f'library-{time.strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex}.json'
+            try:
+                dest.lstat()
+            except FileNotFoundError:
+                atomic_bytes(dest, current)
+            else:
+                raise FileExistsError(dest)
 
     def prepare_patch(self, replacements: Mapping[StatePath, Any],
                       removals: Iterable[StatePath] = (), *,
@@ -852,7 +867,7 @@ class StateRepository:
         """Commit a previously admitted delta on the caller's ordered worker.
 
         No GUI-owned document is read here. The ordinary save path retains all
-        validation, fresh record/file guards, backups and atomic rollback rules.
+        validation, fresh record/file guards and atomic rollback rules.
         An optional detached library-cache payload shares that same journal;
         the caller still owns its source observation and presentation proof.
         """
@@ -1137,11 +1152,7 @@ class StateRepository:
             if (library_cache is None and payload == self._saved_payload and self._saved_identity is not None
                     and self._identity() == self._saved_identity):
                 return
-            self.backup_error = None
-            try:
-                self.backup()
-            except OSError as exc:
-                self.backup_error = exc
+            self._check_existing()
             if complete and self._identity() != self._saved_identity:
                 raise StateChangedError('Canonical library changed; reload before saving')
             writes: dict[str, bytes | Path | None] = {'library.json': payload}
@@ -1291,14 +1302,7 @@ class StateRepository:
         payload = state_records.encode(manifest)
         if len(payload) > _MAX_STATE_BYTES:
             raise InvalidState('Library state exceeds the 64 MiB safety limit; previous state was preserved')
-        self.backup_error = None
-        try:
-            # This save checked every record before composition and checks it
-            # again before publication. A recent-backup no-op needs no third
-            # sweep; an actual portable backup still reads/hashes every record.
-            self._backup(records_checked=True)
-        except OSError as exc:
-            self.backup_error = exc
+        self._check_existing()
         self._assert_record_base()
         epochs = state_records.validate_epochs(self.path, epochs)
         live = state_records.references(specifications)

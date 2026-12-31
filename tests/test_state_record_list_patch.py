@@ -587,11 +587,13 @@ class StateRecordListPatches(unittest.TestCase):
         self.assertFalse(self.repository.area.journal.exists())
         self.assertFalse(self.repository.area.retired.exists())
 
-    def test_backup_warning_and_postpublication_fault_keep_ordinary_completion_custody(self):
+    def test_failed_state_check_and_postpublication_fault_keep_ordinary_completion_custody(self):
         patch = self.hinted()
-        with mock.patch.object(self.repository, '_backup', side_effect=OSError('Generated backup warning')):
-            commit = self.repository.commit_patch(patch)
-        self.assertIn('Generated backup warning', commit.backup_warning)
+        before = self.saved()
+        with mock.patch.object(self.repository, '_check_existing', side_effect=OSError('Generated read failure')):
+            with self.assertRaisesRegex(OSError, 'Generated read failure'):
+                self.repository.commit_patch(patch)
+        self.assertEqual(self.saved(), before)
         self.assertEqual(self.hint_count(), 0)
         self.seed()
         values = self.values()
@@ -631,11 +633,10 @@ class StateRecordListPatches(unittest.TestCase):
         digest = dict(manifest['records'][prep_edits.KEY]['entries'])['0']
         record = state_records.record_path(self.repository.path, digest)
         payload = record.read_bytes()
-        def corrupt(*, records_checked=False):
-            self.assertTrue(records_checked)
+        def corrupt():
             record.write_bytes(payload + b' ')
 
-        with mock.patch.object(self.repository, '_backup', side_effect=corrupt), \
+        with mock.patch.object(self.repository, '_check_existing', side_effect=corrupt), \
                 mock.patch.object(state_records, 'validate_epochs', wraps=state_records.validate_epochs) as guards, \
                 self.assertRaises((ValueError, OSError)):
             self.repository.commit_patch(patch)

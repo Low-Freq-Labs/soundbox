@@ -1019,11 +1019,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._configure_art_sources()
         recovery = self._state_repository.recovery
         if recovery is not None:
-            message = (f"Restored {recovery.backup.name}. Recent edits may be missing."
-                       if recovery.backup else
-                       "No usable backup was found. Saving is disabled until you restore a valid backup.")
+            message = (f"Damaged state preserved as {recovery.damaged.name}."
+                       if recovery.damaged else "The current library file is missing.")
             QMessageBox.warning(self, "Library recovery",
-                                f"{message}\n\nDamaged state preserved as {recovery.damaged.name}.")
+                                f"{message}\n\nSaving is disabled until you restore a valid backup.")
         self.custom = data.get("custom") or {}
         self.imported = data.get("imported") or {}  # sb-… id -> file record
         self.overrides = data.get("artist_overrides") or {}
@@ -3532,6 +3531,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         from .state_commit import PREFERENCE_KEYS
         if not keys or any(key not in PREFERENCE_KEYS for key in keys):
             raise ValueError('Preference saves require explicit UI preference keys')
+        # Recovery preferences are session-only. A retained failed preference
+        # would block the explicit restore required to enable saving again.
+        repository = getattr(self, '_state_repository', None)
+        if getattr(repository, 'writable', True) is False:
+            return
         self._settings_dirty_keys.update(keys)
         if not self._shutting_down and not self._state_maintenance:
             self._settings_save_timer.start()

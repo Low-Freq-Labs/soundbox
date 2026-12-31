@@ -234,16 +234,29 @@ repository.save({'title_overrides':{'song':'Independent'},'settings':settings})
         repository=StateRepository(self.root/'recovery/library.json')
         repository.save({'title_overrides':{'song':'Backup'}});repository.backup()
         repository.path.write_bytes(b'invalid JSON retained as recovery evidence')
-        publish=repository.area.publish
-        def publish_then_other_owner(changes):
-            publish(changes)
-            other=StateRepository(repository.path);other.load()
-            other.save({'title_overrides':{'song':'Independent'}})
-        with mock.patch.object(repository.area,'publish',side_effect=publish_then_other_owner):
-            with self.assertRaises(StateChangedError):repository.load()
-        self.assertEqual(read_state(repository.path)['title_overrides']['song'],'Independent')
-        with self.assertRaises(StateChangedError):repository.save({'title_overrides':{'song':'Stale'}})
-        self.assertEqual(repository.load()['title_overrides']['song'],'Independent')
+        from soundbox import backup
+        selected, = repository.path.parent.glob('backups/library-*.json')
+        saved = selected.read_bytes()
+        damaged = repository.path.read_bytes()
+        with mock.patch.object(repository.area, 'publish') as publish:
+            self.assertEqual(repository.load(), {})
+            publish.assert_not_called()
+        self.assertFalse(repository.writable)
+        self.assertEqual(repository.path.read_bytes(), damaged)
+        evidence = repository.recovery.damaged
+        backup.restore_backup(repository.path.parent, selected)
+        self.assertEqual(repository.path.read_bytes(), saved)
+        other = StateRepository(repository.path)
+        self.assertEqual(other.load()['title_overrides']['song'], 'Backup')
+        other.save({'title_overrides': {'song': 'Independent'}})
+        winner = repository.path.read_bytes()
+        self.assertFalse(repository.writable)
+        with self.assertRaises(StateChangedError):
+            repository.save({'title_overrides': {'song': 'Stale'}})
+        self.assertEqual(repository.path.read_bytes(), winner)
+        self.assertEqual(repository.load()['title_overrides']['song'], 'Independent')
+        self.assertEqual(selected.read_bytes(), saved)
+        self.assertEqual(evidence.read_bytes(), damaged)
 
     def test_fresh_record_corruption_guard_survives_async_delta(self):
         patch = self.patch(); physical = json.loads(self.repository.path.read_bytes())
@@ -260,10 +273,9 @@ repository.save({'title_overrides':{'song':'Independent'},'settings':settings})
         digest = physical['records']['source_truth_artist_origins']['entries'][0][1]
         record = state_records.record_path(self.repository.path, digest)
         before = self.repository.path.read_bytes()
-        def corrupt(*, records_checked=False):
-            self.assertTrue(records_checked)
+        def corrupt():
             record.write_bytes(record.read_bytes() + b'\n')
-        with mock.patch.object(self.repository, '_backup', side_effect=corrupt):
+        with mock.patch.object(self.repository, '_check_existing', side_effect=corrupt):
             with self.assertRaises((ValueError, OSError)):
                 self.repository.commit_patch(patch)
         self.assertEqual(self.repository.path.read_bytes(), before)
@@ -291,7 +303,7 @@ repository.save({'title_overrides':{'song':'Independent'},'settings':settings})
         repository.save({'custom': {'Original': []}})
         patch = repository.prepare_patch({('custom', 'Added'): ['song']})
         external = b'{"custom":{"Independent":[]}}'
-        with mock.patch.object(repository, '_backup', side_effect=lambda: repository.path.write_bytes(external)):
+        with mock.patch.object(repository, '_check_existing', side_effect=lambda: repository.path.write_bytes(external)):
             with self.assertRaises(StateChangedError):
                 repository.commit_patch(patch)
         self.assertEqual(repository.path.read_bytes(), external)
@@ -562,7 +574,7 @@ class PairedLibraryCaches(unittest.TestCase):
                 self.assertTrue((root / 'libcache.json').is_symlink())
                 self.assertFalse(repository.area.journal.exists())
 
-    def test_directory_cache_occupant_is_preserved_at_admission_and_after_backup(self):
+    def test_directory_cache_occupant_is_preserved_at_admission_and_before_publication(self):
         for records in (False, True):
             for late in (False, True):
                 with self.subTest(records=records, late=late), tempfile.TemporaryDirectory() as folder:
@@ -572,7 +584,7 @@ class PairedLibraryCaches(unittest.TestCase):
                     def occupy(*_args, **_kwargs):
                         destination.mkdir();(destination / 'keep.txt').write_bytes(b'Preserve this occupant')
                     if not late:occupy()
-                    with mock.patch.object(repository, '_backup', side_effect=occupy if late else None):
+                    with mock.patch.object(repository, '_check_existing', side_effect=occupy if late else None):
                         with self.assertRaisesRegex(InvalidState, 'regular file or absent'):
                             repository.commit_patch(self.patch(repository, records=records), library_cache=payload)
                     self.assertEqual(repository.path.read_bytes(), original)

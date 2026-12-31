@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import QCoreApplication, QEventLoop, QObject, QStandardPaths, QTimer, Qt, Slot
+from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QEventLoop, QObject, QStandardPaths, QTimer, Qt, Slot
 import zstandard
 
 from desktop.waveform_preparation import WaveformWorker
@@ -19,7 +20,7 @@ class SelectedWaveformRead(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         QStandardPaths.setTestModeEnabled(True)
-        cls.app = QCoreApplication.instance() or QCoreApplication([])
+        cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
         self.directory = self.enterContext(tempfile.TemporaryDirectory())

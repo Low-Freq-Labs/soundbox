@@ -963,6 +963,39 @@ class ImportAnalysisFlow(unittest.TestCase):
         self.assertIn(tid,{row['id'] for row in self.win.model._rows})
         self.assertEqual(StateRepository(self.win._data_file).load()['imported'],self.win.imported)
 
+    def test_read_only_recovery_requires_confirmed_selection_in_settings(self):
+        from PySide6.QtWidgets import QFileDialog, QPushButton
+        w = self.win
+        selected = w._data_file.parent / 'backups/library-old.json'
+        selected.parent.mkdir(exist_ok=True)
+        selected.write_bytes(b'{"custom":{"Chosen":[]}}')
+        original = selected.stat()
+        w._data_file.write_bytes(b'incomplete')
+        with mock.patch.object(QMessageBox, 'warning') as warning:
+            w._load_state(defer_library=True)
+        self.assertIn('Saving is disabled', warning.call_args.args[2])
+        self.assertFalse(w._state_repository.writable)
+        self.assertTrue(w.art_cache.read_only)
+        self.assertEqual(w.custom, {})
+        restore, = (button for button in w.findChildren(QPushButton) if button.text() == 'Restore…')
+        self.assertTrue(restore.isEnabled())
+        with (mock.patch.object(QFileDialog, 'getOpenFileName', return_value=(str(selected), '')) as chooser,
+              mock.patch.object(QMessageBox, 'question', side_effect=[QMessageBox.No, QMessageBox.Yes]),
+              mock.patch.object(QMessageBox, 'warning') as failure):
+            restore.click()
+            chooser.assert_called_once()
+            self.assertIsNone(w._backup_worker)
+            self.assertEqual(w._data_file.read_bytes(), b'incomplete')
+            restore.click()
+            self.wait(lambda: w._backup_worker is None and not w._state_maintenance)
+            failure.assert_not_called()
+        self.assertTrue(w._state_repository.writable)
+        self.assertFalse(w.art_cache.read_only)
+        self.assertEqual(w.custom, {'Chosen': []})
+        self.assertEqual(StateRepository(w._data_file).load()['custom'], w.custom)
+        self.assertEqual(selected.stat().st_ino, original.st_ino)
+        self.assertEqual(selected.stat().st_mtime_ns, original.st_mtime_ns)
+
     def test_accepted_folder_import_refuses_backup_restore_until_join_then_restore_stays_exact(self):
         from soundbox import backup
         w=self.win;folder=self.root/'held-before-restore';folder.mkdir()

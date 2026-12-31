@@ -171,8 +171,8 @@ class SongStateRecords(unittest.TestCase):
             self.assertEqual(read_state(path), incoming)
             self.assertEqual(json.loads(portable_state(path)), incoming)
             self.assertEqual(len(list((root / state_records.DIRECTORY).glob('*.json'))), 2)
-            old = next((root / 'backups').glob('library-*.json'))
-            self.assertEqual(read_state(old), original)
+            self.assertFalse((root / 'backups').exists())
+            self.assertEqual(StateRepository(path).load(), incoming)
 
     def test_scalar_save_does_not_revalidate_copy_or_encode_unchanged_song_records(self):
         with tempfile.TemporaryDirectory() as td:
@@ -262,8 +262,13 @@ class SongStateRecords(unittest.TestCase):
                 repo.backup()
             self.assertEqual(files(path.parent), before)
             restored = StateRepository(path)
-            self.assertEqual(restored.load(), values(1))
+            self.assertEqual(restored.load(), {})
+            self.assertFalse(restored.writable)
             self.assertIsNotNone(restored.recovery)
+            self.assertEqual(target.read_bytes(), bad)
+            backup.restore_backup(path.parent, next((path.parent / 'backups').glob('library-*.json')))
+            self.assertEqual(restored.load(), values(1))
+            self.assertTrue(restored.writable)
             self.assertEqual(target.read_bytes(), bad)
 
     def test_epoch_inventory_rejects_record_directory_replacement_or_symlink_midpass(self):
@@ -285,16 +290,16 @@ class SongStateRecords(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError,'directory changed'):
                         state_records.validate_epochs(path,prior)
 
-    def test_internal_backup_reuse_cannot_hide_record_drift_before_publication(self):
+    def test_record_drift_before_final_guard_refuses_publication(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);path=root/'library.json';repo=StateRepository(path)
             repo.save(values(1));repo.backup()
             manifest=path.read_bytes();record=next((root/state_records.DIRECTORY).glob('*.json'))
-            original=repo._backup
+            original=repo._check_existing
             def corrupt(**kwargs):
                 original(**kwargs)
                 record.write_bytes(record.read_bytes().replace(b'120.0',b'121.0'))
-            with mock.patch.object(repo,'_backup',side_effect=corrupt):
+            with mock.patch.object(repo,'_check_existing',side_effect=corrupt):
                 with self.assertRaises(ValueError):repo.save({'custom':{'Unsafe':[]}})
             self.assertEqual(path.read_bytes(),manifest)
             self.assertFalse((root/'.state-transaction').exists())
@@ -463,7 +468,7 @@ class SongStateRecords(unittest.TestCase):
             self.assertEqual(read_state(path), {'custom': {'Restored': []}})
             self.assertEqual(unowned.read_bytes(), b'unrelated')
             self.assertEqual(list(unowned.parent.glob('*.json')), [])
-            self.assertEqual(read_state(next((path.parent / 'backups').glob('pre-restore-*.json'))), incoming)
+            self.assertFalse(list((path.parent / 'backups').glob('pre-restore-*.json')))
             with self.assertRaises(StateChangedError):
                 repo.save(incoming)
             fresh = root / 'fresh'
@@ -499,8 +504,12 @@ class SongStateRecords(unittest.TestCase):
                 path.write_text(json.dumps(physical))
                 damaged = path.read_bytes()
                 reopened = StateRepository(path)
-                self.assertEqual(reopened.load(), values())
+                self.assertEqual(reopened.load(), {})
+                self.assertFalse(reopened.writable)
                 self.assertEqual(reopened.recovery.damaged.read_bytes(), damaged)
+                self.assertEqual(path.read_bytes(), damaged)
+                backup.restore_backup(path.parent, next((path.parent / 'backups').glob('library-*.json')))
+                self.assertEqual(reopened.load(), values())
 
     def test_recovery_materializes_a_record_store_backup_before_relocating_it(self):
         with tempfile.TemporaryDirectory() as td:
@@ -512,10 +521,17 @@ class SongStateRecords(unittest.TestCase):
             path = root / 'library.json'
             path.write_bytes(b'broken current state')
             reopened = StateRepository(path)
+            self.assertEqual(reopened.load(), {})
+            self.assertFalse(reopened.writable)
+            self.assertEqual(path.read_bytes(), b'broken current state')
+            selected = history.with_name('stored-history.json')
+            before = files(selected.parent)
+            backup.restore_backup(root, selected)
             self.assertEqual(reopened.load(), values())
             self.assertEqual(json.loads(path.read_bytes()), values())
             self.assertFalse((root / state_records.DIRECTORY).exists())
-            self.assertEqual(reopened.recovery.backup.name, 'stored-history.json')
+            for name, payload in before.items():
+                self.assertEqual((selected.parent / name).read_bytes(), payload)
 
     def test_migration_size_budget_counts_inline_metadata_once(self):
         from soundbox import state_repository

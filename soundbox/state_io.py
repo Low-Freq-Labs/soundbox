@@ -178,7 +178,12 @@ class StateArea:
                         sync_dir(self.journal)
                     elif not row['existed'] and not _present(new):
                         _remove(dest)
-                        sync_dir(dest.parent)
+                        # Older journals could outlive an unsynced new directory.
+                        # Only this branch proves the destination never existed.
+                        parent = dest.parent
+                        while parent != self.root and not _present(parent):
+                            parent = parent.parent
+                        sync_dir(parent)
             # Retire atomically before recursive deletion. A crash midway
             # through cleanup must never erase the commit marker and cause
             # a later startup to roll back only some already-committed paths.
@@ -212,8 +217,17 @@ class StateArea:
                     elif isinstance(value, Path):
                         copy_state(value, new)
                     rows.append({'path': name, 'existed': _present(target)})
+                # Make the journal directory and all target parent links durable
+                # before the recovery record can refer to them.
+                ancestors = {self.root}
+                for target in paths:
+                    parent = target.parent
+                    while parent != self.root:
+                        parent = parent.parent
+                        ancestors.add(parent)
+                for directory in sorted(ancestors, key=lambda p: len(p.parts), reverse=True):
+                    sync_dir(directory)
                 atomic_bytes(self.journal / 'journal.json', json.dumps(rows).encode())
-                sync_dir(self.root)
                 for i, target in enumerate(paths):
                     if rows[i]['existed']:
                         old = self.journal / f'old-{i}'

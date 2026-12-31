@@ -31,6 +31,10 @@ def fixture(root, name, *, history=False):
     (root / 'art' / '1.jpg').write_bytes(name.encode())
     (root / 'backups').mkdir()
     (root / 'backups' / 'library-old.json').write_text('{}')
+    if history and name == 'new':
+        # Two absent history members replace the old whole-directory swap.
+        for i in range(2):
+            (root / 'backups' / f'library-new-{i}.json').write_text('{}')
     if history:
         from soundbox import graveyard_history
         from tests.test_graveyard_history import document
@@ -511,7 +515,7 @@ class LibraryRepository(unittest.TestCase):
             saved = json.loads(path.read_text())
             self.assertEqual(saved, {**original, 'custom': {'New': ['2']}})
 
-    def test_invalid_shape_recovers_newest_valid_backup(self):
+    def test_invalid_shape_requires_explicit_valid_backup(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             path = root / 'library.json'
@@ -520,9 +524,15 @@ class LibraryRepository(unittest.TestCase):
             (root / 'backups' / 'good.json').write_text('{"custom":{"Recovered":["1"]}}')
             (root / 'backups' / 'bad.json').write_text('{"custom":42}')
             repo = StateRepository(path)
-            self.assertEqual(repo.load()['custom'], {'Recovered': ['1']})
+            self.assertEqual(repo.load(), {})
+            self.assertFalse(repo.writable)
             self.assertEqual(repo.recovery.damaged.read_text(), '[]')
-            self.assertEqual(repo.recovery.backup.name, 'good.json')
+            with self.assertRaises(ValueError):
+                backup.restore_backup(root, root / 'backups/bad.json')
+            self.assertEqual(path.read_text(), '[]')
+            backup.restore_backup(root, root / 'backups/good.json')
+            self.assertEqual(repo.load()['custom'], {'Recovered': ['1']})
+            self.assertTrue(repo.writable)
 
     def test_no_valid_backup_disables_autosave_preserves_corrupt_bytes(self):
         with tempfile.TemporaryDirectory() as td:

@@ -3,7 +3,8 @@ import threading
 import unittest
 from unittest import mock
 
-from PySide6.QtCore import QCoreApplication, QMetaObject, QObject, QStandardPaths, QThread, QTimer, Qt, Slot
+from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QMetaObject, QObject, QStandardPaths, QThread, QTimer, Qt, Slot
 from PySide6.QtMultimedia import QAudioDecoder as RealDecoder
 from desktop.audio_decode import qt_detail_peaks
 
@@ -21,7 +22,7 @@ class AudioDecodeCancellation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         QStandardPaths.setTestModeEnabled(True)
-        cls.app = QCoreApplication.instance() or QCoreApplication([])
+        cls.app = QApplication.instance() or QApplication([])
 
     def decode(self, cancellation, *, normal_finish=False):
         started = threading.Event()

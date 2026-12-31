@@ -591,11 +591,14 @@ class PrepRecordUpdates(unittest.TestCase):
         record = state_records.record_path(self.repository.path, digest)
         payload = record.read_bytes()
 
-        def corrupt(*, records_checked=False):
-            self.assertTrue(records_checked)
+        check = self.repository._check_existing
+
+        def corrupt():
+            check()
+            self.assertGreaterEqual(guards.call_count, 1)
             record.write_bytes(payload + b' ')
 
-        with mock.patch.object(self.repository, '_backup', side_effect=corrupt), \
+        with mock.patch.object(self.repository, '_check_existing', side_effect=corrupt), \
                 mock.patch.object(state_records, 'validate_epochs', wraps=state_records.validate_epochs) as guards, \
                 self.assertRaises((ValueError, OSError)):
             self.repository.commit_prep_record_update(update)
@@ -635,10 +638,20 @@ class PrepRecordUpdates(unittest.TestCase):
 
     def test_backup_warning_receipt_and_postpublication_failure_keep_exact_custody(self):
         update = self.prepare()
-        with mock.patch.object(self.repository, '_backup', side_effect=OSError('Generated backup warning')):
+        before = self.repository.path.read_bytes(), self.records()
+        with mock.patch.object(self.repository, '_check_existing', side_effect=OSError('Generated read failure')), \
+                self.assertRaisesRegex(OSError, 'Generated read failure'):
+            self.repository.commit_prep_record_update(update)
+        self.assertEqual((self.repository.path.read_bytes(), self.records()), before)
+        self.assertEqual(self.registry_size(), 0)
+        with self.assertRaises(StateChangedError):
+            self.repository.commit_prep_record_update(update)
+        update = self.prepare()
+        with mock.patch.object(self.repository, 'backup') as snapshot:
             result = self.repository.commit_prep_record_update(update)
+        snapshot.assert_not_called()
         self.assertIs(type(result), PrepRecordCommit)
-        self.assertIn('Generated backup warning', result.backup_warning)
+        self.assertEqual(result.backup_warning, '')
         self.seed()
         values = self.values()
         update = self.prepare(values)
