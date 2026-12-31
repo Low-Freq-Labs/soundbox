@@ -248,6 +248,13 @@ Setting the existing downbeat retries just that track. Current worker errors,
 changed identities and Analysis Lock still block admission. The source writer
 checks the prepared revision and intended rows before publication.
 
+Refreshing the grid clears presentation snapshots. A worker can reuse a
+recovery baseline only after checking the grant, physical database, counter
+and backup integrity. Reuse and interrupted recovery both verify the backup
+digest and receipt afresh. Immediate readback can use the proof from the
+same writer lock. Preflight reads establish the predecessor. Locked reads
+protect the transaction and fresh readback proves the result before ACK.
+
 Double and manual BPM use the loaded frame duration for previews. Before a
 queued tempo write, the worker compares the planned rows with the saved
 intention. For disputed endpoints it reads bounded PCM WAVE headers and

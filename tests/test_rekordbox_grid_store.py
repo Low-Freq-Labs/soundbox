@@ -730,6 +730,103 @@ store.apply(edit)
         self.store.recover()
         self.assertEqual(read_grid(self.dat_path.read_bytes()), read_grid(self.dat))
 
+    def test_grid_baseline_tracks_external_writes_even_with_unchanged_counter(self):
+        from contextlib import closing
+        for mode in ('DELETE', 'WAL'):
+            with closing(offline._connect(self.source)) as conn:
+                self.assertEqual(conn.execute('PRAGMA journal_mode=' + mode).fetchone()[0], mode.lower())
+                self.assertTrue(self.store.apply(self.request()))
+                for marker in (b'first', b'second'):
+                    conn.execute('UPDATE unknown_table SET opaque=? WHERE id=1', (marker,))
+                    self.assertTrue(self.store.apply(self.request()))
+                    with closing(offline._connect(self.root / 'baseline.db', readonly=True)) as baseline:
+                        self.assertEqual(baseline.execute('SELECT opaque FROM unknown_table WHERE id=1').fetchone(),
+                                         (marker,))
+
+    def test_warm_grid_backup_requires_positive_sidecar_absence(self):
+        import errno
+        self.assertTrue(self.store.apply(self.request()))
+        lease = self.store.lease
+        counter = lease._last_counter
+        self.assertIsNotNone(counter)
+        baseline = (self.root / 'baseline.db').read_bytes()
+        original = Path.lstat
+        wal = self.source.with_name('master.db-wal')
+        def unavailable(path):
+            if path == wal:
+                raise OSError(errno.EIO, 'Cannot observe WAL')
+            return original(path)
+        with mock.patch.object(Path, 'lstat', unavailable), self.assertRaisesRegex(OSError, 'Cannot observe WAL'):
+            lease._backup(counter)
+        journal = self.source.with_name('master.db-journal')
+        journal.symlink_to(self.base / 'missing')
+        with self.assertRaises(offline.WriteProofError):
+            lease._backup(counter)
+        self.assertTrue(journal.is_symlink())
+        self.assertEqual((self.root / 'baseline.db').read_bytes(), baseline)
+
+    def test_warm_backup_rechecks_bytes_even_when_stat_identity_matches(self):
+        self.assertTrue(self.store.apply(self.request()))
+        baseline = self.root / 'baseline.db'
+        original = baseline.read_bytes()
+        lease = self.store.lease
+        with mock.patch.object(lease, '_baseline_identity', return_value=lease._baseline_identity()):
+            baseline.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            with mock.patch.object(cues, 'encrypted_backup', wraps=cues.encrypted_backup) as capture:
+                self.assertTrue(self.store.apply(self.request()))
+                self.assertEqual(capture.call_count, 1)
+        self.assertEqual(cues._file_sha(baseline), lease._backup_sha)
+
+    def test_interrupted_grid_rechecks_backup_and_receipt_when_stat_identity_matches(self):
+        self.assertTrue(self.store.apply(self.request()))
+        before = self.store.snapshot()
+        def interrupt(phase):
+            if phase == 'published-DAT':
+                raise OSError('Interrupted after DAT')
+        with mock.patch.object(grids, '_fault', interrupt), self.assertRaisesRegex(OSError, 'after DAT'):
+            self.store.apply(self.request())
+        lease = self.store.lease
+        paths = self.dat_path, self.ext_path, self.store.journal
+        interrupted = [path.read_bytes() for path in paths]
+        with mock.patch.object(lease, '_baseline_identity', return_value=lease._baseline_identity()):
+            for name in ('baseline.db', 'baseline.json'):
+                path = self.root / name
+                original = path.read_bytes()
+                damaged = bytearray(original)
+                index = 0 if name == 'baseline.db' else original.index(lease._backup_sha.encode())
+                damaged[index] = ord('0') if damaged[index] != ord('0') else ord('1')
+                path.write_bytes(damaged)
+                with self.assertRaises(offline.RecoveryRequired):
+                    self.store.recover()
+                self.assertEqual([p.read_bytes() for p in paths], interrupted)
+                path.write_bytes(original)
+                # Re-establish a verified proof before testing the next collision.
+                lease._verify_backup(lease._backup_sha)
+        self.assertEqual(self.store.recover(), 'rolled-back')
+        self.assertEqual(self.store.snapshot(), before)
+
+    def test_warm_baseline_damage_during_interrupted_grid_blocks_recovery(self):
+        self.assertTrue(self.store.apply(self.request()))
+        before = self.store.snapshot()
+        def interrupt(phase):
+            if phase == 'published-DAT':
+                raise OSError('Interrupted after DAT')
+        with mock.patch.object(grids, '_fault', interrupt), self.assertRaisesRegex(OSError, 'after DAT'):
+            self.store.apply(self.request())
+        baseline = self.root / 'baseline.db'
+        original = baseline.read_bytes()
+        baseline.write_bytes(b'damaged')
+        interrupted = self.dat_path.read_bytes(), self.ext_path.read_bytes(), self.store.journal.read_bytes()
+        with self.assertRaises(offline.RecoveryRequired):
+            self.store.recover()
+        self.assertEqual((self.dat_path.read_bytes(), self.ext_path.read_bytes(), self.store.journal.read_bytes()),
+                         interrupted)
+        baseline.write_bytes(original)
+        cold = grids.PilotGridStore(self.authority, self.root)
+        self.assertEqual(cold.recover(), 'rolled-back')
+        self.assertEqual(cold.snapshot(), before)
+        self.assertEqual(self.extra_path.read_bytes(), b'never touch this companion')
+
     def test_damaged_backup_and_changed_database_block_recovery(self):
         self.crash('double', 'published-DAT')
         before = self.dat_path.read_bytes(), self.ext_path.read_bytes()
