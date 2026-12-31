@@ -894,6 +894,8 @@ def _set_playlist_order(
     relative: Path,
     expected: tuple[int, ...],
     timestamp: float,
+    *,
+    rollback: tuple[dict[Path, tuple[int, ...]], bytes] | None = None,
 ) -> tuple[int, ...]:
     """Change only the approved file, and bind its new epoch for rollback."""
     with destination_io(relative, 'metadata'), session.parent_fd(relative) as (parent, name):
@@ -904,12 +906,32 @@ def _set_playlist_order(
                     or stock_delete._epoch(info) != expected):
                 raise DualIpodError(f"Playlist changed before updating order: {relative}")
             os.utime(fd, (timestamp, timestamp))
-            updated = os.fstat(fd)
-            live = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            if (updated.st_nlink != 1 or stock_delete._epoch(updated) != stock_delete._epoch(live)
-                    or abs(updated.st_mtime - timestamp) > _PLAYLIST_MTIME_TOLERANCE):
-                raise DualIpodError(f"Rockbox playlist order timestamp failed verification: {relative}")
-            return stock_delete._epoch(updated)
+            try:
+                updated = os.fstat(fd)
+                live = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except OSError as error:
+                if rollback is None or error.errno not in (errno.EAGAIN, errno.EINTR):
+                    raise
+                failure: Exception = error
+            else:
+                failure = DualIpodError(f"Rockbox playlist order timestamp failed verification: {relative}")
+                if updated.st_nlink != 1 or stock_delete._epoch(updated) != stock_delete._epoch(live):
+                    raise failure
+                if abs(updated.st_mtime - timestamp) <= _PLAYLIST_MTIME_TOLERANCE:
+                    return stock_delete._epoch(updated)
+            # Only a fresh proof of the exact published bytes can authorize
+            # rollback. Keep the original timestamp failure visible.
+            if rollback is not None:
+                epochs, payload = rollback
+                current = os.fstat(fd)
+                epoch = stock_delete._epoch(current)
+                if (os.path.samestat(info, current) and current.st_nlink == 1
+                        and os.pread(fd, len(payload) + 1, 0) == payload
+                        and stock_delete._epoch(os.fstat(fd)) == epoch
+                        and stock_delete._epoch(os.stat(name, dir_fd=parent, follow_symlinks=False)) == epoch
+                        and stock_delete._epoch(session.guard(relative).lstat()) == epoch):
+                    epochs[relative] = epoch
+            raise failure
         finally:
             os.close(fd)
 
@@ -3303,7 +3325,8 @@ def _commit_dual_ipod_sync(plan, on_progress, *, should_finalize_partial, finali
                 retimestamped_playlists.append(playlist_item)
                 playlist_epochs[relative] = expected
             playlist_epochs[relative] = _set_playlist_order(
-                session, relative, expected, playlist_item.desired_mtime)
+                session, relative, expected, playlist_item.desired_mtime,
+                rollback=(playlist_epochs, playlist_item.payload))
         for delete_item in plan.file_deletes:
             destination = session.guard(delete_item.relative_path)
             destination.unlink()

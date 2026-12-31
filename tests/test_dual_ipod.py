@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -634,6 +635,85 @@ class DualIpodSyncTests(unittest.TestCase):
 
     def test_playlist_order_preserves_replaced_publication(self):
         self._check_playlist_order_conflict('identical', 'published')
+
+    def _check_failed_timestamp(self, kind):
+        initial = self._plan()
+        manifest = device_manifest.manifest_path(initial.target)
+        leaf = initial.target / initial.playlists[0].relative_path
+        plan = initial
+        if kind != 'new':
+            commit_dual_ipod_sync(initial)
+            if kind == 'order':
+                old = int(leaf.stat().st_mtime) - 600
+                os.utime(leaf, (old, old))
+            else:
+                self.playlist.keys = ['unsafe', 'safe']
+            plan = self._plan(reconcile=True)
+        item, = plan.playlists
+        self.assertTrue(item.order_changed)
+        self.assertEqual(item.changed, kind != 'order')
+        previous = (leaf.read_bytes(), leaf.stat().st_mtime_ns) if leaf.exists() else None
+        prior_manifest = manifest.read_bytes() if manifest.exists() else None
+        update = os.utime
+        stat_fd = os.fstat
+        calls = []
+        failures = []
+        def interrupted(fd):
+            if (kind in ('transient', 'persistent') and len(calls) == 1 and fd == calls[0][0]
+                    and len(failures) < (2 if kind == 'persistent' else 1)):
+                failures.append(fd)
+                raise OSError(errno.EAGAIN, 'transient stat')
+            return stat_fd(fd)
+
+        def shifted(fd, times=None, **options):
+            if not calls and isinstance(fd, int) and os.path.samestat(os.fstat(fd), leaf.stat()):
+                update(fd, times if kind in ('transient', 'persistent') else (times[0], times[1] - 30))
+                if kind == 'edited':
+                    leaf.write_bytes(b'x' * len(item.payload))
+                elif kind == 'substituted':
+                    leaf.rename(leaf.with_suffix('.moved'))
+                    leaf.write_bytes(item.payload)
+                calls.append((fd, leaf.stat()))
+                return
+            return update(fd, **options) if times is None else update(fd, times, **options)
+
+        with mock.patch.object(os, 'utime', shifted), mock.patch.object(os, 'fstat', interrupted), self.assertRaises(
+                (DualIpodError, OSError)) as caught:
+            commit_dual_ipod_sync(plan)
+        (_, changed), = calls
+        error = caught.exception
+        cause = error.__cause__ or error
+        self.assertRegex(str(cause), 'transient stat' if failures else 'timestamp failed verification')
+        self.assertEqual(manifest.read_bytes() if manifest.exists() else None, prior_manifest)
+        if kind in ('edited', 'substituted', 'persistent'):
+            self.assertEqual(error.recovery_status, 'recovery required')
+            self.assertTrue(os.path.samestat(changed, leaf.stat()))
+            self.assertEqual(leaf.stat().st_mtime_ns, changed.st_mtime_ns)
+            self.assertEqual(leaf.read_bytes(), b'x' * len(item.payload) if kind == 'edited' else item.payload)
+        else:
+            self.assertEqual(caught.exception.recovery_status, 'rolled back')
+            self.assertEqual((leaf.read_bytes(), leaf.stat().st_mtime_ns) if leaf.exists() else None, previous)
+
+    def test_failed_timestamp_restores_order(self):
+        self._check_failed_timestamp('order')
+
+    def test_failed_timestamp_restores_rewrite(self):
+        self._check_failed_timestamp('rewrite')
+
+    def test_failed_timestamp_retires_new_file(self):
+        self._check_failed_timestamp('new')
+
+    def test_failed_timestamp_preserves_same_inode_edit(self):
+        self._check_failed_timestamp('edited')
+
+    def test_failed_timestamp_preserves_same_bytes_arrival(self):
+        self._check_failed_timestamp('substituted')
+
+    def test_failed_timestamp_restores_after_transient_stat(self):
+        self._check_failed_timestamp('transient')
+
+    def test_failed_timestamp_preserves_unverified_file(self):
+        self._check_failed_timestamp('persistent')
 
     def test_historical_playlist_stat_fault_is_not_reported_as_missing(self):
         import errno
