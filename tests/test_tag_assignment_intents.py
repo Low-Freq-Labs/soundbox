@@ -194,6 +194,37 @@ class DurableAssignment(unittest.TestCase):
                 else:fresh.tracks_by_id['2'].source_uuid='replacement'
                 self.assertFalse(verified_readback(fresh,str(self.source.source),request))
 
+    def test_readback_checks_late_aliases_and_requires_every_requested_track(self):
+        for present in (True, False):
+            library = deepcopy(self.source)
+            tracks = library.tracks_by_id
+            targets = tuple(tags.SelectedTagTrack(tid, track.source_uuid, not present)
+                            for tid, track in tracks.items())
+            request = tags.TagWriteRequest('library', targets, 'tag', 'tag-uuid', present, 'Dubstep')
+            for track in tracks.values():
+                track.source_tag_ids = ['tag'] if present else []
+            tracks['unrelated'] = replace(tracks['1'], track_id='unrelated', source_tag_ids=None)
+            alias = replace(tracks['2'], track_id='alias', source_native_id='2')
+
+            def verified():
+                return verified_readback(library, str(library.source), request)
+
+            for invalid in (replace(alias, source_uuid='changed'), replace(alias, source_tag_ids=None),
+                            replace(alias, source_tag_ids=[] if present else ['tag'])):
+                tracks['alias'] = invalid
+                self.assertFalse(verified())
+            tracks['alias'] = alias
+            self.assertTrue(verified())
+            del tracks['1']
+            self.assertFalse(verified())
+
+    def test_duplicate_tag_definition_cannot_acknowledge_verified_membership(self):
+        library = deepcopy(self.source)
+        request = tags.TagWriteRequest('library', (tags.SelectedTagTrack('1', 'u1', False),),
+                                       'tag', 'tag-uuid', True, 'Dubstep')
+        library.source_tags.append(library.source_tags[0])
+        self.assertFalse(verified_readback(library, str(library.source), request))
+
     def test_logical_native_alias_selection_is_one_atomic_native_target(self):
         lib=deepcopy(self.source)
         lib.tracks_by_id['alias']=replace(lib.tracks_by_id['2'],track_id='alias',source_native_id='2')

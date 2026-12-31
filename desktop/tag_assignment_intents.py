@@ -73,11 +73,14 @@ def verified_readback(library, source, request):
     if (len(definitions) != 1 or definitions[0].source_uuid != request.tag_uuid
             or definitions[0].name != request.tag_name):
         return False
-    by_native = {}
+    # Every alias must agree, even after all requested IDs have appeared.
+    by_native = {target.track_id: [] for target in request.tracks}
     for track in library.tracks_by_id.values():
-        by_native.setdefault(track.native_id, []).append(track)
+        matches = by_native.get(track.native_id)
+        if matches is not None:
+            matches.append(track)
     for target in request.tracks:
-        tracks = by_native.get(target.track_id, [])
+        tracks = by_native[target.track_id]
         if (not tracks or any(track.source_uuid != target.source_uuid or track.source_tag_ids is None
                 or (request.tag_id in track.source_tag_ids) != request.present for track in tracks)):
             return False
