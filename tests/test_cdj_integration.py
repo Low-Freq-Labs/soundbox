@@ -266,7 +266,7 @@ class CdjIntegrationTests(unittest.TestCase):
         self.assertEqual({s.source_id for s in read_library(self.target,self.token).songs},{'18','19'})
         backup=self.target/'.soundbox-cdj/transactions'/prune.manifest['generation']
         self.assertTrue(all(not (backup/c.path).exists() for c in deletions))
-        self.assertTrue((backup/DATABASE_FILES[0]).is_file())
+        self.assertFalse((backup/DATABASE_FILES[0]).exists())
         self.assertFalse((self.target/cdj_transaction.JOURNAL).exists())
 
     def test_removed_member_rollback_and_committed_retirement_resume(self):
@@ -894,6 +894,43 @@ class CdjIntegrationTests(unittest.TestCase):
         self.assertNotEqual(newer.path,original.path)
         self.assertEqual((original.info['myTags'],newer.info['myTags']),('Original tag','Different tag'))
         self.assertEqual({t['name'] for t in view.catalog['native_tags']},{'Original category','Original tag','Different category','Different tag'})
+
+    def test_mixed_native_catalogs_cannot_supersede_pending_export(self):
+        cdj_transaction.commit(self.plan())
+        self.playlist.name = 'External revision'
+        classic = DATABASE_FILES[0]
+        external = (self.plan().candidate / classic).read_bytes()
+        self.playlist.name = 'Pending revision'
+        pending = self.plan()
+
+        class Crash(BaseException):
+            pass
+
+        write = cdj_transaction.CdjSession.atomic_write
+
+        def interrupt(session, path, *args, **kwargs):
+            write(session, path, *args, **kwargs)
+            if path == self.target / cdj_transaction.JOURNAL:
+                raise Crash()
+
+        with mock.patch.object(cdj_transaction.CdjSession, 'atomic_write', interrupt):
+            with self.assertRaises(Crash):
+                cdj_transaction.commit(pending)
+        (self.target / classic).write_bytes(external)
+        native = read_library(self.target, self.token, allow_pending=True)
+        self.assertTrue(native.catalog['divergent_playlists'])
+
+        def evidence():
+            return {p: (p.stat().st_ino, p.read_bytes())
+                    for root in (self.target, self.recovery) for p in root.rglob('*') if p.is_file()}
+
+        before = evidence()
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                session = cdj_transaction.CdjSession(self.target, [], token=self.token, volume_uuid=self.volume)
+                with self.assertRaisesRegex(RuntimeError, 'native catalogs disagree'):
+                    cdj_transaction.recover(session, self.recovery, dry_run=dry_run, retain_new=True)
+                self.assertEqual(evidence(), before)
 
     def test_newer_native_export_supersedes_interrupted_soundbox_work_without_media_reads(self):
         first=self.plan();cdj_transaction.commit(first)

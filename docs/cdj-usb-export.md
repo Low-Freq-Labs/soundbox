@@ -101,17 +101,33 @@ permission to overwrite an unowned path. When a native track’s size or informa
 counter no longer matches, SoundBox reserves a fresh audio path and analysis
 directory if it lacks ownership of the old pair. Raw retained strings stay unchanged.
 Fresh no-follow component checks reject links, ambiguous spellings and mount
-changes. These checks do not establish exclusion from an independent concurrent
-writer: publication and recovery still have concurrent foreign-arrival gaps.
-An unsupported exclusive-rename mechanism must not fall back to replacing a
-foreign object. Software checks do not establish complete race safety.
+changes. Use one writer at a time. Close rekordbox before updating the USB. SoundBox
+checks for SQLite companions before changing the catalogs, again during Plus
+publication and before recording the final decision. A detected conflict
+stops the operation. No sequence of file checks excludes a simultaneous writer
+inside a final filesystem call.
+
+New files use exclusive rename where supported. On exFAT, SoundBox creates the
+public file exclusively and writes through that descriptor. An interrupted
+write can therefore be visible before the export is complete. Ordinary
+cancellation can remove the incomplete file while its original descriptor
+still proves ownership. If the connection fails or a file changes, preserve
+the pending work. Never treat a partial catalog or matching filename as proof
+of a completed export.
 
 A local receipt and USB journal bind affected baselines and candidates. New
 payloads use streaming checksums; small metadata and affected originals remain
-available for the in-flight transaction. Catalogs precede the manifest commit.
+available for the in-flight transaction. Affected originals move to temporary
+slots on the same volume. Recovery checks file identities against local
+publication records as well as checking bytes. An unrecorded or disputed file
+blocks automatic repair. Catalogs precede the manifest commit.
 There is no second full audio readback. Interruption preserves resumable work and
 restores only transaction-owned affected objects. Unknown or mismatched journals
-preserve evidence. A later coherent native export supersedes an older interrupted
+preserve evidence. If an earlier interrupted export has no file identities,
+leave that USB unchanged and export the selected playlists to a clean destination.
+Do not remove the pending journal or its local receipt. Plans exceeding the
+8 MiB journal read limit stop before the first device write.
+A later coherent native export supersedes an older interrupted
 catalog generation; recovery must not roll it back over the newer native library.
 
 Local metrics separate baseline and candidate reads, publication, catalog
