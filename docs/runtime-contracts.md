@@ -28,6 +28,10 @@ Those records and the manifest are inseparable.
   lock for a complete standalone snapshot. Copying only a manifest loses data.
 - Preserve exact physical bytes and referenced records for an in-flight migration
   or installation. Backups materialize complete logical state.
+- Ordinary saves keep current state without creating or rotating snapshots.
+  Preserve existing history. A damaged library or a missing library with
+  recovery evidence opens read-only. Restore requires explicit selection and
+  confirmation in Settings. Never choose a historical snapshot by timestamp.
 - Enforce the 64 MiB logical-state limit before replacing canonical bytes.
   Preserve legacy readable formats and existing record/digest semantics.
   On load, validate each distinct record once. Count every reference toward

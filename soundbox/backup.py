@@ -258,11 +258,16 @@ def _present(path: Path) -> bool:
 
 def _stage_history(area, old, root, staged):
     """Keep exact existing files and stage only missing history members."""
+    source = root / "backups"
+    for folder in (source, old):
+        if _present(folder) and not stat.S_ISDIR(folder.lstat().st_mode):
+            raise ValueError('Backup history must be a directory')
     existing_history = plain_tree(old) if _present(old) else []
     names = {}
-    source = root / "backups"
     if _present(source):
         for entry in plain_tree(source):
+            if entry.name == '.DS_Store':
+                continue
             name = entry.relative_to(root).as_posix()
             existing = area.path(name)
             try:
@@ -295,7 +300,14 @@ def restore_backup(data_dir, src) -> dict:
     data_dir, src = Path(data_dir), Path(src)
     area = state_area(data_dir)
     with tempfile.TemporaryDirectory(prefix="soundbox_restore_") as td:
-        root = _backup_root(src, Path(td) / "input")
+        root = Path(td) / "input"
+        if (src.suffix.lower() == '.json' and src.parent.resolve() == area.path('backups')
+                and not src.is_symlink() and stat.S_ISREG(src.lstat().st_mode)):
+            # Selecting a local snapshot must never import its siblings.
+            with area.lock:
+                atomic_bytes(root / 'library.json', portable_state(src))
+        else:
+            root = _backup_root(src, root)
         _validate_bundle(root)
         staged = Path(td) / "merged"
         staged.mkdir()
@@ -308,7 +320,7 @@ def restore_backup(data_dir, src) -> dict:
                 if item == 'backups':
                     existing_history = _stage_history(area, old, root, staged)
                     continue
-                if _present(old):
+                if item != 'library.json' and _present(old):
                     copy_state(old, staged / item)
                 source = root / item
                 if item == 'library.json' or _present(source):
@@ -339,7 +351,7 @@ def restore_backup(data_dir, src) -> dict:
                     _, _, live_specifications, _, _, _ = _read_document(current)
                 except (FileNotFoundError, ValueError):
                     damaged = staged / 'backups' / f'{checkpoint}-damaged'
-                    atomic_bytes(damaged / 'library.json', current.read_bytes())
+                    atomic_bytes(damaged / 'library.json', _capture_state_file(current)[0])
                     records = data_dir / _RECORD_DIRECTORY
                     if _present(records):
                         copy_state(records, damaged / _RECORD_DIRECTORY)

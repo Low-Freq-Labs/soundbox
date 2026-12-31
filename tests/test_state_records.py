@@ -262,8 +262,13 @@ class SongStateRecords(unittest.TestCase):
                 repo.backup()
             self.assertEqual(files(path.parent), before)
             restored = StateRepository(path)
-            self.assertEqual(restored.load(), values(1))
+            self.assertEqual(restored.load(), {})
+            self.assertFalse(restored.writable)
             self.assertIsNotNone(restored.recovery)
+            self.assertEqual(target.read_bytes(), bad)
+            backup.restore_backup(path.parent, next((path.parent / 'backups').glob('library-*.json')))
+            self.assertEqual(restored.load(), values(1))
+            self.assertTrue(restored.writable)
             self.assertEqual(target.read_bytes(), bad)
 
     def test_epoch_inventory_rejects_record_directory_replacement_or_symlink_midpass(self):
@@ -499,8 +504,12 @@ class SongStateRecords(unittest.TestCase):
                 path.write_text(json.dumps(physical))
                 damaged = path.read_bytes()
                 reopened = StateRepository(path)
-                self.assertEqual(reopened.load(), values())
+                self.assertEqual(reopened.load(), {})
+                self.assertFalse(reopened.writable)
                 self.assertEqual(reopened.recovery.damaged.read_bytes(), damaged)
+                self.assertEqual(path.read_bytes(), damaged)
+                backup.restore_backup(path.parent, next((path.parent / 'backups').glob('library-*.json')))
+                self.assertEqual(reopened.load(), values())
 
     def test_recovery_materializes_a_record_store_backup_before_relocating_it(self):
         with tempfile.TemporaryDirectory() as td:
@@ -512,10 +521,17 @@ class SongStateRecords(unittest.TestCase):
             path = root / 'library.json'
             path.write_bytes(b'broken current state')
             reopened = StateRepository(path)
+            self.assertEqual(reopened.load(), {})
+            self.assertFalse(reopened.writable)
+            self.assertEqual(path.read_bytes(), b'broken current state')
+            selected = history.with_name('stored-history.json')
+            before = files(selected.parent)
+            backup.restore_backup(root, selected)
             self.assertEqual(reopened.load(), values())
             self.assertEqual(json.loads(path.read_bytes()), values())
             self.assertFalse((root / state_records.DIRECTORY).exists())
-            self.assertEqual(reopened.recovery.backup.name, 'stored-history.json')
+            for name, payload in before.items():
+                self.assertEqual((selected.parent / name).read_bytes(), payload)
 
     def test_migration_size_budget_counts_inline_metadata_once(self):
         from soundbox import state_repository
