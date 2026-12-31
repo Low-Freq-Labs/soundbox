@@ -250,7 +250,9 @@ checks the prepared revision and intended rows before publication.
 
 Refreshing the grid clears presentation snapshots. A worker can reuse a
 recovery baseline only after checking the grant, physical database, counter
-and backup integrity. Preflight reads establish the predecessor. Locked reads
+and backup integrity. Reuse and interrupted recovery both verify the backup
+digest and receipt afresh. Immediate readback can use the proof from the
+same writer lock. Preflight reads establish the predecessor. Locked reads
 protect the transaction and fresh readback proves the result before ACK.
 
 Double and manual BPM use the loaded frame duration for previews. Before a

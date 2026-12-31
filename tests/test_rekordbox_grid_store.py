@@ -765,6 +765,46 @@ store.apply(edit)
         self.assertTrue(journal.is_symlink())
         self.assertEqual((self.root / 'baseline.db').read_bytes(), baseline)
 
+    def test_warm_backup_rechecks_bytes_even_when_stat_identity_matches(self):
+        self.assertTrue(self.store.apply(self.request()))
+        baseline = self.root / 'baseline.db'
+        original = baseline.read_bytes()
+        lease = self.store.lease
+        with mock.patch.object(lease, '_baseline_identity', return_value=lease._baseline_identity()):
+            baseline.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            with mock.patch.object(cues, 'encrypted_backup', wraps=cues.encrypted_backup) as capture:
+                self.assertTrue(self.store.apply(self.request()))
+                self.assertEqual(capture.call_count, 1)
+        self.assertEqual(cues._file_sha(baseline), lease._backup_sha)
+
+    def test_interrupted_grid_rechecks_backup_and_receipt_when_stat_identity_matches(self):
+        self.assertTrue(self.store.apply(self.request()))
+        before = self.store.snapshot()
+        def interrupt(phase):
+            if phase == 'published-DAT':
+                raise OSError('Interrupted after DAT')
+        with mock.patch.object(grids, '_fault', interrupt), self.assertRaisesRegex(OSError, 'after DAT'):
+            self.store.apply(self.request())
+        lease = self.store.lease
+        paths = self.dat_path, self.ext_path, self.store.journal
+        interrupted = [path.read_bytes() for path in paths]
+        with mock.patch.object(lease, '_baseline_identity', return_value=lease._baseline_identity()):
+            for name in ('baseline.db', 'baseline.json'):
+                path = self.root / name
+                original = path.read_bytes()
+                damaged = bytearray(original)
+                index = 0 if name == 'baseline.db' else original.index(lease._backup_sha.encode())
+                damaged[index] = ord('0') if damaged[index] != ord('0') else ord('1')
+                path.write_bytes(damaged)
+                with self.assertRaises(offline.RecoveryRequired):
+                    self.store.recover()
+                self.assertEqual([p.read_bytes() for p in paths], interrupted)
+                path.write_bytes(original)
+                # Re-establish a verified proof before testing the next collision.
+                lease._verify_backup(lease._backup_sha)
+        self.assertEqual(self.store.recover(), 'rolled-back')
+        self.assertEqual(self.store.snapshot(), before)
+
     def test_warm_baseline_damage_during_interrupted_grid_blocks_recovery(self):
         self.assertTrue(self.store.apply(self.request()))
         before = self.store.snapshot()

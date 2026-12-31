@@ -143,6 +143,9 @@ class _GridLease(PilotCueStore):
         self._check_grid_source()
         if self._last_counter == counter and not self._can_reuse_baseline():
             self._last_counter = None
+        # Stat identity can reject a replacement, but cannot prove the bytes
+        # survived another writer lock. Recheck the receipt and digest on reuse.
+        self._backup_proof = None
         super()._backup(counter)
 
     def _can_reuse_baseline(self):
@@ -417,7 +420,7 @@ class PilotGridStore:
             # Independent connection and complete byte read-back before success.
             conn = self.lease._connect()
             try:
-                if self._recover(conn) != 'committed':
+                if self._recover(conn, post_commit=True) != 'committed':
                     raise RecoveryRequired('Grid save did not commit')
             finally:
                 conn.close()
@@ -511,9 +514,12 @@ class PilotGridStore:
         return (len(rows) == 1 and _encode_row(rows[0]) == record['track_' + side]
                 and _encode_row(self._counter(conn)) == record['counter_' + side])
 
-    def _recover(self, conn):
+    def _recover(self, conn, *, post_commit=False):
         if not self.journal.exists():
             return None
+        # Only immediate readback shares the lock that verified the backup.
+        if not post_commit:
+            self.lease._backup_proof = None
         record = self._record()
         conn.execute('BEGIN IMMEDIATE')
         try:
