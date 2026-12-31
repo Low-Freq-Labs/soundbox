@@ -1149,9 +1149,32 @@ def _artwork_current(rows, parent, source, variants, track_id):
         for _side, filename in variants)
 
 
+def _bind_shared_covers(rows, selected, variants):
+    """Covers belong to a folder, including tracks from earlier and appended selections."""
+    names = {name for _, name in variants}
+    covers = [(path, row) for path, row in rows.items()
+              if row.get('kind') == 'artwork' and path.rsplit('/', 1)[-1] in names
+              and not selected.isdisjoint(row.get('playlists') or ())]
+    if not covers:
+        return
+    _include_folder_memberships(rows, covers)
+
+
+def _include_folder_memberships(rows, covers):
+    folders: dict[str, set[str]] = {_destination_key(path).rsplit('/', 1)[0]: set() for path, _ in covers}
+    for path, row in rows.items():
+        if row.get('kind') == 'track':
+            members = folders.get(_destination_key(path).rsplit('/', 1)[0])
+            if members is not None:
+                members.update(row.get('playlists') or ())
+    for path, row in covers:
+        members = folders[_destination_key(path).rsplit('/', 1)[0]]
+        row['playlists'] = sorted(members.union(row['playlists']))
+
+
 def _export_artwork(
         planned, target, session, rows, memberships, artwork_by_parent,
-        art_cache, rockbox_art_cache, exact_sides, written_dirs, *, reuse_inventory,
+        art_cache, rockbox_art_cache, exact_sides, written_dirs, *, reuse_inventory, installed,
         validate_artwork: Callable[[str], None] | None = None):
     """Artwork follows its own inputs, independently of retained audio."""
     parent = Path(planned.device_path).parent
@@ -1174,15 +1197,28 @@ def _export_artwork(
     for side, filename in variants:
         path = str(parent / filename)
         previous = rows.get(path) or {}
+        entity = previous.get("published_entity") if previous.get("owned") is True else None
         prepared = rockbox_art_cache.prepare(image, side=side) if side is not None else None
         payload = prepared.payload if prepared else image
         digest = prepared.sha256 if prepared else _sha256(payload)
         size = prepared.size if prepared else payload.stat().st_size
         _validate_artwork_choice(validate_artwork, planned.track_id)
-        if not (reuse_inventory and previous.get("owned") is True
-                and previous.get("sha256") == digest and previous.get("size") == size):
+        same_payload = previous.get("sha256") == digest and previous.get("size") == size
+        recovering = entity is not None and 'source_identity' not in previous
+        if recovering or not (reuse_inventory and previous.get("owned") is True and same_payload):
             cover = session.guard(target / path.lstrip("/"))
-            occupant, matches = _destination_payload(cover, size, digest)
+            if recovering:
+                # Only the previous bytes and object can authorize a retry.
+                # Pass that same observation through to a changed installation.
+                prior_size, prior_digest = previous.get('size'), previous.get('sha256')
+                if type(prior_size) is not int or not isinstance(prior_digest, str):
+                    raise _ArtworkChoiceChanged(f'Missing recovery cover evidence: {cover}')
+                occupant, intact = _destination_payload(cover, prior_size, prior_digest)
+                if not intact or occupant is None or manifest.playlist_entity(occupant) != entity:
+                    raise _ArtworkChoiceChanged(f'Cannot verify recovery cover: {cover}')
+                matches = same_payload
+            else:
+                occupant, matches = _destination_payload(cover, size, digest)
             present = occupant is not None
             if not matches:
                 if present and previous.get("owned") is not True:
@@ -1190,11 +1226,14 @@ def _export_artwork(
                 published = session.atomic_copy(payload, cover, expected_sha256=digest,
                                                 replace=present, expected_previous=occupant)
                 _require_install(cover, published)
+                entity = manifest.playlist_entity(published)
+                installed.add(path)
                 written_dirs.update(_dirs_up_to(cover.parent, target / "Music"))
         else:
             present = True
         rows[path] = {
             "kind": "artwork",
+            **({"published_entity": entity} if entity else {}),
             "owned": bool(previous.get("owned", True)) if previous else not present,
             "source": str(image), "source_identity": identity,
             "track_id": planned.track_id,
@@ -1271,6 +1310,7 @@ def run(
     concise_playlists: bool | None = None,
     _extension_stream=None,
     volume_uuid: str = "",
+    _sync_prune: bool | None = None,
 ) -> SyncReport:
     """Execute (or simulate, if dry_run) the sync. All writes are under target.
 
@@ -1397,6 +1437,11 @@ def run(
             used_playlist_paths[_destination_key(path)] = row.get('source')
             if row.get('owned') is True and isinstance(row.get('source'), str):
                 saved_paths.setdefault(row['source'], []).append(Path(path.lstrip('/')))
+        # Explicit repair of a legacy playlist cannot renew deletion
+        # authority for an old name whose binding is missing.
+        if row.get('playlists') or (_sync_prune is None and row.get('kind') == 'playlist'
+                                    and row.get('source') in selected_keys and 'published_entity' not in row):
+            row.pop('pending_sync_cleanup', None)
         row["playlists"] = [
             key for key in (row.get("playlists") or [])
             if key not in selected_keys
@@ -1511,6 +1556,7 @@ def run(
 
     # --- Copy phase -------------------------------------------------------
     copied_paths: set[str] = set()
+    installed_covers: set[str] = set()
     already: set[str] = set(resume.usable_paths) if resume is not None else set()
     conflicts: set[str] = set()
     global_errors: list[str] = []
@@ -1522,6 +1568,16 @@ def run(
     if _extension_stream is not None:
         _extension_stream.initialize(lib, selected, files, previous_manifest, target=target, session=session)
     consumed_tickets = []
+    incomplete: set[str] = set()
+
+    def interrupted_cover(device_path: str) -> None:
+        # Keep each installed variant's new identity. Its predecessor format
+        # remains referenced until preparation finishes for the whole folder.
+        incomplete.update(memberships.get(device_path, ()))
+        for path in artwork_by_parent.get(str(Path(device_path).parent), ()):
+            row = managed_files[path]
+            prior = previous_manifest['files'][path]
+            row['playlists'] = sorted(set(row['playlists']).union(prior.get('playlists') or ()))
 
     def copy_work():
         """Drain prepared additions without repeating earlier source planning."""
@@ -1618,8 +1674,10 @@ def run(
                         _export_artwork(
                             pf, target, session, managed_files, memberships.get(device_path, set()),
                             artwork_by_parent, art_cache, rockbox_art_cache, exact_art_sides,
-                            written_dirs, reuse_inventory=True, validate_artwork=file_artwork_validator)
+                            written_dirs, reuse_inventory=True, installed=installed_covers,
+                            validate_artwork=file_artwork_validator)
                     except OperationCancelled:
+                        interrupted_cover(device_path)
                         cancelled = True
                         break
                     except _ArtworkChoiceChanged as exc:
@@ -1689,14 +1747,17 @@ def run(
                 conflicts.add(device_path)
                 global_errors.append(f"CONFLICT (kept existing, not overwritten): {tgt}")
             else:
+                entity = previous.get("published_entity") if previous.get("owned") is True else None
                 if not matches and not dry_run:
                     assert session is not None
                     installed = session.atomic_copy(pf.source, tgt, expected_sha256=expected_hash,
                                                     replace=was_present, expected_previous=occupant)
                     _require_install(tgt, installed)
+                    entity = manifest.playlist_entity(installed)
                     written_dirs.update(_dirs_up_to(tgt.parent, music_root))
                 managed_files[device_path] = {
                     "kind": "track",
+                    **({"published_entity": entity} if entity else {}),
                     "owned": (
                         bool(previous.get("owned", True))
                         if previous else not was_present),
@@ -1739,8 +1800,10 @@ def run(
                 _export_artwork(
                     pf, target, session, managed_files, memberships.get(device_path, set()),
                     artwork_by_parent, art_cache, rockbox_art_cache, exact_art_sides,
-                    written_dirs, reuse_inventory=False, validate_artwork=file_artwork_validator)
+                    written_dirs, reuse_inventory=False, installed=installed_covers,
+                    validate_artwork=file_artwork_validator)
             except OperationCancelled:
+                interrupted_cover(device_path)
                 cancelled = True
                 break
             except _ArtworkChoiceChanged as exc:
@@ -1834,15 +1897,24 @@ def run(
         # partial selection. Keep exact completed custody in the result. A
         # current owner may durably record media-only recovery without changing
         # any previously committed playlist intention.
-        if not dry_run and session is not None and copied_paths and not cancelled:
+        if not dry_run and session is not None and (copied_paths or installed_covers) and not cancelled:
             checkpoint()
             recovery_files = {path: dict(row) for path, row in previous_manifest.get('files', {}).items()}
+            recovery_covers = []
             for path, row in managed_files.items():
-                if row.get('kind') not in {'track', 'artwork'}:
-                    continue
-                if path in copied_paths or path not in recovery_files:
+                if path in installed_covers:
+                    # The installed bytes are known, but the set was never
+                    # committed. Revisit the source on retry, even for a
+                    # completed folder preceding or following the failure.
+                    cover = dict(row, playlists=list(recovery_files.get(path, {}).get('playlists', ())))
+                    cover.pop('source_identity', None)
+                    recovery_files[path] = cover
+                    recovery_covers.append((path, cover))
+                elif row.get('kind') == 'track' and (path in copied_paths or path not in recovery_files):
                     recovery_files[path] = dict(row, playlists=list(
                         recovery_files.get(path, {}).get('playlists', ())))
+            if recovery_covers:
+                _include_folder_memberships(recovery_files, recovery_covers)
             try:
                 with destination_io(target, 'manifest'):
                     manifest.record_export(target, [], managed_files=recovery_files,
@@ -1886,8 +1958,8 @@ def run(
     # Runs even after a cancel: every playlist still gets an HONEST m3u8 of what
     # made it onto the device, so finished/partial playlists are usable NOW and
     # the incomplete ones are flagged (poisoned sig) for the next Sync to finish.
-    incomplete: set[str] = set()
     published_selected = []
+    unpublished = selected_keys.copy()
     playlist_payloads = {}
     new_entities: dict[Path, tuple[int, ...]] = {}
 
@@ -2048,6 +2120,17 @@ def run(
                     continue
             pr.playlist_files.append(str(op))
 
+        if not pr.errors:
+            unpublished.discard(playlist_identity)
+        if displaced and not dry_run and not pr.errors:
+            # Membership publication and retirement can be separated by cancellation.
+            successor = '/' + destinations[0].relative_to(target).as_posix()
+            for prior in displaced:
+                old_path = '/' + prior.as_posix()
+                if (_destination_key(old_path) != _destination_key(successor)
+                        and managed_files.get(successor, {}).get('published_entity')):
+                    managed_files[old_path]['superseded_by'] = successor
+
         report.playlists.append(pr)
         published_selected.append(plist)
 
@@ -2059,10 +2142,19 @@ def run(
 
     # Record what we put on the device (by stable playlist ID) so later syncs can
     # detect drift. Writes only under target (<device>/.soundbox/manifest.json).
+    # A partial batch can omit whole playlists. Their original M3Us still
+    # reference the prior audio and covers, even on a resumed export.
+    if unpublished:
+        for path, prior in previous_manifest.get('files', {}).items():
+            if path in managed_files and isinstance(prior, dict):
+                prior_keys = unpublished.intersection(prior.get('playlists') or ())
+                if prior_keys:
+                    row = managed_files[path]
+                    row['playlists'] = sorted(prior_keys.union(row['playlists']))
     name_retirements = {}
     if concise_playlists:
         from .playlist_retirement import legacy_flat_playlists, remember_retirement
-        for key, (relative, old_row) in legacy_flat_playlists(previous_manifest, selected).items():
+        for key, (relative, old_row) in legacy_flat_playlists(previous_manifest, published_selected).items():
             device_path = '/' + relative.as_posix()
             retained = managed_files.get(device_path)
             if (retained is not None and retained.get('kind') == 'playlist'
@@ -2071,6 +2163,27 @@ def run(
                     and retained.get('sha256') == old_row.get('sha256')):
                 managed_files[device_path] = remember_retirement(relative, retained)
                 name_retirements[key] = relative, old_row
+    if not dry_run:
+        _bind_shared_covers(managed_files, selected_keys, _artwork_variants(rockbox_art_cache, exact_art_sides))
+    # A partial manifest leaves cover verification pending. Keep
+    # verifying even a previously recovered variant reused without a write.
+    previous_rows = previous_manifest.get('files', {})
+    if cancelled or incomplete:
+        for path, row in managed_files.items():
+            if row.get('kind') != 'artwork':
+                continue
+            prior_cover = previous_rows.get(path) or {}
+            if path in installed_covers or (prior_cover.get('published_entity')
+                                            and 'source_identity' not in prior_cover):
+                row.pop('source_identity', None)
+    # Even partial Sync can publish a last-reference removal. The marker
+    # schedules verification on retry and never authorizes deletion by itself.
+    if _sync_prune is not None:
+        for path, row in managed_files.items():
+            if (not row.get('playlists') and row.get('owned') is True
+                    and (_sync_prune or row.get('kind') == 'playlist')
+                    and (previous_rows.get(path) or {}).get('playlists')):
+                row['pending_sync_cleanup'] = True
     report.cancelled = cancelled
     if not dry_run:
         if publication_stopped():
@@ -2195,61 +2308,192 @@ def _verify_playlist_readback(session: DeviceSession, path: Path, expected: byte
     return current
 
 
-class _PlaylistCleanupConflict(RuntimeError):
-    """The current playlist could not be retired under its saved ownership proof."""
+class _CleanupConflict(RuntimeError):
+    """A file could not be retired under its saved ownership proof."""
+
+
+def _has_playlist_successor(rows: dict, path: str, row: dict) -> bool:
+    """Only a distinct, still bound publication can explain an empty old row."""
+    successor = row.get('superseded_by')
+    if not isinstance(successor, str) or _destination_key(successor) == _destination_key(path):
+        return False
+    current = rows.get(successor)
+    return (isinstance(current, dict) and current.get('kind') == 'playlist'
+            and current.get('owned') is True and bool(current.get('published_entity'))
+            and current.get('source') == row.get('source')
+            and current.get('playlists') == [row['source']])
+
+
+def _verify_membership_repairs(session, rows, previous, entries, wanted, changing, gaps) -> set[tuple[str, str]]:
+    """Recover a partial move or a previously missing source from a bound playlist."""
+    from .playlist_retirement import verify_current_playlist
+
+    active: dict[str, list[str]] = {}
+    displaced: dict[str, list[str]] = {}
+    for path, row in rows.items():
+        if not isinstance(row, dict) or row.get('kind') != 'playlist' or row.get('owned') is not True:
+            continue
+        key = row.get('source')
+        if not isinstance(key, str) or key not in gaps:
+            continue
+        if row.get('playlists') == [key]:
+            active.setdefault(key, []).append(path)
+        elif row.get('playlists') == [] and 'superseded_by' not in row:
+            displaced.setdefault(key, []).append(path)
+
+    omissions = set()
+    for index, playlist in enumerate(wanted):
+        key = manifest.playlist_key(playlist)
+        if key not in active:
+            continue
+        saved = previous[key]
+        if key in changing:
+            if saved.get('sig') == 'partial' and key in displaced:
+                for current in active[key]:
+                    verify_current_playlist(session, Path(current.lstrip('/')), rows[current])
+                for old in displaced[key]:
+                    rows[old]['superseded_by'] = active[key][0]
+            continue
+
+        # Rebuild the previous M3U in order. A damaged membership cannot turn
+        # an actual path in that file into a matching MISSING comment.
+        selected = entries[index]
+        missing = set()
+        for entry in selected:
+            prior = rows.get(entry.device_path)
+            if entry.device_path and entry.device_path not in rows:
+                missing.add(entry.device_path)
+            elif (isinstance(prior, dict) and prior.get('kind') == 'track'
+                    and isinstance(prior.get('playlists'), list) and key not in prior['playlists']):
+                missing.add(entry.device_path)
+        if not missing:
+            continue
+        prior_entries = [pl_mod.M3UEntry(None, entry.artist, entry.name) if entry.device_path in missing
+                         else entry for entry in selected]
+        encoded = pl_mod.render_m3u8(prior_entries).encode('utf-8')
+        digest = hashlib.sha256(encoded).hexdigest()
+        if all(rows[path].get('source_identity') == saved.get('sig')
+               and rows[path].get('sha256') == digest for path in active[key]):
+            for current in active[key]:
+                verify_current_playlist(session, Path(current.lstrip('/')), rows[current])
+            for path in missing:
+                location = _destination_key(path)
+                omissions.add((key, location))
+                omissions.add((key, location.rsplit('/', 1)[0]))
+    return omissions
+
+
+def _superseded_cover(rows, path, row, variants, required):
+    """Only a complete replacement format can supersede a managed cover."""
+    folder, _, name = path.rpartition('/')
+    if row.get('owned') is not True:
+        return False
+    if variants == {'cover.jpg'}:
+        match = re.fullmatch(r'cover\.([1-9][0-9]{0,2})x\1\.bmp', name)
+        if name != 'cover.bmp' and (not match or int(match[1]) > 240):
+            return False
+    elif name != 'cover.jpg':
+        return False
+    for filename in variants:
+        current = rows.get(f'{folder}/{filename}')
+        if (not isinstance(current, dict) or current.get('kind') != 'artwork'
+                or not isinstance(current.get('playlists'), list)
+                or not all(isinstance(key, str) and key for key in current['playlists'])
+                or not required.issubset(current['playlists'])):
+            return False
+    return True
+
+
+def _require_cleanup_memberships(rows: dict, planned: dict[str, set[str]],
+                                 wanted: dict[str, str], changing: set[str], variants: set[str], *,
+                                 gaps: set[str] | None = None,
+                                 omissions: set[tuple[str, str]] | None = None) -> set[str]:
+    """An absent or inconsistent membership is never evidence of an orphan."""
+    from .playlist_retirement import PENDING_RETIREMENT
+
+    replaced_folders = set()
+    for path, row in rows.items():
+        if not isinstance(row, dict):
+            raise OSError(f'Invalid managed file record: {path}')
+        members = row.get('playlists')
+        if not isinstance(members, list) or not all(isinstance(key, str) and key for key in members):
+            raise OSError(f'Missing playlist membership: {path}')
+        kind = row.get('kind')
+        if kind == 'playlist':
+            key = row.get('source')
+            if not isinstance(key, str):
+                raise OSError(f'Missing playlist identity: {path}')
+            if (row.get('owned') is True and PENDING_RETIREMENT not in row
+                    and key in wanted and key not in members
+                    and (members or not _has_playlist_successor(rows, path, row))):
+                if gaps is None:
+                    raise OSError(f'Missing active playlist binding: {path}')
+                gaps.add(key)
+        elif kind in ('track', 'artwork'):
+            location = _destination_key(path)
+            if kind == 'artwork':
+                location = location.rsplit('/', 1)[0]
+            required = planned.get(location)
+            if (kind == 'artwork' and required and not required.issubset(members)
+                    and _superseded_cover(rows, path, row, variants, required)):
+                # Without a saved identity retirement can only drop the row
+                # after proving the old bytes. The legacy cover stays in place.
+                if 'published_entity' in row and not any(key in wanted for key in members):
+                    replaced_folders.add(path.rsplit('/', 1)[0])
+                continue
+            for key in required or ():
+                if key in members or key in changing or (omissions and (key, location) in omissions):
+                    continue
+                if gaps is None:
+                    if kind == 'artwork':
+                        raise OSError(f'Missing artwork membership: {path}. Export playlist {wanted[key]} again.')
+                    raise OSError(f'Missing active media binding: {path}')
+                gaps.add(key)
+    return replaced_folders
 
 
 def _prune_manifest_owned(
         session: DeviceSession, rows: dict[str, dict], *,
-        media: bool) -> int:
-    """Delete only unreferenced paths explicitly owned by manifest v2."""
+        media: bool, retry_only: bool = False, should_cancel: Callable[[], bool] | None = None,
+        preserved: list[str] | None = None) -> int:
+    """Retire owned playlists before touching their unreferenced media."""
+    from .playlist_retirement import PENDING_RETIREMENT, retire_media, retire_playlist
+    from .stock_delete import IndexedDeleteError
+
     removed = 0
     emptied: set[Path] = set()
-    from .playlist_retirement import PENDING_RETIREMENT, retire_playlist
-    from .stock_delete import IndexedDeleteError
-    # Validate playlist custody before removing any of its orphaned media.
-    for device_path, row in list(rows.items()):
-        if row.get('kind') != 'playlist' or row.get('playlists') or PENDING_RETIREMENT in row:
-            continue
-        if row.get('owned'):
-            relative = Path(device_path.lstrip('/'))
-            try:
-                with destination_io(relative, 'retirement'):
-                    path = session.guard(relative)
-                    retire_playlist(session, relative, row)
-            except (OSError, IndexedDeleteError) as error:
-                if destination_write_failed(error):
-                    raise
-                raise _PlaylistCleanupConflict(f'Playlist cleanup stopped for {relative}: {error}') from error
-            emptied.add(path.parent)
-            removed += 1
-        rows.pop(device_path)
-    for device_path, row in list(rows.items()) if media else ():
-        # Retained migration evidence has its own exact-byte/claim retirement.
-        # Even an invalid proof must never fall through to generic unlink.
-        if row.get("playlists") or PENDING_RETIREMENT in row:
-            continue
-        path = session.guard(
-            session.target / str(device_path).lstrip("/"))
-        if bool(row.get("owned", False)):
-            try:
-                with destination_io(path, 'retirement'), session.parent_fd(path) as (parent, name):
-                    try:
-                        os.unlink(name, dir_fd=parent)
-                    except FileNotFoundError:
-                        pass
-                session.revalidate()
-                removed += 1
-                emptied.add(path.parent)
-            except FileNotFoundError:
-                session.revalidate()
-            except OSError as error:
-                if destination_write_failed(error):
-                    raise
+    for kind, retire in (('Playlist', retire_playlist), ('Media', retire_media)):
+        if kind == 'Media' and not media:
+            break
+        for device_path, row in list(rows.items()):
+            if row.get('playlists') or PENDING_RETIREMENT in row:
                 continue
-        # An unowned matching file was referenced but never claimed. Forget
-        # the reference without deleting its bytes.
-        rows.pop(device_path, None)
+            if retry_only and row.get('pending_sync_cleanup') is not True:
+                continue
+            if (row.get('kind') == 'playlist') != (kind == 'Playlist'):
+                continue
+            if should_cancel and should_cancel():
+                raise OperationCancelled('Rockbox cleanup cancelled')
+            if row.get('owned') is True:
+                relative = Path(device_path.lstrip('/'))
+                try:
+                    with destination_io(relative, 'retirement'):
+                        path = session.guard(relative)
+                        retired = retire(session, relative, row)
+                except (OSError, IndexedDeleteError) as error:
+                    if destination_write_failed(error):
+                        raise
+                    raise _CleanupConflict(f'{kind} cleanup stopped for {relative}: {error}') from error
+                if not retired:
+                    if preserved is not None:
+                        preserved.append(device_path)
+                else:
+                    emptied.add(path.parent)
+                    removed += 1
+            # Matching unowned occupants lose only their manifest reference.
+            rows.pop(device_path)
+    if should_cancel and should_cancel():
+        raise OperationCancelled('Rockbox cleanup cancelled')
     for directory in sorted(
             emptied, key=lambda path: len(path.parts), reverse=True):
         for candidate in (directory, directory.parent):
@@ -2356,9 +2600,38 @@ def resync(
     from .rockbox_media import NORMALIZED_MEDIA_PROFILE
     expected_profile = NORMALIZED_MEDIA_PROFILE if rockbox_media_cache is not None else "original"
     prior_files = m.get("files") or {}
+    # A song and its cover folder share the planned playlist references.
+    # Only changed playlists can legitimately acquire new references here.
+    planned_members: dict[str, set[str]] = {}
+    wanted_names = {manifest.playlist_key(playlist): playlist.name for playlist in wanted}
+    wanted_keys = set(wanted_names)
+    art_variants = _artwork_variants(
+        rockbox_art_cache, sorted(_artwork_sides(prior_files), reverse=True))
+    cover_names = {name for _, name in art_variants}
+    for index, playlist in enumerate(wanted):
+        key = manifest.playlist_key(playlist)
+        for entry in entries[index]:
+            if entry.device_path is not None:
+                path_key = _destination_key(entry.device_path)
+                planned_members.setdefault(path_key, set()).add(key)
+                planned_members.setdefault(path_key.rsplit('/', 1)[0], set()).add(key)
+    try:
+        gaps: set[str] = set()
+        _require_cleanup_memberships(prior_files, planned_members, wanted_names, drifted_keys, cover_names, gaps=gaps)
+        if gaps:
+            # Only an inconsistent inventory needs the extra catalog proof.
+            omissions = _verify_membership_repairs(session, prior_files, prev, entries, wanted, drifted_keys, gaps)
+            _require_cleanup_memberships(prior_files, planned_members, wanted_names, drifted_keys, cover_names,
+                                         omissions=omissions)
+    except OSError as error:
+        return _playlist_claim_conflict(session, error)
     prior_paths_by_key: dict[str, set[str]] = {}
     prior_playlists = {}
+    pending_cleanup = False
     for path, row in prior_files.items():
+        if (row.get('pending_sync_cleanup') is True and row.get('playlists') == []
+                and (prune or row.get('kind') == 'playlist')):
+            pending_cleanup = True
         if isinstance(row, dict) and row.get("kind") == "track":
             for key in row.get("playlists") or ():
                 prior_paths_by_key.setdefault(key, set()).add(path)
@@ -2367,8 +2640,6 @@ def resync(
             prior_playlists[path] = row['source']
     changed_media_paths: set[str] = set()
     changed_art_paths: set[str] = set()
-    art_variants = _artwork_variants(
-        rockbox_art_cache, sorted(_artwork_sides(prior_files), reverse=True))
     for path, planned in files.items():
         row = prior_files.get(path) or {}
         expected_identity = f"{planned.size}:{planned.source_mtime_ns}:{expected_profile}"
@@ -2400,13 +2671,14 @@ def resync(
     try:
         session.revalidate()
         require_clear_claims(session, retained, replacement_claim, retirement_claim)
-        require_sync_inventory(session, prior_files, {manifest.playlist_key(p) for p in wanted},
+        require_sync_inventory(session, prior_files, wanted_keys,
                                replacing, files.keys(), changed_folders)
     except OSError as error:
         return _playlist_claim_conflict(session, error)
     if not to_export and validate_inputs is not None:
         validate_inputs()
-    if not to_export and not removed_keys:
+    retry_only = not to_export and not removed_keys
+    if retry_only and not pending_cleanup:
         return SyncReport(dry_run=False, cancelled=bool(should_cancel and should_cancel()),
                           mount_identity=session.mount_identity)
 
@@ -2420,7 +2692,7 @@ def resync(
                  art_cache=art_cache,
                  rockbox_media_cache=rockbox_media_cache,
                  rockbox_art_cache=rockbox_art_cache,
-                 reuse_managed_inventory=True,
+                 reuse_managed_inventory=True, _sync_prune=prune,
                  display_rows=display_rows,
                  validate_inputs=validate_inputs,
                  validate_artwork=validate_artwork,
@@ -2453,21 +2725,41 @@ def resync(
         try:
             with destination_io(target, 'retirement'):
                 mm = manifest.load(target, session=session)
+                rows = mm.setdefault("files", {})
+                try:
+                    replaced = _require_cleanup_memberships(rows, planned_members, wanted_names, set(), cover_names)
+                    if prune and replaced:
+                        from .playlist_retirement import verify_cover_set
+                        for folder in replaced:
+                            verify_cover_set(session, folder, cover_names, rows)
+                except OSError as error:
+                    if destination_write_failed(error):
+                        raise
+                    raise _CleanupConflict(str(error)) from error
                 for k in removed_keys:
                     mm["playlists"].pop(k, None)
-                for row in (mm.get("files") or {}).values():
+                for row in rows.values():
                     row["playlists"] = [
-                        key for key in (row.get("playlists") or [])
+                        key for key in row["playlists"]
                         if key not in removed_keys
                     ]
-                rows = mm.setdefault("files", {})
-                media_prune = media_prune or any(
+                media_prune = media_prune or prune and any(
                     not row.get("playlists") and row.get("kind") in {"track", "artwork"}
                     for row in rows.values())
-                _prune_manifest_owned(session, rows, media=media_prune)
+                preserved: list[str] = []
+                _prune_manifest_owned(session, rows, media=media_prune, retry_only=retry_only,
+                                      should_cancel=should_cancel, preserved=preserved)
                 session.revalidate()
                 manifest.save(target, mm, session=session)
-        except _PlaylistCleanupConflict as conflict:
+                if preserved:
+                    report.publication_complete = False
+                    report.playlists.append(PlaylistReport(name='Rockbox cleanup', errors=[
+                        f'Preserved legacy file without a saved identity: {path}' for path in preserved]))
+        except OperationCancelled:
+            report.cancelled = True
+            report.publication_complete = False
+            return report
+        except _CleanupConflict as conflict:
             report.publication_complete = False
             report.playlists.append(PlaylistReport(name='Rockbox cleanup', errors=[str(conflict)]))
             return report

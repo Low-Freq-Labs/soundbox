@@ -33,6 +33,362 @@ class TestResync(unittest.TestCase):
     def _music(self):
         return sorted(p.name for p in (self.dev / "Music").glob("*/*") if p.is_dir())
 
+    def _cover_options(self):
+        from PIL import Image
+        from soundbox.rockbox_media import RockboxArtworkCache
+
+        image = self.src / 'art.jpg'
+        Image.new('RGB', (16, 16), (200, 40, 10)).save(image, 'JPEG')
+        cache = mock.Mock()
+        cache.image_path.return_value = image
+        return dict(art_cache=cache), dict(art_cache=cache, rockbox_art_cache=RockboxArtworkCache(self.src / 'bmp'))
+
+    def test_later_cover_keeps_all_shared_playlist_memberships(self):
+        first = Playlist('One', [], ['s'], pid='1')
+        second = Playlist('Two', [], ['s'], pid='2')
+        lib = self._lib(first, second)
+        for options in self._cover_options():
+            with self.subTest(bmp='rockbox_art_cache' in options), tempfile.TemporaryDirectory() as area:
+                self.dev = Path(area)
+                engine.export_playlists(lib, [first], self.dev)
+                engine.export_playlists(lib, [second], self.dev, **options)
+                saved = manifest.load(self.dev)
+                covers = [row for row in saved['files'].values() if row['kind'] == 'artwork']
+                self.assertTrue(covers)
+                for row in covers:
+                    self.assertEqual(row['playlists'], ['1', '2'])
+                self.assertFalse(engine.resync_device(lib, self.dev, **options).playlists)
+                covers[0]['playlists'] = ['2']
+                manifest.save(self.dev, saved)
+                before = manifest.manifest_path(self.dev).read_bytes()
+                refused = engine.resync_device(lib, self.dev, **options)
+                errors = [error for row in refused.playlists for error in row.errors]
+                self.assertTrue(any('One' in error and 'export' in error.lower() for error in errors), errors)
+                self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), before)
+                self.assertTrue(engine.export_playlists(lib, [first], self.dev, **options).publication_complete)
+                self.assertFalse(engine.resync_device(lib, self.dev, **options).playlists)
+
+    def test_cover_format_change_retires_only_obsolete_variants_and_converges(self):
+        jpeg, bmp = self._cover_options()
+        selected = Playlist('One', [], ['a'], pid='1')
+        lib = self._lib(selected)
+        for initial, current in ((jpeg, bmp), (bmp, jpeg)):
+            with self.subTest(to_bmp=current is bmp), tempfile.TemporaryDirectory() as area:
+                self.dev = Path(area)
+                engine.export_playlists(lib, [selected], self.dev, **initial)
+                folder = self.dev / 'Music/Artist/A'
+                old = set(folder.glob('cover.*'))
+                self.assertTrue(old)
+                result = engine.resync_device(lib, self.dev, **current)
+                self.assertFalse([error for row in result.playlists for error in row.errors])
+                self.assertFalse(any(path.exists() for path in old))
+                names = {p.name for p in folder.glob('cover.*')}
+                self.assertEqual(names, {'cover.160x160.bmp', 'cover.116x116.bmp', 'cover.bmp'}
+                                 if current is bmp else {'cover.jpg'})
+                saved = manifest.load(self.dev)
+                self.assertFalse(engine.resync_device(lib, self.dev, **current).playlists)
+                self.assertEqual(manifest.load(self.dev), saved)
+
+    def test_interrupted_cover_migration_requires_every_active_variant(self):
+        from soundbox import sync
+
+        jpeg, bmp = self._cover_options()
+        selected = Playlist('One', [], ['a'], pid='1')
+        lib = self._lib(selected)
+        engine.export_playlists(lib, [selected], self.dev, **jpeg)
+        old = self.dev / 'Music/Artist/A/cover.jpg'
+        original = old.read_bytes()
+        with mock.patch.object(sync, '_prune_manifest_owned', side_effect=sync.OperationCancelled('stop')):
+            self.assertTrue(engine.resync_device(lib, self.dev, **bmp).cancelled)
+        self.assertEqual(old.read_bytes(), original)
+        saved = manifest.load(self.dev)
+        missing = '/Music/Artist/A/cover.116x116.bmp'
+        active = saved['files'].pop(missing)
+        manifest.save(self.dev, saved)
+        self._assert_incomplete_inventory(selected, **bmp)
+        saved['files'][missing] = active
+        manifest.save(self.dev, saved)
+        current = self.dev / missing[1:]
+        retained = self.dev / 'retained'
+        current.rename(retained)
+        self._assert_incomplete_inventory(selected, **bmp)
+        current.write_bytes(retained.read_bytes())
+        self._assert_incomplete_inventory(selected, **bmp)
+        self.assertEqual(old.read_bytes(), original)
+        current.rename(self.dev / 'substituted')
+        retained.rename(current)
+        replacement = self.dev / 'unrelated'
+        replacement.write_bytes(original)
+        replacement.replace(old)
+        self._assert_incomplete_inventory(selected, **bmp)
+        self.assertEqual(old.read_bytes(), original)
+
+    def test_cancel_before_second_playlist_preserves_its_bindings(self):
+        jpeg, _ = self._cover_options()
+        one = Playlist('One', [], ['a'], pid='1')
+        two = Playlist('Two', [], ['b'], pid='2')
+        lib = self._lib(one, two)
+        engine.export_playlists(lib, [one, two], self.dev, **jpeg)
+        original = manifest.load(self.dev)
+        saved = {p: r for p, r in original['files'].items() if '2' in r['playlists']}
+        self.assertEqual({r['kind'] for r in saved.values()}, {'track', 'artwork', 'playlist'})
+        one.keys.append('c')
+        two.keys.append('s')
+        ticks = []
+        result = engine.resync_device(lib, self.dev, **jpeg,
+                                      on_progress=lambda done, *_: ticks.append(done),
+                                      should_cancel=lambda: 1 in ticks)
+        self.assertTrue(result.cancelled)
+        partial = manifest.load(self.dev)
+        self.assertEqual(partial['playlists']['1']['sig'], 'partial')
+        self.assertEqual(partial['playlists']['2'], original['playlists']['2'])
+        self.assertEqual({p: partial['files'][p] for p in saved}, saved)
+        self.assertTrue(engine.resync_device(lib, self.dev, **jpeg).publication_complete)
+        self.assertEqual(set(self._music()), {'A', 'B', 'C', 'Shared'})
+        self.assertFalse(engine.resync_device(lib, self.dev, **jpeg).playlists)
+
+    def test_cancel_between_cover_variants_preserves_previous_membership(self):
+        from soundbox import sync
+
+        jpeg, bmp = self._cover_options()
+        selected = Playlist('One', [], ['a'], pid='1')
+        lib = self._lib(selected)
+        engine.export_playlists(lib, [selected], self.dev, **jpeg)
+        folder = self.dev / 'Music/Artist/A'
+        original = folder / 'cover.jpg'
+        before = original.stat().st_ino, original.read_bytes()
+        cache = bmp['rockbox_art_cache']
+        prepare = cache.prepare
+
+        cancelled = False
+
+        def interrupt(image, *, side):
+            nonlocal cancelled
+            if any(folder.glob('*.bmp')):
+                cancelled = True
+                raise sync.OperationCancelled('stop after first variant')
+            return prepare(image, side=side)
+
+        with mock.patch.object(cache, 'prepare', side_effect=interrupt):
+            result = engine.resync_device(lib, self.dev, should_cancel=lambda: cancelled, **bmp)
+            self.assertTrue(result.cancelled)
+        self.assertEqual((original.stat().st_ino, original.read_bytes()), before)
+        first, = folder.glob('*.bmp')
+        initial = first.stat().st_ino, first.read_bytes()
+        partial = manifest.load(self.dev)
+        self.assertEqual(partial['files']['/Music/Artist/A/cover.jpg']['playlists'], ['1'])
+        self.assertEqual(partial['playlists']['1']['sig'], 'partial')
+        self.assertTrue(engine.resync_device(lib, self.dev, **bmp).publication_complete)
+        self.assertEqual((first.stat().st_ino, first.read_bytes()), initial)
+        self.assertEqual(len(list(folder.glob('*.bmp'))), 3)
+        self.assertFalse(original.exists())
+        self.assertFalse(engine.resync_device(lib, self.dev, **bmp).playlists)
+
+    def test_local_cover_failure_retains_only_installed_variants_for_retry(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as area:
+                self.dev = Path(area)
+                jpeg, bmp = self._cover_options()
+                playlists = [Playlist('One', [], ['a'], pid='1'), Playlist('Two', [], ['b'], pid='2')]
+                lib = self._lib(*playlists)
+                engine.export_playlists(lib, playlists, self.dev, **jpeg)
+                original = manifest.load(self.dev)
+                if changed:
+                    (self.src / 'A.wav').write_bytes(b'RIFF changed A')
+                cache = bmp['rockbox_art_cache']
+                prepare = cache.prepare
+                calls = []
+
+                def fail_second(image, *, side):
+                    calls.append(side)
+                    if len(calls) == 2:
+                        raise OSError('local artwork error')
+                    return prepare(image, side=side)
+
+                with mock.patch.object(cache, 'prepare', side_effect=fail_second):
+                    result = engine.resync_device(lib, self.dev, **bmp)
+                self.assertTrue(any('local artwork error' in e for row in result.playlists for e in row.errors))
+                self.assertFalse(result.publication_complete or result.device_write_interrupted)
+                failed = manifest.load(self.dev)
+                self.assertEqual(failed['playlists'], original['playlists'])
+                installed = {p: (p.stat().st_ino, p.read_bytes()) for p in self.dev.rglob('*.bmp')}
+                self.assertEqual(len(installed), 4)
+                for path in installed:
+                    row = failed['files']['/' + path.relative_to(self.dev).as_posix()]
+                    self.assertEqual(row['published_entity'], manifest.playlist_entity(path.stat()))
+                    self.assertEqual(row['playlists'], ['1' if path.parent.name == 'A' else '2'])
+                self.assertTrue(engine.resync_device(lib, self.dev, **bmp).publication_complete)
+                self.assertEqual(len(list(self.dev.rglob('*.bmp'))), 6)
+                self.assertFalse(list(self.dev.rglob('cover.jpg')))
+                self.assertEqual(installed, {p: (p.stat().st_ino, p.read_bytes()) for p in installed})
+                self.assertFalse(engine.resync_device(lib, self.dev, **bmp).playlists)
+
+    def test_recovery_cover_requires_saved_entity_and_bytes_before_retry(self):
+        from PIL import Image
+
+        for change in ('identical', 'different', 'edited'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as area:
+                self.dev = Path(area)
+                jpeg, bmp = self._cover_options()
+                playlist = Playlist('One', [], ['a'], pid='1')
+                lib = self._lib(playlist)
+                engine.export_playlists(lib, [playlist], self.dev, **jpeg)
+                cache = bmp['rockbox_art_cache']
+                prepare = cache.prepare
+
+                def fail_after_first(image, *, side):
+                    if any(self.dev.rglob('*.bmp')):
+                        raise OSError('local artwork error')
+                    return prepare(image, side=side)
+
+                with mock.patch.object(cache, 'prepare', side_effect=fail_after_first):
+                    failure = engine.resync_device(lib, self.dev, **bmp)
+                self.assertTrue(any(row.errors for row in failure.playlists))
+                cover, = self.dev.rglob('*.bmp')
+                payload = cover.read_bytes()
+                if change == 'edited':
+                    cover.write_bytes(b'x' * len(payload))
+                else:
+                    cover.rename(cover.with_suffix('.kept'))
+                    cover.write_bytes(payload if change == 'identical' else b'x' * len(payload))
+                if change == 'different':
+                    Image.new('RGB', (16, 16), (10, 20, 30)).save(self.src / 'art.jpg', 'JPEG')
+
+                def snapshot():
+                    return {p: (p.stat().st_ino, p.read_bytes()) for p in self.dev.rglob('*') if p.is_file()}
+
+                before = snapshot()
+                retry = engine.resync_device(lib, self.dev, **bmp)
+                self.assertEqual(snapshot(), before)
+                self.assertFalse(retry.publication_complete)
+                self.assertTrue(any('recovery cover' in e for row in retry.playlists for e in row.errors))
+
+    def test_interrupted_cover_retry_keeps_guard_until_commit(self):
+        from PIL import Image
+        from soundbox import sync
+
+        for first_error, repeat in ((False, False), (False, True), (True, True)):
+            with self.subTest(first_error=first_error, repeat=repeat), tempfile.TemporaryDirectory() as area:
+                self.dev = Path(area)
+                jpeg, bmp = self._cover_options()
+                selected = Playlist('One', [], ['a'], pid='1')
+                lib = self._lib(selected)
+                engine.export_playlists(lib, [selected], self.dev, **jpeg)
+                folder = self.dev / 'Music/Artist/A'
+                cache = bmp['rockbox_art_cache']
+                prepare = cache.prepare
+
+                def interrupt(local_error):
+                    calls = []
+
+                    def stop(image, *, side):
+                        calls.append(side)
+                        if len(calls) == 2:
+                            if local_error:
+                                raise OSError('local preparation failed')
+                            raise sync.OperationCancelled('cancel second cover')
+                        return prepare(image, side=side)
+
+                    with mock.patch.object(cache, 'prepare', side_effect=stop):
+                        result = engine.resync_device(lib, self.dev, **bmp,
+                            should_cancel=lambda: not local_error and len(calls) == 2)
+                    self.assertEqual(result.cancelled, not local_error)
+                    self.assertEqual(any(row.errors for row in result.playlists), local_error)
+
+                interrupt(first_error)
+                if repeat:
+                    interrupt(False)
+                cover, = folder.glob('*.bmp')
+                old = cover.read_bytes()
+                cover.rename(cover.with_suffix('.saved'))
+                cover.write_bytes(old if repeat else b'x' * len(old))
+                arrival = cover.stat()
+                Image.new('RGB', (16, 16), (10, 20, 30)).save(self.src / 'art.jpg', 'JPEG')
+                retry = engine.resync_device(lib, self.dev, **bmp)
+                self.assertTrue(os.path.samestat(arrival, cover.stat()))
+                self.assertEqual(cover.read_bytes(), old if repeat else b'x' * len(old))
+                self.assertEqual(cover.with_suffix('.saved').read_bytes(), old)
+                self.assertFalse(retry.publication_complete)
+                self.assertTrue(any('recovery cover' in e for row in retry.playlists for e in row.errors))
+
+    def test_cancelled_membership_loss_survives_another_cancel_before_cleanup(self):
+        from soundbox import sync
+
+        initial = Playlist('One', [], ['a', 'b'], pid='1')
+        wanted = Playlist('One', [], ['b', 'c'], pid='1')
+        engine.export_playlists(self._lib(initial), [initial], self.dev)
+        lib = self._lib(wanted)
+        ticks = []
+        partial = engine.resync_device(lib, self.dev, on_progress=lambda done, *_: ticks.append(done),
+                                       should_cancel=lambda: 1 in ticks)
+        self.assertTrue(partial.cancelled)
+        song = self.dev / 'Music/Artist/A/A.wav'
+        self.assertTrue(song.is_file())
+        self.assertEqual(manifest.load(self.dev)['files']['/Music/Artist/A/A.wav']['playlists'], [])
+        with mock.patch.object(sync, '_prune_manifest_owned', side_effect=sync.OperationCancelled('stop')):
+            self.assertTrue(engine.resync_device(lib, self.dev).cancelled)
+        self.assertTrue(song.is_file())
+        current = manifest.load(self.dev)
+        self.assertNotEqual(current['playlists']['1']['sig'], 'partial')
+        self.assertFalse(any(row.errors for row in engine.resync_device(lib, self.dev).playlists))
+        self.assertFalse(song.exists())
+        self.assertEqual(self._music(), ['B', 'C'])
+        self.assertNotIn('/Music/Artist/A/A.wav', manifest.load(self.dev)['files'])
+        self.assertFalse(engine.resync_device(lib, self.dev).playlists)
+
+    def test_cancelled_cover_change_retries_without_rewriting_active_set(self):
+        from soundbox import sync
+
+        jpeg, bmp = self._cover_options()
+        selected = Playlist('One', [], ['a'], pid='1')
+        lib = self._lib(selected)
+        engine.export_playlists(lib, [selected], self.dev, **jpeg)
+        with mock.patch.object(sync, '_prune_manifest_owned', side_effect=sync.OperationCancelled('stop')):
+            self.assertTrue(engine.resync_device(lib, self.dev, **bmp).cancelled)
+        folder = self.dev / 'Music/Artist/A'
+        active = {p: (p.stat().st_ino, p.read_bytes()) for p in folder.glob('*.bmp')}
+        self.assertTrue((folder / 'cover.jpg').is_file())
+        self.assertEqual(len(active), 3)
+        with mock.patch.object(bmp['rockbox_art_cache'], 'prepare', side_effect=AssertionError('already prepared')):
+            retry = engine.resync_device(lib, self.dev, **bmp)
+            self.assertFalse(any(row.errors for row in retry.playlists))
+            self.assertFalse((folder / 'cover.jpg').exists())
+            self.assertFalse(engine.resync_device(lib, self.dev, **bmp).playlists)
+        self.assertEqual(active, {p: (p.stat().st_ino, p.read_bytes()) for p in folder.glob('*.bmp')})
+
+    def test_explicit_cover_migration_does_not_request_cleanup_on_unchanged_sync(self):
+        jpeg, bmp = self._cover_options()
+        selected = Playlist('One', [], ['a'], pid='1')
+        lib = self._lib(selected)
+        for options in (jpeg, bmp):
+            result = engine.export_playlists(lib, [selected], self.dev, **options)
+            self.assertTrue(result.publication_complete)
+        old = self.dev / 'Music/Artist/A/cover.jpg'
+        before = old.stat().st_ino, old.read_bytes(), manifest.manifest_path(self.dev).read_bytes()
+        self.assertFalse(engine.resync_device(lib, self.dev, **bmp).playlists)
+        self.assertEqual((old.stat().st_ino, old.read_bytes(), manifest.manifest_path(self.dev).read_bytes()), before)
+
+    def test_legacy_cover_sets_do_not_block_an_unrelated_addition(self):
+        jpeg, bmp = self._cover_options()
+        first = Playlist('One', [], ['a'], pid='1')
+        second = Playlist('Two', [], ['b'], pid='2')
+        lib = self._lib(first, second)
+        engine.export_playlists(lib, [first], self.dev, **jpeg)
+        engine.export_playlists(lib, [first, second], self.dev, **bmp)
+        saved = manifest.load(self.dev)
+        for row in saved['files'].values():
+            row.pop('published_entity', None)
+        manifest.save(self.dev, saved)
+        folder = self.dev / 'Music/Artist/A'
+        before = {p: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()}
+        second.keys.append('c')
+        result = engine.resync_device(lib, self.dev, **bmp)
+        self.assertTrue(any('Preserved legacy file' in error for row in result.playlists for error in row.errors))
+        self.assertNotIn('/Music/Artist/A/cover.jpg', manifest.load(self.dev)['files'])
+        self.assertTrue((self.dev / 'Music/Artist/C/C.wav').is_file())
+        self.assertFalse(engine.resync_device(lib, self.dev, **bmp).playlists)
+        self.assertEqual(before, {p: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()})
+
     def test_cleanup_manifest_read_failure_retains_new_copy_and_stops_prune(self):
         from soundbox import sync
         removed = Playlist('Removed', [], ['a'], pid='1')
@@ -71,6 +427,543 @@ class TestResync(unittest.TestCase):
         engine.export_playlists(self._lib(playlist), [playlist], self.dev, dry_run=False)
         relative, = self._m3u8s()
         return self.dev / relative, '/' + relative
+
+    def _orphan_media(self, *, artwork=False):
+        removed = Playlist('Removed', [], ['a', 's'], pid='1')
+        kept = Playlist('Kept', [], ['s'], pid='2')
+        art = None
+        if artwork:
+            cover = self.src / 'cover.jpg'
+            cover.write_bytes(b'generated cover')
+            art = mock.Mock()
+            art.image_path.side_effect = lambda key: cover if key == 'a' else None
+        report = engine.export_playlists(self._lib(removed, kept), [removed, kept], self.dev,
+                                         dry_run=False, art_cache=art)
+        self.assertTrue(report.publication_complete)
+        path = self.dev / 'Music/Artist/A' / ('cover.jpg' if artwork else 'A.wav')
+        return path, kept
+
+    def _assert_media_preserved(self, path, kept):
+        payload = path.read_bytes()
+        original = path.stat()
+        before = manifest.manifest_path(self.dev).read_bytes()
+        shared = next((self.dev / 'Music/Artist/Shared').glob('*.wav'))
+        for _ in range(2):
+            report = engine.resync_device(self._lib(kept), self.dev)
+            self.assertTrue(path.is_file(), 'Cleanup deleted a disputed file')
+            self.assertTrue(os.path.samestat(path.stat(), original))
+            self.assertEqual(path.read_bytes(), payload)
+            self.assertEqual(shared.read_bytes(), (self.src / 'Shared.wav').read_bytes())
+            self.assertFalse(report.publication_complete)
+            self.assertFalse(report.device_write_interrupted)
+            self.assertTrue(any(row.errors for row in report.playlists))
+            self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), before)
+
+    def test_ambiguous_membership_cannot_retire_wanted_files(self):
+        selected = Playlist('Active', [], ['a'], pid='1')
+        sibling = Playlist('Sibling', [], ['b'], pid='2')
+        cover = self.src / 'cover.jpg'
+        cover.write_bytes(b'generated cover')
+        art = mock.Mock()
+        art.image_path.side_effect = lambda key: cover if key == 'a' else None
+        for path in ('/Music/Artist/A/cover.jpg', '/Playlists/Active.m3u8', '/Music/Artist/A/A.wav'):
+            for members in ('missing', None, [], ['2']):
+                for remove in (True, False):
+                    with self.subTest(path=path, members=members, remove=remove), tempfile.TemporaryDirectory() as area:
+                        self.dev = Path(area)
+                        both = [selected, sibling]
+                        report = engine.export_playlists(self._lib(*both), both, self.dev, art_cache=art)
+                        self.assertTrue(report.publication_complete)
+                        saved = manifest.load(self.dev)
+                        row = saved['files'][path]
+                        if members == 'missing':
+                            del row['playlists']
+                        else:
+                            row['playlists'] = members
+                        manifest.save(self.dev, saved)
+                        wanted = [selected] if remove else both
+                        self._assert_incomplete_inventory(*wanted, art_cache=art)
+                        self.assertTrue((self.dev / path.lstrip('/')).is_file())
+
+    def test_orphan_identical_audio_replacement_is_not_owned(self):
+        path, kept = self._orphan_media()
+        before = path.stat()
+        replacement = self.dev / 'replacement'
+        replacement.write_bytes(path.read_bytes())
+        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+        replacement.replace(path)
+        self._assert_media_preserved(path, kept)
+
+    def test_orphan_matching_unowned_track_is_neither_claimed_nor_read(self):
+        song = self.dev / 'Music/Artist/A/A.wav'
+        song.parent.mkdir(parents=True)
+        song.write_bytes((self.src / 'A.wav').read_bytes())
+        before = song.stat()
+        path, kept = self._orphan_media()
+        row = manifest.load(self.dev)['files']['/Music/Artist/A/A.wav']
+        self.assertFalse(row['owned'])
+        self.assertNotIn('published_entity', row)
+        pread = os.pread
+
+        def observe(handle, size, offset):
+            self.assertFalse(os.path.samestat(os.fstat(handle), before))
+            return pread(handle, size, offset)
+
+        with mock.patch.object(os, 'pread', observe):
+            report = engine.resync_device(self._lib(kept), self.dev)
+        self.assertFalse(any(row.errors for row in report.playlists))
+        self.assertTrue(os.path.samestat(path.stat(), before))
+        self.assertEqual(path.read_bytes(), (self.src / 'A.wav').read_bytes())
+        self.assertNotIn('/Music/Artist/A/A.wav', manifest.load(self.dev)['files'])
+
+    def test_orphan_same_size_cover_replacement_survives(self):
+        path, kept = self._orphan_media(artwork=True)
+        before = path.stat()
+        replacement = self.dev / 'replacement'
+        replacement.write_bytes(b'x' * before.st_size)
+        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+        replacement.replace(path)
+        self._assert_media_preserved(path, kept)
+
+    def test_orphan_same_inode_audio_edit_requires_saved_digest(self):
+        path, kept = self._orphan_media()
+        before = path.stat()
+        path.write_bytes(b'x' * before.st_size)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(path.stat().st_ino, before.st_ino)
+        self._assert_media_preserved(path, kept)
+
+    def test_orphan_invalid_identity_is_preserved(self):
+        path, kept = self._orphan_media()
+        saved = manifest.load(self.dev)
+        saved['files']['/Music/Artist/A/A.wav']['published_entity'] = None
+        manifest.save(self.dev, saved)
+        self._assert_media_preserved(path, kept)
+
+    def test_orphan_legacy_audio_without_identity_is_preserved(self):
+        cover, kept = self._orphan_media(artwork=True)
+        path = cover.parent / 'A.wav'
+        before = path.stat(), path.read_bytes()
+        saved = manifest.load(self.dev)
+        relative = '/Music/Artist/A/A.wav'
+        del saved['files'][relative]['published_entity']
+        manifest.save(self.dev, saved)
+        report = engine.resync_device(self._lib(kept), self.dev)
+        self.assertTrue(any(relative in error for row in report.playlists for error in row.errors))
+        self.assertFalse(report.publication_complete)
+        self.assertFalse(report.device_write_interrupted)
+        self.assertFalse(cover.exists())
+        after = manifest.load(self.dev)
+        self.assertNotIn(relative, after['files'])
+        self.assertEqual(set(after['playlists']), {'2'})
+        retry = engine.resync_device(self._lib(kept), self.dev)
+        self.assertFalse(any(row.errors for row in retry.playlists))
+        self.assertEqual(manifest.load(self.dev), after)
+        self.assertTrue(os.path.samestat(path.stat(), before[0]))
+        self.assertEqual(path.read_bytes(), before[1])
+        self.assertEqual((self.dev / 'Music/Artist/Shared/Shared.wav').read_bytes(),
+                         (self.src / 'Shared.wav').read_bytes())
+
+    def test_orphan_legacy_audio_with_changed_bytes_stops_cleanup(self):
+        path, kept = self._orphan_media()
+        saved = manifest.load(self.dev)
+        saved['files']['/Music/Artist/A/A.wav'].pop('published_entity', None)
+        manifest.save(self.dev, saved)
+        path.write_bytes(b'x' * path.stat().st_size)
+        self._assert_media_preserved(path, kept)
+
+    def test_legacy_orphan_with_unresolved_claim_stops_cleanup(self):
+        from soundbox.playlist_retirement import media_claim
+
+        path, kept = self._orphan_media()
+        saved = manifest.load(self.dev)
+        relative = path.relative_to(self.dev)
+        del saved['files']['/' + relative.as_posix()]['published_entity']
+        manifest.save(self.dev, saved)
+        claim = self.dev / media_claim(relative)
+        claim.write_bytes(b'unrelated')
+        self._assert_media_preserved(path, kept)
+        self.assertEqual(claim.read_bytes(), b'unrelated')
+
+    def test_partial_move_retries_with_and_without_successor_marker(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as area:
+                self.dev = Path(area)
+                initial = Playlist('Bass', ['crates'], ['a'], pid='2')
+                moved = Playlist('Bass', ['sets'], ['a', 'b', 'c'], pid='2')
+                engine.export_playlists(self._lib(initial), [initial], self.dev)
+                progress = []
+                result = engine.resync_device(self._lib(moved), self.dev,
+                    on_progress=lambda done, *_: progress.append(done),
+                    should_cancel=lambda: 1 in progress)
+                self.assertTrue(result.cancelled)
+                old, current = '/Playlists/crates/Bass.m3u8', '/Playlists/sets/Bass.m3u8'
+                saved = manifest.load(self.dev)
+                self.assertEqual(saved['playlists']['2']['sig'], 'partial')
+                self.assertIn('# CANCELLED:', (self.dev / current[1:]).read_text())
+                if legacy:
+                    saved['files'][old].pop('superseded_by', None)
+                    identity = saved['files'][current].pop('published_entity')
+                    manifest.save(self.dev, saved)
+                    self._assert_incomplete_inventory(moved)
+                    saved['files'][current]['published_entity'] = identity
+                    manifest.save(self.dev, saved)
+                else:
+                    self.assertEqual(saved['files'][old].get('superseded_by'), current)
+                retry = engine.resync_device(self._lib(moved), self.dev)
+                self.assertFalse([error for row in retry.playlists for error in row.errors])
+                self.assertEqual(self._music(), ['A', 'B', 'C'])
+                self.assertEqual(self._m3u8s(), [current[1:]])
+                self.assertNotIn('# CANCELLED:', (self.dev / current[1:]).read_text())
+
+    def test_returning_missing_shared_track_repairs_only_omitted_membership(self):
+        self._repair_missing_shared_track(False)
+
+    def test_returning_shared_and_untracked_sources_repair_both_layouts(self):
+        self._repair_missing_shared_track(True)
+
+    def test_unrelated_legacy_source_return_needs_no_membership_exemption(self):
+        solo = Playlist('Solo', [], ['b', 'c'], pid='3')
+        (self.src / 'c.wav').rename(self.src / 'third')
+        engine.export_playlists(self._lib(solo), [solo], self.dev)
+        prior = manifest.load(self.dev)
+        del prior['files']['/Playlists/Solo.m3u8']['published_entity']
+        manifest.save(self.dev, prior)
+        (self.src / 'third').rename(self.src / 'c.wav')
+        self._repair_missing_shared_track(False, solo=solo)
+        self.assertNotIn('# MISSING:', (self.dev / 'Playlists/Solo.m3u8').read_text())
+
+    def _repair_missing_shared_track(self, multiple, *, solo=None):
+        from soundbox import sync
+
+        first = Playlist('One', ['Folder'], ['a', 's', 'b'] if multiple else ['a', 's'], pid='1')
+        second = Playlist('Two', [], ['s'], pid='2')
+        source = self.src / 'Shared.wav'
+        source.rename(self.src / 'offline')
+        if multiple:
+            (self.src / 'b.wav').rename(self.src / 'other')
+        sync.run(self._lib(first), [first], self.dev, layout='both' if multiple else 'tree',
+                 concise_playlists=True, dry_run=False)
+        active = self.dev / 'Playlists/Folder/One.m3u8'
+        self.assertIn('# MISSING:', active.read_text())
+        if multiple:
+            self.assertEqual(len(self._m3u8s()), 2)
+            (self.src / 'other').rename(self.src / 'b.wav')
+        (self.src / 'offline').rename(source)
+        engine.export_playlists(self._lib(first, second), [second], self.dev)
+        shared = '/Music/Artist/Shared/Shared.wav'
+        self.assertEqual(manifest.load(self.dev)['files'][shared]['playlists'], ['2'])
+        wanted = [first, second] if multiple else [first]
+        if solo:
+            wanted.append(solo)
+        if not multiple:
+            prior = manifest.load(self.dev)
+            row = prior['files']['/' + active.relative_to(self.dev).as_posix()]
+            identity = row.pop('published_entity')
+            manifest.save(self.dev, prior)
+            self._assert_incomplete_inventory(*wanted)
+            row['published_entity'] = identity
+            manifest.save(self.dev, prior)
+        report = engine.resync_device(self._lib(*wanted), self.dev)
+        self.assertFalse([error for row in report.playlists for error in row.errors])
+        self.assertIn(shared, active.read_text())
+        self.assertEqual((self.dev / shared[1:]).read_bytes(), source.read_bytes())
+        saved = manifest.load(self.dev)
+        self.assertEqual(set(saved['files'][shared]['playlists']), {'1', '2'} if multiple else {'1'})
+        self.assertNotIn('# MISSING:', active.read_text())
+        retry = engine.resync_device(self._lib(*wanted), self.dev)
+        self.assertFalse(retry.playlists)
+        self.assertEqual(manifest.load(self.dev), saved)
+
+    def test_explicit_export_repairs_legacy_omission_after_safe_refusal(self):
+        first = Playlist('One', [], ['a', 's'], pid='1')
+        second = Playlist('Two', [], ['s'], pid='2')
+        source = self.src / 'Shared.wav'
+        source.rename(self.src / 'offline')
+        engine.export_playlists(self._lib(first), [first], self.dev)
+        (self.src / 'offline').rename(source)
+        engine.export_playlists(self._lib(first, second), [second], self.dev)
+        prior = manifest.load(self.dev)
+        for row in prior['files'].values():
+            row.pop('published_entity', None)
+        manifest.save(self.dev, prior)
+        self._assert_incomplete_inventory(first, second)
+        self._assert_explicit_repair(first, second)
+
+    def test_explicit_export_repairs_legacy_partial_move_after_safe_refusal(self):
+        initial = Playlist('Bass', ['crates'], ['a'], pid='2')
+        moved = Playlist('Bass', ['sets'], ['a', 'b', 'c'], pid='2')
+        engine.export_playlists(self._lib(initial), [initial], self.dev)
+        ticks = []
+        report = engine.resync_device(self._lib(moved), self.dev,
+            on_progress=lambda done, *_: ticks.append(done), should_cancel=lambda: 1 in ticks)
+        self.assertTrue(report.cancelled)
+        prior = manifest.load(self.dev)
+        for row in prior['files'].values():
+            row.pop('published_entity', None)
+            row.pop('superseded_by', None)
+        manifest.save(self.dev, prior)
+        self._assert_incomplete_inventory(moved)
+        self._assert_explicit_repair(moved)
+
+    def _assert_explicit_repair(self, selected, *others):
+        lib = self._lib(selected, *others)
+        media = {p: (p.stat().st_ino, p.read_bytes()) for p in self.dev.rglob('*.wav')}
+        result = engine.export_playlists(lib, [selected], self.dev)
+        self.assertTrue(result.publication_complete)
+        self.assertFalse(any(row.errors for row in result.playlists))
+        for path, original in media.items():
+            self.assertEqual((path.stat().st_ino, path.read_bytes()), original)
+        active = self.dev.joinpath('Playlists', *selected.folder_path, selected.name + '.m3u8')
+        self.assertEqual(len(active.read_text().splitlines()[1:]), len(selected.keys))
+        self.assertNotIn('# MISSING:', active.read_text())
+        self.assertNotIn('# CANCELLED:', active.read_text())
+        saved = manifest.load(self.dev)
+        self.assertFalse(engine.resync_device(lib, self.dev).playlists)
+        self.assertEqual(manifest.load(self.dev), saved)
+
+    def test_orphan_late_arrival_before_claim_cannot_be_disposed(self):
+        from soundbox import stock_delete
+        path, kept = self._orphan_media()
+        move = stock_delete._exclusive_move
+        replacement = self.dev / 'replacement'
+        replacement.write_bytes(b'foreign')
+        info = replacement.stat()
+
+        unlink = os.unlink
+
+        def arrive(parent, name, holding, claim, **options):
+            if name == path.name:
+                replacement.replace(path)
+            move(parent, name, holding, claim, **options)
+
+        def arrive_before_unlink(name, *args, **kwargs):
+            if name == path.name:
+                replacement.replace(path)
+            unlink(name, *args, **kwargs)
+
+        with mock.patch.object(stock_delete, '_exclusive_move', arrive), \
+                mock.patch.object(os, 'unlink', arrive_before_unlink):
+            report = engine.resync_device(self._lib(kept), self.dev)
+        self.assertFalse(replacement.exists())
+        self.assertTrue(path.exists(), 'Cleanup discarded the late arrival')
+        self.assertFalse(report.publication_complete)
+        self.assertTrue(os.path.samestat(path.stat(), info))
+        self._assert_media_preserved(path, kept)
+
+    def test_disputed_media_claim_never_restores_a_later_occupant(self):
+        from soundbox import playlist_retirement
+
+        for rejected in (False, True):
+            with self.subTest(rejected=rejected), tempfile.TemporaryDirectory() as area:
+                self.dev = Path(area)
+                path, kept = self._orphan_media(artwork=rejected)
+                claim = self.dev / playlist_retirement.media_claim(path.relative_to(self.dev))
+                displaced = self.dev / 'displaced'
+                original = path.stat()
+                payload = path.read_bytes()
+                arrivals = []
+                verify = playlist_retirement._verify_bytes
+
+                def exchange_after_admission(row, handle):
+                    verify(row, handle)
+                    if not arrivals and claim.exists():
+                        self.assertTrue(os.path.samestat(original, claim.stat()))
+                        claim.rename(displaced)
+                        with claim.open('xb') as output:
+                            output.write(payload)
+                        arrivals.append(claim.stat())
+                        if rejected:
+                            raise OSError('admission interrupted after the exchange')
+
+                with mock.patch.object(playlist_retirement, '_verify_bytes', exchange_after_admission):
+                    result = engine.resync_device(self._lib(kept), self.dev)
+                arrival, = arrivals
+                self.assertFalse(result.publication_complete)
+                self.assertTrue(any(row.errors for row in result.playlists))
+                self.assertFalse(path.exists(), 'A disputed claim was moved into the library')
+                self.assertTrue(os.path.samestat(arrival, claim.stat()))
+                self.assertEqual(claim.read_bytes(), payload)
+                self.assertTrue(os.path.samestat(original, displaced.stat()))
+                self.assertEqual(displaced.read_bytes(), payload)
+
+    def test_media_claim_exclusive_move_boundaries(self):
+        from soundbox import device_staging, playlist_retirement
+
+        for boundary in ('occupied', 'slot_arrival', 'public_arrival', 'after_move', 'unsupported'):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as area:
+                self.dev = Path(area)
+                path, kept = self._orphan_media()
+                claim = self.dev / playlist_retirement.media_claim(path.relative_to(self.dev))
+                held = self.dev / 'held'
+                original = path.stat()
+                payload = path.read_bytes()
+                replacement = self.dev / 'replacement'
+                replacement.write_bytes(payload)
+                arrival = replacement.stat()
+                if boundary == 'occupied':
+                    replacement.rename(claim)
+                rename = device_staging._exclusive_rename_call()
+                calls = []
+
+                def intercept(parent, name, holding, destination, flags):
+                    if destination != os.fsencode(claim.name):
+                        return rename(parent, name, holding, destination, flags)
+                    self.assertEqual(flags, 4)
+                    self.assertTrue(os.path.samestat(os.fstat(holding), claim.parent.stat()))
+                    calls.append(name)
+                    if boundary == 'unsupported':
+                        raise OSError(errno.ENOTSUP, 'unsupported exclusive rename')
+                    if boundary == 'slot_arrival':
+                        replacement.rename(claim)
+                    elif boundary == 'public_arrival':
+                        path.rename(held)
+                        replacement.rename(path)
+                    code = rename(parent, name, holding, destination, flags)
+                    if boundary == 'after_move':
+                        self.assertEqual(code, 0)
+                        claim.rename(held)
+                        replacement.rename(claim)
+                    return code
+
+                with mock.patch.object(device_staging, '_exclusive_rename_call', return_value=intercept):
+                    result = engine.resync_device(self._lib(kept), self.dev)
+                self.assertFalse(result.publication_complete)
+                self.assertTrue(any(row.errors for row in result.playlists))
+                if boundary != 'occupied':
+                    self.assertEqual(calls, [os.fsencode(path.name)])
+                if boundary in ('public_arrival', 'after_move'):
+                    # The first observation cannot establish which leaf moved.
+                    # A disputed arrival is retained, never republished or deleted.
+                    self.assertFalse(path.exists())
+                    saved = held
+                else:
+                    saved = path
+                self.assertTrue(os.path.samestat(saved.stat(), original))
+                self.assertEqual(saved.read_bytes(), payload)
+                occupant = replacement if boundary == 'unsupported' else claim
+                self.assertTrue(os.path.samestat(occupant.stat(), arrival))
+                self.assertEqual(occupant.read_bytes(), payload)
+
+    def test_orphan_cancel_after_playlist_removal_keeps_media_for_retry(self):
+        path, kept = self._orphan_media(artwork=True)
+        playlist = self.dev / 'Playlists/Removed.m3u8'
+        self.assertTrue(playlist.exists())
+        before = manifest.manifest_path(self.dev).read_bytes()
+        report = engine.resync_device(self._lib(kept), self.dev, should_cancel=lambda: not playlist.exists())
+        self.assertTrue(report.cancelled)
+        self.assertTrue(path.is_file())
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), before)
+        result = engine.resync_device(self._lib(kept), self.dev)
+        self.assertFalse(any(row.errors for row in result.playlists))
+        self.assertFalse(path.parent.exists())
+        self.assertEqual((self.src / 'cover.jpg').read_bytes(), b'generated cover')
+
+    def test_orphan_media_claim_failure_retains_evidence_and_stops_other_removals(self):
+        from soundbox import stock_delete
+        from soundbox.playlist_retirement import media_claim
+
+        path, kept = self._orphan_media(artwork=True)
+        song = path.with_name('A.wav')
+        before = manifest.manifest_path(self.dev).read_bytes()
+        move = stock_delete._exclusive_move
+        moves = []
+
+        def interrupt(parent, name, holding, claim, **options):
+            move(parent, name, holding, claim, **options)
+            if name in (path.name, song.name):
+                moves.append(name)
+                raise OSError(errno.EIO, 'lost media claim acknowledgement')
+
+        with mock.patch.object(stock_delete, '_exclusive_move', interrupt):
+            result = engine.resync_device(self._lib(kept), self.dev)
+        self.assertTrue(result.device_write_interrupted)
+        self.assertEqual(len(moves), 1)
+        moved = path.with_name(moves[0])
+        other = song if moved == path else path
+        claim = self.dev / media_claim(moved.relative_to(self.dev))
+        self.assertEqual(claim.read_bytes(), (self.src / moved.name).read_bytes())
+        self.assertTrue(other.is_file())
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), before)
+        self._assert_incomplete_inventory(kept)
+
+    def test_explicit_tree_move_does_not_request_cleanup_on_unchanged_sync(self):
+        for marked in (False, True):
+            with self.subTest(marked=marked), tempfile.TemporaryDirectory() as area:
+                self.dev = Path(area)
+                if marked:
+                    (self.dev / '.rockbox').mkdir()
+                initial = Playlist('Bass', ['crates'], ['a', 'b'], pid='2')
+                moved = Playlist('Bass', ['sets'], ['b'], pid='2')
+                for item in (initial, moved):
+                    result = engine.export_playlists(self._lib(item), [item], self.dev)
+                    self.assertTrue(result.publication_complete)
+                before = {p: p.read_bytes() for p in self.dev.rglob('*') if p.is_file()}
+                result = engine.resync_device(self._lib(moved), self.dev)
+                self.assertFalse(any(row.errors for row in result.playlists))
+                self.assertEqual({p: p.read_bytes() for p in self.dev.rglob('*') if p.is_file()}, before)
+                changed = Playlist('Bass', ['sets'], ['b', 'c'], pid='2')
+                result = engine.resync_device(self._lib(changed), self.dev)
+                self.assertFalse(any(row.errors for row in result.playlists))
+                self.assertEqual(self._m3u8s(), ['Playlists/sets/Bass.m3u8'])
+                self.assertEqual(self._music(), ['B', 'C'])
+
+    def test_cancelled_tree_move_retires_only_superseded_paths_on_retry(self):
+        from soundbox import sync
+
+        initial = Playlist('Bass', ['crates'], ['a', 'b'], pid='2')
+        moved = Playlist('Bass', ['sets'], ['b'], pid='2')
+        result = sync.run(self._lib(initial), [initial], self.dev, layout='tree', dry_run=False)
+        self.assertTrue(result.publication_complete)
+        prune = sync._prune_manifest_owned
+        stopped = False
+
+        def cancel(*args, **kwargs):
+            nonlocal stopped
+            stopped = True
+            return prune(*args, **kwargs)
+
+        with mock.patch.object(sync, '_prune_manifest_owned', cancel):
+            result = engine.resync_device(self._lib(moved), self.dev, should_cancel=lambda: stopped)
+        self.assertTrue(result.cancelled)
+        old = self.dev / 'Playlists/crates/Bass.m3u8'
+        active = self.dev / 'Playlists/sets/Bass.m3u8'
+        song = self.dev / 'Music/Artist/A/A.wav'
+        self.assertTrue(old.exists())
+        self.assertTrue(song.exists())
+        self.assertEqual(manifest.load(self.dev)['files']['/Playlists/crates/Bass.m3u8']['playlists'], [])
+        current = active.stat(), active.read_bytes()
+        result = engine.resync_device(self._lib(moved), self.dev)
+        self.assertFalse([error for row in result.playlists for error in row.errors])
+        self.assertFalse(old.exists())
+        self.assertFalse(song.exists())
+        self.assertTrue(os.path.samestat(active.stat(), current[0]))
+        self.assertEqual(active.read_bytes(), current[1])
+        self.assertEqual(self._music(), ['B'])
+
+    def test_orphan_cancel_after_membership_publication_retries_without_new_drift(self):
+        initial = Playlist('Kept', [], ['a', 'b'], pid='1')
+        engine.export_playlists(self._lib(initial), [initial], self.dev)
+        kept = Playlist('Kept', [], ['b'], pid='1')
+        song = self.dev / 'Music/Artist/A/A.wav'
+        from soundbox import sync
+        prune = sync._prune_manifest_owned
+        stopped = False
+
+        def cancel(*args, **kwargs):
+            nonlocal stopped
+            stopped = True
+            return prune(*args, **kwargs)
+
+        with mock.patch.object(sync, '_prune_manifest_owned', cancel):
+            result = engine.resync_device(self._lib(kept), self.dev, should_cancel=lambda: stopped)
+        self.assertTrue(result.cancelled)
+        self.assertTrue(song.is_file())
+        self.assertEqual(manifest.load(self.dev)['files']['/Music/Artist/A/A.wav']['playlists'], [])
+        result = engine.resync_device(self._lib(kept), self.dev)
+        self.assertFalse(any(row.errors for row in result.playlists))
+        self.assertFalse(song.exists())
+        self.assertNotIn('/Music/Artist/A/A.wav', manifest.load(self.dev)['files'])
 
     def _assert_playlist_conflict(self, path, expected):
         before = manifest.manifest_path(self.dev).read_bytes()
@@ -133,12 +1026,12 @@ class TestResync(unittest.TestCase):
         move = stock_delete._exclusive_move
         edits = []
 
-        def edit(parent, name, holding, claim):
+        def edit(parent, name, holding, claim, **options):
             if name == path.name:
                 edits.append(name)
                 writer.write(changed)
                 os.utime(writer.fileno(), ns=(info.st_atime_ns, info.st_mtime_ns))
-            move(parent, name, holding, claim)
+            move(parent, name, holding, claim, **options)
 
         with path.open('r+b', buffering=0) as writer, mock.patch.object(stock_delete, '_exclusive_move', edit):
             self._assert_playlist_conflict(path, changed)
@@ -155,8 +1048,8 @@ class TestResync(unittest.TestCase):
         moves = []
         faults = []
 
-        def claim(*args):
-            move(*args)
+        def claim(*args, **options):
+            move(*args, **options)
             moves.append(args[-1])
 
         def fail(handle, size, offset):
@@ -222,14 +1115,54 @@ class TestResync(unittest.TestCase):
         claim = path.with_name(device_staging.previous_claim(path.name))
         move = stock_delete._exclusive_move
 
-        def arrive(parent, name, holding, destination):
-            move(parent, name, holding, destination)
+        def arrive(parent, name, holding, destination, **options):
+            move(parent, name, holding, destination, **options)
             if name == path.name:
                 claim.write_bytes(b'earlier generation')
 
         with mock.patch.object(stock_delete, '_exclusive_move', arrive):
             self._assert_playlist_conflict(path, payload)
         self.assertEqual(claim.read_bytes(), b'earlier generation')
+
+    def test_restore_reports_a_substitution_inside_exclusive_rename(self):
+        from soundbox import device_staging, playlist_retirement
+        path, _ = self._export_orphan()
+        payload = path.read_bytes()
+        original = path.stat()
+        held = self.dev / 'displaced'
+        claim = self.dev / playlist_retirement.retirement_claim(path.relative_to(self.dev))
+        previous = path.with_name(device_staging.previous_claim(path.name))
+        before = manifest.manifest_path(self.dev).read_bytes()
+        rename = device_staging._exclusive_rename_call()
+        arrivals = []
+
+        def intercept(parent, name, holding, destination, flags):
+            if name == os.fsencode(claim.name):
+                self.assertEqual(destination, os.fsencode(path.name))
+                self.assertTrue(os.path.samestat(original, claim.stat()))
+                claim.rename(held)
+                with claim.open('xb') as output:
+                    output.write(payload)
+                arrivals.append(claim.stat())
+            code = rename(parent, name, holding, destination, flags)
+            if destination == os.fsencode(claim.name):
+                self.assertEqual(code, 0)
+                with previous.open('xb') as output:
+                    output.write(b'earlier generation')
+            return code
+
+        with mock.patch.object(device_staging, '_exclusive_rename_call', return_value=intercept):
+            result = engine.resync_device(self._lib(), self.dev)
+        arrival, = arrivals
+        self.assertFalse(result.publication_complete)
+        self.assertTrue(os.path.samestat(original, held.stat()))
+        self.assertEqual(held.read_bytes(), payload)
+        self.assertTrue(os.path.samestat(arrival, path.stat()))
+        self.assertEqual(path.read_bytes(), payload)
+        self.assertEqual(previous.read_bytes(), b'earlier generation')
+        self.assertEqual(manifest.manifest_path(self.dev).read_bytes(), before)
+        self.assertTrue(any('changed during restoration' in message
+                            for row in result.playlists for message in row.errors))
 
     def test_replacement_claim_lookup_eio_stops_removal(self):
         self._assert_claim_lookup_eio(self._interrupt_replacement(), self._lib())
@@ -266,8 +1199,8 @@ class TestResync(unittest.TestCase):
         baseline = manifest.manifest_path(self.dev).read_bytes()
         move = stock_delete._exclusive_move
 
-        def lose_ack(*args):
-            move(*args)
+        def lose_ack(*args, **options):
+            move(*args, **options)
             raise OSError(errno.EIO, 'lost claim acknowledgement')
 
         with mock.patch.object(stock_delete, '_exclusive_move', lose_ack):
@@ -315,13 +1248,15 @@ class TestResync(unittest.TestCase):
             saved['files']['/Playlists/Removed.m3u8'].pop('published_entity')
             manifest.save(self.dev, saved)
         before = manifest.manifest_path(self.dev).read_bytes()
+        from soundbox.playlist_retirement import media_claim
         song, = (self.dev / 'Music/Artist/A').glob('*.wav')
+        claim = media_claim(song.relative_to(self.dev))
         unlink = os.unlink
         attempts = []
 
         def lose_ack(name, *args, **kwargs):
             unlink(name, *args, **kwargs)
-            selected_leaf = name == song.name if media else str(name).startswith('playlist-retire-')
+            selected_leaf = name == claim.name if media else str(name).startswith('playlist-retire-')
             if selected_leaf:
                 attempts.append(name)
                 raise OSError(errno.EIO, 'lost disposal acknowledgement')
@@ -483,11 +1418,13 @@ class TestResync(unittest.TestCase):
     def test_restored_membership_cannot_adopt_missing_orphan_audio(self):
         initial = Playlist('Kept', [], ['a', 'b'], pid='1')
         engine.export_playlists(self._lib(initial), [initial], self.dev)
+        from soundbox.playlist_retirement import media_claim
+        claim = media_claim(Path('Music/Artist/A/A.wav'))
         unlink = os.unlink
 
         def lose_ack(name, *args, **kwargs):
             unlink(name, *args, **kwargs)
-            if name == 'A.wav':
+            if name == claim.name:
                 raise OSError(errno.EIO, 'lost media disposal acknowledgement')
 
         with mock.patch.object(os, 'unlink', lose_ack):
@@ -515,14 +1452,16 @@ class TestResync(unittest.TestCase):
         import json
         saved = manifest.load(self.dev)
         rows = saved['files']
+        from soundbox.playlist_retirement import media_claim
         cover_key = '/Music/Artist/A/cover.jpg'
+        claim = media_claim(Path(cover_key.lstrip('/')))
         saved['files'] = {cover_key: rows.pop(cover_key), **rows}
         manifest.manifest_path(self.dev).write_bytes(json.dumps(saved).encode())
         unlink = os.unlink
 
         def lose_ack(name, *args, **kwargs):
             unlink(name, *args, **kwargs)
-            if name == 'cover.jpg':
+            if name == claim.name:
                 raise OSError(errno.EIO, 'lost artwork disposal acknowledgement')
 
         with mock.patch.object(os, 'unlink', lose_ack):

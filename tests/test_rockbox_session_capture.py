@@ -157,15 +157,31 @@ class RockboxOperationSession(unittest.TestCase):
                 sync.resync(self.library, self.target)
         self._assert_replacement_unchanged()
 
-    def test_prune_kernel_unlink_uses_original_parent_after_root_replacement(self):
+    def _prune_pivot_fixture(self):
+        from soundbox.playlist_retirement import media_claim
         self._export()
         self.library.playlists = []
+        track, = self.target.rglob('One.mp3')
+        relative = track.relative_to(self.target)
+        claim = media_claim(relative)
         self._prepare_replacement(copy_original=True)
+        sentinel = self.replacement / claim
+        with sentinel.open('xb') as output:
+            output.write(b'foreign retirement slot')
+        self.before = self._tree(self.replacement)
+        return relative, claim, track.stat()
+
+    def test_prune_kernel_unlink_uses_original_parent_after_root_replacement(self):
+        relative, claim, track = self._prune_pivot_fixture()
         original = os.unlink
         pivots = []
 
         def unlink(path, *args, **kwargs):
-            if Path(path).name == 'One.mp3' and not pivots:
+            if Path(path).name in ('One.mp3', claim.name) and not pivots:
+                parent = kwargs['dir_fd']
+                self.assertTrue(os.path.samestat(os.fstat(parent), (self.target / claim.parent).stat()))
+                self.assertEqual(path, claim.name)
+                self.assertTrue(os.path.samestat(os.stat(path, dir_fd=parent, follow_symlinks=False), track))
                 self._pivot()
                 pivots.append(True)
             return original(path, *args, **kwargs)
@@ -175,6 +191,37 @@ class RockboxOperationSession(unittest.TestCase):
                 sync.resync(self.library, self.target)
         self.assertEqual(pivots, [True])
         self._assert_replacement_unchanged()
+        retained = self.root / 'retained-original'
+        self.assertFalse((retained / relative).exists())
+        self.assertFalse((retained / claim).exists())
+
+    def test_prune_public_move_uses_original_parents_after_root_replacement(self):
+        from soundbox import stock_delete
+        relative, claim, track = self._prune_pivot_fixture()
+        original = stock_delete.exclusive_rename
+        pivots = []
+
+        def move(parent, source, holding, destination):
+            if source == 'One.mp3' and not pivots:
+                self.assertEqual(destination, claim.name)
+                self.assertTrue(os.path.samestat(os.fstat(parent), (self.target / relative.parent).stat()))
+                self.assertTrue(os.path.samestat(os.fstat(holding), (self.target / claim.parent).stat()))
+                self.assertTrue(os.path.samestat(os.stat(source, dir_fd=parent, follow_symlinks=False), track))
+                self._pivot()
+                pivots.append(True)
+                original(parent, source, holding, destination)
+                moved = self.root / 'retained-original' / claim
+                self.assertTrue(os.path.samestat(moved.stat(), track))
+                return
+            original(parent, source, holding, destination)
+
+        with mock.patch.object(stock_delete, 'exclusive_rename', side_effect=move):
+            with self.assertRaisesRegex(RuntimeError, 'remounted'):
+                sync.resync(self.library, self.target)
+        self.assertEqual(pivots, [True])
+        self._assert_replacement_unchanged()
+        restored = self.root / 'retained-original' / relative
+        self.assertTrue(os.path.samestat(restored.stat(), track))
 
     def test_direct_record_export_keeps_its_original_read_session(self):
         self._prepare_replacement()

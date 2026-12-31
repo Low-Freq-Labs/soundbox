@@ -1,4 +1,4 @@
-"""Rockbox playlist retirement; no media or foreign file ownership."""
+"""Guarded retirement of standalone Rockbox playlists and their orphaned media."""
 from collections.abc import Callable, Collection, Sequence
 import hashlib
 import os
@@ -100,7 +100,8 @@ def _require_absent(parent: int, claim: Path, relative: Path) -> None:
             os.stat(claim.name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
         return
-    raise OSError(f'Playlist recovery required. Review {relative} and {claim} before retrying.')
+    kind = 'Media' if claim.name.startswith('media-retire-') else 'Playlist'
+    raise OSError(f'{kind} recovery required. Review {relative} and {claim} before retrying.')
 
 
 def replacement_claim(relative: Path) -> Path:
@@ -214,28 +215,88 @@ def _require_media_bytes(parent: int, relative: Path, info: os.stat_result, row:
             raise OSError(f'Managed file replaced: {relative}')
 
 
-def retire_playlist(session, relative: Path, row: dict) -> None:
-    """Prove the old owned text bytes, then use the guarded entity claim primitive."""
+def media_claim(relative: Path) -> Path:
+    token = hashlib.sha256(relative.as_posix().encode()).hexdigest()
+    return Path('.soundbox') / ('media-retire-' + token)
+
+
+def verify_current_playlist(session, relative: Path, row: dict) -> None:
+    """Require the saved publication, including its bytes, before inferring a repair."""
+    with destination_io(relative, 'readback'), session.parent_fd(relative) as (parent, _):
+        info = _inventory_stat(parent, relative, session.mount_identity[0])
+        if 'published_entity' not in row:
+            raise OSError(f'No saved playlist identity for {relative}. Export the affected playlist again.')
+        if row.get('published_entity') != playlist_entity(info):
+            raise OSError(f'Playlist binding changed: {relative}')
+        _require_media_bytes(parent, relative, info, row)
+
+
+def verify_cover_set(session, folder: str, variants: set[str], rows: dict) -> None:
+    """A stale manifest entry alone cannot establish a replacement cover."""
+    directory = Path(folder.lstrip('/'))
+    names = sorted(variants)
+    with destination_io(directory, 'readback'), session.parent_fd(directory / names[0]) as (parent, _):
+        for filename in names:
+            relative = directory / filename
+            row = rows[f'{folder}/{filename}']
+            info = _inventory_stat(parent, relative, session.mount_identity[0])
+            if row.get('owned') is not True or row.get('published_entity') != playlist_entity(info):
+                raise OSError(f'Cannot verify replacement cover: {relative}')
+            _require_media_bytes(parent, relative, info, row)
+
+
+def retire_media(session, relative: Path, row: dict) -> bool:
+    """Reusing matching bytes never grants custody of a track or cover."""
+    if (row.get('kind') not in ('track', 'artwork') or row.get('owned') is not True
+            or row.get('playlists') != [] or relative.parts[:1] != ('Music',) or '..' in relative.parts):
+        raise OSError('Missing managed media ownership')
+    return _retire_file(session, relative, row, media=True)
+
+
+def retire_playlist(session, relative: Path, row: dict) -> bool:
+    return _retire_file(session, relative, row, media=False)
+
+
+def _retire_file(session, relative: Path, row: dict, *, media: bool) -> bool:
+    """Prove the saved entity and bytes before and after the exclusive move."""
     if (type(row.get('size')) is not int or row['size'] < 0 or not isinstance(row.get('sha256'), str)
             or len(row['sha256']) != 64):
-        raise OSError('The old playlist has no exact saved byte proof')
-    claim = retirement_claim(relative)
+        raise OSError('The old file has no exact saved byte proof')
+    claim_path = media_claim if media else retirement_claim
     item = stock_delete.capture(session, relative)
-    require_clear_claims(session, [relative], replacement_claim)
+    if not media:
+        require_clear_claims(session, [relative], replacement_claim)
     if item is None:
-        require_clear_claims(session, [relative], retirement_claim)
-        return
+        require_clear_claims(session, [relative], claim_path)
+        return True
     with session.parent_fd(relative) as (parent, name):
         handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with claim_descriptor(handle):
             opened = os.fstat(handle)
             if item.epoch != claim_epoch(opened):
-                raise OSError('The old playlist changed; its file was preserved')
-            verify_playlist(row, handle, opened)
+                raise OSError('The old file changed. Its bytes were preserved.')
+            if media and 'published_entity' not in row:
+                require_clear_claims(session, [relative], claim_path)
+                _verify_bytes(row, handle)
+                stock_delete.verify(session, item)
+                return False
+            if media and row.get('published_entity') != playlist_entity(opened):
+                raise OSError('Media ownership cannot be verified. File preserved.')
+            if not media:
+                require_playlist_owner(row, opened)
+            _verify_bytes(row, handle)
             stock_delete.verify(session, item)
 
             def verify_claim() -> None:
-                verify_playlist(row, handle, opened)
-                require_clear_claims(session, [relative], replacement_claim)
+                try:
+                    _verify_bytes(row, handle)
+                except OSError as error:
+                    if error.errno is not None:
+                        raise
+                    raise stock_delete.IndexedDeleteError(str(error)) from error
+                if not media:
+                    require_clear_claims(session, [relative], replacement_claim)
 
-            stock_delete.retire(session, item, claim, before_unlink=verify_claim)
+            stock_delete.retire(session, item, claim_path(relative), before_unlink=verify_claim,
+                                protect_claim=True)
+            return True

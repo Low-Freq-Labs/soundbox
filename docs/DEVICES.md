@@ -488,6 +488,48 @@ digest and any recorded file identity before claiming it for removal. A
 changed playlist or an unresolved claim stops cleanup before orphaned media
 is removed. The prior manifest remains available for reconciliation.
 
+Standalone Rockbox stores the published file identity for new songs and
+covers. Matching an existing file does not grant ownership. Before removing
+unreferenced media, Sync checks the recorded identity, size and digest. It
+moves the file exclusively to a recovery name and checks the bytes again
+before deletion. Ambiguous legacy media, replacements and interrupted claims
+are preserved. If an older row lacks a file identity but its bytes still
+match, Sync leaves the file in place, reports it and removes only its
+manifest reference. A mismatched identity, changed bytes or disputed claim
+stops cleanup. Sync can retry pending removals after cancellation even when
+playlist membership has already been published. An explicit export alone
+does not request cleanup on an unchanged Sync. A moved playlist records
+its new destination so retry can distinguish a superseded file from a
+wanted playlist with missing membership. A verified partial playlist can
+resume after a move. When a missing source returns, Sync can repair its
+membership if the previous playlist proves the omission in that position.
+These repairs require a saved playlist identity and matching bytes. Build
+264 did not save that identity. Ordinary unchanged Sync and additions still
+work. A cancelled playlist move or a returning source already exported by
+another playlist can leave ambiguous membership. If Sync reports a missing
+playlist identity, explicitly export the affected playlist again, then retry
+Sync. If the file changed or ownership is disputed, preserve the files and
+export to a clean destination.
+
+New covers retain the playlists sharing the folder. If an older cover
+record omits a playlist, Sync identifies it for explicit re-export. When
+switching between JPEG and Rockbox BMP covers, Sync checks the replacement
+set in that folder before retiring a verified obsolete cover. An explicit
+export alone does not schedule removal on an unchanged Sync.
+
+SoundBox expects exclusive use during export. Concurrent changes by other
+writers are unsupported. Only the fresh retirement name acquired exclusively
+in private staging belongs to that cleanup. Existing entries are never adopted. A mismatch
+on the first check after a move stops cleanup and leaves the disputed file
+at the staging name. This can include a public arrival during the rename.
+If a separate previous-generation marker appears, cleanup stops. Only a
+still-verified original can return to a free public name. A substitution
+during that move can reach the public name. Sync reports the conflict,
+identifies both locations and leaves the files untouched from that point.
+The final name check and unlink are separate filesystem calls. A writer
+replacing that fresh private entry between those calls can lose its file.
+This assumption does not extend to public names or other private files.
+
 For a standalone Rockbox replacement, SoundBox checks the prior file against
 its manifest entry and moves it to a reserved `.previous` name before installing
 the flushed playlist. Older entries require the saved size and digest. Both
