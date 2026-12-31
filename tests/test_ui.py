@@ -1068,26 +1068,22 @@ class SettingsPage(unittest.TestCase):
 
 
 class LibraryBackups(unittest.TestCase):
-    def test_save_rotates_backups(self):
-        import os as _os
-        import time as _time
-        bdir = _win._data_file.parent / "backups"
-        for p in bdir.glob("library-*.json") if bdir.exists() else []:
-            p.unlink()
-        _win._save_state()                      # ensure library.json exists
+    def test_save_preserves_history_without_creating_snapshots(self):
+        folder = _win._data_file.parent / "backups"
+        def history():
+            return {p.name: p.read_bytes() for p in folder.glob("library-*.json")}
+        prior = history()
         _win.custom["BK TEST"] = ["1"]
-        _win._save_state()                      # first backup of the pre-edit state
-        backups = list(bdir.glob("library-*.json"))
-        self.assertEqual(len(backups), 1)
-        # Unchanged content + within the hour → no second backup.
-        _win._save_state()
-        self.assertEqual(len(list(bdir.glob("library-*.json"))), 1)
-        # Age the backup past the throttle and change content → a second one.
-        _os.utime(backups[0], (backups[0].stat().st_atime,
-                               _time.time() - 7200))
-        _win.custom.pop("BK TEST")
-        _win._save_state()
-        self.assertEqual(len(list(bdir.glob("library-*.json"))), 2)
+        try:
+            self.assertTrue(_win._save_state())
+            self.assertTrue(_win._save_state())
+            self.assertEqual(read_state(_win._data_file)["custom"]["BK TEST"], ["1"])
+            self.assertEqual(history(), prior)
+        finally:
+            _win.custom.pop("BK TEST")
+            self.assertTrue(_win._save_state())
+        self.assertNotIn("BK TEST", read_state(_win._data_file)["custom"])
+        self.assertEqual(history(), prior)
 
     def test_backup_failure_never_blocks_save(self):
         # Make the backup path GENUINELY fail: a file squatting where the

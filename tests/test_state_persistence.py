@@ -31,6 +31,10 @@ def fixture(root, name, *, history=False):
     (root / 'art' / '1.jpg').write_bytes(name.encode())
     (root / 'backups').mkdir()
     (root / 'backups' / 'library-old.json').write_text('{}')
+    if history and name == 'new':
+        # Two absent history members replace the old whole-directory swap.
+        for i in range(2):
+            (root / 'backups' / f'library-new-{i}.json').write_text('{}')
     if history:
         from soundbox import graveyard_history
         from tests.test_graveyard_history import document

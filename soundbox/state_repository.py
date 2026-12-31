@@ -502,43 +502,50 @@ class StateRepository:
             self._publication_stale = False
             return copy.deepcopy(data)
 
-    def backup(self) -> None:
-        self._backup()
+    def _validated_current(self) -> bytes:
+        """Check existing standalone state even when no snapshot is requested."""
+        if self.path.stat().st_size > _MAX_STATE_BYTES:
+            raise InvalidState('Library JSON exceeds the 64 MiB safety limit')
+        current = self.path.read_bytes()
+        if len(current) > _MAX_STATE_BYTES:
+            raise InvalidState('Library JSON exceeds the 64 MiB safety limit')
+        if current != self._saved_payload:
+            validate_state(json.loads(current.decode('utf-8')))
+        return current
 
-    def _backup(self, *, records_checked: bool = False) -> None:
+    def _has_current(self) -> bool:
+        try:
+            state_records.identity(self.path)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def _check_existing(self) -> None:
+        # Standalone JSON still needs the previous corruption check. For a
+        # record manifest both guards validate ownership and all record epochs.
+        if not self._storage_active and self._has_current():
+            self._validated_current()
+
+    def backup(self) -> None:
+        """Explicit local snapshot only. Never rotate or remove historical files."""
         with self.area.lock:
-            if not self.path.exists():
+            if not self._has_current():
                 return
-            if self.path.stat().st_size > _MAX_STATE_BYTES:
-                raise InvalidState('Library JSON exceeds the 64 MiB safety limit')
             if self._storage_active:
                 self._assert_record_base()
-                if not records_checked:
-                    self._record_epochs = state_records.validate_epochs(self.path, self._record_epochs)
-                directory = self.path.parent / 'backups'
-                old = sorted(directory.glob('library-*.json'))
-                if old and time.time() - old[-1].stat().st_mtime < 3600:
-                    return
+                self._record_epochs = state_records.validate_epochs(self.path, self._record_epochs)
                 current = portable_state(self.path)
             else:
-                current = self.path.read_bytes()
-            if len(current) > _MAX_STATE_BYTES:
-                raise InvalidState('Library JSON exceeds the 64 MiB safety limit')
-            # The last published payload was fully validated. Reuse that pure
-            # result only after reading and comparing every current byte; a
-            # changed/corrupt file still takes the complete validation path.
-            if current != self._saved_payload and not self._storage_active:
-                validate_state(json.loads(current.decode('utf-8')))
-            directory = self.path.parent / 'backups'
+                current = self._validated_current()
+            directory = self.area.path('backups')
             directory.mkdir(parents=True, exist_ok=True)
-            old = sorted(directory.glob('library-*.json'))
-            if old and (time.time() - old[-1].stat().st_mtime < 3600
-                        or old[-1].read_bytes() == current):
-                return
-            dest = directory / f'library-{time.strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex[:8]}.json'
-            atomic_bytes(dest, current)
-            for path in sorted(directory.glob('library-*.json'))[:-10]:
-                path.unlink()
+            dest = directory / f'library-{time.strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex}.json'
+            try:
+                dest.lstat()
+            except FileNotFoundError:
+                atomic_bytes(dest, current)
+            else:
+                raise FileExistsError(dest)
 
     def prepare_patch(self, replacements: Mapping[StatePath, Any],
                       removals: Iterable[StatePath] = (), *,
@@ -852,7 +859,7 @@ class StateRepository:
         """Commit a previously admitted delta on the caller's ordered worker.
 
         No GUI-owned document is read here. The ordinary save path retains all
-        validation, fresh record/file guards, backups and atomic rollback rules.
+        validation, fresh record/file guards and atomic rollback rules.
         An optional detached library-cache payload shares that same journal;
         the caller still owns its source observation and presentation proof.
         """
@@ -1137,11 +1144,7 @@ class StateRepository:
             if (library_cache is None and payload == self._saved_payload and self._saved_identity is not None
                     and self._identity() == self._saved_identity):
                 return
-            self.backup_error = None
-            try:
-                self.backup()
-            except OSError as exc:
-                self.backup_error = exc
+            self._check_existing()
             if complete and self._identity() != self._saved_identity:
                 raise StateChangedError('Canonical library changed; reload before saving')
             writes: dict[str, bytes | Path | None] = {'library.json': payload}
@@ -1291,14 +1294,7 @@ class StateRepository:
         payload = state_records.encode(manifest)
         if len(payload) > _MAX_STATE_BYTES:
             raise InvalidState('Library state exceeds the 64 MiB safety limit; previous state was preserved')
-        self.backup_error = None
-        try:
-            # This save checked every record before composition and checks it
-            # again before publication. A recent-backup no-op needs no third
-            # sweep; an actual portable backup still reads/hashes every record.
-            self._backup(records_checked=True)
-        except OSError as exc:
-            self.backup_error = exc
+        self._check_existing()
         self._assert_record_base()
         epochs = state_records.validate_epochs(self.path, epochs)
         live = state_records.references(specifications)

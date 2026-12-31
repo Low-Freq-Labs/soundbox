@@ -1,5 +1,5 @@
 """Full-backup export/restore: zip roundtrip, folder + library.json inputs,
-pre-restore safety snapshot, invalid input."""
+preserving existing history, invalid input."""
 
 import json
 import tempfile
@@ -59,8 +59,8 @@ class BackupRoundtrip(unittest.TestCase):
         self.assertTrue((target / "art" / "defaults" / "pool.jpg").is_file())
         self.assertEqual(res["overrides"], 1)
         self.assertEqual(res["art_files"], 4)
-        # pre-restore snapshot of the old state exists
-        self.assertTrue(list((target / "backups").glob("pre-restore-*.json")))
+        self.assertEqual((target / "backups/library-20260701-000000.json").read_bytes(), b"{}")
+        self.assertFalse(list((target / "backups").glob("pre-restore-*.json")))
 
     def test_restore_from_zip(self):
         z = self.tmp / "b.zip"

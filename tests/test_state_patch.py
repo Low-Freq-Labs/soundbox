@@ -260,10 +260,9 @@ repository.save({'title_overrides':{'song':'Independent'},'settings':settings})
         digest = physical['records']['source_truth_artist_origins']['entries'][0][1]
         record = state_records.record_path(self.repository.path, digest)
         before = self.repository.path.read_bytes()
-        def corrupt(*, records_checked=False):
-            self.assertTrue(records_checked)
+        def corrupt():
             record.write_bytes(record.read_bytes() + b'\n')
-        with mock.patch.object(self.repository, '_backup', side_effect=corrupt):
+        with mock.patch.object(self.repository, '_check_existing', side_effect=corrupt):
             with self.assertRaises((ValueError, OSError)):
                 self.repository.commit_patch(patch)
         self.assertEqual(self.repository.path.read_bytes(), before)
@@ -291,7 +290,7 @@ repository.save({'title_overrides':{'song':'Independent'},'settings':settings})
         repository.save({'custom': {'Original': []}})
         patch = repository.prepare_patch({('custom', 'Added'): ['song']})
         external = b'{"custom":{"Independent":[]}}'
-        with mock.patch.object(repository, '_backup', side_effect=lambda: repository.path.write_bytes(external)):
+        with mock.patch.object(repository, '_check_existing', side_effect=lambda: repository.path.write_bytes(external)):
             with self.assertRaises(StateChangedError):
                 repository.commit_patch(patch)
         self.assertEqual(repository.path.read_bytes(), external)
@@ -562,7 +561,7 @@ class PairedLibraryCaches(unittest.TestCase):
                 self.assertTrue((root / 'libcache.json').is_symlink())
                 self.assertFalse(repository.area.journal.exists())
 
-    def test_directory_cache_occupant_is_preserved_at_admission_and_after_backup(self):
+    def test_directory_cache_occupant_is_preserved_at_admission_and_before_publication(self):
         for records in (False, True):
             for late in (False, True):
                 with self.subTest(records=records, late=late), tempfile.TemporaryDirectory() as folder:
@@ -572,7 +571,7 @@ class PairedLibraryCaches(unittest.TestCase):
                     def occupy(*_args, **_kwargs):
                         destination.mkdir();(destination / 'keep.txt').write_bytes(b'Preserve this occupant')
                     if not late:occupy()
-                    with mock.patch.object(repository, '_backup', side_effect=occupy if late else None):
+                    with mock.patch.object(repository, '_check_existing', side_effect=occupy if late else None):
                         with self.assertRaisesRegex(InvalidState, 'regular file or absent'):
                             repository.commit_patch(self.patch(repository, records=records), library_cache=payload)
                     self.assertEqual(repository.path.read_bytes(), original)
