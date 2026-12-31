@@ -126,13 +126,36 @@ class _GridLease(PilotCueStore):
 
     def _guard(self):
         super()._guard()
-        info = self.database.stat()
-        current_id = (info.st_dev, info.st_ino)
+        self._check_grid_source()
+
+    def _check_grid_source(self):
+        from .native_media import epoch
+        current_id = epoch(self.database.stat())
         if current_id != self._grid_source_id:
             self._last_counter = None
             self._backup_proof = None
             self._backup_sha = ''
             self._grid_source_id = current_id
+
+    def _backup(self, counter):
+        # Recheck under BEGIN IMMEDIATE. An unrelated writer can leave
+        # the registry counter unchanged. A WAL can also hide new pages.
+        self._check_grid_source()
+        if self._last_counter == counter and not self._can_reuse_baseline():
+            self._last_counter = None
+        super()._backup(counter)
+
+    def _can_reuse_baseline(self):
+        for suffix in ('-wal', '-journal'):
+            try:
+                _regular(self.database.with_name(self.database.name + suffix))
+            except FileNotFoundError:
+                continue
+            return False
+        try:
+            return self._backup_proof == self._baseline_identity()
+        except FileNotFoundError:
+            return False
 
     def _guard_other_recovery(self):
         # This domain retires its payloads under the shared writer lock.

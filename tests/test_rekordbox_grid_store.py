@@ -730,6 +730,63 @@ store.apply(edit)
         self.store.recover()
         self.assertEqual(read_grid(self.dat_path.read_bytes()), read_grid(self.dat))
 
+    def test_grid_baseline_tracks_external_writes_even_with_unchanged_counter(self):
+        from contextlib import closing
+        for mode in ('DELETE', 'WAL'):
+            with closing(offline._connect(self.source)) as conn:
+                self.assertEqual(conn.execute('PRAGMA journal_mode=' + mode).fetchone()[0], mode.lower())
+                self.assertTrue(self.store.apply(self.request()))
+                for marker in (b'first', b'second'):
+                    conn.execute('UPDATE unknown_table SET opaque=? WHERE id=1', (marker,))
+                    self.assertTrue(self.store.apply(self.request()))
+                    with closing(offline._connect(self.root / 'baseline.db', readonly=True)) as baseline:
+                        self.assertEqual(baseline.execute('SELECT opaque FROM unknown_table WHERE id=1').fetchone(),
+                                         (marker,))
+
+    def test_warm_grid_backup_requires_positive_sidecar_absence(self):
+        import errno
+        self.assertTrue(self.store.apply(self.request()))
+        lease = self.store.lease
+        counter = lease._last_counter
+        self.assertIsNotNone(counter)
+        baseline = (self.root / 'baseline.db').read_bytes()
+        original = Path.lstat
+        wal = self.source.with_name('master.db-wal')
+        def unavailable(path):
+            if path == wal:
+                raise OSError(errno.EIO, 'Cannot observe WAL')
+            return original(path)
+        with mock.patch.object(Path, 'lstat', unavailable), self.assertRaisesRegex(OSError, 'Cannot observe WAL'):
+            lease._backup(counter)
+        journal = self.source.with_name('master.db-journal')
+        journal.symlink_to(self.base / 'missing')
+        with self.assertRaises(offline.WriteProofError):
+            lease._backup(counter)
+        self.assertTrue(journal.is_symlink())
+        self.assertEqual((self.root / 'baseline.db').read_bytes(), baseline)
+
+    def test_warm_baseline_damage_during_interrupted_grid_blocks_recovery(self):
+        self.assertTrue(self.store.apply(self.request()))
+        before = self.store.snapshot()
+        def interrupt(phase):
+            if phase == 'published-DAT':
+                raise OSError('Interrupted after DAT')
+        with mock.patch.object(grids, '_fault', interrupt), self.assertRaisesRegex(OSError, 'after DAT'):
+            self.store.apply(self.request())
+        baseline = self.root / 'baseline.db'
+        original = baseline.read_bytes()
+        baseline.write_bytes(b'damaged')
+        interrupted = self.dat_path.read_bytes(), self.ext_path.read_bytes(), self.store.journal.read_bytes()
+        with self.assertRaises(offline.RecoveryRequired):
+            self.store.recover()
+        self.assertEqual((self.dat_path.read_bytes(), self.ext_path.read_bytes(), self.store.journal.read_bytes()),
+                         interrupted)
+        baseline.write_bytes(original)
+        cold = grids.PilotGridStore(self.authority, self.root)
+        self.assertEqual(cold.recover(), 'rolled-back')
+        self.assertEqual(cold.snapshot(), before)
+        self.assertEqual(self.extra_path.read_bytes(), b'never touch this companion')
+
     def test_damaged_backup_and_changed_database_block_recovery(self):
         self.crash('double', 'published-DAT')
         before = self.dat_path.read_bytes(), self.ext_path.read_bytes()

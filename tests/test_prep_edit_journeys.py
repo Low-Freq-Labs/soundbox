@@ -888,6 +888,70 @@ class NativePrepJourneys(unittest.TestCase):
         self.assertEqual(self.window.player_bar.wave._beat_times, [b.time_ms for b in native])
         self.assertEqual(self.window.player_bar.cue_panel._cues['hot'][0]['position_ms'], 0)
 
+    def test_spaced_grid_edits_reuse_only_the_verified_recovery_baseline(self):
+        from contextlib import contextmanager
+        w = self.window
+        captured = []
+        original = cue_store.encrypted_backup
+        @contextmanager
+        def measure(*args, **kwargs):
+            with original(*args, **kwargs) as baseline:
+                captured.append(baseline.stat().st_size)
+                yield baseline
+        step = w.player_bar.grid_nudge_ms()
+        with mock.patch.object(cue_store, 'encrypted_backup', measure):
+            for index in range(3):
+                QTest.mouseClick(w.grid_edit_buttons[2], Qt.LeftButton)
+                self.wait(lambda: not w.prep_controller.admission_pending)
+                self.settle()
+                rows = grid.read_grid(self.dat_path.read_bytes())
+                self.assertEqual(rows[-1].time_ms, self.initial_rows[-1][1] + (index + 1) * step)
+            self.assertEqual(len(captured), 1, captured)
+            self.assertGreater(captured[0], 0)
+            root = w.tag_controller._write_root(w.lib)
+            (root/'baseline.db').write_bytes(b'damaged disposable baseline')
+            QTest.mouseClick(w.grid_edit_buttons[2], Qt.LeftButton)
+            self.wait(lambda: not w.prep_controller.admission_pending)
+            self.settle()
+            self.assertEqual(len(captured), 2)
+            replacement = root/'other-baseline.db'
+            replacement.write_bytes((root/'baseline.db').read_bytes())
+            replacement.replace(root/'baseline.db')
+            QTest.mouseClick(w.grid_edit_buttons[2], Qt.LeftButton)
+            self.wait(lambda: not w.prep_controller.admission_pending)
+            self.settle()
+            self.assertEqual(len(captured), 3)
+            # An identical database at the same path still has a new file owner.
+            replacement = self.source.with_suffix('.replacement')
+            replacement.write_bytes(self.source.read_bytes())
+            replacement.replace(self.source)
+            QTest.mouseClick(w.grid_edit_buttons[2], Qt.LeftButton)
+            self.wait(lambda: not w.prep_controller.admission_pending)
+            self.settle()
+            self.assertEqual(len(captured), 4)
+        self.assert_unrelated_preserved({'djmdContent', 'agentRegistry', 'contentFile'})
+        self.close_window()
+        self.repository = StateRepository(self.root/'app/library.json')
+        self.open_window()
+        self.assertEqual(self.window.player_bar.wave._beat_times[-1], self.initial_rows[-1][1] + 6 * step)
+
+    def test_retained_grid_store_cannot_outlive_grant_or_source(self):
+        from dataclasses import replace
+        w = self.window
+        controller = w.grid_controller
+        track = w.lib.tracks_by_id['logical-2']
+        cached = controller._store_for(w.lib, track)
+        self.assertIs(controller._store_for(w.lib, track), cached)
+        permission = self.root/'app/rekordbox-grid-authority.json'
+        permission.rename(permission.with_suffix('.revoked'))
+        with self.assertRaisesRegex(RuntimeError, 'not enabled'):
+            controller._store_for(w.lib, track)
+        self.assertNotIn(cached, controller._stores.values())
+        permission.with_suffix('.revoked').rename(permission)
+        self.assertIsNot(controller._store_for(w.lib, track), cached)
+        with self.assertRaisesRegex(RuntimeError, 'not enabled'):
+            controller._store_for(replace(w.lib, source_library_id='different-library'), track)
+
     def test_nudge_buttons_restore_pickup_after_reopen_without_touching_cues(self):
         # The fixture starts on 4 at 600 ms. Move right past one beat at
         # 90 BPM, then reverse after a cold read of the added beat 3.

@@ -73,26 +73,43 @@ class GridEditController(QObject):
             self._snapshots.clear()
             self._tempo_probe = None
             self._preview_bases.clear()
-            self._stores.clear()
+            if identity != self._identity or not self._requires_authority:
+                self._stores.clear()
             self._errors.clear()
         self._identity = identity
         self._authority = (load_grid_authority(self.shared.data_root / 'rekordbox-grid-authority.json',
                                               Path(lib.source), lib.source_library_id)
                            if self._requires_authority and lib and self.shared.verified
                            and lib.source_kind == 'rekordbox-db' else None)
+        if self._requires_authority and self._authority is None:
+            self._stores.clear()
         self.set_current(self.current, force=True)
 
-    def _make_store(self, lib, track):
+    def _bound_authority(self, lib, track):
         authority = load_grid_authority(self.shared.data_root / 'rekordbox-grid-authority.json',
                                        Path(lib.source), lib.source_library_id)
         if authority is None:
             raise RuntimeError('Grid editing is not enabled for this rekordbox library')
-        return PilotGridStore(authority.bind(track.native_id, track.source_uuid),
+        return authority.bind(track.native_id, track.source_uuid)
+
+    def _make_store(self, lib, track):
+        return PilotGridStore(self._bound_authority(lib, track),
                               self.shared._write_root(lib), audio_path=track.path)
 
     def _store_for(self, lib, track):
         key = (str(lib.source), lib.source_library_id, track.track_id, track.native_id, track.source_uuid,
                str(track.path), str(track.native_path))
+        cached = self._stores.get(key)
+        if self._requires_authority and cached is not None:
+            # This worker lookup never relies on the last UI permission badge.
+            try:
+                authority = self._bound_authority(lib, track)
+            except RuntimeError:
+                self._stores.clear()
+                raise
+            if (cached.authority != authority
+                    or cached.root != self.shared._write_root(lib).absolute()):
+                self._stores.pop(key, None)
         if key not in self._stores:
             self._stores[key] = self._factory(lib, track)
         while len(self._stores) > 8:
