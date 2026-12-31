@@ -16,6 +16,10 @@ from pathlib import Path
 from typing import Any
 
 
+class StateRecoveryRequired(OSError):
+    """Do not retry until a fresh owner reconciles the journal on restart."""
+
+
 class StateChangedError(OSError):
     """A pre-restore consumer must reload before writing again."""
 
@@ -56,9 +60,13 @@ def plain_tree(path: Path) -> list[Path]:
     return files
 
 
+def _directory(path: Path) -> bool:
+    return stat.S_ISDIR(path.stat(follow_symlinks=False).st_mode)
+
+
 def copy_state(src: Path, dst: Path) -> None:
     files = plain_tree(src)
-    if src.is_dir():
+    if _directory(src):
         dst.mkdir(parents=True, exist_ok=True)
         for source in files:
             copy_state(source, dst / source.relative_to(src))
@@ -67,12 +75,25 @@ def copy_state(src: Path, dst: Path) -> None:
         shutil.copyfile(src, dst)
         with dst.open('rb') as handle:
             os.fsync(handle.fileno())
-    if dst.is_dir():
-        for directory in sorted((p for p in dst.rglob('*') if p.is_dir()),
-                                key=lambda p: len(p.parts), reverse=True):
-            sync_dir(directory)
+    if _directory(dst):
+        # rglob can silently skip unreadable subtrees. Sync the directories
+        # actually created from the validated source list, deepest first.
+        parents = {parent for source in files
+                   for parent in source.relative_to(src).parents if parent.parts}
+        for directory in sorted(parents, key=lambda p: len(p.parts), reverse=True):
+            sync_dir(dst / directory)
         sync_dir(dst)
     sync_dir(dst.parent)
+
+
+def _present(path: Path) -> bool:
+    # A failed lookup cannot decide whether to commit, roll back or discard
+    # evidence. Preserve errors other than a genuinely absent directory entry.
+    try:
+        path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _remove(path: Path) -> None:
@@ -107,16 +128,19 @@ class StateArea:
         return target
 
     def recover(self) -> None:
+        self._recover(confirmed=False)
+
+    def _recover(self, *, confirmed: bool) -> None:
         with self.lock:
-            if self.retired.exists() or self.retired.is_symlink():
+            if _present(self.retired):
                 plain_tree(self.retired)
                 _remove(self.retired)
                 sync_dir(self.root)
-            if not self.journal.exists():
+            if not _present(self.journal):
                 return
             plain_tree(self.journal)
             record = self.journal / 'journal.json'
-            if not record.exists():
+            if not _present(record):
                 # Preparation never publishes before this record is durable.
                 _remove(self.journal)
                 return
@@ -125,13 +149,26 @@ class StateArea:
                 raise ValueError('Invalid state recovery journal')
             for row in rows:
                 self.path(row['path'])
-            if not (self.journal / 'committed').exists():
+            marker = self.journal / 'committed'
+            if _present(marker):
+                if not confirmed:
+                    # A previous owner may have failed to sync or remove this
+                    # marker. Confirm its exact contents and durability first.
+                    with marker.open('rb') as handle:
+                        if handle.read(2) != b'1':
+                            raise StateRecoveryRequired('Invalid state commit marker; preserve the journal')
+                    sync_dir(self.journal)
+            elif confirmed:
+                raise StateRecoveryRequired('State commit marker disappeared; preserve the journal')
+            else:
+                # Make marker absence durable before moving any originals.
+                sync_dir(self.journal)
                 for i in reversed(range(len(rows))):
                     row = rows[i]
                     dest = self.path(row['path'])
                     old = self.journal / f'old-{i}'
                     new = self.journal / f'new-{i}'
-                    if old.exists():
+                    if _present(old):
                         # Keep rollback restartable: original stays in old until
                         # the replacement has been removed, then moves home.
                         if old.is_dir() or dest.is_dir():
@@ -139,7 +176,7 @@ class StateArea:
                         os.replace(old, dest)
                         sync_dir(dest.parent)
                         sync_dir(self.journal)
-                    elif not row['existed'] and not new.exists():
+                    elif not row['existed'] and not _present(new):
                         _remove(dest)
                         sync_dir(dest.parent)
             # Retire atomically before recursive deletion. A crash midway
@@ -153,17 +190,18 @@ class StateArea:
     def publish(self, changes: dict[str, bytes | Path | None]) -> None:
         """Caller holds lock when composing mutations from current state."""
         with self.lock:
-            if self.retired.exists():
+            if _present(self.retired):
                 self.recover()
-            if self.journal.exists():
-                raise OSError('State recovery is pending; restart before more writes')
+            if _present(self.journal):
+                raise StateRecoveryRequired('State recovery is pending; restart before more writes')
             paths = [self.path(name) for name in changes]
             _reject_overlapping_paths(paths)
             for p in paths:
-                if p.exists():
+                if _present(p):
                     plain_tree(p)
             self.journal.mkdir()
             rows: list[dict[str, Any]] = []
+            committing = False
             try:
                 for i, (name, value) in enumerate(changes.items()):
                     target = paths[i]
@@ -173,13 +211,13 @@ class StateArea:
                         atomic_bytes(new, value)
                     elif isinstance(value, Path):
                         copy_state(value, new)
-                    rows.append({'path': name, 'existed': target.exists()})
+                    rows.append({'path': name, 'existed': _present(target)})
                 atomic_bytes(self.journal / 'journal.json', json.dumps(rows).encode())
                 sync_dir(self.root)
                 for i, target in enumerate(paths):
                     if rows[i]['existed']:
                         old = self.journal / f'old-{i}'
-                        if target.is_file():
+                        if stat.S_ISREG(target.stat(follow_symlinks=False).st_mode):
                             # Preserve ordinary file replacement atomicity: the
                             # live name remains present while its exact rollback
                             # copy is durably published. Directories use rename.
@@ -189,31 +227,32 @@ class StateArea:
                         sync_dir(target.parent)
                         sync_dir(self.journal)
                     new = self.journal / f'new-{i}'
-                    if new.exists():
+                    if changes[rows[i]['path']] is not None:
                         os.replace(new, target)
                     else:
                         _remove(target)
                     sync_dir(target.parent)
                     sync_dir(self.journal)
-                try:
-                    atomic_bytes(self.journal / 'committed', b'1')
-                except Exception:
-                    (self.journal / 'committed').unlink(missing_ok=True)
-                    raise
+                committing = True
+                atomic_bytes(self.journal / 'committed', b'1')
             except Exception:
                 # If rollback itself fails, retain the journal and all remaining
                 # originals. Further writes refuse until recovery succeeds.
                 try:
+                    if committing:
+                        # If removal fails, preserve the uncertain marker and
+                        # all originals for a fresh owner to reconcile.
+                        (self.journal / 'committed').unlink(missing_ok=True)
                     self.recover()
                 except Exception as recovery_error:
-                    raise OSError(
+                    raise StateRecoveryRequired(
                         "State recovery is incomplete. Resolve the storage error and restart; "
                         f"preserve {self.journal} containing the remaining originals.") from recovery_error
                 raise
             # Publication succeeded. A cleanup failure is not a failed mutation;
             # the durable commit marker makes startup cleanup unambiguous.
             try:
-                self.recover()
+                self._recover(confirmed=True)
             except OSError:
                 pass
 
