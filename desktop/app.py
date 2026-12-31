@@ -3531,6 +3531,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         from .state_commit import PREFERENCE_KEYS
         if not keys or any(key not in PREFERENCE_KEYS for key in keys):
             raise ValueError('Preference saves require explicit UI preference keys')
+        # Recovery preferences are session-only. A retained failed preference
+        # would block the explicit restore required to enable saving again.
+        repository = getattr(self, '_state_repository', None)
+        if getattr(repository, 'writable', True) is False:
+            return
         self._settings_dirty_keys.update(keys)
         if not self._shutting_down and not self._state_maintenance:
             self._settings_save_timer.start()

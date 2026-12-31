@@ -240,6 +240,8 @@ class StateRetention(unittest.TestCase):
             sync(path)
 
         def mark(path, data):
+            if path == self.repo.area.journal / 'journal.json':
+                events.append('journal')
             if path == self.repo.area.journal / 'committed':
                 events.append('committed')
             publish(path, data)
@@ -255,9 +257,39 @@ class StateRetention(unittest.TestCase):
         self.repo.area.recover()
         with patch.object(state_io, 'sync_dir', observe), patch.object(state_io, 'atomic_bytes', mark):
             backup.restore_backup(self.path.parent, selected)
+        before = events[:events.index('journal')]
+        self.assertIn(history, before)
+        self.assertIn(self.repo.area.root, before[before.index(history)+1:])
         self.assertIn(history, events[:events.index('committed')])
         damaged, = history.glob('pre-restore-*-damaged/library.json')
         self.assertEqual(damaged.read_bytes(), b'damaged')
+
+    def test_cold_rollback_with_missing_new_parent_keeps_io_errors_visible(self):
+        from unittest.mock import patch
+        from soundbox import state_io
+        area = self.repo.area
+        area.journal.mkdir()
+        rows = [{'path': 'library.json', 'existed': True},
+                {'path': 'backups/damage/library.json', 'existed': False}]
+        (area.journal / 'journal.json').write_text(json.dumps(rows))
+        (area.journal / 'old-0').write_bytes(b'damaged')
+        self.path.write_bytes(b'{}')
+        history = area.root / 'backups'
+        history.mkdir()
+        sync = state_io.sync_dir
+
+        def fail(path):
+            if path == history:
+                raise OSError('history unavailable')
+            sync(path)
+
+        with patch.object(state_io, 'sync_dir', fail), self.assertRaisesRegex(OSError, 'history unavailable'):
+            state_io.StateArea(area.root)
+        self.assertEqual((area.journal / 'old-0').read_bytes(), b'damaged')
+        state_io.StateArea(area.root)
+        self.assertEqual(self.path.read_bytes(), b'damaged')
+        self.assertFalse(area.journal.exists())
+        self.assertFalse((history / 'damage').exists())
 
     def test_missing_library_with_history_needs_explicit_selection(self):
         history = self.path.parent / 'backups'

@@ -11095,6 +11095,32 @@ class StateMaintenance(unittest.TestCase):
         finally:
             host._end_state_maintenance()
 
+    def test_recovery_preferences_do_not_block_restore_or_leak_into_restored_state(self):
+        from desktop.app import MainWindow
+        from desktop.settings_page import SettingsPageMixin
+        host, _ = self._host()
+        host._state_repository.writable = False
+        host._settings_dirty_keys = set()
+        host._state_committer = None
+        host.settings = {'quantize': True, 'waveform_zoom': 123}
+        MainWindow._schedule_settings_save(host, 'quantize', 'waveform_zoom')
+        self.assertFalse(host._settings_save_timer.isActive())
+        self.assertFalse(host._settings_dirty_keys)
+        self.assertTrue(MainWindow._flush_settings_preferences(host))
+        self.assertIsNone(host._state_committer)
+        try:
+            self.assertTrue(SettingsPageMixin._begin_state_maintenance(host, restoring=True))
+            host._state_repository.writable = True
+            host.settings = {'quantize': False}
+        finally:
+            host._end_state_maintenance()
+        self.assertTrue(MainWindow._flush_settings_preferences(host))
+        self.assertIsNone(host._state_committer)
+        MainWindow._schedule_settings_save(host, 'quantize')
+        self.assertEqual(host._settings_dirty_keys, {'quantize'})
+        self.assertTrue(host._settings_save_timer.isActive())
+        host._settings_save_timer.stop()
+
     def test_explicit_restore_can_recover_a_write_disabled_library(self):
         from desktop.settings_page import SettingsPageMixin
         host, _events = self._host()
