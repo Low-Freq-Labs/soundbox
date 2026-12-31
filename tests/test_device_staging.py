@@ -681,22 +681,25 @@ class DeviceStaging(unittest.TestCase):
         """Model the FD and name transition measured on a real FAT32 image."""
         raw_open, raw_fstat, raw_stat = os.open, os.fstat, os.stat
         handles = set()
+        stages = set()
         observations = []
         empty_inode = 18446744073709551604
 
         def allocated(info):
-            if not stat.S_ISREG(info.st_mode):
+            if not stat.S_ISREG(info.st_mode) or info.st_size:
                 return info
             values = list(info)
-            if not info.st_size:
-                values[1] = empty_inode
-            return os.stat_result(values)
+            values[1] = empty_inode
+            # Keep the fractional timestamps and platform-specific stat fields.
+            return os.stat_result(values, info.__reduce__()[1][1])
 
         def open_stage(path, *args, **kwargs):
             handle = raw_open(path, *args, **kwargs)
             if Path(path).name.startswith('.soundbox-'):
                 handles.add(handle)
-                observations.append(allocated(raw_fstat(handle)).st_ino)
+                info = raw_fstat(handle)
+                stages.add((info.st_dev, info.st_ino))
+                observations.append(allocated(info).st_ino)
             return handle
 
         def fstat_stage(handle):
@@ -708,7 +711,8 @@ class DeviceStaging(unittest.TestCase):
 
         def stat_stage(path, *args, **kwargs):
             info = raw_stat(path, *args, **kwargs)
-            if Path(path).name.startswith('.soundbox-'):
+            # The descriptor and its published name still denote the same file.
+            if (info.st_dev, info.st_ino) in stages:
                 info = allocated(info)
             return info
 

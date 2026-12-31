@@ -283,6 +283,8 @@ class CdjTransactionTests(unittest.TestCase):
         plan = self.plan()
         unlink = tx.CdjSession.unlink
         def remove(session, path, **kwargs):
+            if path != self.target/tx.JOURNAL:
+                return unlink(session, path, **kwargs)
             self.assertEqual(path, self.target/tx.JOURNAL)
             with mock.patch.object(session, '_flush_directory', side_effect=OSError(errno.EIO, 'lost flush')):
                 unlink(session, path, **kwargs)
@@ -368,6 +370,379 @@ class CdjTransactionTests(unittest.TestCase):
         self.assertEqual(before, sorted(p.relative_to(self.target).as_posix() for p in self.target.rglob('*')))
         self.assert_old_generation()
 
+    def _assert_catalog_arrival_retained(self, plan, relative, arrived, payload):
+        import os
+        live = self.target / relative
+        self.assertTrue(os.path.samestat(live.stat(), arrived))
+        self.assertEqual(live.read_bytes(), payload)
+        generation = plan.manifest['generation']
+        backup = self.target / '.soundbox-cdj/transactions' / generation / relative
+        self.assertEqual(backup.read_bytes(), self.original[relative])
+        self.assertTrue((self.target / tx.JOURNAL).is_file())
+        self.assertTrue(tx._receipt_path(self.root / 'receipts', self.volume, generation).is_file())
+        self.assertFalse((self.target / tx.MANIFEST).exists())
+
+    def _catalog_arrival_during_publication(self, *, identical):
+        plan = self.plan()
+        relative = DATABASE_FILES[0]
+        live = self.target / relative
+        payload = (self.candidate / relative).read_bytes() if identical else b'unrelated catalog'
+        copy = tx.CdjSession.atomic_copy
+        arrivals = []
+
+        def arrive(session, source, destination, **kwargs):
+            if destination == live:
+                with live.open('xb') as output:
+                    output.write(payload)
+                arrivals.append(live.stat())
+            return copy(session, source, destination, **kwargs)
+
+        with mock.patch.object(tx.CdjSession, 'atomic_copy', arrive), self.assertRaises((OSError, ValueError)) as error:
+            tx.commit(plan)
+        self.assertEqual(getattr(error.exception, 'recovery_status', None), 'recovery required')
+        arrived, = arrivals
+        self._assert_catalog_arrival_retained(plan, relative, arrived, payload)
+        with self.assertRaises((OSError, ValueError)):
+            tx.recover(self.session, self.root / 'receipts')
+        self._assert_catalog_arrival_retained(plan, relative, arrived, payload)
+
+    def test_unrelated_catalog_arrival_after_backup_survives_publication(self):
+        self._catalog_arrival_during_publication(identical=False)
+
+    def test_identical_catalog_arrival_after_backup_never_grants_custody(self):
+        self._catalog_arrival_during_publication(identical=True)
+
+    def test_identical_catalog_substitution_after_interruption_survives_recovery(self):
+        import os
+        plan = self.plan()
+        first = next(change.path for change in plan.changes if change.path in DATABASE_FILES)
+
+        def interrupt(done, total, relative):
+            if relative == first:
+                raise SimulatedCrash()
+
+        with self.assertRaises(SimulatedCrash):
+            tx.commit(plan, on_progress=interrupt)
+        live = self.target / first
+        before = live.stat()
+        payload = live.read_bytes()
+        replacement = self.target / 'arrival'
+        replacement.write_bytes(payload)
+        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+        arrived = replacement.stat()
+        replacement.replace(live)
+        for preview in (True, False):
+            with self.subTest(preview=preview), self.assertRaises((OSError, ValueError)):
+                tx.recover(self.session, self.root / 'receipts', dry_run=preview)
+            self._assert_catalog_arrival_retained(plan, first, arrived, payload)
+
+    def test_identical_substitution_inside_recovery_rename_is_preserved(self):
+        plan = self.plan()
+        first = next(change.path for change in plan.changes if change.path in DATABASE_FILES)
+        def interrupt(done, total, relative):
+            if relative == first:
+                raise SimulatedCrash()
+        with self.assertRaises(SimulatedCrash):
+            tx.commit(plan, on_progress=interrupt)
+        live = self.target / first
+        payload = live.read_bytes()
+        other = self.target / 'replacement'
+        other.write_bytes(payload)
+        arrived = other.stat()
+        move = tx.CdjSession.rename
+        def substitute(session, source, destination):
+            if destination == live:
+                other.replace(live)
+            move(session, source, destination)
+        with mock.patch.object(tx.CdjSession, 'rename', substitute), self.assertRaises((OSError, ValueError)):
+            tx.recover(self.session, self.root / 'receipts')
+        self._assert_catalog_arrival_retained(plan, first, arrived, payload)
+
+    def test_companion_after_catalog_readback_stops_before_manifest(self):
+        plan = self.plan()
+        verify = tx._verify_published
+        wal = self.target / (DATABASE_FILES[2] + '-wal')
+        def arrive(session, relative, expected):
+            result = verify(session, relative, expected)
+            if relative == DATABASE_FILES[-1]:
+                wal.write_bytes(b'pending')
+            return result
+        with mock.patch.object(tx, '_verify_published', arrive), self.assertRaises((ValueError, OSError)):
+            tx.commit(plan)
+        self.assertEqual(wal.read_bytes(), b'pending')
+        self.assertFalse((self.target / tx.MANIFEST).exists())
+        self.assertEqual(tx.json.loads((self.target / tx.JOURNAL).read_bytes())['state'], 'executing')
+
+    def test_recovery_never_adopts_unrelated_retry_receipt(self):
+        import os
+        receipt = self.target / tx.REUSABLE
+        self.put(receipt, b'unrelated')
+        before = receipt.stat()
+        with self.assertRaises(SimulatedCrash):
+            tx.commit(self.plan(), on_progress=mock.Mock(side_effect=SimulatedCrash))
+        snapshot = {p: p.read_bytes() for p in self.target.rglob('*') if p.is_file()}
+        for preview in (True, False):
+            with self.assertRaises(ValueError):
+                tx.recover(self.session, self.root/'receipts', dry_run=preview, retain_new=True)
+            self.assertTrue(os.path.samestat(before, receipt.stat()))
+            self.assertEqual(snapshot, {p: p.read_bytes() for p in self.target.rglob('*') if p.is_file()})
+
+    def test_direct_create_cancellation_releases_only_its_own_partial(self):
+        from soundbox import device_staging
+        import errno
+        self.put(self.candidate/'Contents/Artist/track.wav', bytes(1024*1024 + 1))
+        path = self.target/'Contents/Artist/track.wav'
+        unsupported = OSError(errno.ENOTSUP, 'exclusive rename unavailable', 'pending.json')
+        for after_open in (False, True):
+            plan = self.plan()
+            original = tx.CdjSession.atomic_copy
+            def copy(session, source, destination, **kwargs):
+                if destination == path:
+                    kwargs['should_cancel'] = lambda: not after_open or (path.exists() and path.stat().st_size > 0)
+                return original(session, source, destination, **kwargs)
+            with self.subTest(after_open=after_open), mock.patch.object(
+                    device_staging, '_rename_new', side_effect=unsupported), mock.patch.object(
+                    tx.CdjSession, 'atomic_copy', copy), self.assertRaises(tx.OperationCancelled):
+                tx.commit(plan)
+            self.assert_old_generation()
+
+    def test_retry_after_exclusive_restore_before_journal_removal(self):
+        import errno
+        plan = self.plan()
+        original = tx.CdjSession.atomic_copy
+        def stop(session, source, destination, **kwargs):
+            if destination == self.target/DATABASE_FILES[0]:
+                raise SimulatedCrash()
+            return original(session, source, destination, **kwargs)
+        with mock.patch.object(tx.CdjSession, 'atomic_copy', stop), self.assertRaises(SimulatedCrash):
+            tx.commit(plan)
+        receipts = self.root / 'receipts'
+        unlink = tx.CdjSession.unlink
+        def interrupt(session, path, **kwargs):
+            if path == self.target/tx.JOURNAL:
+                raise SimulatedCrash()
+            unlink(session, path, **kwargs)
+        with mock.patch.object(tx, 'exclusive_rename', side_effect=OSError(errno.ENOTSUP, 'unavailable')), \
+                mock.patch.object(tx.CdjSession, 'unlink', interrupt), self.assertRaises(SimulatedCrash):
+            tx.recover(self.session, receipts)
+        fresh = tx.CdjSession(self.target, [], token=self.token, volume_uuid=self.volume)
+        self.assertEqual(tx.recover(fresh, receipts, dry_run=True)['state'], 'executing')
+        tx.recover(fresh, receipts)
+        self.assert_old_generation()
+
+    def test_local_claim_failure_keeps_pending_journal_and_live_file(self):
+        import errno
+        plan = self.plan()
+        path = self.target / DATABASE_FILES[0]
+        original = Path.open
+        def fail(file, *args, **kwargs):
+            if file.suffix == '.claims' and args == ('ab',) and path.exists() and path.read_bytes() != self.original[DATABASE_FILES[0]]:
+                raise OSError(errno.ENOSPC, 'no local space')
+            return original(file, *args, **kwargs)
+        with mock.patch.object(Path, 'open', fail), self.assertRaises(ValueError) as error:
+            tx.commit(plan)
+        self.assertEqual(getattr(error.exception, 'recovery_status', None), 'recovery required')
+        payload = (self.candidate / DATABASE_FILES[0]).read_bytes()
+        self._assert_catalog_arrival_retained(plan, DATABASE_FILES[0], path.stat(), payload)
+        with self.assertRaises(ValueError):
+            tx.recover(self.session, self.root/'receipts')
+
+    def test_late_companion_during_plus_copy_stops_publication(self):
+        from soundbox import device_staging
+        path = self.target / DATABASE_FILES[2]
+        sidecar = path.with_name(path.name + '-shm')
+        write = device_staging._DeviceOutput.write
+        def arrive(output, data):
+            result = write(output, data)
+            if output.destination == path:
+                sidecar.write_bytes(b'foreign')
+            return result
+        plan = self.plan()
+        with mock.patch.object(device_staging._DeviceOutput, 'write', arrive), self.assertRaises(ValueError):
+            tx.commit(plan)
+        self.assertEqual(sidecar.read_bytes(), b'foreign')
+        self.assertFalse((self.target / tx.MANIFEST).exists())
+        self.assertEqual(tx.json.loads((self.target / tx.JOURNAL).read_bytes())['state'], 'executing')
+        backup = self.target / '.soundbox-cdj/transactions' / plan.manifest['generation'] / DATABASE_FILES[2]
+        self.assertEqual(backup.read_bytes(), self.original[DATABASE_FILES[2]])
+
+    def test_direct_exclusive_write_retains_unproved_prefix_on_disconnect(self):
+        import errno
+        from soundbox import device_staging
+        plan = self.plan()
+        unsupported = OSError(errno.ENOTSUP, 'exclusive rename unavailable', 'pending.json')
+        write = device_staging._DeviceOutput.write
+        def partial(output, data):
+            if output.destination == self.target / tx.JOURNAL and (self.target / tx.JOURNAL).exists():
+                write(output, data[:7])
+                raise tx.DestinationWriteError(errno.EIO, 'lost attachment')
+            return write(output, data)
+        with mock.patch.object(device_staging, '_rename_new', side_effect=unsupported), \
+                mock.patch.object(device_staging._DeviceOutput, 'write', partial), \
+                self.assertRaises(tx.DestinationWriteError) as error:
+            tx.commit(plan)
+        self.assertEqual(getattr(error.exception, 'recovery_status', None), 'recovery required')
+        path = self.target / tx.JOURNAL
+        prefix = path.read_bytes()
+        self.assertEqual(len(prefix), 7)
+        with self.assertRaises(ValueError):
+            tx.recover(self.session, self.root/'receipts')
+        self.assertEqual(path.read_bytes(), prefix)
+        for relative, data in self.original.items():
+            self.assertEqual((self.target / relative).read_bytes(), data)
+
+    def test_candidate_second_read_eio_leaves_healthy_destination_reusable(self):
+        import errno
+        from soundbox import device_staging
+        path = self.candidate / 'Contents/Artist/track.wav'
+        path.write_bytes(bytes(1024*1024+11))
+        opened = Path.open
+        rename = device_staging._rename_new
+        for direct in (False, True):
+            plan = self.plan()
+            reads = []
+            def open_candidate(file, *args, **kwargs):
+                stream = opened(file, *args, **kwargs)
+                if file == path and (self.target / tx.JOURNAL).exists():
+                    read = stream.read
+                    def fail_second(size):
+                        reads.append(stream.tell())
+                        if len(reads) == 2:
+                            raise OSError(errno.EIO, 'local source disappeared')
+                        return read(size)
+                    stream.read = fail_second
+                return stream
+            def exclusive(fd, temporary, name):
+                if direct:
+                    raise OSError(errno.ENOTSUP, 'exclusive rename unavailable', name)
+                rename(fd, temporary, name)
+            with self.subTest(direct=direct), mock.patch.object(Path, 'open', open_candidate), \
+                    mock.patch.object(device_staging, '_rename_new', exclusive):
+                with self.assertRaises(OSError) as error:
+                    tx.commit(plan)
+                self.assertEqual(reads, [0, 1024*1024])
+                self.assertFalse(tx.destination_write_failed(error.exception))
+                self.assert_old_generation()
+
+    def test_direct_parent_creation_fault_suspends_destination(self):
+        import errno
+        import os
+        from soundbox import device_staging
+        create = os.mkdir
+        def lost(path, *args, **kwargs):
+            if path == 'Artist':
+                raise OSError(errno.EIO, 'lost destination')
+            create(path, *args, **kwargs)
+        plan = self.plan()
+        unsupported = OSError(errno.ENOTSUP, 'exclusive rename unavailable', 'pending.json')
+        with mock.patch.object(device_staging, '_rename_new', side_effect=unsupported), \
+                mock.patch.object(os, 'mkdir', lost), mock.patch.object(tx, 'recover') as repair, \
+                self.assertRaises(tx.DestinationWriteError):
+            tx.commit(plan)
+        repair.assert_not_called()
+        self.assertTrue((self.target/tx.JOURNAL).exists())
+
+    def test_late_substitution_stops_at_each_commit_boundary(self):
+        for phase in ('executing', 'manifest', 'committed'):
+            for identical in (False, True):
+                with self.subTest(phase=phase, identical=identical):
+                    case = CdjTransactionTests()
+                    case.setUp()
+                    self.addCleanup(case.doCleanups)
+                    case._decision_substitution(phase, identical)
+
+    def _decision_substitution(self, phase, identical):
+        import os
+        plan = self.plan()
+        journal = self.target / tx.JOURNAL
+        manifest = self.target / tx.MANIFEST
+        path = manifest if phase == 'manifest' else journal
+        original = tx.CdjSession.atomic_write
+        observed = []
+        def replace():
+            payload = path.read_bytes() if identical else b'unrelated'
+            other = self.target / 'arrival'
+            other.write_bytes(payload)
+            observed.append((other.stat(), payload))
+            other.replace(path)
+        def publish(session, destination, data):
+            original(session, destination, data)
+            if phase == 'manifest' and destination == manifest:
+                replace()
+            if phase == 'committed' and destination == journal and tx.json.loads(data)['state'] == 'committed':
+                replace()
+        def progress(done, total, relative):
+            if done == len(plan.changes) and phase == 'executing':
+                replace()
+        error = tx.CommittedCleanupPending if phase == 'committed' else ValueError
+        with mock.patch.object(tx.CdjSession, 'atomic_write', publish), self.assertRaises(error) as caught:
+            tx.commit(plan, on_progress=progress)
+        expected = 'committed' if phase == 'committed' else 'recovery required'
+        self.assertEqual(getattr(caught.exception, 'recovery_status', None), expected)
+        (arrival, payload), = observed
+        self.assertTrue(os.path.samestat(arrival, path.stat()))
+        self.assertEqual(path.read_bytes(), payload)
+        if phase == 'executing':
+            self.assertFalse(manifest.exists())
+        if phase == 'manifest':
+            self.assertEqual(tx.json.loads(journal.read_bytes())['state'], 'executing')
+        backup = self.target / '.soundbox-cdj/transactions' / plan.manifest['generation']
+        for name, data in self.original.items():
+            self.assertEqual((backup/name).read_bytes(), data)
+
+    def test_approved_manifest_substitution_stops_before_first_write(self):
+        import os
+        tx.commit(self.plan())
+        self.put(self.candidate / DATABASE_FILES[0], b'changed catalog')
+        plan = self.plan()
+        self.assertTrue(plan.requires_commit)
+        manifest = self.target / tx.MANIFEST
+        other = self.target / 'replacement'
+        other.write_bytes(manifest.read_bytes())
+        before = manifest.stat()
+        os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+        other.replace(manifest)
+        snapshot = self._device_snapshot()
+        with self.assertRaises(ValueError):
+            tx.commit(plan)
+        self.assertEqual(snapshot, self._device_snapshot())
+        self.assertFalse(tx._receipt_path(self.root / 'receipts', self.volume,
+                                          plan.manifest['generation']).exists())
+
+    def _device_snapshot(self):
+        return {path: (path.stat().st_ino, path.read_bytes() if path.is_file() else None)
+                for path in self.target.rglob('*')}
+
+    def test_legacy_journal_cannot_grant_custody_of_identical_arrivals(self):
+        plan = self.plan()
+        def interrupt(done, total, relative):
+            if relative == DATABASE_FILES[0]:
+                raise SimulatedCrash()
+        with self.assertRaises(SimulatedCrash):
+            tx.commit(plan, on_progress=interrupt)
+        recovery = self.root / 'receipts'
+        receipt = tx._receipt_path(recovery, self.volume, plan.manifest['generation'])
+        pending = self.target / tx.JOURNAL
+        old = tx.json.loads(pending.read_bytes())
+        for field in ('originals', 'manifest_entity', 'reusable_entity'):
+            del old[field]
+        pending.write_bytes(tx._json(old))
+        receipt.write_bytes(tx._json({k:v for k,v in old.items() if k != 'state'}))
+        receipt.with_suffix('.claims').unlink()
+        live = self.target / DATABASE_FILES[0]
+        other = self.target / 'arrival'
+        other.write_bytes(live.read_bytes())
+        other.replace(live)
+        self.put(self.target / tx.MANIFEST, tx._json(plan.manifest))
+        snapshot = self._device_snapshot()
+        proof = receipt.read_bytes()
+        for preview in (True, False):
+            with self.subTest(preview=preview):
+                with self.assertRaises(ValueError):
+                    tx.recover(self.session, recovery, dry_run=preview)
+                self.assertEqual(snapshot, self._device_snapshot())
+                self.assertEqual(receipt.read_bytes(), proof)
+
     def test_commit_publishes_both_libraries_and_manifest_last(self):
         plan = self.plan()
         phases = []
@@ -381,7 +756,7 @@ class CdjTransactionTests(unittest.TestCase):
         self.assertEqual(phases[-2:], [tx.MANIFEST,tx.JOURNAL])
         for path, raw in self.original.items():
             self.assertNotEqual((self.target/path).read_bytes(), raw)
-            self.assertEqual((self.target/'.soundbox-cdj/transactions'/result['generation']/path).read_bytes(), raw)
+            self.assertFalse((self.target/'.soundbox-cdj/transactions'/result['generation']/path).exists())
         self.assertFalse((self.target/tx.JOURNAL).exists())
 
     def test_partial_postcommit_retirement_is_saved_and_fresh_recovery_finishes_only_cleanup(self):

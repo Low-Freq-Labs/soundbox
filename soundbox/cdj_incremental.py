@@ -744,6 +744,7 @@ def plan_incremental(library, playlists, session, previous, *, all_playlists=(),
                 source=(str(library.source),library.source_kind,library.source_library_id),
                 base=extension['metadata'] if extension is not None else None,
                 fresh_ids={int(track.native_id) for track in fresh_tracks} if extension is not None else None)
+            noop.manifest_entity = plan.manifest_entity
             noop.deferred_predecessor=extension is not None
             return noop
         from .cdj_export import remember_standalone
