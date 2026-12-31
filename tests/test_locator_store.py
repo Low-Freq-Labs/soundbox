@@ -45,6 +45,120 @@ class LocatorWrites(unittest.TestCase):
             db.close()
         return old, capture_media(self.target, self.root)
 
+    def test_reconnect_retires_only_current_pair_and_replay_requires_current_receipt(self):
+        plan = self.writer.prepare(self.tracks)
+        folder = self.writer.root / plan['archive']
+        previous = self.writer.root / 'media-locator-previous'
+        previous.mkdir(mode=0o700)
+        old_receipt = self.writer.root / 'last-result.json'
+        old_receipt.write_bytes(b'{"legacy":true}')
+        backup = previous / 'before.db'
+        backup.write_bytes(b'prior recovery')
+        self.assertEqual(self.writer.apply(plan), 'committed')
+        self.assertFalse(folder.exists())
+        self.assertEqual(backup.read_bytes(), b'prior recovery')
+        self.assertEqual(old_receipt.read_bytes(), b'{"legacy":true}')
+        writer = locator.LocatorStore(self.authority, self.root/'data')
+        before = self.snapshot()
+        self.assertEqual(writer.apply(plan), 'committed')
+        (writer.root/'current-result.json').write_bytes(b'{}')
+        with self.assertRaises(RecoveryRequired):
+            writer.apply(plan)
+        self.assertFalse(writer.journal.exists())
+        self.assertEqual(self.snapshot(), before)
+
+    def test_lost_prepared_marker_refuses_reconnect_before_native_mutation(self):
+        plan = self.writer.prepare(self.tracks)
+        folder = self.writer.root / plan['archive']
+        (folder/'.sealed').rename(self.root/'retained-marker')
+        before = self.snapshot()
+        evidence = {p: p.read_bytes() for p in folder.iterdir()}
+        with self.assertRaises(RecoveryRequired):
+            self.writer.apply(plan)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.writer.journal.exists())
+        self.assertEqual({p: p.read_bytes() for p in folder.iterdir()}, evidence)
+
+    def test_reconnect_cleanup_resumes_after_partial_retirement(self):
+        plan = self.writer.prepare(self.tracks)
+        folder = self.writer.root / plan['archive']
+        unlink = os.unlink
+        def interrupt(name, *args, **kwargs):
+            unlink(name, *args, **kwargs)
+            if name == 'after.db' and kwargs.get('dir_fd') is not None:
+                raise OSError('interrupted cleanup')
+        with mock.patch.object(os, 'unlink', interrupt), self.assertRaisesRegex(OSError, 'interrupted cleanup'):
+            self.writer.apply(plan)
+        self.assertFalse((folder/'after.db').exists())
+        self.assertTrue((folder/'before.db').is_file())
+        self.assertTrue(self.writer.journal.is_file())
+        writer = locator.LocatorStore(self.authority, self.root/'data')
+        self.assertEqual(writer.recover(), 'committed')
+        self.assertFalse(folder.exists())
+        self.assertFalse(writer.journal.exists())
+        self.assertIsNone(writer.recover())
+        self.assertEqual(self.snapshot(), plan['after'])
+
+    def test_reconnect_different_uuid_at_same_path_refuses_acknowledgement(self):
+        plan = self.writer.prepare(self.tracks)
+        folder = self.writer.root / plan['archive']
+        def replace_row(phase):
+            if phase == 'receipt':
+                conn = _connect(self.source/'master.db')
+                try:
+                    conn.execute("UPDATE djmdContent SET UUID='other' WHERE ID='1'")
+                finally:
+                    conn.close()
+        with mock.patch.object(locator, '_fault', replace_row), self.assertRaises(RecoveryRequired):
+            self.writer.apply(plan)
+        self.assertNotIn('ack_sha256', json.loads(self.writer.journal.read_bytes()))
+        with self.assertRaises(RecoveryRequired):
+            locator.LocatorStore(self.authority, self.root/'data').recover()
+        for name in locator.PAYLOADS:
+            self.assertEqual(locator._sha(folder/name), plan['payload_sha256'][name])
+
+    def test_reconnect_incomplete_receipt_blocks_cleanup(self):
+        plan = self.writer.prepare(self.tracks)
+        folder = self.writer.root / plan['archive']
+        def damage_receipt(phase):
+            if phase == 'receipt':
+                (self.writer.root/'current-result.json').write_bytes(b'{}')
+        with mock.patch.object(locator, '_fault', damage_receipt), self.assertRaises(RecoveryRequired):
+            self.writer.apply(plan)
+        self.assertEqual(json.loads(self.writer.journal.read_bytes()), plan)
+        for name in locator.PAYLOADS:
+            self.assertEqual(locator._sha(folder/name), plan['payload_sha256'][name])
+
+    def test_reconnect_same_bytes_replaced_after_ack_preserves_journal(self):
+        plan = self.writer.prepare(self.tracks)
+        folder = self.writer.root / plan['archive']
+        payload = folder / 'before.db'
+        def interrupt(phase):
+            if phase == 'ack':
+                raise RuntimeError('durable ack')
+        with mock.patch.object(locator, '_fault', interrupt), self.assertRaisesRegex(RuntimeError, 'durable ack'):
+            self.writer.apply(plan)
+        replacement = self.root/'copy.db'
+        replacement.write_bytes(payload.read_bytes())
+        replacement.replace(payload)
+        original = {p: (p.stat().st_ino, p.read_bytes()) for p in [*folder.iterdir(), self.writer.journal]}
+        with self.assertRaises(RecoveryRequired):
+            locator.LocatorStore(self.authority, self.root/'data').recover()
+        for path, evidence in original.items():
+            self.assertEqual((path.stat().st_ino, path.read_bytes()), evidence)
+
+    def test_reconnect_journal_before_retention_keeps_historical_pair(self):
+        plan = self.writer.prepare(self.tracks)
+        folder = self.writer.root / plan['archive']
+        plan.pop('temporary_id', None)
+        (folder/'.sealed').unlink(missing_ok=True)
+        (folder/'operation.json').write_bytes(locator._json(plan))
+        original = {path: (path.stat().st_ino, path.read_bytes()) for path in folder.iterdir()}
+        self.writer.journal.write_bytes(locator._json(plan))
+        self.assertEqual(locator.LocatorStore(self.authority, self.root/'data').recover(), 'rolled-back')
+        for path, evidence in original.items():
+            self.assertEqual((path.stat().st_ino, path.read_bytes()), evidence)
+
     def test_reconnect_renamed_recording_preserves_native_row_and_recovers_commit(self):
         old, media = self.missing_recording()
         before = self.snapshot()
@@ -165,7 +279,8 @@ class LocatorWrites(unittest.TestCase):
         finally:conn.close()
 
     def test_process_exit_before_and_after_sql_commit_recovers_exactly_including_wal(self):
-        for phase,mode in (('journal','delete'),('sql','delete'),('committed','delete'),('receipt','delete'),('sql','wal'),('committed','wal')):
+        for phase,mode in (('journal','delete'),('sql','delete'),('committed','delete'),('receipt','delete'),
+                           ('sql','wal'),('committed','wal'),('sealed','delete'),('ack','wal'),('retired','delete')):
             with self.subTest(phase=phase,mode=mode):
                 conn=_connect(self.source/'master.db')
                 try:conn.execute("UPDATE djmdContent SET FolderPath=?,FileType=11,FileNameL='song.flac',rb_file_id=NULL WHERE ID='1'",(self.tracks[0]['before_path'],))
@@ -188,10 +303,11 @@ w.apply(b['plan'])
 '''
                 result=subprocess.run([sys.executable,'-c',code,str(path)],capture_output=True,text=True)
                 self.assertEqual(result.returncode,73,result.stderr)
-                committed=phase in ('committed','receipt')
+                committed=phase in ('committed','sealed','receipt','ack','retired')
                 self.assertEqual(self.writer.recover(),'committed' if committed else 'rolled-back')
                 self.assertEqual(self.snapshot(),plan['after'] if committed else before)
                 self.assertFalse(self.writer.journal.exists())
+                self.assertFalse((self.writer.root/plan['archive']).exists())
 
     def test_unknown_journal_or_changed_backup_never_opens_source_connection(self):
         plan=self.writer.prepare(self.tracks);self.writer.journal.write_text('{"format":"unknown"}')

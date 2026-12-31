@@ -25,6 +25,7 @@ from .rekordbox_write import (ConflictError,RecoveryRequired,WriteProofError,_co
 from .state_io import atomic_bytes,copy_state,sync_dir
 from .rekordbox_playlist_store import _sha
 from .native_transaction import hash_evidence
+from .native_retirement import create_archive, require_unsealed, seal_archive, retire_archive
 
 FORMAT='soundbox-native-media-locator-v1'
 AUTHORITY_FORMAT='soundbox-media-locator-authority-v1'
@@ -95,6 +96,14 @@ def _apply(conn,changes):
 
 
 def _fault(_phase):pass
+
+
+def _present(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 class _Lease(PilotCueStore):
@@ -205,7 +214,8 @@ class LocatorStore:
             tracks=json.loads(_json(tracks))
             for t in tracks:t['epoch']=identity(Path(t['target']).stat())
             self._media(tracks)
-            folder=self.root/('media-locator-'+op);folder.mkdir(mode=0o700)
+            folder=self.root/('media-locator-'+op)
+            create_archive(folder, op)
             xml=self.xml.read_bytes();timestamp=datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]+' +00:00'
             with encrypted_backup(self.database) as snapshot:
                 before_sha=_sha(snapshot)
@@ -240,7 +250,7 @@ class LocatorStore:
                 atomic_bytes(folder/name,xml)
                 if _sha(folder/name)!=xml_sha:raise WriteProofError('Locator XML archive differs')
             record=dict(format=FORMAT,authority=asdict(self.authority),source=str(self.database),library_id=self.authority.library_id,
-                source_file_id=self.file_id,archive=folder.name,tracks=tracks,timestamp=timestamp,changes=changes,
+                source_file_id=self.file_id,archive=folder.name,temporary_id=op,tracks=tracks,timestamp=timestamp,changes=changes,
                 before=before_state,after=after_state,payload_sha256={
                     'before.db':before_sha,'after.db':after_sha,
                     'before.xml':xml_sha,'after.xml':xml_sha})
@@ -253,13 +263,22 @@ class LocatorStore:
             self._verified_recovery_record_key=(_digest(record),self.authority)
             return record
 
-    def _validate(self,record):
+    def _scope(self,record):
         self._require_reconnect(record.get('tracks'))
         current=self.database.stat()
         if (record.get('format')!=FORMAT or record.get('authority')!=json.loads(_json(asdict(self.authority)))
                 or record.get('source')!=str(self.database) or record.get('library_id')!=self.authority.library_id
                 or record.get('source_file_id')!=self.file_id
                 or [current.st_dev,current.st_ino]!=self.file_id):raise RecoveryRequired('Locator recovery identity changed')
+        if 'temporary_id' in record:
+            op = record['temporary_id']
+            if str(UUID(op)) != op or record['archive'] != 'media-locator-' + op:
+                raise RecoveryRequired('Locator operation identity changed')
+
+    def _validate(self,record):
+        self._scope(record)
+        if 'ack_sha256' in record:
+            raise RecoveryRequired('Cannot apply a locator acknowledgement')
         folder=self.root/record['archive']
         if (folder.parent!=self.root or folder.resolve()!=folder or not folder.name.startswith('media-locator-')
                 or folder.stat().st_mode&0o077):raise RecoveryRequired('Locator archive redirects')
@@ -287,14 +306,66 @@ class LocatorStore:
         return record
 
     def _record(self):
-        _regular(self.journal);return self._validate(json.loads(self.journal.read_bytes()))
+        _regular(self.journal)
+        record = json.loads(self.journal.read_bytes())
+        if 'ack_sha256' in record:
+            # Cleanup may already have retired part of the sealed pair.
+            self._acknowledged(record)
+            return record
+        return self._validate(record)
+
+    def _receipt(self, record):
+        self._scope(record)
+        path = self.root / 'current-result.json'
+        _regular(path)
+        receipt = json.loads(path.read_bytes())
+        if (receipt.get('intent_sha256') != _digest(record)
+                or receipt.get('outcome') not in ('committed', 'rolled-back')
+                or any(receipt.get(k) != record[k] for k in ('format', 'source', 'source_file_id', 'library_id'))):
+            raise RecoveryRequired('No matching current locator receipt')
+        return receipt
+
+    def _acknowledged(self, checkpoint):
+        record = checkpoint.copy()
+        digest = record.pop('ack_sha256')
+        receipt = self._receipt(record)
+        if _digest(receipt) != digest:
+            raise RecoveryRequired('Locator acknowledgement changed')
+        return receipt
+
+    def _confirm_location(self, record, outcome):
+        """Independent native readback for a reconnect, which has no desktop queue."""
+        track = record['tracks'][0]
+        committed = outcome == 'committed'
+        path = track['target' if committed else 'before_path']
+        conn = self.lease._connect()
+        try:
+            conn.execute('PRAGMA query_only=ON')
+            conn.execute('BEGIN')
+            rows = conn.execute('SELECT UUID, FolderPath FROM djmdContent WHERE ID=? AND rb_local_deleted=0',
+                                (track['id'],)).fetchall()
+            if (rows != [(track['uuid'], path)]
+                    or not _matches(conn, record['changes'], 'after' if committed else 'before')
+                    or _sha(self.xml) != record['payload_sha256']['before.xml']):
+                raise RecoveryRequired('Locator acknowledgement requires exact native readback')
+        finally:
+            conn.close()
+
+    def _finish(self, checkpoint):
+        receipt = self._acknowledged(checkpoint)
+        retire_archive(self.root / checkpoint['archive'], checkpoint['temporary_id'], receipt['archive_seal'])
+        _fault('retired')
+        self.journal.unlink()
+        sync_dir(self.root)
+        return receipt['outcome']
 
     def _recover_locked(self):
-        try:
-            self.journal.lstat()
-        except FileNotFoundError:
+        if not _present(self.journal):
             return None
         r = self._record()
+        if 'ack_sha256' in r:
+            self._confirm_location(r, self._acknowledged(r)['outcome'])
+            return self._finish(r)
         # A reconnect journal records SQL only. The paired SQL state decides
         # the outcome even if the recording has moved again.
         if _sha(self.xml)!=r['payload_sha256']['before.xml']:raise RecoveryRequired('Locator XML changed')
@@ -306,8 +377,27 @@ class LocatorStore:
             else:raise RecoveryRequired('Locator is outside its exact recovery pair')
             conn.rollback()
         finally:conn.close()
+        if 'temporary_id' in r:
+            expected = {name: r['payload_sha256'][name] for name in PAYLOADS}
+            expected['operation.json'] = _digest(r)
+            seal = seal_archive(self.root/r['archive'], r['temporary_id'], expected)
+            if seal is None:
+                raise RecoveryRequired('Missing locator archive ownership')
+            _fault('sealed')
+            receipt = {k: r[k] for k in ('format', 'source', 'source_file_id', 'library_id')}
+            receipt.update(intent_sha256=_digest(r), outcome=outcome, archive_seal=seal,
+                           inactive_sqlite_journal=_inactive_journal_proof(self.database))
+            atomic_bytes(self.root/'current-result.json', _json(receipt))
+            _fault('receipt')
+            if self._receipt(r) != receipt:
+                raise RecoveryRequired('Locator result readback changed')
+            self._confirm_location(r, outcome)
+            checkpoint = dict(r, ack_sha256=_digest(receipt))
+            atomic_bytes(self.journal, _json(checkpoint))
+            _fault('ack')
+            return self._finish(self._record())
         receipt={**r,'outcome':outcome,'inactive_sqlite_journal':_inactive_journal_proof(self.database)}
-        atomic_bytes(self.root/r['archive']/'result.json',_json(receipt));atomic_bytes(self.root/'last-result.json',_json(receipt))
+        atomic_bytes(self.root/r['archive']/'result.json',_json(receipt));atomic_bytes(self.root/'current-result.json',_json(receipt))
         _fault('receipt');self.journal.unlink();sync_dir(self.root);return outcome
 
     def recover(self):
@@ -317,13 +407,27 @@ class LocatorStore:
         self._require_reconnect(record.get('tracks'))
         record=json.loads(_json(record))
         with self.lease._lock():
-            self._recover_locked();self._validate(record);self._media(record['tracks'])
+            self._recover_locked()
+            self._scope(record)
+            if 'temporary_id' in record and not _present(self.root / record['archive']):
+                receipt = self._receipt(record)
+                if receipt['outcome'] != 'committed':
+                    raise ConflictError('Renew a rolled-back locator intention')
+                self._media(record['tracks'])
+                self._confirm_location(record, 'committed')
+                return 'committed'
+            self._validate(record);self._media(record['tracks'])
             result=self.root/record['archive']/'result.json'
-            if result.exists():
+            if _present(result):
+                if 'temporary_id' in record:
+                    raise RecoveryRequired('Unexpected locator result in temporary archive')
                 _regular(result);r=json.loads(result.read_bytes())
                 if {k:r.get(k) for k in record}!=record:raise RecoveryRequired('Locator receipt differs')
                 if r.get('outcome')=='committed':return 'committed'
                 raise ConflictError('Renew a rolled-back locator intention')
+            if 'temporary_id' not in record:
+                raise RecoveryRequired('Historical locator preparation cannot start a new write')
+            require_unsealed(self.root / record['archive'], record['temporary_id'])
             conn=self.lease._connect()
             try:
                 conn.execute('BEGIN IMMEDIATE');self.lease._guard()

@@ -143,6 +143,7 @@ class PreparedCueVersionAdmission(unittest.TestCase):
             epoch=self.tags.metadata_permission_epoch))
 
     def encrypted_source(self):
+        self.case.enable_native_repository()
         source = self.tags.data_root / 'real-native-source' / 'master.db'
         source.parent.mkdir()
         connection = encrypted_fixture.fixture(source)

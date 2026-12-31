@@ -7,6 +7,7 @@ Arbitrary recovery layouts and a continuous reader lease are not claimed here.
 from dataclasses import asdict, replace
 import hashlib
 import json
+from tests.support.native_retention import journal_baseline
 from pathlib import Path
 import subprocess
 import sys
@@ -104,11 +105,11 @@ raise AssertionError('Real journal-ready boundary was not reached')
         record = json.loads(self.writer.journal.read_bytes())
         self.assertEqual(record['request'], self.request)
         self.assertEqual(record['source'], str(self.source))
+        self.baseline_paths = journal_baseline(self.writer)
         return self.evidence()
 
     def evidence(self):
-        paths = (self.source, self.writer.journal, self.writer.root / 'baseline.db',
-                 self.writer.root / 'baseline.json', self.source.with_name('masterPlaylists6.xml'))
+        paths = (self.source, self.writer.journal, *self.baseline_paths, self.source.with_name('masterPlaylists6.xml'))
         return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
 
     def refresh(self, source, *, reader=None):

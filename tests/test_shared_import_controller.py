@@ -143,6 +143,76 @@ class SharedImports(unittest.TestCase):
         self.assertEqual(self.window.settings[jobs.BINDINGS][0]['local_id'], 'sb-separate')
         self.assertEqual(self.load(self.database).playlists[0].keys, [])
 
+    def test_shared_import_acknowledges_both_writes_only_after_membership_readback(self):
+        self._check_shared_ack(cancel=False)
+
+    def test_cancel_after_failed_dual_ack_preserves_trailing_unstarted_song(self):
+        self._check_shared_ack(cancel=True)
+
+    def _check_shared_ack(self, *, cancel):
+        from soundbox import native_ack, native_retirement, rekordbox_registration_store, rekordbox_playlist_store
+        from soundbox.state_repository import StateRepository
+        w = self.window
+        repo = StateRepository(w.tag_controller.data_root/'library.json')
+        self.controller.registration_factory = self.controller.playlist_factory = None
+        self.enterContext(mock.patch('desktop.shared_imports.load_authority', return_value=self.registration.authority))
+        self.enterContext(mock.patch('desktop.shared_imports.playlist_authority', return_value=self.playlist.authority))
+        self.enterContext(mock.patch.object(w.tag_controller, 'native_permission_intent_required', return_value=False))
+        tracks = self.admit()
+        audio = {track.path: track.path.read_bytes() for track in tracks}
+        observed = []
+        interrupted = []
+
+        def save(*, native_acks=()):
+            if cancel and native_acks and not interrupted:
+                interrupted.append(native_acks)
+                return False
+            repo.save({'settings': deepcopy(w.settings)}, native_acks=native_acks)
+            observed.append((deepcopy(w.settings[jobs.KEY]), native_acks))
+            return True
+
+        w._save_state = save
+        save()
+        self.controller.schedule()
+        if cancel:
+            from PySide6.QtWidgets import QMessageBox
+            self.wait(lambda: interrupted and self.controller.pending and self.controller.pending[0]['error']
+                      and not w.tag_controller.owned)
+            self.assertFalse(native_ack.pending_acks(repo))
+            queue = deepcopy(self.controller.pending)
+            last, = self.admit(('trailing',), native=False)
+            w.settings[jobs.KEY] = queue + w.settings[jobs.KEY]
+            audio[last.path] = last.path.read_bytes()
+            save()
+            with mock.patch('desktop.shared_imports.QMessageBox.question', return_value=QMessageBox.Yes):
+                self.controller.discard()
+        self.wait(lambda: not self.controller.pending and not w.tag_controller.owned)
+        if cancel:
+            self.assertEqual(observed[-1][1], interrupted[0])
+            self.assertNotIn(last.track_id, {row['local_id'] for row in w.settings[jobs.BINDINGS]})
+        self.assertTrue(any(queue and queue[0]['bindings'] for queue, _ in observed))
+        self.assertTrue(any(queue and queue[0]['membership'] for queue, _ in observed))
+        self.assertFalse(any(tickets for queue, tickets in observed if queue))
+        acks = {ticket.domain: ticket for ticket in native_ack.pending_acks(repo)}
+        self.assertEqual(set(acks), {'registration', 'playlist'})
+        self.assertEqual(set(observed[-1][1]), set(acks.values()))
+        root = w.tag_controller._write_root(w.lib)
+        registration = root/('registration-'+acks['registration'].operation_id)
+        playlist = root/('playlist-'+acks['playlist'].operation_id)
+        self.assertTrue((registration/'before.db').exists())
+        self.assertTrue((playlist/'after.db').exists())
+        with mock.patch.object(native_retirement, 'retire_prepared', side_effect=OSError('interrupted')):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                rekordbox_playlist_store.retire_native_ack(repo, acks['playlist'])
+        self.assertEqual(len(native_ack.pending_acks(repo)), 2)
+        rekordbox_registration_store.retire_native_ack(repo, acks['registration'])
+        self.assertFalse(registration.exists())
+        self.assertTrue(playlist.exists())
+        rekordbox_playlist_store.retire_native_ack(repo, acks['playlist'])
+        self.assertFalse(playlist.exists())
+        self.assertFalse(native_ack.pending_acks(repo))
+        self.assertEqual({p: p.read_bytes() for p in audio}, audio)
+
     def test_native_drop_registers_before_membership_preserving_order_and_stable_logical_ids(self):
         tracks=self.admit();audio={t.path:t.path.read_bytes() for t in tracks}
         self.controller.schedule();self.wait(lambda:not self.controller.pending and not self.window.tag_controller.owned)

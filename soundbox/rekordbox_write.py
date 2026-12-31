@@ -88,6 +88,15 @@ def _regular(path: Path) -> None:
         raise WriteProofError(f"Not a private regular workspace file: {path.name}")
 
 
+def _evidence_present(path: Path) -> bool:
+    """An inaccessible recovery file cannot be treated as absent."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _inactive_journal_proof(database: Path) -> dict | None:
     """Identify an inactive SQLite journal without changing or deleting it.
 
@@ -97,7 +106,7 @@ def _inactive_journal_proof(database: Path) -> dict | None:
     Only a verified recovery caller may publish this proof in its receipt.
     """
     journal = database.with_name(database.name + '-journal')
-    if not journal.exists():
+    if not _evidence_present(journal):
         return None
     _regular(journal)
     def identity():
@@ -117,16 +126,27 @@ def _inactive_journal_proof(database: Path) -> dict | None:
     return {'identity': before, 'sha256': sha.hexdigest()}
 
 
+def current_path(root: Path, current: str, legacy: str) -> Path:
+    """Read-only fallback for receipts that predate transaction retirement."""
+    path = root / current
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return root / legacy
+    return path
+
+
 def _owned_inactive_journal(database: Path, recovery_root: Path, library_id: str) -> bool:
     """A shared-domain receipt may recognize only the exact inactive leftover."""
     try:
-        receipt = recovery_root / 'last-result.json'
+        receipt = current_path(recovery_root, 'current-result.json', 'last-result.json')
         _regular(receipt)
         record = json.loads(receipt.read_bytes())
         info = database.stat()
         return (record.get('format') in ('soundbox-native-cues-v1', 'soundbox-native-grid-v1', 'soundbox-native-playlists-v1',
                                        'soundbox-native-registration-v1','soundbox-native-removal-v1',
                                        'soundbox-native-media-locator-v1', 'soundbox-native-tag-definitions-v1',
+                                       'soundbox-native-tag-definition-rename-v1', 'soundbox-native-tag-order-v1',
                                        'soundbox-native-tag-definition-delete-v1', 'soundbox-native-tag-repair-v1',
                                        'soundbox-native-metadata-v1', 'soundbox-native-metadata-batch-v1', 'soundbox-native-album-pilot-v1',
                                        'soundbox-native-genre-pilot-v1', 'soundbox-native-label-pilot-v1',
@@ -154,7 +174,7 @@ def _directory(path: Path) -> None:
 
 def _guard_grid_recovery(root: Path, journal: Path) -> None:
     payloads = root / 'grid-transaction'
-    if (payloads.exists() or payloads.is_symlink()) and not journal.exists():
+    if _evidence_present(payloads) and not _evidence_present(journal):
         raise RecoveryRequired('Grid recovery must retire before another library edit')
 
 

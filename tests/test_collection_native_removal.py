@@ -2,6 +2,7 @@
 from copy import deepcopy
 from contextlib import contextmanager,ExitStack
 import builtins
+import errno
 import hashlib
 import io
 import json
@@ -14,6 +15,9 @@ from unittest import mock
 
 from soundbox import rekordbox_removal_store as store,rekordbox_removal_plan as planner,rekordbox_db
 from soundbox.library import Library,Track
+from soundbox.native_ack import pending_acks
+from soundbox.state_repository import StateRepository
+from soundbox import source_truth
 from soundbox.rekordbox_write import _connect,ConflictError,RecoveryRequired
 from tests import test_removal_store as fixtures
 
@@ -79,6 +83,191 @@ class NativeOnlyRemoval(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT TrackNo FROM djmdSongPlaylist WHERE ContentID='9'").fetchone(),(7,))
             self.assertEqual(conn.execute("SELECT TrackNo FROM djmdSongHistory WHERE ContentID='9'").fetchone(),(7,))
         finally:conn.close()
+
+    def _confirmed(self):
+        review = self.prepare()
+        repo = StateRepository(self.writer.data_root/'library.json')
+        job = dict(folder=review['folder'], sha256=review['sha256'],
+                   selection_sha256=store.confirmation(review['plan']), source=str(self.writer.database),
+                   library_id='123', ids=[self.entry['id']], error='', native_only=True)
+        repo.save({'settings': {'graveyard_delete_intent': job}})
+        return review, repo, job
+
+    def _acknowledge(self, repo, job, ticket):
+        scope = dict(source=job['source'], kind='rekordbox-db', library_id=job['library_id'])
+        settings = {source_truth.CURATION: {'active': {'scope': scope, 'pins': {}}}}
+        repo.save({'settings': settings, 'hidden_tracks': {job['ids'][0]: ''}}, native_acks=(ticket,))
+
+    def test_current_removal_pair_waits_for_verified_durable_ack_then_retires(self):
+        self.deny_file_disposal()
+        before = self.untouched()
+        with self.forbid_asset_io():
+            review, repo, job = self._confirmed()
+            folder = Path(job['folder'])
+            self.writer.apply(job['folder'], job['sha256'], job['selection_sha256'], intent=job)
+            fresh = store.RemovalStore(self.case.authority, self.writer.data_root)
+            result = fresh.verify_removed(job['folder'], job['sha256'], job['selection_sha256'])
+            ticket = fresh.acknowledgement(job, result)
+            self.assertIsNotNone(ticket)
+            self.assertFalse(pending_acks(repo))
+            self.assertTrue((folder/'before.db').is_file())
+            self._acknowledge(repo, job, ticket)
+            self.assertTrue((folder/'after.db').is_file())
+            repo = StateRepository(repo.path)
+            self.assertEqual(pending_acks(repo), (ticket,))
+            store.retire_native_ack(repo, ticket)
+            self.assertFalse(folder.exists())
+            self.assertFalse(pending_acks(repo))
+            with self.assertRaises(RecoveryRequired):
+                self.writer.apply(job['folder'], job['sha256'], job['selection_sha256'], intent=job)
+        self.assertEqual(self.untouched(), before)
+
+    def test_verified_collection_readback_and_host_save_preserve_proof_across_retry(self):
+        from dataclasses import replace
+        from desktop.removal import KEY, RemovalController
+
+        self.deny_file_disposal()
+        before = self.untouched()
+        review, repo, job = self._confirmed()
+        folder = Path(job['folder'])
+        library = Library({}, [], self.writer.database, source_kind='rekordbox-db', source_library_id='123')
+        window = SimpleNamespace(settings={KEY: job}, lib=library, hidden=set(), hidden_dates={},
+                                 player_bar=SimpleNamespace(current_track=lambda: None))
+        controller = SimpleNamespace(factory=None, window=window, closing=True,
+                                     _set_phase=lambda message: None, _clear_phase=lambda: None,
+                                     schedule=lambda: None, _fail=mock.Mock())
+        controller._retains = lambda current: RemovalController._retains(controller, current)
+        self.writer.apply(job['folder'], job['sha256'], job['selection_sha256'], intent=job)
+        result = RemovalController._collection_readback(
+            self.writer, review['plan'], job, lambda _: library, self.writer.data_root, repo.area, library)
+        verified = RemovalController._with_ack(controller, self.writer, job, result)
+        ticket, = verified['native_acks']
+        window._save_verified_state = mock.Mock(return_value=False)
+        RemovalController.acknowledge(controller, job, verified)
+        window._save_verified_state.assert_called_once_with(library, native_acks=(ticket,))
+        self.assertEqual(window.settings[KEY], job)
+        self.assertFalse(pending_acks(repo))
+        self.assertTrue((folder/'before.db').exists())
+
+        def save(fresh, *, native_acks):
+            self.assertIs(fresh, library)
+            self.assertNotIn(KEY, window.settings)
+            self.assertEqual(window.hidden, set(job['ids']))
+            window.settings[source_truth.CURATION] = {'active': {'scope': source_truth.scope(fresh), 'pins': {}}}
+            repo.save({'settings': window.settings, 'hidden_tracks': window.hidden_dates}, native_acks=native_acks)
+            return True
+
+        window._save_verified_state = save
+        RemovalController.acknowledge(controller, job, verified)
+        repo = StateRepository(repo.path)
+        self.assertEqual(pending_acks(repo), (ticket,))
+        with self.assertRaises(RecoveryRequired):
+            store.retire_native_ack(repo, replace(ticket, queue_id='rolled-back'))
+        self.assertTrue((folder/'before.db').exists())
+        self.assertEqual(pending_acks(repo), (ticket,))
+        store.retire_native_ack(repo, ticket)
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.untouched(), before)
+
+    def test_substituted_removal_snapshot_preserves_the_entire_recovery_set(self):
+        self.deny_file_disposal()
+        review, repo, job = self._confirmed()
+        self.apply(review)
+        result = self.writer.verify_removed(job['folder'], job['sha256'], job['selection_sha256'])
+        ticket = self.writer.acknowledgement(job, result)
+        self._acknowledge(repo, job, ticket)
+        folder = Path(job['folder'])
+        backup = folder/'before.db'
+        original = backup.rename(folder.parent/'retained')
+        backup.write_bytes(original.read_bytes())
+        before = {p: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()}
+        with self.assertRaises(RecoveryRequired):
+            store.retire_native_ack(repo, ticket)
+        self.assertEqual(pending_acks(repo), (ticket,))
+        self.assertEqual({p: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()}, before)
+
+    def test_rollback_replacement_requires_durable_successor_and_fresh_before_state(self):
+        self.deny_file_disposal()
+        before = self.untouched()
+        review, repo, job = self._confirmed()
+        for _ in range(2):
+            def interrupt(phase):
+                if phase == 'sql':
+                    raise RuntimeError('interrupted before commit')
+
+            with mock.patch.object(store, '_fault', interrupt), self.assertRaisesRegex(RuntimeError, 'before commit'):
+                self.apply(review)
+            self.writer.recover()
+            ticket = self.writer.acknowledgement(job, renewed=True)
+            self.assertEqual(ticket.queue_id, 'rolled-back')
+            previous = Path(job['folder'])
+            self.assertTrue((previous/'before.db').is_file())
+            self.assertFalse(pending_acks(repo))
+            review = self.prepare()
+            job = {**job, 'folder': review['folder'], 'sha256': review['sha256'],
+                   'selection_sha256': store.confirmation(review['plan'])}
+            repo.save({'settings': {'graveyard_delete_intent': job}}, native_acks=(ticket,))
+            store.retire_native_ack(repo, ticket)
+            self.assertFalse(previous.exists())
+            self.assertFalse(pending_acks(repo))
+            self.assertTrue((Path(job['folder'])/'after.db').is_file())
+        self.assertEqual(self.untouched(), before)
+
+    def test_unresolved_review_does_not_issue_a_rollback_ticket(self):
+        self.deny_file_disposal()
+        review, repo, job = self._confirmed()
+        folder = Path(job['folder'])
+        before = {p: p.read_bytes() for p in folder.iterdir()}
+        with self.assertRaises(RecoveryRequired):
+            self.writer.acknowledgement(job, renewed=True)
+        self.assertFalse(pending_acks(repo))
+        self.assertEqual({p: p.read_bytes() for p in folder.iterdir()}, before)
+
+    def test_historical_review_cannot_be_adopted_as_new_disposable_recovery(self):
+        self.deny_file_disposal()
+        review = self.prepare()
+        folder = Path(review['folder'])
+        review['plan'].pop('archive_format', None)
+        (folder/'plan.json').write_bytes(store._json(review['plan']))
+        review['sha256'] = store._sha(folder/'plan.json')
+        before = {p: p.read_bytes() for p in folder.iterdir()}
+        with self.assertRaises(RecoveryRequired):
+            self.writer.discard_unstarted(folder, review['sha256'])
+        self.assertEqual({p: p.read_bytes() for p in folder.iterdir()}, before)
+        with self.assertRaises(RecoveryRequired):
+            self.apply(review)
+        self.assertEqual({p: p.read_bytes() for p in folder.iterdir()}, before)
+
+    def test_unreadable_recovery_markers_and_wal_are_not_missing_files(self):
+        root = self.writer.data_root
+        resource = {'path': str(root/'generated-resource')}
+        plan = dict(operation_id='generated', recovery_parents={resource['path']: store._entity(root.stat())})
+        marker, _ = self.writer._resource_restore_names(root, resource, plan)
+        probes = (
+            (self.writer.database.with_name('master.db-wal'), self.writer._wal_epoch),
+            (root/'xml-recovery.json', lambda: self.writer._xml_marker(root, plan)),
+            (marker, lambda: self.writer._resource_restore_view(root, resource, plan)),
+        )
+        for target, probe in probes:
+            with self.subTest(target=target.name):
+                self.assertIsNone(probe())
+                failed = False
+
+                def inject_once(original):
+                    def check(path, **kwargs):
+                        nonlocal failed
+                        if path == target and not failed:
+                            failed = True
+                            raise OSError(errno.EIO, 'unreadable removal evidence')
+                        return original(path, **kwargs)
+                    return check
+
+                with (mock.patch.object(os, 'stat', inject_once(os.stat)),
+                      mock.patch.object(os, 'lstat', inject_once(os.lstat)),
+                      self.assertRaisesRegex(OSError, 'unreadable removal evidence')):
+                    probe()
+                self.assertTrue(failed)
+                self.assertIsNone(probe())
 
     def test_native_only_uses_the_identical_accepted_native_plan_as_disposal(self):
         build=store.planner.build

@@ -20,6 +20,9 @@ from uuid import UUID, uuid4
 from typing import TYPE_CHECKING
 from xml.etree import ElementTree as ET
 
+from .native_baseline import check_record_size
+from .native_retirement import _present, require_not_retiring
+from .native_edit_ack import completion_path, publish_completion, require_intent
 from .rekordbox_cue_store import CueWriteAuthority, PilotCueStore
 from .rekordbox_tags import NATIVE_VERSION, _file_sha, _installed_version, _schema
 from .rekordbox_write import (
@@ -563,11 +566,12 @@ class TagDefinitionStore:
     record_format = FORMAT
     receipt_directory = 'tag-definition-receipts'
 
-    def __init__(self, authority: TagDefinitionAuthority | TagDeletionAuthority | TagOrderAuthority | TagRenameAuthority, recovery_root: Path):
+    def __init__(self, authority: TagDefinitionAuthority | TagDeletionAuthority | TagOrderAuthority | TagRenameAuthority, recovery_root: Path, *, repository=None):
         if type(authority) is not self.authority_type:
             raise WriteProofError('This tag-definition operation needs its own authority')
         self.authority = authority
         self.database = Path(authority.database)
+        self.repository = repository
         self.root = Path(recovery_root).absolute()
         self.journal = self.root / 'transaction.json'
         info = self.database.stat()
@@ -666,18 +670,18 @@ class TagDefinitionStore:
 
         Guard calls still validate record bytes and the backup's fresh identity/
         digest proof. Only this pure immutable reconstruction may be reused.
-        Completed operation receipts intentionally survive baseline rotation.
         """
         sha = record['baseline_sha256']
-        self.lease._verify_backup(sha)
+        database = self.lease._verify_backup(record)
         key = sha, _digest(record)
         if key == self._verified_before_key:
             return
-        before = self.lease._baseline_identity()
+        from .native_media import epoch
+        before = epoch(database.lstat())
         with tempfile.TemporaryDirectory(prefix='soundbox-tag-definition-before-') as td:
             captured = Path(td).resolve() / 'baseline.db'
-            copy_state(self.root / 'baseline.db', captured)
-            if _file_sha(captured) != sha or self.lease._baseline_identity() != before:
+            copy_state(database, captured)
+            if _file_sha(captured) != sha or epoch(database.lstat()) != before:
                 raise RecoveryRequired('Tag-definition baseline changed during semantic capture')
             conn = _connect_copy(captured, readonly=True)
             try:
@@ -693,6 +697,15 @@ class TagDefinitionStore:
     def _receipt_path(self, operation_id):
         if not _operation_id(operation_id):
             raise WriteProofError('Invalid tag-definition operation receipt')
+        current = completion_path(self.root, operation_id)
+        require_not_retiring(current.parent)
+        try:
+            current.parent.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            _regular(current)
+            return current
         folder = self.root / self.receipt_directory
         if folder.is_symlink() or folder != folder.resolve():
             raise RecoveryRequired('Tag-definition receipt directory redirects')
@@ -705,7 +718,7 @@ class TagDefinitionStore:
         return path
 
     def _recover(self, conn):
-        if not self.journal.exists():
+        if not _present(self.journal):
             return None
         record = self._record()
         conn.execute('BEGIN IMMEDIATE')
@@ -719,9 +732,18 @@ class TagDefinitionStore:
             else:
                 raise RecoveryRequired('Unexpected tag-definition state; recovery evidence preserved')
             receipt = {**record, 'outcome': outcome, 'inactive_sqlite_journal': _inactive_journal_proof(self.database)}
-            if outcome == 'committed':
-                atomic_bytes(self._receipt_path(record['operation_id']), _json(receipt))
-            atomic_bytes(self.root / 'last-result.json', _json(receipt))
+            publish_completion(self.root, receipt)
+            if outcome == 'committed' and 'baseline_id' not in record:
+                # Recovery may resume after a legacy receipt was already published.
+                path = self._receipt_path(record['operation_id'])
+                try:
+                    _regular(path)
+                except FileNotFoundError:
+                    atomic_bytes(path, _json(receipt))
+                else:
+                    if path.read_bytes() != _json(receipt):
+                        raise RecoveryRequired('Conflicting legacy tag evidence is preserved')
+            atomic_bytes(self.root / 'current-result.json', _json(receipt))
             self.journal.unlink();sync_dir(self.root)
             conn.commit()
             return outcome
@@ -785,7 +807,7 @@ class TagDefinitionStore:
             if expected_state is not None:
                 # A source pilot may not recover/replay a different operation
                 # before proving its complete approved BEFORE under this lease.
-                if self.journal.exists() or self.journal.is_symlink():
+                if _present(self.journal):
                     raise RecoveryRequired('Reviewed tag operation requires inactive source recovery')
                 if self._receipt_path(request['operation_id']).exists():
                     raise RecoveryRequired('Reviewed tag operation already has a receipt; inspect before replay')
@@ -809,21 +831,21 @@ class TagDefinitionStore:
                 dependencies = captured[3] if len(captured) == 4 else None
                 self._identity_available(conn, request)
                 changes = self._plan(request, category, siblings, counter, protocol, dependencies)
-                # Cue infrastructure may retain an older protective baseline
-                # across edits. This domain independently proves each exact
-                # BEFORE snapshot, so every new operation needs fresh bytes.
-                self.lease._last_counter = None
-                self.lease._backup(counter['int_1'])
+                require_intent(self.root, self.database, self.authority.library_id, 'tag_definition',
+                               request, repository=self.repository)
                 record = dict(format=self.record_format, source=str(self.database), library_id=self.authority.library_id,
                     schema_sha256=self.authority.schema_sha256, application_version=self.authority.application_version,
                     source_file_id=list(self.file_id), protocol=asdict(protocol), operation_id=request['operation_id'],
-                    baseline_sha256=self.lease._backup_sha, request=request, category=category,
+                    request=request, category=category,
                     siblings=siblings, counter=counter, changes=changes,
                     before_revision=_revision(category, siblings, counter, dependencies),
                     after_revision=_revision(category, self._after_siblings(siblings, changes), changes[-1]['after'],
                                              self._after_dependencies(dependencies, changes)))
                 if dependencies is not None:
                     record['dependencies'] = dependencies
+                check_record_size(record, _MAX_RECORD_BYTES)
+                self.lease._backup(counter['int_1'], intent=[self.record_format, request])
+                record.update(self.lease._baseline)
                 payload = _json(record)
                 if len(payload) > _MAX_RECORD_BYTES:raise WriteProofError('Tag-definition transaction exceeds its record bound')
                 atomic_bytes(self.journal, payload);_fault('journal-ready');self.lease._guard()
@@ -836,7 +858,6 @@ class TagDefinitionStore:
                 conn = self.lease._connect()
                 if self._recover(conn) != 'committed':
                     raise RecoveryRequired('Tag-definition commit could not be independently verified')
-                self.lease._last_counter = changes[-1]['after']['int_1']
                 return deepcopy(row)
             except BaseException:
                 if conn is not None:conn.rollback()

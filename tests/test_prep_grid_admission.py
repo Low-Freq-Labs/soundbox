@@ -495,6 +495,13 @@ class PrepGridAdmission(unittest.TestCase):
         def restore_after_observe(value):
             observed = original(value)
             calls.append(True)
+            with self.assertRaisesRegex(ValueError, 'pending native edits'):
+                backup.restore_backup(self.repository.path.parent, replacement)
+            self.assertEqual(self.canonical(), self.jobs)
+            # A separate canonical writer completes the head before a valid restore.
+            other = StateRepository(self.repository.path)
+            other.load()
+            other.save({'settings': {prep_edits.KEY: [self.jobs[1]]}})
             backup.restore_backup(self.repository.path.parent, replacement)
             self.repository.load()
             return observed

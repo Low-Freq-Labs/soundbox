@@ -80,7 +80,7 @@ class Window(QWidget):
         self.saved.append(deepcopy(self.settings))
         return self.save_ok
 
-    def _commit_tag_state(self, replacements, removals, committed, failed, *, current, expected_queues=None):
+    def _commit_tag_state(self, replacements, removals, committed, failed, *, current, expected_queues=None, native_acks=()):
         # Controller unit fixture delivers a sparse durable ACK immediately.
         # Actual held StateRepository workers are covered in source-admission tests.
         if not current():failed(OSError('The source changed'));return True
@@ -88,7 +88,8 @@ class Window(QWidget):
         for (root,key),value in replacements.items():
             assert root=='settings'
             self.settings[key]=deepcopy(value)
-        if not self._save_state():
+        options = {'native_acks': native_acks} if native_acks else {}
+        if not self._save_state(**options):
             self.settings=previous;failed(OSError('No space for pending intention'));return True
         committed();return True
 

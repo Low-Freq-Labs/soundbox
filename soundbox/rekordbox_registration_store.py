@@ -17,19 +17,20 @@ import secrets
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from . import native_registration_plan as planner
+from . import native_registration_plan as planner, native_retirement
 from .native_media import MediaIdentity, capture_media,epoch as media_epoch
 from .native_paths import AliasProof, capture_aliases
 from .rekordbox_cue_store import CueWriteAuthority,PilotCueStore
 from .rekordbox_tags import NATIVE_VERSION,_schema
 from .rekordbox_write import (ConflictError,RecoveryRequired,WriteProofError,_connect,_digest,_identity,
-    _inactive_journal_proof,_integrity,_json,_quote,_regular,encrypted_backup)
+    _evidence_present,_inactive_journal_proof,_integrity,_json,_quote,_regular,encrypted_backup)
 from .rekordbox_playlist_store import _sha
 from .state_io import atomic_bytes,copy_state,sync_dir
 from .native_transaction import hash_evidence
 
 FORMAT='soundbox-native-registration-v1'
 AUTHORITY_FORMAT='soundbox-registration-authority-v1'
+ARCHIVE_FORMAT = 'soundbox-registration-archive-v1'
 PAYLOADS=('before.db','after.db','before.xml','after.xml')
 
 
@@ -64,7 +65,7 @@ def load_authority(path,source,library_id):
         authority=RegistrationAuthority(**data)
         if authority.database!=str(source) or authority.library_id!=library_id:return None
         # Full-pair retention belongs to explicitly constructed acceptance
-        # stores. Desktop edits rotate even with an old pilot permission file.
+        # stores. Desktop imports retire temporary pairs only after acknowledgement.
         return replace(authority,retain_full_backups=False) if authority.retain_full_backups else authority
     except (OSError,TypeError,ValueError,KeyError,WriteProofError):return None
 
@@ -216,9 +217,12 @@ class RegistrationStore:
         self.lease._guard()
         receipt={**record,'outcome':outcome,'inactive_sqlite_journal':_inactive_journal_proof(self.database)}
         archive=self.root/record['archive'];atomic_bytes(archive/'result.json',_json(receipt))
-        atomic_bytes(self.root/'last-result.json',_json(receipt));_fault('receipt-ready')
+        current = {key: receipt[key] for key in ('format', 'source', 'library_id', 'source_file_id',
+                                                 'outcome', 'inactive_sqlite_journal')}
+        current['operation_id'] = record['request']['operation_id']
+        atomic_bytes(self.root/'current-result.json', _json(current))
+        _fault('receipt-ready')
         self.journal.unlink();sync_dir(self.root);_fault('journal-retired')
-        if outcome=='committed':self._rotate(archive)
         return outcome
 
     def recover(self):
@@ -307,11 +311,11 @@ class RegistrationStore:
         with self.lease._lock():
             self._recover_locked();self.lease._guard()
             archive=self.root/('registration-'+request['operation_id'])
-            if archive.exists() or archive.is_symlink():
+            if _evidence_present(archive):
                 _regular(archive/'operation.json');record=json.loads((archive/'operation.json').read_bytes())
                 if _digest(record['request'])!=_digest(request):raise RecoveryRequired('Registration retry identity changed')
                 result=archive/'result.json'
-                if result.exists():
+                if _evidence_present(result):
                     _regular(result);receipt=json.loads(result.read_bytes())
                     if {k:receipt.get(k) for k in record}!=record:raise RecoveryRequired('Registration retry receipt differs')
                     if receipt.get('outcome')=='committed':
@@ -327,15 +331,15 @@ class RegistrationStore:
         with self.lease._lock():
             self._recover_locked();self.lease._guard()
             archive=self.root/('registration-'+request['operation_id'])
-            if not archive.exists() and not archive.is_symlink():return []
+            if not _evidence_present(archive):return []
             _regular(archive/'operation.json');record=json.loads((archive/'operation.json').read_bytes())
             if _digest(record['request'])!=_digest(request):raise RecoveryRequired('Registration cancellation identity changed')
             result=archive/'result.json'
-            if result.exists():
+            if _evidence_present(result):
                 _regular(result);receipt=json.loads(result.read_bytes())
                 if {k:receipt.get(k) for k in record}!=record:raise RecoveryRequired('Registration cancellation receipt differs')
                 if receipt.get('outcome')=='committed':
-                    self._rotate(archive);return self._bindings_current(record['bindings'])
+                    return self._bindings_current(record['bindings'])
                 if receipt.get('outcome')=='rolled-back':return []
                 raise RecoveryRequired('Unknown registration cancellation outcome')
             self._validate_record(record)
@@ -353,18 +357,19 @@ class RegistrationStore:
     def apply(self,request):
         request=json.loads(_json(request));self._scope(request)
         with self.lease._lock():
-            self._recover_locked();self._resume_retirement();self._guard_xml()
+            self._recover_locked();self._guard_xml()
+            self._require_pending(request)
             archive=self.root/('registration-'+request['operation_id'])
             record=None
-            if archive.exists() or archive.is_symlink():
+            if _evidence_present(archive):
                 _regular(archive/'operation.json');record=json.loads((archive/'operation.json').read_bytes())
                 if _digest(record['request'])!=_digest(request):raise RecoveryRequired('Registration operation identity was reused')
                 result=archive/'result.json'
-                if result.exists():
+                if _evidence_present(result):
                     _regular(result);receipt=json.loads(result.read_bytes())
                     if {k:receipt.get(k) for k in record}!=record:raise RecoveryRequired('Registration receipt identity differs')
                     if receipt.get('outcome')!='committed':raise ConflictError('Refresh captured media and renew the rolled-back registration intent')
-                    self._rotate(archive);return self._bindings_current(record['bindings'])
+                    return self._bindings_current(record['bindings'])
                 # A crash after staging but before journal publication can only
                 # resume after complete evidence validation and exact live BEFORE.
                 self._validate_record(record)
@@ -376,7 +381,11 @@ class RegistrationStore:
                     try:plan=self._plan(conn,request)
                     finally:conn.close()
                     if not plan['changes']:return self._bindings_current(plan['bindings'])
-                    archive.mkdir(mode=0o700);copy_state(snapshot,archive/'before.db')
+                    if self.authority.retain_full_backups:
+                        archive.mkdir(mode=0o700)
+                    else:
+                        native_retirement.create_archive(archive, request['operation_id'])
+                    copy_state(snapshot,archive/'before.db')
                     atomic_bytes(archive/'before.xml',xml_bytes);atomic_bytes(archive/'after.xml',xml_bytes)
                     with tempfile.TemporaryDirectory(prefix='soundbox-registration-stage-') as tmp:
                         after=Path(tmp).resolve()/'after.db';shutil.copyfile(snapshot,after);conn=_connect(after)
@@ -389,9 +398,14 @@ class RegistrationStore:
                 record=dict(format=FORMAT,source=str(self.database),source_file_id=[s.st_dev,s.st_ino],library_id=a.library_id,
                     schema_sha256=a.schema_sha256,application_version=a.application_version,archive=archive.name,request=request,
                     **plan,retain_full_backups=a.retain_full_backups,
-                    retention_predecessor_sha256=_sha(self.root/'registration-latest.json') if (self.root/'registration-latest.json').exists() else None,
                     payload_sha256=dict(zip(PAYLOADS,hash_evidence((archive/n for n in PAYLOADS),_sha),strict=True)))
+                if not a.retain_full_backups:
+                    record['archive_format'] = ARCHIVE_FORMAT
                 atomic_bytes(archive/'operation.json',_json(record));sync_dir(archive);sync_dir(self.root);_fault('payload-ready')
+            if record.get('retain_full_backups') is not True:
+                if record.get('archive_format') != ARCHIVE_FORMAT:
+                    raise RecoveryRequired('Unresolved historical registration requires reconciliation')
+                native_retirement.require_unsealed(archive, request['operation_id'])
             conn=self.lease._connect()
             try:
                 conn.execute('BEGIN IMMEDIATE');self.lease._guard();first,final=_affected(record['changes'])
@@ -400,6 +414,7 @@ class RegistrationStore:
                 if any(planner.encoded_row(conn,'djmdContent',g['id'])!=g['row'] for g in record['guards']):
                     raise ConflictError('An existing native path changed before reuse')
                 self._media_current(request)
+                self._require_pending(request)
                 atomic_bytes(self.journal,_json(record));_fault('journal-ready')
                 self._apply_sql(conn,record['changes'])
                 if not _matches(conn,final):raise WriteProofError('Registration live readback differs')
@@ -414,7 +429,7 @@ class RegistrationStore:
 
     def _retention(self):
         path=self.root/'registration-latest.json'
-        if not path.exists() and not path.is_symlink():return None
+        if not _evidence_present(path):return None
         _regular(path);r=json.loads(path.read_bytes());a=self.authority
         if (set(r)!={'format','source','library_id','schema_sha256','application_version','current','retiring'}
                 or r.get('format')!='soundbox-registration-retention-v1' or r.get('source')!=str(self.database)
@@ -436,43 +451,120 @@ class RegistrationStore:
             raise RecoveryRequired('Registration retention lacks a committed receipt')
         return archive,record
 
-    def _resume_retirement(self):
-        if self.authority.retain_full_backups:return
-        pointer=self._retention()
-        if not pointer:return
-        self._receipt(pointer['current']);entry=pointer.get('retiring')
-        if entry is None:return
-        if entry==pointer['current']:raise RecoveryRequired('Latest registration backup cannot retire itself')
-        if self.journal.exists():raise RecoveryRequired('Resolve registration before retiring backups')
-        archive,record=self._receipt(entry)
-        if record.get('retain_full_backups') is not False:raise RecoveryRequired('Native acceptance backups are protected')
-        marker=archive/'retired.json';expected=dict(format='soundbox-retired-registration-payloads-v1',
-            operation_sha256=entry['operation_sha256'],payload_sha256={n:record['payload_sha256'][n] for n in ('before.db','after.db')})
-        if marker.exists() or marker.is_symlink():
-            _regular(marker)
-            if json.loads(marker.read_bytes())!=expected:raise RecoveryRequired('Unknown retired registration evidence')
-        else:
-            for name,digest in expected['payload_sha256'].items():
-                if _sha(archive/name)!=digest:raise RecoveryRequired('Registration backup changed before retirement')
-            atomic_bytes(marker,_json(expected))
-        for name,digest in expected['payload_sha256'].items():
-            path=archive/name
-            if not path.exists() and not path.is_symlink():continue
-            if _sha(path)!=digest:raise RecoveryRequired('Registration backup changed during retirement')
-            path.unlink()
-        sync_dir(archive);atomic_bytes(self.root/'registration-latest.json',_json({**pointer,'retiring':None}))
+    def _require_pending(self, request):
+        # Old pointers are evidence, never a source of disposal authority.
+        pointer = self._retention()
+        if pointer:
+            self._receipt(pointer['current'])
+            if pointer['retiring'] == pointer['current']:
+                raise RecoveryRequired('Latest registration backup cannot retire itself')
+            if pointer['retiring'] is not None:
+                self._receipt(pointer['retiring'])
+        if self.root.parent.name != 'tag-writes' or self.root.parent.parent.name != 'rekordbox_recovery':
+            return
+        from .native_ack import pending_document
+        from .shared_imports import KEY, validate
+        jobs = pending_document(self.root.parents[2])['settings'].get(KEY, [])
+        validate(jobs)
+        if not jobs or _json(jobs[0]['request']) != _json(request):
+            raise RecoveryRequired('Registration needs the exact durable import queue head')
 
-    def _rotate(self,archive):
-        if self.authority.retain_full_backups:return
-        prior=self._retention();entry=dict(archive=archive.name,operation_sha256=_sha(archive/'operation.json'))
-        _,record=self._receipt(entry)
-        if record.get('retain_full_backups') is not False or (archive/'retired.json').exists():return
-        if prior and prior['current']==entry:self._resume_retirement();return
-        previous_hash=_sha(self.root/'registration-latest.json') if prior else None
-        if record['retention_predecessor_sha256']!=previous_hash:return
-        a=self.authority;pointer=dict(format='soundbox-registration-retention-v1',source=str(self.database),library_id=a.library_id,
-            schema_sha256=a.schema_sha256,application_version=a.application_version,current=entry,retiring=prior['current'] if prior else None)
-        atomic_bytes(self.root/'registration-latest.json',_json(pointer));self._resume_retirement()
+    def acknowledgement(self, request, *, renewed=False, cancelled=False):
+        """Prepare the ticket alongside durable bindings or an explicit replacement intention."""
+        from .native_ack import NativeAck
+        self._scope(request)
+        operation = request['operation_id']
+        archive = self.root / ('registration-' + operation)
+        with self.lease._lock():
+            if _evidence_present(self.journal):
+                raise RecoveryRequired('Resolve native recovery before acknowledging an import')
+            native_retirement.require_not_retiring(archive)
+            if not _evidence_present(archive):
+                return None  # Exact path reuse can finish without a registration write.
+            self._require_pending(request)
+            _regular(archive / 'operation.json')
+            record = json.loads((archive / 'operation.json').read_bytes())
+            if (_json(record.get('request')) != _json(request) or record['archive'] != archive.name
+                    or record['source_file_id'] != list(self.file_id)
+                    or record['format'] != FORMAT or record['source'] != str(self.database)
+                    or record['library_id'] != self.authority.library_id
+                    or record['schema_sha256'] != self.authority.schema_sha256
+                    or record['application_version'] != self.authority.application_version
+                    or set(record['payload_sha256']) != set(PAYLOADS)):
+                raise RecoveryRequired('Registration operation differs from its acknowledgement')
+            if record.get('retain_full_backups') is not False or record.get('archive_format') != ARCHIVE_FORMAT:
+                return None
+            result = archive / 'result.json'
+            try:
+                _regular(result)
+            except FileNotFoundError:
+                if renewed:
+                    return None  # Unresolved preparation. No authority to retire it.
+                raise
+            receipt = json.loads(result.read_bytes())
+            rolled_back = renewed or (cancelled and receipt.get('outcome') == 'rolled-back')
+            outcome = 'rolled-back' if rolled_back else 'committed'
+            if receipt.get('outcome') != outcome or any(receipt.get(k) != v for k, v in record.items()):
+                raise RecoveryRequired('Registration receipt differs from the expected outcome')
+            if rolled_back:
+                # Only new rows must be absent. Reused songs remain and another
+                # writer turn may already have advanced the shared counter.
+                self._validate_record(record)
+                first, _ = _affected(record['changes'])
+                inserted = {key: row for key, row in first.items() if key[0] == 'djmdContent'}
+                conn = self.lease._connect()
+                try:
+                    conn.execute('PRAGMA query_only=ON')
+                    conn.execute('BEGIN')
+                    if not inserted or not _matches(conn, inserted):
+                        raise RecoveryRequired('Current registration rows contradict the rollback')
+                finally:
+                    conn.close()
+                self.lease._guard()
+            digest = _digest(receipt)
+            seal = native_retirement.seal_archive(archive, operation, {
+                **record['payload_sha256'], 'operation.json': _digest(record), 'result.json': digest})
+            if seal is None:
+                raise RecoveryRequired('Registration lacks its archive ownership proof')
+            return NativeAck('registration', str(self.database), self.authority.library_id, operation,
+                             digest, archive_seal=seal, source_file_id=self.file_id)
+
+
+def retire_native_ack(repository, ack):
+    from .native_ack import checked_root, registration_bindings, retire_ack
+    from .rekordbox_analysis_store import shared_root
+    if ack.domain != 'registration' or not ack.archive_seal:
+        raise RecoveryRequired('Invalid registration acknowledgement')
+    planner._uuid(ack.operation_id)
+    root = shared_root(checked_root(repository), ack.source, ack.library_id)
+    archive = root / ('registration-' + ack.operation_id)
+    with native_retirement.retirement_lease(root, ack) as owner:
+        pointer = root / 'registration-latest.json'
+        if _evidence_present(pointer):
+            _regular(pointer)
+            prior = json.loads(pointer.read_bytes())
+            if any(row is not None and row['archive'] == archive.name
+                   for row in (prior['current'], prior['retiring'])):
+                raise RecoveryRequired('Registration archive is historical evidence')
+        prepared = native_retirement.prepare_retirement(archive, ack.operation_id,
+            ack.archive_seal, receipt_sha256=ack.receipt_sha256)
+        required = []
+        if prepared is not None and 'result.json' in prepared.epochs:
+            receipt = json.loads((archive / 'result.json').read_bytes())
+            if _digest(receipt) != ack.receipt_sha256:
+                raise RecoveryRequired('Registration receipt changed during retirement')
+            if receipt['outcome'] == 'committed':
+                required = [{k: v for k, v in row.items() if k != 'registered'} for row in receipt['bindings']]
+
+        def confirmed(ticket, document):
+            bindings = registration_bindings(document['settings'], (ticket.source, ticket.library_id))
+            return all(bindings.get(row['local_id']) == row for row in required)
+
+        def retire(ticket):
+            owner.verify()
+            native_retirement.retire_prepared(prepared)
+
+        retire_ack(repository, ack, validate=confirmed, retire=retire)
 
 
 def _fault(_phase):

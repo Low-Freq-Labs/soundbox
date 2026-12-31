@@ -94,7 +94,8 @@ class GridEditController(QObject):
 
     def _make_store(self, lib, track):
         return PilotGridStore(self._bound_authority(lib, track),
-                              self.shared._write_root(lib), audio_path=track.path)
+                              self.shared._write_root(lib), audio_path=track.path,
+                              repository=self.shared.prep_repository)
 
     def _store_for(self, lib, track):
         key = (str(lib.source), lib.source_library_id, track.track_id, track.native_id, track.source_uuid,
@@ -107,7 +108,7 @@ class GridEditController(QObject):
             except RuntimeError:
                 self._stores.clear()
                 raise
-            if (cached.authority != authority
+            if (cached.authority != authority or cached.repository is not self.shared.prep_repository
                     or cached.root != self.shared._write_root(lib).absolute()):
                 self._stores.pop(key, None)
         if key not in self._stores:

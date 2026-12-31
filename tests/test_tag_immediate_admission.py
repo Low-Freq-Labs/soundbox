@@ -4,7 +4,6 @@ from dataclasses import replace
 from pathlib import Path
 import tempfile
 import threading
-from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -24,10 +23,10 @@ from test_prep_tags import _library
 
 class _HeldState:
     """The sparse committer's admission/current/publication contract, held by GUI."""
-    def __init__(self, library):
+    def __init__(self, library, root):
         self.settings = {}; self.lib = library; self.commit = None
         self.persisted = []; self.submissions = []
-        self._state_repository = SimpleNamespace(generation=1, area=SimpleNamespace(generation=1))
+        self._state_repository = StateRepository(root / "library.json")
         self._save_state = mock.Mock(side_effect=AssertionError('GUI full-document save'))
 
     def _commit_tag_state(self, replacements, removals, committed, failed, *, current):
@@ -65,7 +64,7 @@ class ImmediateTagAdmission(unittest.TestCase):
                                    for tid, track in self.source.tracks_by_id.items()}
         self.source.tracks_by_id['3'] = replace(self.source.tracks_by_id['2'], track_id='3',
                                                source_uuid='u3', location_uri='file:///not/read/three.wav')
-        self.state = _HeldState(deepcopy(self.source))
+        self.state = _HeldState(deepcopy(self.source), self.root)
         self.calls = []; self.errors = []; self.saved = []
         self.release = threading.Event(); self.release.set()
         self.started = threading.Event()

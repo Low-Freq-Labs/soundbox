@@ -177,12 +177,12 @@ class SourceQueueAcknowledgement(QObject):
     def pending(self):return self.row is not None or self.active
 
     def start(self,before,desired,committed,failed,*,current=None,replacements=None,removals=(),
-              staged_after=None,expected_staged=None):
+              staged_after=None,expected_staged=None,native_acks=()):
         if self.pending:return False
         admission=self.controller.admission
         self.row=dict(before=self._copy(before),desired=self._copy(desired),committed=committed,failed=failed,
             scope=admission._context(),current=current,replacements=self._copy(replacements or {}),removals=tuple(removals),
-            staged_after=self._copy(staged_after),expected_staged=self._copy(expected_staged),discard=False)
+            staged_after=self._copy(staged_after),expected_staged=self._copy(expected_staged),discard=False,native_acks=native_acks)
         admission.timer.stop()
         reserve=getattr(self.controller.tags,'reserve_source_ack',None)
         if callable(reserve):reserve(self.token)
@@ -237,7 +237,8 @@ class SourceQueueAcknowledgement(QObject):
         if row['discard'] and [] not in allowed:allowed.append([])
         try:
             accepted=w._commit_tag_state(replacements,() if row['discard'] else row['removals'],committed,self._failed,
-                current=self._current,expected_queues={self.key:allowed})
+                current=self._current,expected_queues={self.key:allowed},
+                **({'native_acks':row['native_acks']} if not row['discard'] and row['native_acks'] else {}))
         except (OSError,ValueError,TypeError) as exc:self._failed(exc);return False
         if not accepted:self.active=False;self.timer.start(25)
         return bool(accepted)

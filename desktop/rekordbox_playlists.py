@@ -743,7 +743,7 @@ class PlaylistEditController(QObject):
     def schedule(self):
         if not self.closing:self._pump_wakeup.schedule()
 
-    def _checkpoint(self,before,after,*,replacements=None,current=None,message='Saving playlist intention…',committed=None):
+    def _checkpoint(self,before,after,*,replacements=None,current=None,message='Saving playlist intention…',committed=None,native_acks=()):
         """Keep queue preparation and its paired retention on the canonical lane."""
         staged=deepcopy(self.admission.staged)
         def saved():
@@ -757,7 +757,7 @@ class PlaylistEditController(QObject):
             self.status('Playlist confirmation needs retry — '+str(error))
             self.window._flash_status('Playlist intention NOT confirmed — retry or discard: '+str(error),15)
         accepted=self.ack.start(before,after,saved,failed,replacements=replacements,current=current,
-            staged_after=staged,expected_staged=staged)
+            staged_after=staged,expected_staged=staged,**({'native_acks': native_acks} if native_acks else {}))
         if accepted and self.ack.pending and not self.ack.error:self.status(message)
         return accepted
 
@@ -838,7 +838,12 @@ class PlaylistEditController(QObject):
             store=(self.factory(lib) if self.factory else
                    PlaylistStore(load_authority(self.tags.data_root/'rekordbox-playlist-authority.json',
                                                lib.source,lib.source_library_id),self.tags._write_root(lib)))
-            if job.get('retry'):return dict(retry_request=store.prepare_retry(job['request']))
+            if job.get('retry'):
+                retry = store.prepare_retry(job['request'])
+                result = dict(retry_request=retry)
+                if self.factory is None and retry['operation_id'] != job['request']['operation_id']:
+                    result['native_ack'] = store.acknowledgement(job['request'], renewed=True)
+                return result
             apply_kwargs={}
             if job['request']['operation'] in ('delete','delete_tree'):
                 if not hasattr(store,'prepare_collection_pins'):
@@ -859,6 +864,8 @@ class PlaylistEditController(QObject):
             # edits. Its operation receipt alone cannot rebase our queued tail.
             # Capture the exact committed edge on this worker before GUI ACK.
             result = dict(catalog=catalog, transition=transition)
+            if self.factory is None:
+                result['native_ack'] = store.acknowledgement(job['request'])
             if 'removal_overlay' in job:
                 wanted={row['playlist_id'] for row in job['removal_overlay']['entries']};targets={}
                 for node in catalog['nodes']:
@@ -913,6 +920,8 @@ class PlaylistEditController(QObject):
                     w.settings.clear();w.settings.update(previous);self.fail(str(exc), job);return
                 self.not_before=0;self.schedule();return
             if 'retry_request' in worker.result:
+                ticket = worker.result.get('native_ack')
+                options = {'native_acks': (ticket,)} if ticket else {}
                 previous=w.settings.get(QUEUE,[]);jobs=list(previous)
                 jobs[0]={**jobs[0],'request':worker.result['retry_request'],'error':'','retry':False}
                 if 'removal_overlay' in jobs[0]:
@@ -920,13 +929,15 @@ class PlaylistEditController(QObject):
                     except (ValueError,KeyError,TypeError) as exc:self.fail(str(exc),job);return
                 if worker.result['retry_request']!=job['request']:jobs[0].pop('collection_pins',None)
                 if callable(getattr(w,'_commit_tag_state',None)):
-                    self._checkpoint(previous,jobs);return
+                    self._checkpoint(previous,jobs,**options);return
                 w.settings[QUEUE]=jobs
-                if not w._save_state():
+                if not w._save_state(**options):
                     w.settings[QUEUE]=previous;self.fail('Could not save the renewed playlist intent', job);return
                 self.not_before=0;self.schedule();return
             before=w.settings.get(QUEUE,[]);tail=list(before[1:])
             new_catalog=worker.result['catalog']
+            ack = worker.result.get('native_ack')
+            receipt_options = {'native_acks': (ack,)} if ack else {}
             if not w.lib or str(w.lib.source)!=job['source'] or w.lib.source_library_id!=job['library_id']:
                 self.fail('Saved in the original rekordbox library; switch back to finish this edit', job);return
             smart_library = worker.result.get('library')
@@ -1014,7 +1025,8 @@ class PlaylistEditController(QObject):
                     self.status('Playlist saved in rekordbox; local confirmation needs retry')
                     w._flash_status('Playlist saved in rekordbox; local confirmation failed — retry or discard the pending edit: '+str(error),15)
                 accepted=self.ack.start(before,tail,acknowledged,failed,
-                    replacements=replacements,current=current,staged_after=staged_after,expected_staged=staged_before)
+                    replacements=replacements,current=current,staged_after=staged_after,expected_staged=staged_before,
+                    **receipt_options)
                 if not accepted:failed(RuntimeError('Another playlist acknowledgement still owns this save'))
                 return
             w.settings[QUEUE]=tail
@@ -1025,7 +1037,7 @@ class PlaylistEditController(QObject):
                     worker.result.get('removal_overlay_targets',{}),w.lib)
             if smart_library is None:
                 w._native_apply_catalog(new_catalog,job['request'])
-            if not w._save_state():
+            if not w._save_state(**receipt_options):
                 w.settings[QUEUE]=before
                 if prior_removals is not None:w.removals=prior_removals
                 w.lib.removed_by_playlist=prior_masks

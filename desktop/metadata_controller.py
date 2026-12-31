@@ -12,6 +12,7 @@ from PySide6.QtCore import QObject,QTimer
 from soundbox import alias_intents,engine,metadata,metadata_cleanup_policy,metadata_provenance as provenance,mutation_domain,shared_imports,source_truth
 from soundbox import rekordbox_metadata_store as native
 from soundbox.rekordbox_write import WriteProofError,assert_rekordbox_closed
+from soundbox.native_ack import NativeAck
 from soundbox.state_repository import StateChangedError, VerificationChanged, _same_json
 from .task_owner import TaskOwner
 from .workers import OneShotTask
@@ -134,7 +135,7 @@ class MetadataController(QObject):
         from .metadata_admission import MetadataIntentAdmission
         self.admission = MetadataIntentAdmission(self)
 
-    def _commit_background_state(self,before,replacements,*,removals=(),committed,failed,message,verified_library=None):
+    def _commit_background_state(self,before,replacements,*,removals=(),committed,failed,message,verified_library=None,native_acks=()):
         """Commit detached selected leaves; no source phase advances on admission.
 
         Older isolated hosts retain synchronous saves. Production restores the
@@ -145,8 +146,9 @@ class MetadataController(QObject):
         transfer=self._truth_progress_transfer(before,replacements,removals) if callable(commit) else None
         def restore():
             for name,value in before.items():setattr(w,name,value)
+        options = {'native_acks': native_acks} if native_acks else {}
         if not callable(commit):
-            if w._save_state():committed();return True
+            if w._save_state(**options):committed();return True
             restore();failed();return False
         restore();self._state_commit_pending=True;token=object();self._state_commit_token=token
         def saved():
@@ -164,9 +166,9 @@ class MetadataController(QObject):
             self._release_readback_group()
         verified_commit=getattr(w,'_commit_verified_metadata_state',None)
         try:
-            accepted=(verified_commit(verified_library,replacements,removals,saved,rejected)
+            accepted=(verified_commit(verified_library,replacements,removals,saved,rejected,**options)
                       if verified_library is not None and callable(verified_commit)
-                      else commit(replacements,removals,saved,rejected))
+                      else commit(replacements,removals,saved,rejected,**options))
         except (OSError,ValueError,RuntimeError) as exc:
             rejected(exc);return False
         if not accepted:rejected('State commit was not admitted')
@@ -1636,7 +1638,7 @@ class MetadataController(QObject):
 
     def _store(self,lib):
         return self.factory(lib) if self.factory else native.SourceMetadataStore(native.load_authority(
-            self.tags.data_root/'rekordbox-metadata-authority.json',lib.source,lib.source_library_id),self.tags.data_root)
+            self.tags.data_root/'rekordbox-metadata-authority.json',lib.source,lib.source_library_id),self.tags.data_root, require_queue=True)
 
     def _readback(self,previous):
         if self.loader is not None:return self.loader(Path(previous.source))
@@ -2398,6 +2400,9 @@ class MetadataController(QObject):
             prior_titles=w.titles;prior_artists=w.overrides
             prior_info=w.settings.get('track_info')
             retirement=worker.result.get('retirement')
+            tickets = (retirement,) if isinstance(retirement, NativeAck) else ()
+            if tickets:
+                retirement = None
             if retirement is not None:
                 try:native.validate_retirement(retirement)
                 except WriteProofError as exc:self.fail(job,str(exc));return
@@ -2483,8 +2488,10 @@ class MetadataController(QObject):
                 replacements,removals=staged_patch(w,group.stage_paths)
                 before=group.stage_before;group.staging=False;group.stage_before=None
                 changed_ids=tuple(dict.fromkeys(row['local_id'] for row in group.jobs))
+                tickets = tuple(item for item in group.applied.values() if isinstance(item, NativeAck))
             self._commit_background_state(before,
                 replacements,removals=removals,committed=acknowledged,verified_library=library,
+                native_acks=tickets,
                 failed=lambda:self.fail(job,'Metadata saved in rekordbox; local acknowledgement failed. Retry after fixing storage.'),
                 message='Metadata saved in rekordbox; local acknowledgement needs storage attention. Retry to finish.')
 

@@ -681,13 +681,23 @@ class NativePrepJourneys(unittest.TestCase):
         self.assertEqual(controller.pending, [retained])
         self.assertEqual(w.prep_controller.pending, [job])
         self.assertTrue(controller.retry())
-        with mock.patch.object(tags.LiveTagStore, '_apply', side_effect=AssertionError('Duplicate tag SQL')):
+        replay = tags.LiveTagStore._replay
+        verified = []
+
+        def observe(store, conn, request):
+            result = replay(store, conn, request)
+            verified.append(json.loads((root / 'current-assignment.json').read_bytes())['request'])
+            return result
+
+        with mock.patch.object(tags.LiveTagStore, '_apply', side_effect=AssertionError('Duplicate tag SQL')), \
+                mock.patch.object(tags.LiveTagStore, '_replay', observe):
             w.prep_controller._native_owner_not_before = 0
             w.prep_controller.schedule()
             self.wait(lambda: not controller.pending and not controller.tag_ack_pending)
         self.assertFalse(journal.exists())
-        receipt = json.loads((root / 'tag-assignment-completed.json').read_bytes())
-        self.assertEqual(receipt['request'], assignment['request'])
+        receipt = json.loads((root / 'current-assignment.json').read_bytes())
+        self.assertEqual(verified, [assignment['request']])
+        self.assertEqual(receipt['operation_id'], assignment['request']['operation_id'])
         self.assertEqual(receipt['outcome'], 'committed')
         self.assertEqual(links(), [committed])
         self.assertEqual(controller.selected_tags(['logical-1']), [{'11', '12'}])
@@ -888,47 +898,49 @@ class NativePrepJourneys(unittest.TestCase):
         self.assertEqual(self.window.player_bar.wave._beat_times, [b.time_ms for b in native])
         self.assertEqual(self.window.player_bar.cue_panel._cues['hot'][0]['position_ms'], 0)
 
-    def test_spaced_grid_edits_reuse_only_the_verified_recovery_baseline(self):
+    def test_spaced_grid_edits_retire_only_new_acknowledged_baselines(self):
         from contextlib import contextmanager
         w = self.window
         captured = []
-        original = cue_store.encrypted_backup
+        from soundbox import native_baseline
+        from soundbox.native_ack import pending_acks
+        original = native_baseline.encrypted_backup
+        root = w.tag_controller._write_root(w.lib)
+        # This generated library was attached directly instead of through the startup reader.
+        w._rekordbox_source_verified = True
+
         @contextmanager
         def measure(*args, **kwargs):
             with original(*args, **kwargs) as baseline:
                 captured.append(baseline.stat().st_size)
                 yield baseline
+
         step = w.player_bar.grid_nudge_ms()
-        with mock.patch.object(cue_store, 'encrypted_backup', measure):
-            for index in range(3):
+        with mock.patch.object(native_baseline, 'encrypted_backup', measure):
+            for index in range(6):
+                if index == 3:
+                    (root/'baseline.db').write_bytes(b'damaged disposable legacy baseline')
+                elif index == 4:
+                    replacement = root/'other-baseline.db'
+                    replacement.write_bytes((root/'baseline.db').read_bytes())
+                    replacement.replace(root/'baseline.db')
+                elif index == 5:
+                    # The same database bytes at the same path still have a new file owner.
+                    replacement = self.source.with_suffix('.replacement')
+                    replacement.write_bytes(self.source.read_bytes())
+                    replacement.replace(self.source)
                 QTest.mouseClick(w.grid_edit_buttons[2], Qt.LeftButton)
                 self.wait(lambda: not w.prep_controller.admission_pending)
                 self.settle()
+                self.wait(lambda: not pending_acks(self.repository))
+                self.assertEqual(list((root/'baselines').iterdir()), [])
+                self.assertEqual(list((root/'edit-results').iterdir()), [])
+                self.assertEqual(len(captured), index + 1, captured)
+                self.assertGreater(captured[-1], 0)
                 rows = grid.read_grid(self.dat_path.read_bytes())
                 self.assertEqual(rows[-1].time_ms, self.initial_rows[-1][1] + (index + 1) * step)
-            self.assertEqual(len(captured), 1, captured)
-            self.assertGreater(captured[0], 0)
-            root = w.tag_controller._write_root(w.lib)
-            (root/'baseline.db').write_bytes(b'damaged disposable baseline')
-            QTest.mouseClick(w.grid_edit_buttons[2], Qt.LeftButton)
-            self.wait(lambda: not w.prep_controller.admission_pending)
-            self.settle()
-            self.assertEqual(len(captured), 2)
-            replacement = root/'other-baseline.db'
-            replacement.write_bytes((root/'baseline.db').read_bytes())
-            replacement.replace(root/'baseline.db')
-            QTest.mouseClick(w.grid_edit_buttons[2], Qt.LeftButton)
-            self.wait(lambda: not w.prep_controller.admission_pending)
-            self.settle()
-            self.assertEqual(len(captured), 3)
-            # An identical database at the same path still has a new file owner.
-            replacement = self.source.with_suffix('.replacement')
-            replacement.write_bytes(self.source.read_bytes())
-            replacement.replace(self.source)
-            QTest.mouseClick(w.grid_edit_buttons[2], Qt.LeftButton)
-            self.wait(lambda: not w.prep_controller.admission_pending)
-            self.settle()
-            self.assertEqual(len(captured), 4)
+                if index >= 3:
+                    self.assertEqual((root/'baseline.db').read_bytes(), b'damaged disposable legacy baseline')
         self.assert_unrelated_preserved({'djmdContent', 'agentRegistry', 'contentFile'})
         self.close_window()
         self.repository = StateRepository(self.root/'app/library.json')
@@ -1014,7 +1026,7 @@ class NativePrepJourneys(unittest.TestCase):
         failed=[]
         def guard(original):
             def commit(*args,**kwargs):
-                if (recovery/'grid-completed.json').is_file() and not failed:
+                if (recovery/'current-grid.json').is_file() and not failed:
                     failed.append(True)
                     raise OSError('Injected durable ACK storage failure')
                 return original(*args,**kwargs)

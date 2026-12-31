@@ -104,7 +104,10 @@ class CompleteSaveController(unittest.TestCase):
     def setUpClass(cls):cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        self.case = fixture.MetadataBatch(); self.case.setUp(); self.addCleanup(self.case.doCleanups)
+        self.case = fixture.MetadataBatch()
+        self.case.canonical_data = True
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
         self.case.choose_manual_mode('original'); self.case.controller.stop()
         self.w = self.case.w; self.tags = self.case.tags
         self.enterContext(mock.patch.object(cues, '_installed_version', return_value=native.APPLICATION_VERSION))

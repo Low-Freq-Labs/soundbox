@@ -31,6 +31,7 @@ from soundbox import analysis_jobs
 from soundbox import analysis
 from soundbox import media_conversion_jobs as conversion_jobs
 from soundbox import shared_imports as import_jobs
+from soundbox.native_ack import pending_acks
 from soundbox import native_permission_admission as admission
 from soundbox import native_permission_catalog as catalog
 from soundbox import native_permission_repository as permissions
@@ -78,10 +79,10 @@ class NativeDefinitionConsumers(unittest.TestCase):
         w._native_reconcile_source = mock.Mock()
         w._native_pending_changed = mock.Mock()
         original_save = w._save_state
-        def save():
+        def save(*, native_acks=()):
             if not original_save():
                 return False
-            self.repository.save({'settings': deepcopy(w.settings)})
+            self.repository.save({'settings': deepcopy(w.settings)}, native_acks=native_acks)
             return True
         w._save_state = save
         self.assertTrue(w._save_state())
@@ -89,6 +90,7 @@ class NativeDefinitionConsumers(unittest.TestCase):
         t.lib = w.lib
         t.metadata_permission_epoch = object()
         t._tag_intent_owner = w
+        t.prep_repository = w._state_repository
         t.native_version_reason = lambda: ''
         t._write_root = lambda lib: rekordbox_analysis_store.shared_root(self.data, lib.source, lib.source_library_id)
         t.native_permission_reason = lambda domain, capability=None: bridge.reason(t, domain, capability)
@@ -502,10 +504,10 @@ class NativeImportIntentConsumers(unittest.TestCase):
         self.window._state_repository = self.repository
         old_save = self.window._save_state
         self.checkpoints = []
-        def save():
+        def save(*, native_acks=()):
             if not old_save():
                 return False
-            self.repository.save({'settings': deepcopy(self.window.settings), 'imported': deepcopy(self.window.imported)})
+            self.repository.save({'settings': deepcopy(self.window.settings), 'imported': deepcopy(self.window.imported)}, native_acks=native_acks)
             self.checkpoints.append(deepcopy(self.window.settings))
             return True
         self.window._save_state = save
@@ -548,6 +550,7 @@ class NativeImportIntentConsumers(unittest.TestCase):
         self.assertEqual(durable[import_jobs.BINDINGS], self.window.settings[import_jobs.BINDINGS])
         self.assertEqual(durable[import_jobs.KEY], [])
         self.assertFalse(durable.get(ANALYSIS_QUEUE))
+        self.assertCountEqual([ack.domain for ack in pending_acks(self.repository)], ['registration', 'playlist'])
         self.assertEqual({p.parent.name for p in self.window.tag_controller.data_root.rglob('authority.json')},
                          {'registration', 'playlists'})
 
@@ -599,10 +602,10 @@ class NativePlaylistIntentConsumers(unittest.TestCase):
         self.repository.load()
         self.window._state_repository = self.repository
         old_save = self.window._save_state
-        def save():
+        def save(*, native_acks=()):
             if not old_save():
                 return False
-            self.repository.save({'settings': deepcopy(self.window.settings)})
+            self.repository.save({'settings': deepcopy(self.window.settings)}, native_acks=native_acks)
             return True
         self.window._save_state = save
         self.assertTrue(save())

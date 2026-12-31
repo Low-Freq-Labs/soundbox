@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from soundbox import native_baseline
+from tests.test_native_baseline import captured_baseline
 from soundbox import rekordbox_tags as tags
 from soundbox import rekordbox_write as offline
 from tests.test_rekordbox_write import _fixture
@@ -67,21 +69,24 @@ class NativeTagTransactions(unittest.TestCase):
         self.assertEqual(row[:7], (None, 0, 0, 0, 0, None, 42))
         self.assertEqual(row[7], row[8])
         self.assertTrue(row[7].endswith(' +00:00'))
-        self.assertTrue((self.store.root / 'baseline.db').is_file())
+        self.assertTrue(captured_baseline(self.store).is_file())
         self.assertFalse(self.store.journal.exists())
 
     def test_backup_copy_uses_capture_proof_but_corrupt_destination_blocks_the_write(self):
-        original = tags.shutil.copyfileobj;before = self.source.read_bytes()
+        original = native_baseline.shutil.copyfileobj;before = self.source.read_bytes()
         def corrupt_transfer(source, destination, *args):
             original(source, destination, *args)
-            if Path(destination.name).name == 'baseline-new.db':
+            if Path(destination.name).name == 'baseline.db' and Path(destination.name).parent.parent.name == 'baselines':
                 destination.seek(0);destination.write(b'corrupt destination bytes')
-        with mock.patch.object(tags.shutil, 'copyfileobj', side_effect=corrupt_transfer):
+        with mock.patch.object(native_baseline.shutil, 'copyfileobj', side_effect=corrupt_transfer):
             with self.assertRaisesRegex(offline.WriteProofError, 'backup did not verify'):
                 self.store.apply(self.request)
         self.assertEqual(self.source.read_bytes(), before)
         self.assertFalse((self.store.root / 'baseline.db').exists())
         self.assertFalse((self.store.root / 'baseline.json').exists())
+        self.assertFalse((self.store.root / 'current-result.json').exists())
+        marker, = self.store.root.glob('baselines/*/.sealed')
+        self.assertNotIn('files', json.loads(marker.read_bytes()))
         self.assertFalse(self.store.journal.exists())
 
     def test_unsynced_removal_is_a_real_delete_and_keeps_other_history(self):
@@ -127,6 +132,7 @@ class NativeTagTransactions(unittest.TestCase):
         before = hashlib.sha256(self.source.read_bytes()).hexdigest()
         self.assertEqual(self.store.apply(request), 0)
         self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), before)
+        self.assertFalse((self.store.root / 'baselines').exists())
         self.assertFalse((self.store.root / 'baseline.db').exists())
 
     def test_mixed_selection_updates_only_missing_assignments(self):
@@ -169,7 +175,7 @@ class NativeTagTransactions(unittest.TestCase):
 
     def test_backup_failure_cannot_change_the_source(self):
         before = self.state()
-        with mock.patch.object(self.store, '_backup', side_effect=OSError('disk full')):
+        with mock.patch.object(tags, 'capture_baseline', side_effect=OSError('disk full')):
             with self.assertRaises(OSError):
                 self.store.apply(self.request)
         self.assertEqual(self.state(), before)
@@ -309,17 +315,17 @@ class NativeTagTransactions(unittest.TestCase):
 
     def test_missing_cached_backup_is_recreated_before_the_next_change(self):
         self.store.apply(self.request)
-        (self.store.root/'baseline.db').unlink()
+        captured_baseline(self.store).unlink()
         remove=replace(self.request,tracks=(tags.SelectedTagTrack('2','track-two',True),),present=False)
         self.assertEqual(self.store.apply(remove),1)
-        self.assertTrue((self.store.root/'baseline.db').is_file())
+        self.assertTrue(captured_baseline(self.store).is_file())
 
     def test_damaged_pending_backup_blocks_before_opening_the_source(self):
         def fault(phase):
             if phase=='after-commit':raise OSError('interrupted')
         with mock.patch.object(tags,'_fault',fault):
             with self.assertRaises(OSError):self.store.apply(self.request)
-        (self.store.root/'baseline.db').write_bytes(b'damaged backup')
+        captured_baseline(self.store).write_bytes(b'damaged backup')
         before=self.source.read_bytes()
         with mock.patch.object(self.store,'_connect') as connect:
             with self.assertRaises(offline.RecoveryRequired):self.store.apply(self.request)

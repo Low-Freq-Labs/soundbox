@@ -248,12 +248,14 @@ Setting the existing downbeat retries just that track. Current worker errors,
 changed identities and Analysis Lock still block admission. The source writer
 checks the prepared revision and intended rows before publication.
 
-Refreshing the grid clears presentation snapshots. A worker can reuse a
-recovery baseline only after checking the grant, physical database, counter
-and backup integrity. Reuse and interrupted recovery both verify the backup
-digest and receipt afresh. Immediate readback can use the proof from the
-same writer lock. Preflight reads establish the predecessor. Locked reads
-protect the transaction and fresh readback proves the result before ACK.
+Refreshing the grid clears presentation snapshots. A cue or grid write checks
+the exact saved request under the source lock. Only a retry of that request
+can reuse its temporary database copy, after fresh checks of the grant, source
+identity, counter, digest and sealed contents. Native readback verifies the
+result before the queue advances. The worker retires that copy and the edit’s
+recovery files only after it verifies the durable acknowledgement. Interrupted
+or disputed edits retain their evidence. Tempo and pickup data needed to
+restore the current grid remain available across restarts.
 
 Double and manual BPM use the loaded frame duration for previews. Before a
 queued tempo write, the worker compares the planned rows with the saved

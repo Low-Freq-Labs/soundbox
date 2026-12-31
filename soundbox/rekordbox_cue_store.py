@@ -9,18 +9,19 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
 import secrets
-import shutil
 import sqlite3
 from uuid import uuid4
 
+from .native_retirement import _present
+from .native_edit_ack import publish_completion, require_intent
 from .rekordbox_cues import (CueEdit, CueIdentities, CueSnapshot, plan_cue_edit,
                               _public_cue, _check_sync, _CUE_COLUMNS)
-from .rekordbox_tags import NATIVE_VERSION, _file_sha, _installed_version, _schema
+from .rekordbox_tags import NATIVE_VERSION, _installed_version, _schema
+from .native_baseline import capture_baseline, verify_baseline
 from .rekordbox_write import (
-    ConflictError, RecoveryRequired, WriteProofError, assert_rekordbox_closed, encrypted_backup,
+    ConflictError, RecoveryRequired, WriteProofError, assert_rekordbox_closed,
     _cell, _identity, _inactive_journal_proof, _json, _quote,
 )
 from .state_io import atomic_bytes, sync_dir
@@ -104,6 +105,10 @@ class PilotCueStore(NativeTransactionLease):
 
     authority: CueWriteAuthority
 
+    def __init__(self, authority, recovery_root: Path, *, repository=None):
+        super().__init__(authority, recovery_root)
+        self.repository = repository
+
     def _native_version(self):
         return _installed_version()
 
@@ -140,55 +145,13 @@ class PilotCueStore(NativeTransactionLease):
             finally:
                 conn.close()
 
-    def _baseline_identity(self):
-        return tuple((p.stat().st_dev, p.stat().st_ino, p.stat().st_size,
-                      p.stat().st_mtime_ns, p.stat().st_ctime_ns)
-                     for p in (self.root / 'baseline.db', self.root / 'baseline.json'))
+    def _verify_backup(self, record):
+        return verify_baseline(self.root, record)
 
-    def _verify_backup(self, sha):
-        try:
-            proof = self._baseline_identity()
-            if proof == self._backup_proof and sha == self._backup_sha:
-                return
-            record = json.loads((self.root / 'baseline.json').read_bytes())
-            if (record['source'] != str(self.database) or record['library_id'] != self.authority.library_id
-                    or record['sha256'] != sha or _file_sha(self.root / 'baseline.db') != sha
-                    or proof != self._baseline_identity()):
-                raise RecoveryRequired('Cue recovery backup does not verify')
-            self._backup_proof, self._backup_sha = proof, sha
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise RecoveryRequired('Cue recovery backup is missing or damaged') from exc
-
-    def _backup(self, counter):
-        if counter == self._last_counter:
-            try:
-                self._verify_backup(self._backup_sha)
-                return
-            except RecoveryRequired:
-                pass  # no pending journal: replace damaged backup with current verified source
+    def _backup(self, counter, *, intent=None, preflight=None):
         self._guard()
-        standalone_digest: list[str] = []
-        with encrypted_backup(self.database, standalone_digest=standalone_digest) as baseline:
-            temp = self.root / 'baseline-new.db'
-            if temp.exists() or temp.is_symlink():
-                raise RecoveryRequired('An unfinished baseline publication is preserved')
-            with baseline.open('rb') as src, temp.open('xb') as dst:
-                os.chmod(temp, 0o600)
-                shutil.copyfileobj(src, dst, 1024 * 1024)
-                dst.flush()
-                os.fsync(dst.fileno())
-            # Compare the transferred bytes to the capture's integrity-bracketed
-            # digest. Reuse no later path observation or live source proof.
-            sha = standalone_digest[0] if standalone_digest else _file_sha(baseline)
-            if _file_sha(temp) != sha:
-                raise WriteProofError('Encrypted cue backup did not verify')
-            os.replace(temp, self.root / 'baseline.db')
-            sync_dir(self.root)
-            atomic_bytes(self.root / 'baseline.json', _json({
-                'format': _FORMAT, 'source': str(self.database), 'library_id': self.authority.library_id,
-                'sha256': sha, 'counter': counter}))
-            self._last_counter = counter
-            self._backup_proof, self._backup_sha = self._baseline_identity(), sha
+        self._baseline = capture_baseline(self.root, self.database, self.authority.library_id,
+                                          counter, _FORMAT, intent=intent, preflight=preflight)
 
     @staticmethod
     def _validate_delta(record, edit, delta):
@@ -285,7 +248,7 @@ class PilotCueStore(NativeTransactionLease):
                            for k in ('before_revision', 'after_revision', 'baseline_sha256'))):
                 raise RecoveryRequired('Cue recovery target/delta mismatch; evidence preserved')
             self._validate_delta(record, edit, delta)
-            self._verify_backup(record['baseline_sha256'])
+            self._verify_backup(record)
             return record
         except (OSError, ValueError, KeyError, TypeError, AttributeError, WriteProofError) as exc:
             raise RecoveryRequired('Cue recovery record is damaged or belongs to another operation') from exc
@@ -300,7 +263,7 @@ class PilotCueStore(NativeTransactionLease):
         return True
 
     def _recover(self, conn):
-        if not self.journal.exists():
+        if not _present(self.journal):
             return None
         record = self._record()
         conn.execute('BEGIN IMMEDIATE')
@@ -316,8 +279,9 @@ class PilotCueStore(NativeTransactionLease):
             # requires no rollback; retain its exact identity in the receipt so
             # either save domain can recognize it. Never delete it manually.
             proof = _inactive_journal_proof(self.database)
-            atomic_bytes(self.root / 'last-result.json', _json(
-                {**record, 'outcome': outcome, 'inactive_sqlite_journal': proof}))
+            receipt = {**record, 'outcome': outcome, 'inactive_sqlite_journal': proof}
+            publish_completion(self.root, receipt)
+            atomic_bytes(self.root / 'current-result.json', _json(receipt))
             self.journal.unlink()
             sync_dir(self.root)
             conn.commit()
@@ -403,12 +367,14 @@ class PilotCueStore(NativeTransactionLease):
                     cue_rows[cue_change.key] = cue_change.after
                 assert delta[1].after is not None and delta[2].after is not None
                 after = CueSnapshot(delta[1].after, tuple(cue_rows.values()), delta[2].after)
-                self._backup(counters[0]['int_1'])
+                queue_id = require_intent(self.root, self.database, self.authority.library_id, 'cue',
+                                          asdict(edit), repository=self.repository)
+                self._backup(counters[0]['int_1'], intent=['cue', queue_id, asdict(edit)] if queue_id else None)
                 record = {'format': _FORMAT, 'source': str(self.database),
                           'library_id': self.authority.library_id, 'track_id': edit.track_id,
                           'source_file_id': list(file_id),
-                          'operation_id': str(uuid4()), 'baseline_sha256': self._backup_sha,
-                          'request': asdict(edit), 'before_revision': before.revision,
+                          'operation_id': queue_id or str(uuid4()), **self._baseline,
+                          'queue_id': queue_id, 'request': asdict(edit), 'before_revision': before.revision,
                           'after_revision': after.revision,
                           'changes': [{'table': d.table, 'key': d.key,
                                        'before': _encode_row(d.before), 'after': _encode_row(d.after)} for d in delta]}
@@ -430,7 +396,6 @@ class PilotCueStore(NativeTransactionLease):
                 conn = self._connect()
                 if self._recover(conn) != 'committed':
                     raise RecoveryRequired('Cue commit could not be independently verified')
-                self._last_counter = counters[0]['int_1'] + 2
                 return True
             except BaseException:
                 if conn is not None:

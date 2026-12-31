@@ -39,7 +39,7 @@ class SourceIntentAdmission(unittest.TestCase):
         w.lib.source_playlist_catalog=dict(nodes=[],members=[],revision='a'*64)
         w._state_repository=StateRepository(self.root/'state/library.json')
         w._state_repository.save(dict(settings={},title_overrides={},artist_overrides={},artist_aliases={}))
-        w.tag_controller=TagEditController(self.root,w,store_factory=lambda _:None)
+        w.tag_controller=TagEditController(w._state_repository.path.parent,w,store_factory=lambda _:None)
         self.tags=w.tag_controller;self.tags.verified=True;self.tags.lib=w.lib
         self.tags._recover_pending=mock.Mock();self.tags.readback_library=mock.Mock(return_value=w.lib)
         self.committer=w._state_committer=StateCommitter(w)
@@ -87,10 +87,10 @@ class SourceIntentAdmission(unittest.TestCase):
     def held(self):
         entered,release=threading.Event(),threading.Event()
         original=self.window._state_repository.commit_patch
-        def commit(patch):
+        def commit(patch, **kwargs):
             entered.set()
             if not release.wait(4):raise RuntimeError('Generated commit fixture timed out')
-            return original(patch)
+            return original(patch, **kwargs)
         with mock.patch.object(self.window._state_repository,'commit_patch',side_effect=commit):
             try:yield entered,release
             finally:

@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tests.test_native_baseline import captured_baseline
 from soundbox import rekordbox_tag_definitions as definitions,rekordbox_tag_order as order
 from soundbox import rekordbox_write as writer
 from soundbox.library import LibraryTag
@@ -109,7 +110,7 @@ class NativeTagOrder(unittest.TestCase):
         for old,new in zip(rows['agentRegistry'],changed['agentRegistry'],strict=True):
             self.assertEqual(new,{**old,'int_1':43} if old['registry_id']=='localUpdateCount' else old)
         self.assertEqual(xml.read_bytes(),b'<synthetic-preserved/>');self.assertFalse(self.store.journal.exists())
-        self.assertNotEqual((self.store.root/'baseline.db').read_bytes()[:16],b'SQLite format 3\0')
+        self.assertNotEqual(captured_baseline(self.store).read_bytes()[:16],b'SQLite format 3\0')
         self.assertEqual(self.store.apply(self.request),result);self.assertEqual(self.snapshot()[0],after)
 
     def test_exact_order_names_uuid_category_and_sync_profile_are_fresh_fences(self):

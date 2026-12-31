@@ -2,6 +2,7 @@
 from dataclasses import asdict,replace
 import hashlib
 import json
+from tests.support.native_retention import journal_baseline
 from pathlib import Path
 import subprocess
 import sys
@@ -133,7 +134,7 @@ class ScalarPilot(unittest.TestCase):
                 connection.assert_not_called()
         self.case.mutate("UPDATE djmdContent SET Title='Newer' WHERE ID='2'");before=self.case.state()
         with self.assertRaises(ConflictError):writer.apply(request)
-        self.assertEqual(self.case.state(),before);self.assertFalse((writer.root/'baseline.db').exists())
+        self.assertEqual(self.case.state(),before);self.assertFalse(list(writer.root.rglob('baseline.db')))
 
     def test_unmeasured_analyzed_remote_null_revision_and_counter_overflow_refuse(self):
         request=self.request()
@@ -167,7 +168,7 @@ class ScalarPilot(unittest.TestCase):
         with mock.patch.object(writer,'_before_apply',side_effect=checked):
             with self.assertRaisesRegex(OSError,'audio drift'):writer.apply(request)
         self.assertEqual(calls,['checked']);self.assertEqual(self.case.state(),before)
-        self.assertFalse((writer.root/'baseline.db').exists());self.assertFalse(writer.journal.exists())
+        self.assertFalse(list(writer.root.rglob('baseline.db')));self.assertFalse(writer.journal.exists())
 
     def _crash(self,phase):
         request=self.request();authority=self.authority(request);writer=self.writer(request);before=self.case.state()
@@ -201,7 +202,7 @@ w.apply(json.loads(sys.argv[3]))
         before=self.case.state()
         with mock.patch.object(metadata,'_fault',side_effect=stop):
             with self.assertRaises(Interrupted):writer.apply(request)
-        baseline=writer.root/'baseline.db';raw=baseline.read_bytes();broken=bytearray(raw);broken[0]^=1;baseline.write_bytes(broken)
+        baseline=journal_baseline(writer)[0];raw=baseline.read_bytes();broken=bytearray(raw);broken[0]^=1;baseline.write_bytes(broken)
         with mock.patch.object(writer.lease,'_connect') as connection:
             with self.assertRaises(RecoveryRequired):writer.recover()
             connection.assert_not_called()
@@ -414,7 +415,7 @@ class ColorPilot(ScalarPilot):
         request=self.request();writer=self.writer(request)
         self.case.mutate("UPDATE djmdColor SET Commnt='Newer caption' WHERE ID='5'");before=self.case.state()
         with self.assertRaises(ConflictError):writer.apply(request)
-        self.assertEqual(self.case.state(),before);self.assertFalse((writer.root/'baseline.db').exists())
+        self.assertEqual(self.case.state(),before);self.assertFalse(list(writer.root.rglob('baseline.db')))
 
     def test_saved_catalog_identity_or_caption_change_refuses_replay_without_sql(self):
         request=self.request();writer=self.writer(request);writer.apply(request)
@@ -542,7 +543,7 @@ class KeyPilot(ScalarPilot):
         request=self.request();writer=self.writer(request)
         self.case.mutate("UPDATE djmdKey SET ScaleName='Changed' WHERE ID='700'");before=self.case.state()
         with self.assertRaises(ConflictError):writer.apply(request)
-        self.assertEqual(self.case.state(),before);self.assertFalse((writer.root/'baseline.db').exists())
+        self.assertEqual(self.case.state(),before);self.assertFalse(list(writer.root.rglob('baseline.db')))
 
     def test_saved_catalog_scale_uuid_sequence_and_activity_drift_refuse_replay(self):
         request=self.request();writer=self.writer(request);writer.apply(request)

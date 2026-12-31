@@ -68,6 +68,64 @@ class DurableAssignment(unittest.TestCase):
             tag_controller=self.controller, _refresh_worker=None, _state_maintenance=False,
             _shutting_down=False, _sync_tags=mock.Mock()))
 
+    def test_recovery_accepts_only_the_original_application_directory_alias(self):
+        from soundbox.native_edit_ack import current_receipt
+        from soundbox.rekordbox_write import RecoveryRequired
+        from soundbox.state_repository import StateChangedError, StateRepository
+
+        alias = self.root / 'alias'
+        original = self.root / 'original'
+        other = self.root / 'other'
+        original.mkdir()
+        other.mkdir()
+        alias.symlink_to(original, target_is_directory=True)
+        owner = StateRepository(alias / 'library.json')
+        owner.save({'settings': {}})
+        self.state._state_repository = owner
+        controller = TagEditController(alias, intent_owner=self.state)
+        self.addCleanup(controller.shutdown)
+        self.assertEqual(controller.data_root, original)
+        root = controller._write_root(self.source)
+        self.assertEqual(root, original / 'rekordbox_recovery' / 'tag-writes' / root.name)
+        root.mkdir(parents=True)
+        operation = '1' * 32
+        receipt = root / 'last-result.json'
+        receipt.write_bytes(b'prior evidence')
+        self.assertEqual(current_receipt(root, 'cue', queue_id=operation), receipt)
+        (root / 'edit-results').symlink_to(other, target_is_directory=True)
+        with self.assertRaises(RecoveryRequired):
+            current_receipt(root, 'cue', queue_id=operation)
+        alias.unlink()
+        alias.symlink_to(other, target_is_directory=True)
+        with self.assertRaises(StateChangedError):
+            controller._write_root(self.source)
+        controller.lib = self.source
+        with mock.patch.object(controller, 'metadata_fields_available', return_value=True), \
+             mock.patch.object(controller, 'metadata_profile_identity_current', return_value=True):
+            with self.assertRaises(StateChangedError):
+                controller.make_metadata_field_store(self.source, 'title')
+            with self.assertRaises(StateChangedError):
+                controller.make_metadata_profile_store(self.source, 'title', profile='title')
+        self.assertEqual(receipt.read_bytes(), b'prior evidence')
+        self.assertFalse(list(other.iterdir()))
+
+    def test_repository_change_invalidates_store_without_changing_metadata_identity(self):
+        from soundbox.state_repository import StateRepository
+        controller = self.controller
+        library = controller.lib
+        self.state._state_repository = StateRepository(self.root / 'library.json')
+        controller.configure(library, True)
+        self.assertTrue(controller.metadata_profile_identity_current(library))
+        epoch = controller.metadata_permission_epoch
+        controller._store = self.store
+        controller.configure(library, True)
+        self.assertIs(controller._store, self.store)
+        self.state._state_repository = StateRepository(self.root / 'library.json')
+        controller.configure(library, True)
+        self.assertIsNone(controller._store)
+        self.assertIs(controller.metadata_permission_epoch, epoch)
+        self.assertTrue(controller.metadata_profile_identity_current(library))
+
     def test_tag_probe_waits_for_source_ack_and_the_ready_assignment(self):
         controller = self.controller
         self.store.check_ready = mock.Mock()
@@ -322,7 +380,7 @@ class AssignmentReceipt(unittest.TestCase):
     def test_domain_receipt_survives_shared_receipt_rotation_and_other_counter_progress(self):
         self.store.apply(self.request)
         self.fixture.mutate("UPDATE agentRegistry SET int_1=55 WHERE registry_id='localUpdateCount'")
-        (self.store.root/'last-result.json').write_text('{"format":"other-domain"}')
+        (self.store.root/'current-result.json').write_text('{"format":"other-domain"}')
         before=self.fixture.state()
         self.assertEqual(self.store.apply(self.request),1)
         self.assertEqual(self.fixture.state(),before)

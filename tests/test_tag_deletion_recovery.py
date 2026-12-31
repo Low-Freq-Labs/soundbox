@@ -1,6 +1,7 @@
 """Startup recovery discovers each independently authorized tag edit domain."""
 from dataclasses import asdict,replace
 import json
+from tests.support.native_retention import journal_baseline
 from pathlib import Path
 import subprocess
 import sys
@@ -60,13 +61,34 @@ class TagDeletionRecovery(unittest.TestCase):
                     mock.patch.object(metadata, 'SourceMetadataStore') as store:
                 TagEditController.recover_before_read(owner, lib.source)
                 load.assert_called_with(root / 'rekordbox-metadata-authority.json', lib.source, 'library')
-                store.assert_called_once_with(authority, root)
+                store.assert_called_once_with(authority, root, require_queue=True)
                 store.return_value.recover.assert_called_once_with()
             with mock.patch.object(metadata, 'load_authority', return_value=None), \
                     mock.patch.object(metadata, 'SourceMetadataStore') as store:
                 with self.assertRaisesRegex(RuntimeError, 'accepted library authority'):
                     owner._recover_pending(lib)
                 store.assert_not_called()
+
+    def test_rename_and_order_require_exact_current_inactive_journal(self):
+        from soundbox import rekordbox_tag_rename as rename
+        with tempfile.TemporaryDirectory() as area:
+            root = Path(area)
+            database = root / 'master.db'
+            database.write_bytes(b'synthetic source identity')
+            info = database.stat()
+            journal = root / 'master.db-journal'
+            for fmt in (rename.FORMAT, order.FORMAT):
+                for outcome in ('committed', 'rolled-back'):
+                    with self.subTest(format=fmt, outcome=outcome):
+                        journal.write_bytes(b'\0' * 8720)
+                        receipt = dict(format=fmt, source=str(database), library_id='library',
+                                       source_file_id=[info.st_dev, info.st_ino], outcome=outcome,
+                                       inactive_sqlite_journal=_inactive_journal_proof(database))
+                        (root / 'current-result.json').write_text(json.dumps(receipt))
+                        self.assertTrue(_owned_inactive_journal(database, root, 'library'))
+                        self.assertFalse(_owned_inactive_journal(database, root, 'other'))
+                        journal.write_bytes(b'\0' * 8719 + b'x')
+                        self.assertFalse(_owned_inactive_journal(database, root, 'library'))
 
     def test_only_exact_delete_receipt_recognizes_an_inactive_sqlite_journal(self):
         with tempfile.TemporaryDirectory() as area:
@@ -114,6 +136,12 @@ class TagOrderStartupRecovery(unittest.TestCase):
         return worker.result,worker.error
 
     def _process_loss_then_startup(self,phase):
+        from soundbox.state_repository import StateRepository
+        repository = StateRepository(self.data / 'library.json')
+        repository.load()
+        job = dict(source=str(self.fixture.source), library_id=self.fixture.authority.library_id,
+                   request=self.fixture.request, id=self.fixture.request['operation_id'])
+        repository.save({'settings': {'pending_tag_definitions': [job]}})
         before,rows=self.fixture.snapshot();request=self.fixture.root/'request.json';request.write_text(json.dumps(self.fixture.request))
         program='''
 import json,os,sys
@@ -303,7 +331,7 @@ raise SystemExit('Process-loss boundary was not reached')
         from soundbox import rekordbox_metadata_field_store as native,rekordbox_metadata_store as metadata
         self.crash('after-commit');self.saved_intent()
         evidence={path:path.read_bytes() for path in (self.source,self.store.journal,
-                  self.store.root/'baseline.db',self.store.root/'baseline.json')}
+                  *journal_baseline(self.store))}
         body=asdict(self.store.authority)
         changes=(None,{'accepted':False},{'database':str(self.case.root/'other/master.db')},
                  {'format':metadata.AUTHORITY_FORMAT},{'format':'soundbox-native-metadata-pilot-authority-v1'})
@@ -375,7 +403,7 @@ raise SystemExit('Process-loss boundary was not reached')
         self.crash('after-commit')
         self.saved_intent()
         evidence = {path: path.read_bytes() for path in (self.source, self.store.journal,
-                    self.store.root / 'baseline.db', self.store.root / 'baseline.json')}
+                    *journal_baseline(self.store))}
         self.authority.unlink()
         bare = replace(self.store.authority, format=native.AUTHORITY_FORMAT,
                        profile=native.profile_for('hot_cue_auto_load'))

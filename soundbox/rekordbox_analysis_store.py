@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from .rekordbox_cue_store import CueWriteAuthority, PilotCueStore
 from .rekordbox_tags import NATIVE_VERSION, _installed_version, _schema
-from .rekordbox_write import (ConflictError, RecoveryRequired, WriteProofError, _connect, _identity,
+from .rekordbox_write import (_evidence_present, ConflictError, RecoveryRequired, WriteProofError, _connect, _identity,
     _inactive_journal_proof, _json, _quote, _regular, _state, _rows, _cell, _backup,
     assert_rekordbox_closed, encrypted_backup)
 from .state_io import atomic_bytes, copy_state, sync_dir
@@ -33,6 +33,7 @@ from .media_probe import read_media_header
 from .cdj_usb import run_renderer
 from .immutable_plan_proof import verify_once
 from .native_transaction import hash_evidence
+from . import native_retirement
 from .rekordbox_compatibility import is_rekordbox_6, native_versions_compatible
 
 FORMAT = 'soundbox-native-analysis-v1'
@@ -208,6 +209,24 @@ def _seeds():
         file_stamps={ext:stamp(i) for i,ext in enumerate(planner.FILE_ORDER,2)})
 
 
+def begin_preparation(output, intent):
+    """Retry an exact intent only while there are no unverified payloads."""
+    operation = intent['operation_id']
+    path = output / 'intent.json'
+    try:
+        output.lstat()
+    except FileNotFoundError:
+        native_retirement.create_archive(output, operation)
+        atomic_bytes(path, _json(intent))
+        return
+    native_retirement.require_unsealed(output, operation)
+    if set(os.listdir(output)) != {'.sealed', 'intent.json'}:
+        raise RecoveryRequired('Interrupted analysis payloads need verification')
+    _regular(path)
+    if path.read_bytes() != _json(intent):
+        raise RecoveryRequired('Interrupted analysis intent changed')
+
+
 def prepare(authority, track_id, track_uuid, result, output, *, data_root, operation_id, renderer=None):
     """Capture/render/validate on copies. Native SQL is admitted only by apply()."""
     if not isinstance(authority,AnalysisAuthority):raise WriteProofError('Separate analysis authority required')
@@ -219,12 +238,12 @@ def prepare(authority, track_id, track_uuid, result, output, *, data_root, opera
     if not native_versions_compatible(authority.application_version, _installed_version()):
         raise WriteProofError('Analysis application version changed')
     root=shared_root(data_root,source,authority.library_id)
-    if (root/'transaction.json').exists() or (root/'grid-transaction').exists():raise RecoveryRequired('Pending native edit')
+    if _evidence_present(root/'transaction.json') or _evidence_present(root/'grid-transaction'):raise RecoveryRequired('Pending native edit')
     xml=source.with_name('masterPlaylists6.xml');_regular(xml);xml_bytes=xml.read_bytes()
     share=source.parent/'share';_native_directory(share)
-    output.mkdir(mode=0o700,parents=True)
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     intent=dict(format=PLAN_FORMAT,operation_id=operation_id,track_id=track_id,track_uuid=track_uuid,result=result)
-    atomic_bytes(output/'intent.json',_json(intent))
+    begin_preparation(output, intent)
     with tempfile.TemporaryDirectory(prefix='soundbox-native-analysis-') as area:
         scratch=Path(area).resolve();before=scratch/'before.db';after=scratch/'after.db'
         with encrypted_backup(source) as copied:_copy_backup(copied,before)
@@ -388,15 +407,19 @@ class AnalysisStore:
         """Renew only a verified copy plan that has never published anything."""
         with self.lease._lock():
             stage,target=self._locations()
-            if self.journal.exists() or self.archive.exists() or stage.exists() or target.exists():return False
-            allowed={*PAYLOADS,'plan.json','intent.json'}
-            if {p.name for p in self.folder.iterdir()}!=allowed:
-                raise RecoveryRequired('Unknown unstarted analysis preparation')
-            for name in PAYLOADS:
-                if _sha(self.folder/name)!=self.plan['payload_sha256'][name]:raise RecoveryRequired('Unstarted payload changed')
-            for p in self.folder.iterdir():_regular(p)
-            for name in (*PAYLOADS,'intent.json','plan.json'):(self.folder/name).unlink()
-            self.folder.rmdir();sync_dir(self.folder.parent)
+            for path in (self.journal, self.archive, stage, target):
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                return False
+            operation = self.plan['operation_id']
+            native_retirement.require_unsealed(self.folder, operation)
+            seal = _seal_plan(self)
+            if not seal:
+                raise RecoveryRequired('Unverified unstarted analysis plan')
+            native_retirement.retire_prepared(
+                native_retirement.prepare_retirement(self.folder, operation, seal))
             return True
 
     def _source_identity(self):
@@ -419,10 +442,10 @@ class AnalysisStore:
     def _payloads(self):
         _native_directory(self.archive)
         if self.archive.stat().st_mode & 0o077: raise RecoveryRequired('Analysis archive is not private')
-        if not {p.name for p in self.archive.iterdir()} <= {*PAYLOADS,'operation.json','result.json'}:
+        if not {p.name for p in self.archive.iterdir()} <= {*PAYLOADS,'operation.json','result.json','.sealed'}:
             raise RecoveryRequired('Unknown analysis archive payload')
         for name in (*PAYLOADS,'operation.json'): _regular(self.archive/name)
-        if (self.archive/'result.json').exists() or (self.archive/'result.json').is_symlink():
+        if _evidence_present(self.archive/'result.json'):
             _regular(self.archive/'result.json')
             receipt = json.loads((self.archive/'result.json').read_bytes())
             if ({k:receipt.get(k) for k in self._manifest()} != self._manifest()
@@ -435,8 +458,8 @@ class AnalysisStore:
             raise RecoveryRequired('Analysis archive bytes changed')
 
     def _install_payloads(self):
-        if not self.archive.exists():
-            self.archive.mkdir(mode=0o700)
+        if not _evidence_present(self.archive):
+            native_retirement.create_archive(self.archive, self.plan['operation_id'])
             atomic_bytes(self.archive/'operation.json',_json(self._manifest()))
             for name in PAYLOADS: copy_state(self.folder/name,self.archive/name)
             sync_dir(self.archive); sync_dir(self.root)
@@ -458,7 +481,7 @@ class AnalysisStore:
         stage = self.share/('.soundbox-analysis-'+self.plan['operation_id'])
         for path in (stage,target,*target.parents):
             if not path.is_relative_to(self.share): continue
-            if path.exists() or path.is_symlink(): _native_directory(path)
+            if _evidence_present(path): _native_directory(path)
         return stage,target
 
     def _files(self, directory, *, complete=False):
@@ -478,21 +501,24 @@ class AnalysisStore:
             raise RecoveryRequired('Saved-component DB/XML changed before recovery completion')
         receipt = {**record,'outcome':outcome,'native_acceptance':False,
                    'inactive_sqlite_journal':_inactive_journal_proof(self.database)}
-        atomic_bytes(self.archive/'result.json',_json(receipt)); atomic_bytes(self.root/'last-result.json',_json(receipt))
+        atomic_bytes(self.archive/'result.json', _json(receipt))
+        current = {key: receipt[key] for key in ('format', 'operation_id', 'source', 'source_file_id',
+                    'library_id', 'outcome', 'inactive_sqlite_journal')}
+        atomic_bytes(self.root/'current-result.json', _json(current))
         _fault('receipt-ready'); self.lease._guard(); self.journal.unlink(); sync_dir(self.root); _fault('journal-retired')
         self._retire_inactive(receipt)
         return outcome
 
     def _retire_inactive(self, receipt):
         proof = receipt['inactive_sqlite_journal']; journal = self.database.with_name('master.db-journal')
-        if proof is not None and journal.exists():
+        if proof is not None and _evidence_present(journal):
             self.lease._guard()
             if _inactive_journal_proof(self.database) != proof: raise RecoveryRequired('Inactive analysis journal changed')
             journal.unlink(); sync_dir(self.database.parent)
 
     def _recover(self):
-        if not self.journal.exists():
-            if not (self.archive/'result.json').exists(): return None
+        if not _evidence_present(self.journal):
+            if not _evidence_present(self.archive/'result.json'): return None
             self._payloads(); receipt = json.loads((self.archive/'result.json').read_bytes())
             if ({k:receipt.get(k) for k in self._manifest()} != self._manifest()
                     or receipt.get('outcome') not in ('committed','rolled-back')):
@@ -507,7 +533,7 @@ class AnalysisStore:
         finally: conn.rollback(); conn.close()
         if current not in (self.plan['before'],self.plan['after']):
             raise RecoveryRequired('Native DB is outside the exact saved-components recovery pair')
-        existing = [p for p in (stage,target) if p.exists() or p.is_symlink()]
+        existing = [p for p in (stage,target) if _evidence_present(p)]
         if len(existing) > 1: raise RecoveryRequired('Impossible saved-components directory prefix')
         identity = record['directory_id']
         if current == self.plan['after']:
@@ -535,9 +561,10 @@ class AnalysisStore:
             if self._snapshot() != self.plan['before'] or _sha(self.xml) != self.plan['payload_sha256']['before.xml']:
                 raise ConflictError('Saved-component source changed since review')
             stage,target = self._locations()
-            if any(p.exists() or p.is_symlink() for p in (stage,target)):
+            if any(_evidence_present(p) for p in (stage,target)):
                 raise ConflictError('Saved-component destination is occupied')
             self._install_payloads(); _fault('payload-ready')
+            native_retirement.require_unsealed(self.archive, self.plan['operation_id'])
             record = {**self._manifest(),'directory_id':None,'cleanup_started':False}
             atomic_bytes(self.journal,_json(record)); _fault('journal-ready')
             self.lease._guard(); stage.mkdir(mode=0o700); sync_dir(self.share); _fault('stage-created')
@@ -550,9 +577,9 @@ class AnalysisStore:
             while parent != self.share: chain.append(parent); parent=parent.parent
             for parent in reversed(chain):
                 self.lease._guard()
-                if not parent.exists(): parent.mkdir(mode=0o700); sync_dir(parent.parent)
+                if not _evidence_present(parent): parent.mkdir(mode=0o700); sync_dir(parent.parent)
             self.lease._guard(); self._locations()
-            if target.exists() or target.is_symlink(): raise ConflictError('Analysis target appeared before publication')
+            if _evidence_present(target): raise ConflictError('Analysis target appeared before publication')
             os.rename(stage,target); sync_dir(target.parent); sync_dir(self.share); _fault('files-published')
             conn = self.lease._connect()
             try:
@@ -596,48 +623,75 @@ class AnalysisStore:
 
 
 
-def retire_confirmed(store, confirmed_operations):
-    """Keep the first native reference and latest full pair; retire duplicates.
+def _seal_plan(store):
+    plan = store.plan
+    intent = {key: plan[key] for key in ('format', 'operation_id', 'track_id', 'track_uuid', 'result')}
+    return native_retirement.seal_archive(store.folder, plan['operation_id'], {
+        **plan['payload_sha256'], 'plan.json': store.plan_sha,
+        'intent.json': hashlib.sha256(_json(intent)).hexdigest()})
 
-    GUI receipt persistence supplies confirmation. Shared locking and resumable
-    exact-hash retirement never remove pending or unknown recovery material.
-    All permanent operation/result/packet receipts survive.
-    """
-    confirmed=set(confirmed_operations)
+
+def completion_evidence(store):
+    """Seal both copies after independent readback, before durable acknowledgement."""
     with store.lease._lock():
-        if store.journal.exists():raise RecoveryRequired('Analysis retention cannot run during recovery')
-        reference=store.root/'analysis-reference.json'
-        if not reference.exists():
-            atomic_bytes(reference,_json(dict(format=FORMAT,operation_id=store.plan['operation_id'],source=str(store.database))))
-        _regular(reference);protected=json.loads(reference.read_bytes())
-        if protected.get('format')!=FORMAT or protected.get('source')!=str(store.database):
-            raise RecoveryRequired('Unknown analysis reference retention')
-        for archive in store.root.glob('analysis-*'):
-            if not archive.is_dir() or archive.is_symlink():continue
-            op=archive.name.removeprefix('analysis-')
-            if op not in confirmed or op==store.plan['operation_id']:continue
-            _native_directory(archive);_regular(archive/'result.json')
-            result=json.loads((archive/'result.json').read_bytes())
-            if (result.get('format')!=FORMAT or result.get('source')!=str(store.database)
-                    or result.get('operation_id')!=op or result.get('outcome')!='committed'):
-                raise RecoveryRequired('Unknown confirmed analysis archive')
-            plan_folder=Path(result['plan_folder'])
-            if plan_folder.parent!=store.folder.parent or plan_folder.name!=op or plan_folder!=plan_folder.resolve():
-                raise RecoveryRequired('Analysis plan retention redirects')
-            choices=[(plan_folder,'plan')]
-            if op!=protected['operation_id']:choices.append((archive,'archive'))
-            for folder,kind in choices:
-                marker=folder/'retirement.json';payload={n:result['payload_sha256'][n] for n in ('before.db','after.db','before.xml','after.xml')}
-                receipt=dict(format=FORMAT,operation_id=op,kind=kind,payload_sha256=payload)
-                if marker.exists():
-                    _regular(marker)
-                    if json.loads(marker.read_bytes())!=receipt:raise RecoveryRequired('Unknown analysis retirement prefix')
-                else:
-                    for name,digest in payload.items():
-                        if _sha(folder/name)!=digest:raise RecoveryRequired('Analysis retention payload changed')
-                    atomic_bytes(marker,_json(receipt))
-                for name,digest in payload.items():
-                    path=folder/name
-                    if path.exists() or path.is_symlink():
-                        if _sha(path)!=digest:raise RecoveryRequired('Analysis retirement bytes changed')
-                        store.lease._guard();path.unlink();sync_dir(folder)
+        if _evidence_present(store.journal) or store._recover() != 'committed':
+            raise RecoveryRequired('Analysis publication has not completed')
+        plan = store.plan
+        operation = plan['operation_id']
+        new_plan = native_retirement.enrolled(store.folder)
+        if not native_retirement.enrolled(store.archive):
+            if new_plan:
+                raise RecoveryRequired('Missing analysis archive ownership')
+            return None  # Legacy evidence remains intact even after acknowledgement.
+        receipt = store.archive / 'result.json'
+        receipt_sha = _sha(receipt)
+        archive_seal = native_retirement.seal_archive(store.archive, operation, {
+            **plan['payload_sha256'], 'result.json': receipt_sha,
+            'operation.json': hashlib.sha256(_json(store._manifest())).hexdigest()})
+        # An older preparation can be committed for the first time after upgrade.
+        plan_seal = _seal_plan(store) if new_plan else None
+        if not archive_seal or (new_plan and not plan_seal):
+            raise RecoveryRequired('Analysis publication evidence changed')
+        return dict(receipt_sha256=receipt_sha, source_file_id=tuple(plan['source_file_id']),
+                    archive_seal=archive_seal, plan_seal=plan_seal)
+
+
+def retire_native_ack(repository, ack):
+    """Retire private plan and recovery copies only, never the published analysis."""
+    from .native_ack import checked_root, retire_ack
+
+    if (ack.domain not in ('analysis', 'cbr-analysis') or not ack.completion_key
+            or not ack.archive_seal or not ack.source_file_id):
+        raise RecoveryRequired('Incomplete analysis acknowledgement')
+    _uuid(ack.operation_id)
+    source = Path(ack.source)
+    data_root = checked_root(repository)
+    plan = data_root / 'native-analysis-plans' / ack.operation_id
+    _paths(source, plan, data_root)
+    root = shared_root(data_root, source, ack.library_id)
+    archive = root / (ack.domain + '-' + ack.operation_id)
+
+    def confirmed(ticket, document):
+        settings = document['settings']
+        jobs = settings.get('native_analysis_jobs', [])
+        return (isinstance(jobs, list)
+                and all(isinstance(job, dict) and job.get('id') and job['id'] != ticket.operation_id
+                        for job in jobs)
+                and settings['native_analysis_published'].get(ticket.completion_key) == ticket.completion_digest)
+
+    def retire(ticket):
+        owner.verify()
+        native_retirement.retire_prepared(prepared_plan, prepared_archive)
+
+    with native_retirement.retirement_lease(root, ack) as owner:
+        prepared_archive = native_retirement.prepare_retirement(
+            archive, ack.operation_id, ack.archive_seal, receipt_sha256=ack.receipt_sha256)
+        if ack.plan_seal is None:
+            if native_retirement.enrolled(plan):
+                raise RecoveryRequired('Missing new analysis plan acknowledgement')
+            prepared_plan = None
+        else:
+            prepared_plan = native_retirement.prepare_retirement(plan, ack.operation_id, ack.plan_seal)
+        if prepared_plan is not None and (prepared_archive is None or prepared_archive.resuming):
+            raise RecoveryRequired('Analysis archive disappeared before preparation retirement')
+        retire_ack(repository, ack, validate=confirmed, retire=retire)

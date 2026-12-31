@@ -1,5 +1,6 @@
 """Read-only committed edges require exact retained evidence and current state."""
 from dataclasses import replace
+import hashlib
 import json
 from types import SimpleNamespace
 import unittest
@@ -8,6 +9,21 @@ from unittest import mock
 from soundbox import rekordbox_playlist_store as store
 from soundbox.rekordbox_write import RecoveryRequired,ConflictError
 import test_source_playlists as fixtures
+
+
+def legacy_retirement(archive):
+    """Generate a pre-policy retired operation for compatibility assertions."""
+    raw = (archive / 'operation.json').read_bytes()
+    payloads = json.loads(raw)['payload_sha256']
+    databases = {name: payloads[name] for name in ('before.db', 'after.db')}
+    marker = dict(format='soundbox-retired-playlist-payloads-v1',
+                  operation_sha256=hashlib.sha256(raw).hexdigest(), payload_sha256=databases)
+    (archive / '.sealed').unlink()
+    for name, digest in databases.items():
+        if hashlib.sha256((archive / name).read_bytes()).hexdigest() != digest:
+            raise AssertionError('Legacy fixture transfer differs')
+        (archive / name).unlink()
+    (archive / 'retired.json').write_text(json.dumps(marker))
 
 
 class PlaylistTransitionProof(unittest.TestCase):
@@ -57,6 +73,7 @@ class PlaylistTransitionProof(unittest.TestCase):
     def test_valid_retired_pair_keeps_stale_conflict_behavior_and_marker_tampering_fails(self):
         request,_after=self.commit();self.commit('Later')
         archive=self.writer.root/('playlist-'+request['operation_id'])
+        legacy_retirement(archive)
         self.assertTrue((archive/'retired.json').is_file())
         self.assertIsNone(self.writer.committed_transition(request))
         marker=json.loads((archive/'retired.json').read_bytes());marker['operation_sha256']='0'*64
@@ -116,6 +133,7 @@ class PlaylistTransitionProof(unittest.TestCase):
         self.writer.apply(request,collection_pins=pins)
         self.writer.apply(store.request_for(self.writer.snapshot(),'rename',identity='1000',name='Later native edit'))
         archive=self.writer.root/('playlist-'+request['operation_id'])
+        legacy_retirement(archive)
         self.assertTrue((archive/'retired.json').is_file())
         with self.assertRaises(RecoveryRequired):self.writer.prepare_collection_pins(request)
         before=self.fixture.database.read_bytes(),self.writer.xml.read_bytes()

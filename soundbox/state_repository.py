@@ -18,6 +18,7 @@ from typing import Any
 
 from .state_io import StateChangedError, atomic_bytes, state_area
 from . import state_records
+from .native_ack import stage_acks
 from .mutation_domain import FrozenDict, FrozenList, ObservedDict, ObservedList, numeric_triple
 from .prep_record_update import (
     PrepRecordUpdate, PrepRecordCommit, _new_record_update, _is_record_update,
@@ -824,11 +825,11 @@ class StateRepository:
             retired_updates.clear()
         return update
 
-    def commit_prep_record_update(self, update: PrepRecordUpdate | StatePatch) -> PrepRecordCommit | StateCommit:
+    def commit_prep_record_update(self, update: PrepRecordUpdate | StatePatch, *, native_acks=()) -> PrepRecordCommit | StateCommit:
         """Commit one owned prep recipe through the ordinary guarded save path."""
         if isinstance(update, StatePatch):
             try:
-                return self.commit_patch(update)
+                return self.commit_patch(update, native_acks=native_acks) if native_acks else self.commit_patch(update)
             finally:
                 self._clear_compiled_record_patches()
         with self.area.lock:
@@ -845,7 +846,7 @@ class StateRepository:
                 if not found or affected is not entry.affected_list:
                     raise StateChangedError('Prep record update differs from its original captured owner')
                 candidate = apply_state_patch(self._document, {_COMPILED_RECORD_LIST_PATH: entry.recipe})
-                self._save(candidate, complete=True)
+                self._save(candidate, complete=True, native_acks=native_acks)
                 self._revision += 1
                 return _new_record_commit(self._patch_owner, self.generation, self._revision,
                                           str(self.backup_error) if self.backup_error else '')
@@ -863,7 +864,7 @@ class StateRepository:
             raise StateChangedError('Compiled record patch differs from its original captured owner')
         return entry.recipe
 
-    def commit_patch(self, patch: StatePatch, *, library_cache: bytes | None = None) -> StateCommit:
+    def commit_patch(self, patch: StatePatch, *, library_cache: bytes | None = None, native_acks=()) -> StateCommit:
         """Commit a previously admitted delta on the caller's ordered worker.
 
         No GUI-owned document is read here. The ordinary save path retains all
@@ -886,7 +887,7 @@ class StateRepository:
                     replacements = {_COMPILED_RECORD_LIST_PATH: recipe}
                     removals = ()
                 candidate = apply_state_patch(self._document, replacements, removals)
-                self._save(candidate, complete=True, library_cache=library_cache)
+                self._save(candidate, complete=True, library_cache=library_cache, native_acks=native_acks)
                 self._revision += 1
                 return StateCommit(patch, self.generation, self._revision,
                                    str(self.backup_error) if self.backup_error else '')
@@ -1105,17 +1106,17 @@ class StateRepository:
                 and proof.generation == self.generation == self.area.generation
                 and proof.revision == self._revision)
 
-    def save(self, changes: dict) -> None:
+    def save(self, changes: dict, *, native_acks=()) -> None:
         with self.area.lock:
             self._clear_compiled_record_patches()
             try:
-                self._save(changes)
+                self._save(changes, native_acks=native_acks)
                 # Even a successful no-op is another serialized publication owner.
                 self._revision += 1
             finally:
                 self._clear_compiled_record_patches()
 
-    def _save(self, changes: dict, *, complete: bool = False, library_cache: bytes | None = None) -> None:
+    def _save(self, changes: dict, *, complete: bool = False, library_cache: bytes | None = None, native_acks=()) -> None:
         with self.area.lock:
             if self._publication_stale:
                 raise VerificationChanged('Canonical library changed after publication; reload before saving')
@@ -1128,8 +1129,9 @@ class StateRepository:
             if self._storage_active or any(candidate.get('settings', {}).get(key)
                                            for key in state_records.NAMESPACES
                                            if isinstance(candidate.get('settings', {}), dict)):
-                self._save_records(candidate, library_cache=library_cache)
+                self._save_records(candidate, library_cache=library_cache, native_acks=native_acks)
                 return
+            tickets = stage_acks(self, native_acks, candidate)
             if (library_cache is None and self._saved_payload is not None and self._saved_identity is not None
                     and _same_json(candidate, self._document)
                     and self._identity() == self._saved_identity):
@@ -1153,12 +1155,13 @@ class StateRepository:
                     and self._identity() == self._saved_identity):
                 return
             self._check_existing()
-            if complete and self._identity() != self._saved_identity:
+            if (complete or tickets) and self._identity() != self._saved_identity:
                 raise StateChangedError('Canonical library changed; reload before saving')
             writes: dict[str, bytes | Path | None] = {'library.json': payload}
             if library_cache is not None:
                 self._assert_library_cache_target()
                 writes['libcache.json'] = library_cache
+            writes.update(tickets)
             self.area.publish(writes)
             identity = self._published_identity(payload)
             self._document = document
@@ -1171,7 +1174,7 @@ class StateRepository:
         if self._saved_identity is not None and self._identity() != self._saved_identity:
             raise StateChangedError('Canonical library changed; reload before saving')
 
-    def _save_records(self, candidate: dict, *, library_cache: bytes | None = None) -> None:
+    def _save_records(self, candidate: dict, *, library_cache: bytes | None = None, native_acks=()) -> None:
         """Publish changed owned records and a small ordered manifest together."""
         self._assert_record_base()
         epochs = state_records.validate_epochs(self.path, self._record_epochs)
@@ -1288,6 +1291,7 @@ class StateRepository:
             document['settings'][namespace] = owned
         if any(value.revision != revision or value.revision % 2 for value, revision in observed):
             raise InvalidState('Observed state changed while composing its canonical snapshot')
+        writes.update(stage_acks(self, native_acks, document))
         if library_cache is None and self._storage_active and _same_json(document, self._document):
             self._record_epochs = epochs
             return

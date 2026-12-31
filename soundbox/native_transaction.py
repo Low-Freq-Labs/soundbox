@@ -19,7 +19,7 @@ from typing import Protocol
 
 from .rekordbox_write import (
     ConflictError, RecoveryRequired, WriteProofError, _guard_grid_recovery,
-    _identity, _owned_inactive_journal, _quote, _regular,
+    _evidence_present, _identity, _owned_inactive_journal, _quote, _regular,
 )
 from .rekordbox_tags import _schema
 from .native_source_ownership import NativeSourceOwnership, source_writer_ownership
@@ -183,9 +183,7 @@ class NativeTransactionLease:
         if self.root.stat().st_mode & 0o077:
             raise WriteProofError('Cue recovery directory must be private')
         self.journal = self.root / 'transaction.json'
-        self._last_counter: int | None = None
-        self._backup_proof: tuple | None = None
-        self._backup_sha = ''
+        self._baseline: dict[str, str] = {}
         self._source_ownership: NativeSourceOwnership | None = None
 
     def _guard_other_recovery(self):
@@ -205,16 +203,16 @@ class NativeTransactionLease:
         self._guard_other_recovery()
         for suffix in ('-wal', '-shm', '-journal'):
             p = self.database.with_name(self.database.name + suffix)
-            if p.exists() or p.is_symlink():
+            if _evidence_present(p):
                 _regular(p)
-        for name in ('baseline.db', 'baseline.json', 'transaction.json', 'last-result.json'):
+        for name in ('baseline.db', 'baseline.json', 'transaction.json', 'last-result.json', 'current-result.json'):
             p = self.root / name
-            if p.exists() or p.is_symlink():
+            if _evidence_present(p):
                 _regular(p)
         if not native_versions_compatible(self.authority.application_version, self._native_version()):
             raise WriteProofError('This rekordbox version is not supported for native library edits')
         self._assert_native_closed()
-        if self.journal.exists():
+        if _evidence_present(self.journal):
             self._record()  # validate evidence before admitting hot-journal recovery
 
     @contextmanager
@@ -243,7 +241,7 @@ class NativeTransactionLease:
         from .native_cipher import key_connection
         from sqlcipher3 import dbapi2 as sqlcipher
         self._guard()
-        if (self.database.with_name('master.db-journal').exists() and not self.journal.exists()
+        if (_evidence_present(self.database.with_name('master.db-journal')) and not _evidence_present(self.journal)
                 and not _owned_inactive_journal(self.database, self.root, self.authority.library_id)):
             raise RecoveryRequired('An unowned SQLite journal needs rekordbox recovery first')
         conn = sqlcipher.connect(f'{self.database.as_uri()}?mode=rw', uri=True,

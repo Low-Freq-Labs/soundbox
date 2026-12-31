@@ -184,6 +184,21 @@ class SharedImportController(QObject):
         if authority is None:raise WriteProofError('Native playlist editing is not enabled for this library')
         return PlaylistStore(authority,self.tags._write_root(lib))
 
+    def _acknowledgements(self, lib, job, result, *, cancelled=False):
+        tickets = []
+        for key, factory, injected in (
+                ('request', self._registration, self.registration_factory),
+                ('membership', self._playlist, self.playlist_factory)):
+            request = job[key]
+            if request is None or injected is not None:
+                continue
+            renewed = key in result and result[key] != request
+            if cancelled or renewed or result.get('done'):
+                ticket = factory(lib).acknowledgement(request, renewed=renewed, cancelled=cancelled)
+                if ticket is not None:
+                    tickets.append(ticket)
+        return tuple(tickets)
+
     def pump(self):
         w=self.window
         if self.closing or self.cancelling or w._shutting_down or not self.pending:return
@@ -398,7 +413,11 @@ class SharedImportController(QObject):
                     return guarded_work()
                 validate_registration_request(job['request'])
                 with metadata_identity_proof(claim['audio'] for claim in job['request']['tracks']):
-                    return guarded_work()
+                    result = guarded_work()
+                    tickets = self._acknowledgements(lib, job, result)
+                    if tickets:
+                        result['native_acks'] = tickets
+                    return result
             except VerificationChanged:
                 return dict(permission_recheck=True)
             except StateChangedError as exc:
@@ -478,7 +497,9 @@ class SharedImportController(QObject):
                     publisher.stage_accepted(tuple(item['id'] for item in job['tracks']), library=projected)
                 with phase('import_acknowledgement_save'):
                     from .state_commit import save_verified_state
-                    if not save_verified_state(w,value.get('library')):raise OSError('Could not persist import progress; retry uses the same native receipts')
+                    options = {'native_acks': value['native_acks']} if 'native_acks' in value else {}
+                    if not save_verified_state(w,value.get('library'), **options):
+                        raise OSError('Could not persist import progress; retry uses the same native receipts')
             except (WriteProofError,TypeError,ValueError,OSError) as exc:
                 w.settings.clear();w.settings.update(previous);w.imported=previous_imported;self.fail(str(exc),job['id']);return
             self._analysis_deferred.discard(job['id'])
@@ -550,7 +571,7 @@ class SharedImportController(QObject):
         if self.closing or w._shutting_down:
             self.tags.admission_paused=False;self.cancelling=False;return
         lib=w.lib
-        def finish(bindings,library=None):
+        def finish(bindings,library=None,tickets=()):
             self.tags.admission_paused=False;self.cancelling=False
             before=dict(w.settings)
             try:
@@ -565,7 +586,9 @@ class SharedImportController(QObject):
                 if metadata is not None:
                     metadata.stage_import_cancellation(pending,w.settings[jobs.KEY],library=library)
                 from .state_commit import save_verified_state
-                if not save_verified_state(w,library):raise OSError('Could not persist import cancellation; intentions retained')
+                options = {'native_acks': tickets} if tickets else {}
+                if not save_verified_state(w,library, **options):
+                    raise OSError('Could not persist import cancellation; intentions retained')
             except (WriteProofError,TypeError,ValueError,OSError) as exc:
                 w.settings.clear();w.settings.update(before);self.fail(str(exc));return
             self.timer.stop();self.status('Imports pending' if self.pending else '')
@@ -595,7 +618,13 @@ class SharedImportController(QObject):
                     known=job['bindings'] or (store.committed_bindings(job['request']) if job['request'] else [])
                 bindings.extend({k:v for k,v in binding.items() if k!='registered'} for binding in known)
             with phase('import_cancel_readback'):
-                return bindings,self.loader(lib.source)
+                fresh = self.loader(lib.source)
+                if (str(fresh.source), fresh.source_library_id) != (str(lib.source), lib.source_library_id):
+                    raise WriteProofError('Cancellation readback belongs to another library')
+                jobs.project(fresh, bindings)
+                tickets = tuple(ticket for job in pending
+                                for ticket in self._acknowledgements(lib, job, {}, cancelled=True))
+                return bindings, fresh, tickets
         def completed(worker):
             self.cancelling=False
             if worker.error:self.fail(worker.error);return

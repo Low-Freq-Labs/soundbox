@@ -20,7 +20,7 @@ import stat
 import tempfile
 from uuid import uuid4,UUID
 
-from . import rekordbox_removal_plan as planner
+from . import native_retirement, rekordbox_removal_plan as planner
 from .analysis import identity
 from . import mac_xattrs as xattrs
 from typing import Any
@@ -28,13 +28,15 @@ from .rekordbox_analysis_store import shared_root
 from .rekordbox_cue_store import CueWriteAuthority,PilotCueStore
 from .rekordbox_tags import NATIVE_VERSION,_schema
 from .rekordbox_write import (_connect,_identity,_rows,_quote,_json,_digest,_cell,_regular,
-    _inactive_journal_proof,encrypted_backup,WriteProofError,ConflictError,RecoveryRequired)
+    _evidence_present,_inactive_journal_proof,encrypted_backup,WriteProofError,ConflictError,RecoveryRequired)
 from .source_acquisition import acquire_source,SourceContract,SourceAcquisitionError
 from .state_io import atomic_bytes,sync_dir
 from .native_transaction import hash_evidence
 from .device_staging import exclusive_rename, exclusive_rename_from_path
 
 FORMAT='soundbox-native-removal-v1'
+ARCHIVE_FORMAT = 'soundbox-removal-archive-v1'
+PAYLOADS = ('before.db', 'after.db', 'before.xml', 'after.xml')
 AUTHORITY_FORMAT='soundbox-removal-authority-v1'
 TAG='com.lowfreqlabs.soundbox.removal'
 def confirmation(plan):
@@ -412,8 +414,10 @@ class RemovalStore:
         for name in names:_regular(folder/name)
         if hash_evidence((folder/name for name in names),_sha)!=[plan['payloads'][name] for name in names]:
             raise RecoveryRequired('Native removal recovery bytes changed')
+        if 'archive_format' in plan and plan['archive_format'] != ARCHIVE_FORMAT:
+            raise RecoveryRequired('Unknown removal recovery layout')
         for index,resource in enumerate(plan['resources']):
-            expected=folder/'resources'/str(index)
+            expected = folder/f'resource-{index}' if 'archive_format' in plan else folder/'resources'/str(index)
             if Path(resource['backup'])!=expected or expected.resolve()!=expected:
                 raise RecoveryRequired('Removal native-resource backup changed')
             _regular(expected)
@@ -486,10 +490,13 @@ class RemovalStore:
         if type(native_only) is not bool:raise WriteProofError('Unknown removal file policy')
         if not isinstance(entries,list) or not 1<=len(entries)<=10000:raise WriteProofError('Select tracks to delete')
         with self.lease._lock():
-            self._recover_locked();self._resume_retirement();self.lease._guard()
+            self._recover_locked();self._retention();self.lease._guard()
             if not native_only:self._guard_trash()
             database_epoch=identity(self.database.stat());wal_epoch=self._wal_epoch();before_xml=self.xml.read_bytes()
-            op=str(uuid4());folder=self.data_root/'native-removal-plans'/op;folder.mkdir(parents=True,mode=0o700)
+            op = str(uuid4())
+            folder = self.data_root/'native-removal-plans'/op
+            folder.parent.mkdir(mode=0o700, exist_ok=True)
+            native_retirement.create_archive(folder, op)
             with self._snapshot() as snapshot:
                 conn=_connect(snapshot,readonly=True)
                 try:
@@ -564,12 +571,12 @@ class RemovalStore:
                         if not any(virtual.startswith(prefix) and '/' not in virtual[len(prefix):] and virtual[len(prefix):] not in ('','.','..') for prefix in roots):
                             raise WriteProofError('Unaccepted native removal resource path')
                         path=share/virtual.lstrip('/')
-                        if not path.exists() and not path.is_symlink():continue
+                        if not _evidence_present(path):continue
                         _regular(path)
                         if path.resolve()!=path or path.stat().st_size>64*1024*1024:raise WriteProofError('Native resource redirects or exceeds its bound')
                         if any(r['ContentID'] not in selected_native and not r['rb_local_deleted'] and r['Path']==virtual for r in tables['contentFile']):
                             raise WriteProofError('Native analysis/artwork is shared by an unselected track')
-                        backup=folder/'resources'/str(len(resources));backup.parent.mkdir(mode=0o700,exist_ok=True)
+                        backup = folder/f'resource-{len(resources)}'
                         shutil.copyfile(path,backup)
                         digest=_sha(path)
                         if _sha(backup)!=digest:raise ConflictError('Native resource changed during capture')
@@ -586,7 +593,7 @@ class RemovalStore:
                     recovery_parents={entry['path']:_capture_recovery_parent(entry['path'],entry['epoch'])
                                       for entry in (*audio,*resources)}
                     recovery_parents[str(self.xml)]=_capture_recovery_parent(self.xml,identity(self.xml.stat()))
-                    plan=dict(format=FORMAT,operation_id=op,authority=asdict(self.authority),source_file_id=list(self.file_id),
+                    plan=dict(format=FORMAT,archive_format=ARCHIVE_FORMAT,operation_id=op,authority=asdict(self.authority),source_file_id=list(self.file_id),
                         changes=changes,compacted=True,audio=audio,missing=missing,missing_proofs=missing_proofs,retained=list(retained_by_path.values()),
                         resources=resources,selections=selections,playlists=built['playlists'],
                         targets=targets,timestamp=built['timestamp'],xml_clocks=built['xml_clocks'],
@@ -607,7 +614,14 @@ class RemovalStore:
                 finally:conn.close()
 
     def _wal_epoch(self):
-        path=self.database.with_name(self.database.name+'-wal');return identity(path.stat()) if path.exists() else None
+        path = self.database.with_name(self.database.name+'-wal')
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RecoveryRequired('Unexpected native database write-ahead log')
+        return identity(info)
 
     @staticmethod
     def _get_tag(path):
@@ -671,7 +685,7 @@ class RemovalStore:
 
     def _progress(self,folder,plan):
         path=folder/'progress.json'
-        if not path.exists():return dict(trash={},committed=False)
+        if not _evidence_present(path):return dict(trash={},committed=False)
         _regular(path);value=json.loads(path.read_bytes())
         if set(value)!={'trash','committed'} or not isinstance(value['trash'],dict) or type(value['committed']) is not bool:
             raise RecoveryRequired('Unknown removal file progress')
@@ -698,7 +712,7 @@ class RemovalStore:
 
     def _resource_restore_view(self,folder,resource,plan):
         marker_path,stage=self._resource_restore_names(folder,resource,plan)
-        if not marker_path.exists() and not marker_path.is_symlink():
+        if not _evidence_present(marker_path):
             with _restore_parent(resource['path'],_recovery_parent(plan,resource['path'])) as (parent,_name,_guard):
                 try:os.stat(stage,dir_fd=parent,follow_symlinks=False)
                 except FileNotFoundError:return None
@@ -745,7 +759,7 @@ class RemovalStore:
                 with _restore_parent(path,_recovery_parent(plan,path)) as (parent,name,guard):
                     self._move_recovery_leaf(parent,stage,name,marker['token'],guard,'resource-restore-published')
             return
-        if path.exists() or path.is_symlink():
+        if _evidence_present(path):
             self._verify_resource_recovery(folder,resource,plan);return
         if self._resource_claim_present(resource,plan):
             claim,token=self._resource_claim(resource,plan)
@@ -787,7 +801,7 @@ class RemovalStore:
 
     def _xml_marker(self,folder,plan):
         path=folder/'xml-recovery.json'
-        if not path.exists() and not path.is_symlink():return None
+        if not _evidence_present(path):return None
         _regular(path);marker=json.loads(path.read_bytes())
         if (not isinstance(marker,dict) or set(marker)!={'format','operation_id','source','parent','tokens'}
                 or marker['format']!='soundbox-removal-xml-claim-v1'
@@ -833,7 +847,7 @@ class RemovalStore:
     def _begin_xml_change(self,folder,plan,current,desired):
         names=self._xml_names(plan)
         with _restore_parent(self.xml,_recovery_parent(plan,self.xml)) as (parent,name,guard):
-            if any((self.xml.parent/(leaf+suffix)).exists() or (self.xml.parent/(leaf+suffix)).is_symlink()
+            if any(_evidence_present(self.xml.parent/(leaf+suffix))
                    for leaf in names.values() for suffix in ('','.retired')):
                 raise RecoveryRequired('Unowned removal XML sidecar is retained')
             original=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent)
@@ -911,7 +925,7 @@ class RemovalStore:
             guard();self._verify_recovery_leaf(parent,name,marker['tokens'][target])
 
     def _recover_locked(self):
-        if not self.journal.exists():return None
+        if not _evidence_present(self.journal):return None
         record,plan,folder=self._record();progress=self._progress(folder,plan)
         _require_recovery_parents(plan,self.xml)
         if not plan.get('native_only'):self._guard_trash()
@@ -940,13 +954,13 @@ class RemovalStore:
             with _restore_parent(self.xml,_recovery_parent(plan,self.xml)) as (parent,_name,_guard):self._xml_view(parent,plan,marker)
         for resource in plan['resources']:
             claimed=self._resource_claim_present(resource,plan)
-            if claimed and (Path(resource['path']).exists() or Path(resource['path']).is_symlink()):
+            if claimed and _evidence_present(Path(resource['path'])):
                 raise RecoveryRequired('Native resource recovery has a newer live occupant; original claim and journal retained')
         if committed:
             if not all_trashed:raise RecoveryRequired('Native removal committed but audio was restored or moved; preserve the newer file state')
             for resource in plan['resources']:
                 path=Path(resource['path'])
-                if path.exists() or path.is_symlink():raise RecoveryRequired('Native removal resource reappeared after commit')
+                if _evidence_present(path):raise RecoveryRequired('Native removal resource reappeared after commit')
         else:
             # Verify the entire recovery set before restoring any original.
             for audio in plan['audio']:
@@ -976,31 +990,43 @@ class RemovalStore:
             trash={path:str(location) for path,location in locations.items() if location is not None},
             inactive_sqlite_journal=_inactive_journal_proof(self.database))
         if plan.get('native_only'):result['native_only']=True
-        atomic_bytes(folder/'result.json',_json(result));atomic_bytes(self.root/'removal-completed.json',_json(result))
-        atomic_bytes(self.root/'last-result.json',_json(result))
+        atomic_bytes(folder/'result.json',_json(result))
+        current = {key: result[key] for key in ('format', 'source', 'library_id', 'source_file_id',
+                                                'operation_id', 'outcome', 'inactive_sqlite_journal')}
+        atomic_bytes(self.root/'current-result.json', _json(current))
         self.journal.unlink();sync_dir(self.root)
-        if committed:self._rotate(folder)
         return result
 
     def recover(self):
         with self.lease._lock():
-            result=self._recover_locked();self._resume_retirement();return result
+            result=self._recover_locked();self._retention();return result
 
-    def apply(self,folder,confirmed_sha256,confirmed_selection_sha256):
+    def _require_intent(self, intent):
+        from .native_ack import pending_document
+        saved = pending_document(self.data_root)['settings'].get('graveyard_delete_intent')
+        if (not isinstance(saved, dict) or {**saved, 'error': ''} != {**intent, 'error': ''}
+                or (saved['source'], saved['library_id']) != (str(self.database), self.authority.library_id)):
+            raise RecoveryRequired('Removal needs the exact saved confirmation')
+
+    def apply(self,folder,confirmed_sha256,confirmed_selection_sha256, *, intent=None):
         folder=Path(folder)
         with self.lease._lock():
-            self._recover_locked();self._resume_retirement()
+            self._recover_locked();self._retention()
+            if intent is not None:
+                self._require_intent(intent)
+                if ((intent['folder'], intent['sha256'], intent['selection_sha256']) !=
+                        (str(folder), confirmed_sha256, confirmed_selection_sha256)):
+                    raise RecoveryRequired('Removal confirmation changed')
             saved=self.completed(folder,confirmed_sha256,confirmed_selection_sha256)
             if saved:return saved
             plan=self._load(folder)
             if (_sha(folder/'plan.json')!=confirmed_sha256 or confirmation(plan)!=confirmed_selection_sha256):
                 raise WriteProofError('Delete confirmation does not match this exact plan and selection')
-            result=folder/'result.json'
-            if result.exists():
-                saved=json.loads(result.read_bytes())
-                if saved['plan_sha256']!=confirmed_sha256:raise RecoveryRequired('Removal result belongs to another confirmation')
-                if saved['outcome']=='committed':return saved
-                raise ConflictError('The previous disposal rolled back; prepare and confirm a fresh selection')
+            if plan.get('archive_format') != ARCHIVE_FORMAT:
+                raise RecoveryRequired('Unresolved historical removal requires reconciliation')
+            native_retirement.require_unsealed(folder, folder.name)
+            if _evidence_present(folder/'result.json') or _evidence_present(folder/'progress.json'):
+                raise RecoveryRequired('Removal was already attempted; retain its recovery evidence')
             _require_recovery_parents(plan,self.xml)
             if not plan.get('native_only'):
                 self._guard_trash()
@@ -1077,19 +1103,26 @@ class RemovalStore:
             finally:
                 if conn is not None:conn.close()
 
-    def completed(self,folder,plan_sha256,selection_sha256):
-        """Small immutable receipts permit replay after older full DB retirement."""
+    def _outcome(self,folder,plan_sha256,selection_sha256):
+        """Recognize an interrupted acknowledgement without repeating the native write."""
         folder=Path(folder)
         if (folder.resolve()!=folder or folder.parent!=self.data_root/'native-removal-plans'
                 or str(UUID(folder.name))!=folder.name):raise RecoveryRequired('Removal receipt location changed')
         path=folder/'result.json'
-        if not path.exists():return None
+        if not _evidence_present(path):return None
         _regular(path);_regular(folder/'plan.json');result=json.loads(path.read_bytes())
         if (result.get('format')!=FORMAT or result.get('source')!=str(self.database)
                 or result.get('library_id')!=self.authority.library_id or result.get('operation_id')!=folder.name
                 or result.get('plan_sha256')!=plan_sha256 or _sha(folder/'plan.json')!=plan_sha256
                 or result.get('selection_sha256')!=selection_sha256):raise RecoveryRequired('Removal receipt differs from its confirmation')
-        if result.get('outcome')!='committed':raise ConflictError('The previous disposal rolled back; prepare and confirm a fresh selection')
+        if result.get('outcome') not in ('rolled-back', 'committed'):
+            raise RecoveryRequired('Unknown removal outcome')
+        return result
+
+    def completed(self, folder, plan_sha256, selection_sha256):
+        result = self._outcome(folder, plan_sha256, selection_sha256)
+        if result and result['outcome'] == 'rolled-back':
+            raise ConflictError('The previous disposal rolled back; prepare and confirm a fresh selection')
         return result
 
     def verify_removed(self,folder,plan_sha256,selection_sha256):
@@ -1118,29 +1151,95 @@ class RemovalStore:
             self.lease._guard()
             return result
 
+    @staticmethod
+    def _payloads(plan, digest):
+        return {'plan.json': digest, **{name: plan['payloads'][name] for name in PAYLOADS},
+                **{f'resource-{i}': row['sha256'] for i, row in enumerate(plan['resources'])}}
+
     def discard_unstarted(self,folder,plan_sha256):
-        """Retire only exact generated review copies; never original files/data."""
-        folder=Path(folder)
-        # No source lease: this does not inspect or mutate the source. A review
-        # can be cancelled while native apps open, but never after admission.
-        self._load(folder)
-        if _sha(folder/'plan.json')!=plan_sha256 or (folder/'progress.json').exists() or (folder/'result.json').exists():
-            raise RecoveryRequired('A started removal cannot be discarded as a review')
-        plan=self._plan_cache[1]
-        allowed={'plan.json','before.db','after.db','before.xml','after.xml','resources'}
-        if any(p.name not in allowed for p in folder.iterdir()):raise RecoveryRequired('Unknown files in removal review')
-        resources=folder/'resources'
-        if resources.exists():
-            expected={Path(r['backup']) for r in plan['resources']}
-            if set(resources.iterdir())!=expected:raise RecoveryRequired('Unknown review resource backup')
-            for p in expected:_regular(p);p.unlink()
-            resources.rmdir()
-        for name in allowed-{'resources'}:(folder/name).unlink()
-        folder.rmdir();sync_dir(folder.parent);self._plan_cache=None
+        """Discard only an explicitly cancelled new review before admission."""
+        folder = Path(folder)
+        plan = self._load(folder)
+        if (plan.get('archive_format') != ARCHIVE_FORMAT or _sha(folder/'plan.json') != plan_sha256
+                or _evidence_present(self.journal)):
+            raise RecoveryRequired('A started or historical review cannot be discarded')
+        seal = native_retirement.seal_archive(folder, folder.name, self._payloads(plan, plan_sha256))
+        if seal is None:
+            raise RecoveryRequired('Review has no transaction ownership proof')
+        native_retirement.retire_archive(folder, folder.name, seal)
+        self._plan_cache = None
+
+    def _check_rollback(self, plan, folder, expected):
+        """A failed confirmation can be replaced only after proving the restored state."""
+        self.lease._guard()
+        with self._snapshot() as snapshot:
+            conn = _connect(snapshot, readonly=True)
+            try:
+                if (_identity(conn) != (self.authority.library_id, '6000')
+                        or _schema(conn) != self.authority.schema_sha256
+                        or not _matches(conn, _edges(plan['changes'])[0])):
+                    raise RecoveryRequired('Rolled-back removal is no longer at the verified original state')
+            finally:
+                conn.close()
+        if _sha(self.xml) != plan['payloads']['before.xml']:
+            raise RecoveryRequired('Removal rollback XML changed')
+        for audio in plan['audio']:
+            path = Path(audio['path'])
+            if (identity(_audio_regular(path))[:2] != audio['epoch'][:2] or _sha(path) != audio['sha256']):
+                raise RecoveryRequired('Removal rollback file identity changed')
+        for resource in plan['resources']:
+            path = Path(resource['path'])
+            _regular(path)
+            if _sha(path) != resource['sha256'] or self._resource_claim_present(resource, plan):
+                raise RecoveryRequired('Removal rollback resource changed')
+            marker, _ = self._resource_restore_names(folder, resource, plan)
+            if _evidence_present(marker):
+                restored, live = self._resource_restore_view(folder, resource, plan)
+                if not live:
+                    raise RecoveryRequired('Removal resource still needs recovery')
+                expected[marker.name] = _digest(restored)
+        self.lease._guard()
+
+    def acknowledgement(self, job, result=None, *, renewed=False):
+        """Bind the exact recovered result to the caller's independently read back selection."""
+        from .native_ack import NativeAck
+        folder = Path(job['folder'])
+        with self.lease._lock():
+            if _evidence_present(self.journal):
+                raise RecoveryRequired('Resolve the pending native operation first')
+            self._require_intent(job)
+            saved = self._outcome(folder, job['sha256'], job['selection_sha256'])
+            if (not saved or saved.get('source_file_id') != list(self.file_id)
+                    or saved['outcome'] != ('rolled-back' if renewed else 'committed')
+                    or (not renewed and (not result or any(result.get(key) != v for key, v in saved.items())))):
+                raise RecoveryRequired('Removal result differs from the verified readback')
+            plan = self._load(folder)
+            if plan.get('archive_format') != ARCHIVE_FORMAT:
+                return None
+            if (confirmation(plan) != job['selection_sha256']
+                    or [row['id'] for row in plan['selections']] != job['ids']
+                    or plan.get('native_only', False) != job.get('native_only', False)):
+                raise RecoveryRequired('Removal selection differs from its durable intent')
+            expected = self._payloads(plan, job['sha256'])
+            if renewed:
+                self._check_rollback(plan, folder, expected)
+            expected['result.json'] = _digest(saved)
+            if _evidence_present(folder/'progress.json'):
+                expected['progress.json'] = _digest(self._progress(folder, plan))
+            marker = self._xml_marker(folder, plan)
+            if marker is not None:
+                expected['xml-recovery.json'] = _digest(marker)
+            seal = native_retirement.seal_archive(folder, folder.name, expected)
+            if seal is None:
+                raise RecoveryRequired('Removal is missing its private recovery marker')
+            return NativeAck('removal', str(self.database), self.authority.library_id, folder.name,
+                             expected['result.json'], archive_seal=seal, source_file_id=self.file_id,
+                             queue_id='rolled-back' if renewed else None,
+                             plan_sha256=job['sha256'], selection_sha256=job['selection_sha256'])
 
     def _retention(self):
         path=self.root/'removal-latest.json'
-        if not path.exists():return None
+        if not _evidence_present(path):return None
         _regular(path);value=json.loads(path.read_bytes())
         if (set(value)!={'format','source','library_id','current','retiring'} or value['format']!='soundbox-removal-retention-v1'
                 or value['source']!=str(self.database) or value['library_id']!=self.authority.library_id):
@@ -1153,33 +1252,54 @@ class RemovalStore:
         if value['retiring']==value['current']:raise RecoveryRequired('Latest disposal recovery cannot retire itself')
         return value
 
-    def _resume_retirement(self):
-        value=self._retention()
-        if not value or not value['retiring']:return
-        if self.journal.exists():raise RecoveryRequired('Resolve disposal before retiring old backups')
-        entry=value['retiring'];folder=self.data_root/'native-removal-plans'/entry['id']
-        plan=json.loads((folder/'plan.json').read_bytes());marker=folder/'retired.json'
-        expected=dict(format='soundbox-retired-removal-payloads-v1',plan_sha256=entry['sha256'],
-            payloads={name:plan['payloads'][name] for name in ('before.db','after.db')})
-        if marker.exists():
-            _regular(marker)
-            if json.loads(marker.read_bytes())!=expected:raise RecoveryRequired('Unknown retired disposal payloads')
-        else:
-            for name,digest in expected['payloads'].items():
-                if _sha(folder/name)!=digest:raise RecoveryRequired('Disposal backup changed before retirement')
-            atomic_bytes(marker,_json(expected))
-        for name,digest in expected['payloads'].items():
-            p=folder/name
-            if not p.exists() and not p.is_symlink():continue
-            _regular(p)
-            if _sha(p)!=digest:raise RecoveryRequired('Disposal backup changed during retirement')
-            p.unlink()
-        sync_dir(folder);atomic_bytes(self.root/'removal-latest.json',_json({**value,'retiring':None}))
 
-    def _rotate(self,folder):
-        prior=self._retention();plan=json.loads((folder/'plan.json').read_bytes())
-        entry=dict(id=folder.name,sha256=_sha(folder/'plan.json'),selection_sha256=confirmation(plan))
-        if prior and prior['current']==entry:self._resume_retirement();return
-        value=dict(format='soundbox-removal-retention-v1',source=str(self.database),library_id=self.authority.library_id,
-            current=entry,retiring=prior['current'] if prior else None)
-        atomic_bytes(self.root/'removal-latest.json',_json(value));self._resume_retirement()
+def retire_native_ack(repository, ack):
+    from .native_ack import checked_root, retire_ack
+    if (ack.domain != 'removal' or ack.queue_id not in (None, 'rolled-back') or not ack.archive_seal or not ack.plan_sha256
+            or not ack.selection_sha256 or str(UUID(ack.operation_id)) != ack.operation_id):
+        raise RecoveryRequired('Invalid removal acknowledgement')
+    data = checked_root(repository)
+    folder = data/'native-removal-plans'/ack.operation_id
+    root = shared_root(data, ack.source, ack.library_id)
+    with native_retirement.retirement_lease(root, ack) as owner:
+        pointer = root/'removal-latest.json'
+        if _evidence_present(pointer):
+            _regular(pointer)
+            record = json.loads(pointer.read_bytes())
+            if any(row is not None and row['id'] == ack.operation_id
+                   for row in (record['current'], record['retiring'])):
+                raise RecoveryRequired('Historical removal recovery must be preserved')
+        prepared = native_retirement.prepare_retirement(folder, ack.operation_id, ack.archive_seal,
+                                                        receipt_sha256=ack.receipt_sha256)
+        rolled_back = ack.queue_id == 'rolled-back'
+        if prepared is not None and 'result.json' in prepared.epochs:
+            raw = (folder/'result.json').read_bytes()
+            if (hashlib.sha256(raw).hexdigest() != ack.receipt_sha256
+                    or json.loads(raw)['outcome'] != ('rolled-back' if rolled_back else 'committed')):
+                raise RecoveryRequired('Removal outcome changed')
+        ids = set()
+        native_only = False
+        if prepared is not None and 'plan.json' in prepared.epochs:
+            raw = (folder/'plan.json').read_bytes()
+            plan = json.loads(raw)
+            if hashlib.sha256(raw).hexdigest() != ack.plan_sha256 or confirmation(plan) != ack.selection_sha256:
+                raise RecoveryRequired('Removal acknowledgement does not match its plan')
+            ids = {row['id'] for row in plan['selections']}
+            native_only = plan.get('native_only', False)
+
+        def confirmed(ticket, document):
+            if rolled_back or not ids:
+                return True  # Resuming after the plan itself was durably retired.
+            from .native_ack import _removal_proof
+            receipts, pins = _removal_proof(document, ticket)
+            if not ids <= set(pins):
+                return False
+            if native_only:
+                return True
+            return ids == {row['local_id'] for row in receipts.values() if row['plan_sha256'] == ticket.plan_sha256}
+
+        def retire(ticket):
+            owner.verify()
+            native_retirement.retire_prepared(prepared)
+
+        retire_ack(repository, ack, validate=confirmed, retire=retire)

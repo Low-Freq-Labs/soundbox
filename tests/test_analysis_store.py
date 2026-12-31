@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from tests.support.native_retention import unreadable_evidence
 from unittest import mock
 from uuid import uuid4
 
@@ -28,6 +29,26 @@ class AnalysisPublication(unittest.TestCase):
                                (store,'assert_rekordbox_closed',lambda:None)):
             patch=mock.patch.object(obj,name,value);patch.start();self.addCleanup(patch.stop)
         self.source,self.authority,self.folder=self.prepare(self.root/'case')
+
+    def test_unreadable_journal_blocks_recovery(self):
+        writer = self.instance()
+
+        with unreadable_evidence(writer.journal):
+            with self.assertRaisesRegex(OSError, 'unreadable recovery evidence'):
+                writer._recover()
+
+    def test_retry_preserves_interrupted_analysis_payloads_and_rejects_changed_intent(self):
+        folder = self.root / 'unfinished'
+        intent = dict(operation_id=str(uuid4()), result={'sample_count': 20})
+        store.begin_preparation(folder, intent)
+        store.begin_preparation(folder, intent)
+        with self.assertRaises(RecoveryRequired):
+            store.begin_preparation(folder, dict(intent, result={'sample_count': 21}))
+        (folder / 'before.db').write_bytes(b'interrupted evidence')
+        before = {p.name: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()}
+        with self.assertRaises(RecoveryRequired):
+            store.begin_preparation(folder, intent)
+        self.assertEqual({p.name: (p.stat().st_ino, p.read_bytes()) for p in folder.iterdir()}, before)
 
     def assert_historical_audio(self,path,expected):
         import hashlib
@@ -315,6 +336,36 @@ class AnalysisPublication(unittest.TestCase):
         with self.assertRaises(RecoveryRequired):obj.recover()
         self.assertEqual(self.state(),obj.plan['before'])
 
+    def test_analysis_interrupted_retirement_is_never_legacy(self):
+        writer = self.instance()
+        writer.apply()
+        evidence = store.completion_evidence(writer)
+        for folder in (writer.folder, writer.archive):
+            with self.subTest(folder=folder.name):
+                seal = folder / '.sealed'
+                pending = folder.with_name(folder.name + '.retiring')
+                seal.rename(pending)
+                with self.assertRaises(RecoveryRequired):
+                    store.completion_evidence(writer)
+                self.assertTrue((folder / 'before.db').exists())
+                pending.rename(seal)
+                self.assertEqual(evidence, store.completion_evidence(writer))
+
+    def test_archive_marker_loss_blocks_analysis_publication(self):
+        writer = self.instance()
+
+        def displace(phase):
+            if phase == 'payload-ready':
+                (writer.archive / '.sealed').rename(self.root / 'saved-marker')
+
+        with mock.patch.object(store, '_fault', side_effect=displace):
+            with self.assertRaises(RecoveryRequired):
+                writer.apply()
+        self.assertEqual(self.state(), writer.plan['before'])
+        self.assertFalse(writer.journal.exists())
+        self.assertFalse(any(p.exists() for p in writer._locations()))
+        self.assertFalse((writer.archive / 'result.json').exists())
+
     def test_interrupted_files_recover_without_touching_unrelated_changes(self):
         obj=self.instance()
         def fail(phase):
@@ -328,11 +379,12 @@ class AnalysisPublication(unittest.TestCase):
         finally:conn.close()
         changed=self.state();self.assertEqual(obj.apply(),'already-completed');self.assertEqual(self.state(),changed)
 
-    def test_retention_keeps_first_reference_latest_pair_and_all_permanent_receipts(self):
+    def test_new_analysis_retires_both_pairs_only_after_independent_ack(self):
+        from tests.support.native_retention import acknowledge_analysis
         from soundbox.rekordbox_write import _rows
         source,authority,folder=self.prepare(self.root/'retention',extra=True)
-        first=store.AnalysisStore(authority,folder);first.apply();store.retire_confirmed(first,[])
-        confirmed=[first.plan['operation_id']];objects=[first]
+        first=store.AnalysisStore(authority,folder);first.apply()
+        objects=[first]
         for tid in ('124','125'):
             conn=_connect(source/'master.db',readonly=True)
             try:row=next(r for r in _rows(conn,'djmdContent') if r['ID']==tid)
@@ -341,16 +393,12 @@ class AnalysisPublication(unittest.TestCase):
             result=dict(first.plan['result'],path=audio.path,sha256=audio.sha256,epoch=list(audio.epoch),size=audio.epoch[2])
             op=str(uuid4());folder=first.folder.parent/op
             store.prepare(authority,tid,row['UUID'],result,folder,data_root=Path(first.plan['data_root']),operation_id=op)
-            obj=store.AnalysisStore(authority,folder);obj.apply();store.retire_confirmed(obj,confirmed)
-            objects.append(obj);confirmed.append(op)
-        self.assertTrue((objects[0].archive/'before.db').exists())
-        self.assertFalse((objects[1].archive/'before.db').exists())
-        self.assertTrue((objects[2].archive/'before.db').exists())
-        self.assertFalse((objects[0].folder/'before.db').exists())
-        for obj in objects:
-            self.assertTrue((obj.archive/'result.json').exists());self.assertTrue((obj.archive/'ANLZ0000.DAT').exists())
-        store.retire_confirmed(objects[-1],confirmed)
-        self.assertTrue((objects[-1].archive/'before.db').exists())
+            obj=store.AnalysisStore(authority,folder);obj.apply()
+            objects.append(obj)
+        for current in objects:
+            self.assertTrue((current.archive / 'result.json').exists())
+            self.assertTrue((current.archive / 'ANLZ0000.DAT').exists())
+            acknowledge_analysis(self, current, 'analysis')
 
     def test_stale_unstarted_plan_can_renew_without_reverting_new_native_work(self):
         obj=self.instance();conn=_connect(self.source/'master.db')

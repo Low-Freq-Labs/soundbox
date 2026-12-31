@@ -1103,8 +1103,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self.open_library(self._last_xml, initial=True)
         self._sync_rekordbox_connection()
 
-    def _save_verified_state(self,library):
-        return self._save_state(verified_library=library)
+    def _save_verified_state(self,library, *, native_acks=()):
+        return self._save_state(verified_library=library,native_acks=native_acks)
 
     def _save_unverified_state(self):
         return self._save_state(renew_presentation=False)
@@ -1116,7 +1116,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if self._state_committer is None:self._state_committer=StateCommitter(self)
         return self._state_committer.defer_delivery(callback)
 
-    def _save_state(self, *, invalidate_views=True,verified_library=None,renew_presentation=True) -> bool:
+    def _save_state(self, *, invalidate_views=True,verified_library=None,renew_presentation=True, native_acks=()) -> bool:
         """Durably publish canonical SoundBox state before acknowledging edits."""
         presentation=getattr(self,'graveyard_presentation',None)
         if presentation is not None and presentation.active:presentation.finish_pair()
@@ -1156,6 +1156,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             paired=(renew_presentation and verified_library is not None
                     and bool(self.settings.get(graveyard.DISPOSAL_KEY)))
             preserve_prep = bool(getattr(getattr(self, 'prep_controller', None), 'quit_requested', False))
+            options = {'native_acks': native_acks} if native_acks else {}
             if paired or preserve_prep:
                 from .state_commit import StateCommitter
                 if committer is None:self._state_committer=committer=StateCommitter(self)
@@ -1163,19 +1164,22 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
                 dirty_before={key:deepcopy(self.settings.get(key)) for key in getattr(self,'_settings_dirty_keys',())}
                 if paired and preserve_prep:
                     committer.save_verified(changes,verified_library,getattr(self,'_cache_process',None),
-                        preserve_prep=True)
+                        preserve_prep=True, **options)
                 elif paired:
-                    committer.save_verified(changes,verified_library,getattr(self,'_cache_process',None))
+                    committer.save_verified(changes,verified_library,getattr(self,'_cache_process',None),**options)
                 else:
-                    committer.save_preserving_prep(changes)
+                    committer.save_preserving_prep(changes,**options)
                 dirty=getattr(self,'_settings_dirty_keys',set())
                 for key in tuple(dirty):
                     if key in dirty_before and self.settings.get(key)==dirty_before[key]:dirty.discard(key)
                 if committer.preference_revision==preference_revision:committer.preferences_saved()
             else:
-                self._state_repository.save(changes)
+                self._state_repository.save(changes, **options)
                 getattr(self,'_settings_dirty_keys',set()).clear()
                 if committer is not None:committer.preferences_saved()
+            if native_acks:
+                from .native_ack import schedule_retirement
+                schedule_retirement(self, native_acks)
             self.setWindowTitle("Soundbox")
             controller=getattr(self,'unification_controller',None)
             if controller:controller.schedule()
@@ -1190,32 +1194,32 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             self._flash_status("Library NOT saved — check available space/permissions and retry", 20)
             return False
 
-    def _commit_metadata_state(self,replacements,removals,committed,failed):
+    def _commit_metadata_state(self,replacements,removals,committed,failed, *, native_acks=()):
         """Admit a small background delta; only its callback means durable save."""
         from .state_commit import StateCommitter
         if self._state_committer is None:self._state_committer=StateCommitter(self)
-        try:return self._state_committer.submit(replacements,removals,committed,failed)
+        try:return self._state_committer.submit(replacements,removals,committed,failed,native_acks=native_acks)
         except (OSError,ValueError,TypeError) as exc:
             failed(exc);return True
 
-    def _commit_verified_metadata_state(self,library,replacements,removals,committed,failed):
+    def _commit_verified_metadata_state(self,library,replacements,removals,committed,failed, *, native_acks=()):
         """Persist a native ACK with its independently verified resulting model."""
         from .state_commit import StateCommitter
         from soundbox import graveyard
         if library.source_kind!='rekordbox-db' or not self.settings.get(graveyard.DISPOSAL_KEY):
-            return self._commit_metadata_state(replacements,removals,committed,failed)
+            return self._commit_metadata_state(replacements,removals,committed,failed,native_acks=native_acks)
         if self._state_committer is None:self._state_committer=StateCommitter(self)
         try:return self._state_committer.submit(replacements,removals,committed,failed,
-            verified=(library,getattr(self,'_cache_process',None)))
+            verified=(library,getattr(self,'_cache_process',None)),native_acks=native_acks)
         except (OSError,ValueError,TypeError) as exc:
             failed(exc);return True
 
-    def _commit_tag_state(self,replacements,removals,committed,failed,*,current,expected_queues=None):
+    def _commit_tag_state(self,replacements,removals,committed,failed,*,current,expected_queues=None, native_acks=()):
         """Admit a tag ACK; only the ordered durable callback publishes it."""
         from .state_commit import StateCommitter
         if self._state_committer is None:self._state_committer=StateCommitter(self)
         try:return self._state_committer.submit(replacements,removals,committed,failed,current=current,
-                                                expected_queues=expected_queues)
+                                                expected_queues=expected_queues,native_acks=native_acks)
         except (OSError,ValueError,TypeError) as exc:
             failed(exc);return True
 
@@ -1226,9 +1230,10 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             failed(error)
             return True
 
-    def _commit_removal_ack(self, job, result, committed, failed, *, current):
+    def _commit_removal_ack(self, job, result, committed, failed, *, current, native_acks=()):
         try:
-            return self._removal_checkpoint.submit_ack(job,result,committed,failed,current=current)
+            options = {'native_acks': native_acks} if native_acks else {}
+            return self._removal_checkpoint.submit_ack(job,result,committed,failed,current=current, **options)
         except (OSError,ValueError,TypeError) as error:
             failed(error)
             return True
@@ -1241,20 +1246,21 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return False
         return self._publish_created_library(library,removal_checkpoint=proof)
 
-    def _commit_removal_dismissal(self, review, result, committed, failed, *, current):
+    def _commit_removal_dismissal(self, review, result, committed, failed, *, current, native_acks=()):
         try:
-            return self._removal_checkpoint.submit_dismissal(review,result,committed,failed,current=current)
+            options = {'native_acks': native_acks} if native_acks else {}
+            return self._removal_checkpoint.submit_dismissal(review,result,committed,failed,current=current, **options)
         except (OSError,ValueError,TypeError) as error:
             failed(error)
             return True
 
-    def _commit_prep_grid(self, request, committed, failed, *, current):
+    def _commit_prep_grid(self, request, committed, failed, *, current, native_acks=()):
         """Forward one closed prep command to its worker-owned canonical lane."""
         from .state_commit import StateCommitter
         if self._state_committer is None:
             self._state_committer = StateCommitter(self)
         try:
-            return self._state_committer.submit_prep_grid(request, committed, failed, current=current)
+            return self._state_committer.submit_prep_grid(request, committed, failed, current=current,native_acks=native_acks)
         except (OSError, ValueError, TypeError) as error:
             failed(error)
             return True
@@ -3984,9 +3990,11 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         return bar
 
     # ---------- open / load ----------
-    def _accept_source_curation(self, library, *, bootstrap=False, force_save=False, native_changed_ids=(),verified=False):
+    def _accept_source_curation(self, library, *, bootstrap=False, force_save=False, native_changed_ids=(),verified=False, native_acks=()):
         """Commit source identity and curation together before publishing a view."""
         from .source_jobs import ownership,departure_reason
+        if native_acks and not (verified and force_save):
+            raise ValueError('Native acknowledgement requires a verified save')
         if self.lib is not None and ownership(self.lib)!=ownership(library):
             reason=departure_reason(self)
             if reason:
@@ -3994,7 +4002,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         controller=getattr(self,'metadata_controller',None)
         from .state_commit import save_verified_state
         def save():
-            if verified:return save_verified_state(self,library)
+            if verified:
+                return save_verified_state(self,library, **({'native_acks': native_acks} if native_acks else {}))
             return getattr(self,'_save_unverified_state',self._save_state)()
         if controller is None:
             return save() if force_save else True
@@ -4183,6 +4192,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         prepared_only=prepared_native_ids is not None
         previous_browser_generation=self._cache_gen
         self.tag_controller.configure(self.lib, self._rekordbox_source_verified)
+        if self._rekordbox_source_verified:
+            from .native_ack import schedule_retirement
+            schedule_retirement(self, startup=True)
         if not prepared_only:
             if (not self.grid_controller.pending(self.player_bar.current_track())
                     and not self.grid_controller.is_local(self.player_bar.current_track())):
@@ -12976,6 +12988,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         if not joined:
             self._set_status_text('Library helper shutdown failed. Close again to retry.', force=True)
             return False
+        dispatcher = vars(self).get('_native_ack_dispatch')
+        if dispatcher is not None:
+            dispatcher.finish_shutdown()
         self._shutdown_complete = True
         application = vars(self).pop('_application_event_filter_app', None)
         if application is not None:

@@ -200,6 +200,9 @@ class DefaultMetadataEditing(unittest.TestCase):
         finally: conn.close()
 
     def test_default_year_creates_only_actual_source_grant_and_retires_canonical_ack(self):
+        from tests.support.native_retention import validated_field_markers
+        from soundbox.native_ack import pending_acks
+        markers = validated_field_markers(self)
         w = self.w
         before = self.rows(self.source)
         self.assertFalse(list((self.root / 'ユーザー α').rglob('*authority*')))
@@ -224,7 +227,10 @@ class DefaultMetadataEditing(unittest.TestCase):
                          (str(self.source),'123',self.schema,'6.8.8.0308'))
         from soundbox.rekordbox_analysis_store import shared_root
         recovery = shared_root(w.tag_controller.data_root,self.source,'123')
-        marker = json.loads((recovery/'metadata-receipts'/(operation+'.json')).read_bytes())
+        marker = markers[operation]
+        self.wait(lambda: not pending_acks(w._state_repository) and self.idle())
+        self.assertFalse((recovery / 'edit-results' / operation).exists())
+        self.assertFalse(list(recovery.rglob('baseline.db')))
         self.assertEqual(marker['format'],fields.ACK_FORMAT_V3)
         self.assertEqual((marker['operation_id'],marker['field'],marker['value']),(operation,'year',2027))
         self.assertNotIn('before',marker)

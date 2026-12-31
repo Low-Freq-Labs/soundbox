@@ -138,10 +138,14 @@ def _pending_record(directory: int) -> dict | None:
         return None
     if not _owned_directory(payloads, private=True):
         raise RecoveryRequired('Unproved native grid retirement is preserved')
-    completed = _entry(directory, 'grid-completed.json')
+    name = 'current-grid.json'
+    completed = _entry(directory, name)
+    if completed is None:
+        name = 'grid-completed.json'
+        completed = _entry(directory, name)
     if completed is None:
         raise RecoveryRequired('Unfinished native grid retirement has no scoped receipt')
-    record = _read_record(directory, 'grid-completed.json', completed)
+    record = _read_record(directory, name, completed)
     if record.get('format') != 'soundbox-native-grid-v1':
         raise RecoveryRequired('Unrecognized native grid retirement is preserved')
     return record

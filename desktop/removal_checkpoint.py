@@ -38,6 +38,7 @@ class _Request:
     current: object
     kind: str = 'confirmation'
     result: object = None
+    native_acks: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -424,7 +425,7 @@ class RemovalConfirmationCheckpoint(QObject):
         self.schedule()
         return True
 
-    def submit_ack(self, job, result, committed, failed, *, current):
+    def submit_ack(self, job, result, committed, failed, *, current, native_acks=()):
         if self.pending or self.stopping:
             return False
         w = self.window
@@ -437,13 +438,13 @@ class RemovalConfirmationCheckpoint(QObject):
         # receipt fields on the worker; do not copy the library on the GUI.
         self.request = _Request(result['library'], repository,
             (repository.generation, repository.area.generation), scope, {}, deepcopy(job),
-            committed, failed, current, 'ack', dict(result))
+            committed, failed, current, 'ack', dict(result), native_acks)
         self.prepared = None
         self.error = ''
         self.schedule()
         return True
 
-    def submit_dismissal(self, review_job, result, committed, failed, *, current):
+    def submit_dismissal(self, review_job, result, committed, failed, *, current, native_acks=()):
         if self.pending or self.stopping:
             return False
         w = self.window
@@ -454,7 +455,7 @@ class RemovalConfirmationCheckpoint(QObject):
             raise ValueError('Native-absence dismissal requires its approved fresh worker result')
         self.request = _Request(result['library'], repository,
             (repository.generation, repository.area.generation), scope, deepcopy(review_job),
-            deepcopy(review_job), committed, failed, current, 'dismissal', dict(result))
+            deepcopy(review_job), committed, failed, current, 'dismissal', dict(result), native_acks)
         self.prepared = None
         self.error = ''
         self.schedule()
@@ -653,8 +654,9 @@ class RemovalConfirmationCheckpoint(QObject):
             self._commit_failed(request, prepared, error)
         self.active = True
         try:
+            options = {'native_acks': request.native_acks} if request.native_acks else {}
             accepted = committer.submit_prepared_cache(prepared.patch, prepared.payload,
-                committed, failed, current=current, publish_gui=False)
+                committed, failed, current=current, publish_gui=False, **options)
         except (OSError, ValueError, TypeError, RuntimeError) as error:
             failed(error)
             return

@@ -137,7 +137,7 @@ class NativeTempoTransactions(unittest.TestCase):
             grid.double_grid(grid.read_grid(half.dat))
         request, result = self.apply('double')
         self.assertEqual((request.operation, request.value), ('bpm', 18000))
-        receipt = json.loads((self.case.root / 'grid-completed.json').read_text())
+        receipt = json.loads((self.case.root / 'current-grid.json').read_text())
         self.assertEqual(receipt['request']['operation'], 'bpm')
         self.assertEqual(receipt['request']['revision'], half.revision)
         self.assertEqual(receipt['outcome'], 'committed')

@@ -439,6 +439,11 @@ class StateRecordListPatches(unittest.TestCase):
                 selected = self.root / 'restore'
                 selected.mkdir(exist_ok=True)
                 (selected / 'library.json').write_text('{"unknown":{"restored":true}}')
+                with self.assertRaisesRegex(ValueError, 'pending native edits'):
+                    backup.restore_backup(self.repository.path.parent, selected)
+                current = read_state(self.repository.path)
+                current['unknown'] = {'restored': True}
+                StateRepository(selected / 'library.json').save(current)
                 backup.restore_backup(self.repository.path.parent, selected)
             with self.subTest(action=action), self.assertRaises(StateChangedError):
                 self.repository.commit_patch(patch)

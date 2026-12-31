@@ -15,7 +15,9 @@ from soundbox import analysis, local_grid, local_cues, prep_edits as edits, reko
 from soundbox.grid_tempo_intents import confirm_tempo, resume_tempo
 from soundbox.native_paths import validate_track_path
 from soundbox.rekordbox_cues import CueEdit
-from soundbox.rekordbox_cue_store import load_cue_authority
+from soundbox.rekordbox_cue_store import PilotCueStore, load_cue_authority
+from soundbox.rekordbox_grid_store import PilotGridStore
+from soundbox.native_edit_ack import current_receipt, edit_acks
 from soundbox.rekordbox_grid import GridEdit, InverseHalf, PickupShift, decode_grid_edit, read_grid
 from soundbox.rekordbox_write import WriteProofError, assert_rekordbox_closed, _regular, _digest
 from .prep_state import PrepStateLane, prep_duration
@@ -783,7 +785,8 @@ class PrepEditController(QObject):
         else:
             key=(str(lib.source),lib.source_library_id,track.track_id,track.native_id,track.source_uuid,
                  str(track.native_path),info.st_dev,info.st_ino,
-                 _digest(asdict(authority)) if authority is not None else None,id(factory))
+                 _digest(asdict(authority)) if authority is not None else None,id(factory),
+                 id(self.tags.prep_repository) if authority is not None else None)
             if key not in self._cue_stores:
                 cue=factory(lib,track.native_id)
                 if authority is not None and cue.authority!=authority.bind(track.native_id):
@@ -795,8 +798,7 @@ class PrepEditController(QObject):
             if authority is not None and cue.authority!=authority.bind(track.native_id):
                 self._cue_stores.pop(key)
                 raise WriteProofError('Cached cue authority changed')
-        # Reusing a handle only retains its existing counter-bound backup proof.
-        # Every snapshot/apply still executes the complete fresh store guards.
+        # Every write must prove its own persisted intent even on a reused handle.
         return (_ReadOnlySnapshot(cue,'grid_snapshot') if need_grid else None),cue
 
     @staticmethod
@@ -816,8 +818,8 @@ class PrepEditController(QObject):
         return g,c,dict(row=g.track,beats=[[b.number,b.time_ms,b.tempo/100] for b in read_grid(g.dat)],
                         cue_fields=rekordbox_db.cue_snapshot_fields(c))
 
-    def _verify_receipt(self,lib,track,request,kind,snapshot):
-        root=self.tags._write_root(lib);path=root/('grid-completed.json' if kind=='grid' else 'last-result.json')
+    def _verify_receipt(self,lib,track,request,kind,snapshot,queue_id):
+        root=self.tags._write_root(lib);path=current_receipt(root,kind,queue_id=queue_id)
         _regular(path);receipt=json.loads(path.read_bytes());identity=lib.source.stat()
         after_revision=receipt.get('after_revision')
         if kind=='grid':
@@ -830,6 +832,8 @@ class PrepEditController(QObject):
             except (KeyError,TypeError):after_revision=None
         if (receipt.get('format')!=('soundbox-native-grid-v1' if kind=='grid' else 'soundbox-native-cues-v1')
                 or receipt.get('source')!=str(lib.source) or receipt.get('library_id')!=lib.source_library_id
+                or ('baseline_id' in receipt and (receipt.get('queue_id') != queue_id
+                        or receipt.get('operation_id') != queue_id))
                 or receipt.get('track_id')!=track.native_id or receipt.get('request')!=json.loads(json.dumps(asdict(request)))
                 or receipt.get('source_file_id')!=[identity.st_dev,identity.st_ino]
                 or receipt.get('outcome')!='committed' or after_revision!=snapshot.revision):
@@ -1035,7 +1039,7 @@ class PrepEditController(QObject):
                 committed=False
                 if before is not None and g.revision!=before['request']['revision']:
                     request=decode_grid_edit(before['request'])
-                    self._verify_receipt(lib,track,request,'grid',g);committed=True
+                    self._verify_receipt(lib,track,request,'grid',g,op['id']);committed=True
                 migration=dict(rows=result['beats'],cue_rows=result['cue_fields']['source_cues'],committed=committed)
                 edits.upgrade_native(job,**migration)
                 return dict(upgrade=migration)
@@ -1071,6 +1075,7 @@ class PrepEditController(QObject):
                 if edits.digest(result['beats']) != op['before']:
                     raise WriteProofError('Tempo predecessor changed; reconcile the original library before retrying')
                 return dict(endpoint_refused=True)
+            wrote = True  # A recovered commit still needs its exact durable acknowledgement.
             if snapshot.revision==request.revision:
                 if op['kind'] == 'grid' and request.operation == 'shift':
                     # A prepared nudge from an earlier build may have omitted
@@ -1085,15 +1090,15 @@ class PrepEditController(QObject):
                         from soundbox.reanalysis import check_audio_epoch
                         check_audio_epoch(track.path, {'sha256': job['sha256'], 'epoch': list(job['epoch'])})
                     if op['kind'] == 'grid' and request.operation in ('double', 'bpm'):
-                        grid.apply(request, expected_after=op['after'])
+                        wrote = grid.apply(request, expected_after=op['after'])
                     elif op['kind'] == 'grid':
-                        grid.apply(request)
+                        wrote = grid.apply(request)
                     else:
-                        cue_store.apply(request)
+                        wrote = cue_store.apply(request)
                     if job.get('analysis_audio'):
                         check_audio_epoch(track.path, {'sha256': job['sha256'], 'epoch': list(job['epoch'])})
             else:
-                self._verify_receipt(lib,track,request,op['kind'],snapshot)
+                self._verify_receipt(lib,track,request,op['kind'],snapshot,op['id'])
             post_grid=grid
             if (post_grid is None and op['kind']=='cue' and track.source_analysis_path
                     and track_analysis.cache_path(w._track_analysis_dir,tid).is_file()):
@@ -1104,6 +1109,10 @@ class PrepEditController(QObject):
                 _g,_c,result=self._read(post_grid,cue_store,track)
             values=result['beats'] if op['kind']=='grid' else edits.cues(result['cue_fields']['source_cues'])
             if edits.digest(values)!=op['after']:raise WriteProofError('Saved prep readback differs from the intended component')
+            writer = grid if op['kind'] == 'grid' else cue_store
+            if wrote and isinstance(writer, (PilotCueStore, PilotGridStore)):
+                result['native_acks'] = edit_acks(writer.root, Path(lib.source), lib.source_library_id,
+                    before['request'], queue_id=op['id'], kind=op['kind'])
             confirm_tempo(getattr(self.tags, 'data_root', None), job, op)
             if result.get('beats') and (op['kind']=='grid' or track_analysis.grid_needs_sync(w._track_analysis_dir,tid,track.path,result['beats'])):
                 w._prepare_grid_cache(tid)
@@ -1157,6 +1166,7 @@ class PrepEditController(QObject):
             latest=w.lib.tracks_by_id.get(tid) if w.lib else None
             if not latest or (str(w.lib.source),w.lib.source_library_id,latest.native_id,latest.source_uuid,str(latest.path))!=(str(lib.source),lib.source_library_id,track.native_id,track.source_uuid,str(track.path)):
                 self._fail(tid,'Prep saved in the original library; intentions preserved for reconciliation');return
+            native = {'native_acks': result.pop('native_acks')} if result.get('native_acks') else {}
             if (owned_capture is not None and source_owner is not None and job['version'] == 2
                     and self._owned_queue_capture() is not None
                     and 'upgrade' not in result):
@@ -1206,7 +1216,7 @@ class PrepEditController(QObject):
                     self.errors[tid] = str(error)
                     self._status('Prep acknowledgment could not be saved; retry when storage is available')
                     w._flash_status(str(error), 15)
-                self.state_lane.save_native(request, native_saved, native_failed)
+                self.state_lane.save_native(request, native_saved, native_failed, **native)
                 return
             previous=self.pending;queue=list(previous)
             index=next(i for i,j in enumerate(queue) if j['track_id']==tid)
@@ -1236,11 +1246,11 @@ class PrepEditController(QObject):
                 self.busy=True
                 def failed(error):
                     self.busy=False;self._fail(tid,str(error))
-                self.state_lane.save(tid,queue,saved,failed)
+                self.state_lane.save(tid,queue,saved,failed,**native)
                 return
             w.settings[edits.KEY]=queue
             try:
-                if not w._save_state():raise OSError('Prep saved state could not be confirmed locally')
+                if not w._save_state(**native):raise OSError('Prep saved state could not be confirmed locally')
             except (OSError,ValueError) as exc:
                 w.settings[edits.KEY]=previous;self._fail(tid,str(exc));return
             saved()

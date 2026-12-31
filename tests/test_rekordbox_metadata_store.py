@@ -68,6 +68,264 @@ class NativeMetadataStore(unittest.TestCase):
         self.assertEqual(metadata.load_authority(path,self.database,'123'),self.authority)
         self.assertIsNone(metadata.load_authority(path,self.database,'456'))
 
+    def _paired_requests(self):
+        from soundbox import metadata_transaction
+        jobs = [dict(native_id='1', track_uuid=UUID, path='/synthetic/song.wav',
+                     field=field, value=value, id=f'{index:032x}')
+                for index, (field, value) in enumerate((('title', 'New title'), ('artist', 'New artist')), 1)]
+        requests = metadata_transaction.capture(self.writer, jobs)
+        for job, request in zip(jobs, requests, strict=True):
+            job.update(source=str(self.database), library_id='123', request=request)
+        return jobs, requests
+
+    def test_unfinished_metadata_cleanup_blocks_reappearing_queue(self):
+        from soundbox import metadata_transaction
+        from soundbox.state_repository import StateRepository
+        jobs, requests = self._paired_requests()
+        repo = StateRepository(self.root / 'data' / 'library.json')
+        repo.load()
+        repo.save({'settings': {'pending_metadata_edits': jobs}})
+        before = self.state()
+        folder = self.writer.root / 'edit-results' / requests[0]['operation_id']
+        folder.parent.mkdir(mode=0o700, parents=True)
+        marker = folder.with_name(folder.name + '.retiring')
+        marker.write_bytes(b'previous cleanup')
+        for phase in ('marker', 'directory'):
+            if phase == 'directory':
+                marker.rename(self.root / 'prior-marker')
+                folder.mkdir(mode=0o700)
+            with self.subTest(phase=phase):
+                with self.assertRaises(RecoveryRequired):
+                    self.writer.apply(requests[0])
+                with self.assertRaises(RecoveryRequired):
+                    metadata_transaction.apply(self.writer, requests)
+                self.assertEqual(self.state(), before)
+                self.assertFalse(self.writer.journal.exists())
+                self.assertFalse(list(self.writer.root.rglob('*.db')))
+
+    def test_desktop_first_write_refuses_lost_manifest(self):
+        from soundbox import metadata_transaction
+        from soundbox.state_repository import StateRepository
+        jobs, requests = self._paired_requests()
+        data = self.root / 'data'
+        repo = StateRepository(data / 'library.json')
+        repo.load()
+        repo.save({'settings': {'pending_metadata_edits': jobs}})
+        repo.path.rename(data / 'displaced.json')
+        before = self.state()
+        writer = metadata.SourceMetadataStore(self.authority, data, require_queue=True)
+        with self.assertRaisesRegex(RecoveryRequired, 'queue is unavailable'):
+            writer.apply(requests[0])
+        with self.assertRaisesRegex(RecoveryRequired, 'queue is unavailable'):
+            metadata_transaction.apply(writer, requests)
+        self.assertEqual(self.state(), before)
+        self.assertFalse(writer.journal.exists())
+        self.assertFalse(list(writer.root.rglob('*.db')))
+
+    def test_metadata_rehearsal_refusal_creates_no_unreachable_database(self):
+        from soundbox import metadata_transaction
+        _, requests = self._paired_requests()
+        before = self.state()
+        with mock.patch.object(metadata, '_MAX_RECORD', 1024):
+            with self.assertRaises(WriteProofError):
+                self.writer.apply(requests[0])
+            with self.assertRaises(WriteProofError):
+                metadata_transaction.apply(self.writer, requests)
+        self.assertEqual(self.state(), before)
+        self.assertFalse(self.writer.journal.exists())
+        self.assertFalse(list(self.writer.root.rglob('*.db')))
+
+    def test_refreshed_metadata_retry_retires_verified_rollback_even_when_already_current(self):
+        from soundbox.state_repository import StateRepository
+        repo = StateRepository(self.root / 'data' / 'library.json')
+        repo.load()
+        key = 'pending_metadata_edits'
+
+        def stop(phase):
+            if phase == 'before-commit':
+                raise OSError('interrupted')
+
+        for title, external in (('After', 'Other'), ('Final', 'Final')):
+            request = self.request(value=title, expected='Before' if title == 'After' else 'After')
+            job = dict(id=request['operation_id'], source=str(self.database), library_id='123',
+                       request=request, field='title')
+            repo.save({'settings': {key: [job]}})
+            with mock.patch.object(metadata, '_fault', side_effect=stop):
+                with self.assertRaisesRegex(OSError, 'interrupted'):
+                    self.writer.apply(request)
+            self.assertEqual(self.writer.recover(), 'rolled-back')
+            self.mutate('UPDATE djmdContent SET Title=? WHERE ID=?', (external, '1'))
+            retry = self.writer.retry_request(request)
+            self.assertEqual(retry['operation_id'], request['operation_id'])
+            self.assertEqual(retry['expected'], external)
+            repo.save({'settings': {key: [dict(job, request=retry)]}})
+            self.assertEqual(self.writer.apply(retry)['Title'], title)
+            ticket = self.writer.retirement_entry(retry)
+            if external == title:
+                self.assertIsNone(ticket)
+                repo.save({'settings': {key: []}})
+            else:
+                self.assertIsNotNone(ticket)
+                repo.save({'settings': {key: []}}, native_acks=(ticket,))
+                metadata.retire_native_ack(repo, ticket)
+            self.assertFalse(list(self.writer.root.rglob('baseline.db')))
+            self.assertFalse(list(self.writer.root.rglob('result.json')))
+
+    def test_batch_rollback_cleanup_resumes_before_ordered_individual_retry(self):
+        from soundbox import metadata_transaction
+        from soundbox.state_repository import StateRepository
+        repo = StateRepository(self.root / 'data' / 'library.json')
+        repo.load()
+        jobs, requests = self._paired_requests()
+        key = 'pending_metadata_edits'
+        repo.save({'settings': {key: jobs}})
+        original = self.state()
+
+        def stop(phase):
+            if phase in ('before-commit', 'rollback-confirmed'):
+                raise OSError(phase)
+
+        with mock.patch.object(metadata, '_fault', side_effect=stop):
+            with self.assertRaisesRegex(OSError, 'before-commit'):
+                metadata_transaction.apply(self.writer, requests)
+            with self.assertRaisesRegex(OSError, 'rollback-confirmed'):
+                self.writer.recover()
+        self.assertEqual(len(list(self.writer.root.rglob('baseline.db'))), 1)
+        self.assertTrue(self.writer.journal.exists())
+        writer = metadata.SourceMetadataStore(self.authority, self.root / 'data')
+        self.assertEqual(writer.recover(), 'rolled-back')
+        self.assertEqual(self.state(), original)
+        self.assertEqual(repo.load()['settings'][key], jobs)
+        self.assertFalse(list(writer.root.rglob('baseline.db')))
+        for index, request in enumerate(requests):
+            writer.apply(request)
+            ticket = writer.retirement_entry(request)
+            repo.save({'settings': {key: jobs[index+1:]}}, native_acks=(ticket,))
+            metadata.retire_native_ack(repo, ticket)
+        self.assertFalse(list(writer.root.rglob('baseline.db')))
+
+    def test_metadata_rejects_duplicated_or_reordered_durable_batch_before_capture(self):
+        from soundbox import metadata_transaction
+        from soundbox.state_repository import StateRepository
+        repo = StateRepository(self.root / 'data' / 'library.json')
+        repo.load()
+        jobs, requests = self._paired_requests()
+        before = self.state()
+        other = dict(jobs[0], id='f' * 32, request=None)
+        for queue in (jobs[::-1], [*jobs, jobs[0]], [jobs[0], other, jobs[1]]):
+            with self.subTest(operations=[j['id'] for j in queue]):
+                repo.save({'settings': {'pending_metadata_edits': queue}})
+                with self.assertRaisesRegex(RecoveryRequired, 'durable intent'):
+                    metadata_transaction.apply(self.writer, requests)
+                self.assertEqual(self.state(), before)
+                self.assertFalse(list(self.writer.root.rglob('*.db')))
+
+    def test_shared_baseline_waits_for_every_changed_field_across_restart(self):
+        from soundbox import metadata_transaction
+        from soundbox.native_ack import pending_acks
+        from soundbox.state_repository import StateRepository
+        repo = StateRepository(self.root / 'data' / 'library.json')
+        repo.load()
+        jobs, requests = self._paired_requests()
+        key = 'pending_metadata_edits'
+        repo.save({'settings': {key: jobs}})
+        metadata_transaction.apply(self.writer, requests)
+        first, second = [self.writer.retirement_entry(r) for r in requests]
+        self.assertEqual(first.baseline_id, second.baseline_id)
+        repo.save({'settings': {key: jobs[1:]}}, native_acks=(first,))
+        from soundbox.state_io import StateChangedError
+        with self.assertRaises(StateChangedError) as blocked:
+            metadata.retire_native_ack(repo, first)
+        self.assertIn('no longer verified', str(blocked.exception))
+        self.assertEqual(len(list(self.writer.root.rglob('baseline.db'))), 1)
+        repo.save({'settings': {key: []}}, native_acks=(second,))
+        repo = StateRepository(repo.path)
+        repo.load()
+        # A valid ACK for this step cannot authorize cleanup of a damaged sibling.
+        sidecar = repo.area.path(first.name())
+        original = sidecar.read_bytes()
+        sidecar.write_bytes(replace(first, receipt_sha256='0' * 64).encode())
+        with self.assertRaises(RecoveryRequired):
+            metadata.retire_native_ack(repo, second)
+        self.assertEqual(len(list(self.writer.root.rglob('baseline.db'))), 1)
+        sidecar.write_bytes(original)
+        for target, sibling in ((first, second), (second, first)):
+            path = self.writer.root / 'edit-results' / target.operation_id / 'result.json'
+            saved = self.root / 'saved-result.json'
+            path.rename(saved)
+            path.write_bytes(saved.read_bytes())
+            with self.assertRaises(RecoveryRequired):
+                metadata.retire_native_ack(repo, sibling)
+            self.assertEqual(len(list(self.writer.root.rglob('baseline.db'))), 1)
+            self.assertEqual(set(pending_acks(repo)), {first, second})
+            saved.replace(path)
+        metadata.retire_native_ack(repo, second)
+        self.assertEqual(pending_acks(repo), ())
+        self.assertFalse(list(self.writer.root.rglob('baseline.db')))
+        self.assertFalse(list(self.writer.root.rglob('result.json')))
+
+    def test_restart_between_batch_receipt_removals_drains_both_acknowledgements(self):
+        from soundbox import metadata_transaction, native_retirement
+        from soundbox.native_ack import pending_acks
+        from soundbox.state_repository import StateRepository
+        repo = StateRepository(self.root / 'data' / 'library.json')
+        repo.load()
+        jobs, requests = self._paired_requests()
+        key = 'pending_metadata_edits'
+        repo.save({'settings': {key: jobs}})
+        metadata_transaction.apply(self.writer, requests)
+        tickets = tuple(self.writer.retirement_entry(r) for r in requests)
+        repo.save({'settings': {key: []}}, native_acks=tickets)
+        before = self.state()
+        remove = native_retirement._remove
+
+        def stop_after_first(archive):
+            remove(archive)
+            if archive.folder.name == tickets[0].operation_id:
+                raise OSError('cut between receipts')
+
+        with mock.patch.object(native_retirement, '_remove', side_effect=stop_after_first):
+            with self.assertRaisesRegex(OSError, 'cut between receipts'):
+                metadata.retire_native_ack(repo, tickets[0])
+        self.assertFalse(list(self.writer.root.rglob('baseline.db')))
+        self.assertEqual(len(list(self.writer.root.rglob('result.json'))), 1)
+        repo = StateRepository(repo.path)
+        repo.load()
+        self.assertEqual(set(pending_acks(repo)), set(tickets))
+        for ticket in pending_acks(repo):
+            metadata.retire_native_ack(repo, ticket)
+        self.assertFalse(list(self.writer.root.rglob('result.json')))
+        self.assertEqual(pending_acks(repo), ())
+        self.assertEqual(self.state(), before)
+
+    def test_retired_metadata_request_cannot_replay_after_return_to_original_title(self):
+        from soundbox.native_ack import pending_acks
+        from soundbox.state_repository import StateRepository
+        path = self.root / 'data' / 'library.json'
+        repo = StateRepository(path)
+        repo.load()
+        first = self.request()
+        for request in (first, self.request(value='Before', expected='After')):
+            row = dict(source=str(self.database), library_id='123', id=request['operation_id'],
+                       field='title', request=request)
+            repo.save({'settings': {'pending_metadata_edits': [row]}})
+            self.writer.apply(request)
+            ticket = self.writer.retirement_entry(request)
+            self.assertEqual(len(list(self.writer.root.rglob('baseline.db'))), 1)
+            repo.save({'settings': {'pending_metadata_edits': []}}, native_acks=(ticket,))
+            repo = StateRepository(path)
+            repo.load()
+            self.assertEqual(pending_acks(repo), (ticket,))
+            metadata.retire_native_ack(repo, ticket)
+            self.assertEqual(pending_acks(repo), ())
+            self.assertFalse(list(self.writer.root.rglob('baseline.db')))
+            self.assertFalse(list(self.writer.root.rglob('result.json')))
+        before = self.state()
+        writer = metadata.SourceMetadataStore(self.authority, self.root / 'data')
+        with self.assertRaises(metadata.RecoveryRequired):
+            writer.apply(first)
+        self.assertEqual(self.state(), before)
+
     def test_title_only_updates_measured_columns_and_counter_preserving_xml_other_rows_and_audio(self):
         before=self.state();xml=self.writer.xml.read_bytes();request=self.request()
         saved=self.writer.apply(request);after=self.state()
@@ -78,9 +336,9 @@ class NativeMetadataStore(unittest.TestCase):
         self.assertEqual(self.writer.xml.read_bytes(),xml)
         self.assertEqual(self.mutate('SELECT FolderPath FROM djmdContent WHERE ID=?',('1',)),[('/synthetic/song.wav',)])
         self.assertFalse(self.writer.journal.exists())
-        baseline=self.writer.root/'baseline.db'
+        baseline,=self.writer.root.rglob('baseline.db')
         self.assertNotEqual(baseline.read_bytes()[:16],b'SQLite format 3\0')
-        self.assertEqual(len(list(self.writer.root.glob('*.db'))),1)
+        self.assertEqual(len(list(self.writer.root.rglob('*.db'))),1)
 
     def synced_writer(self):
         self.mutate('UPDATE djmdContent SET rb_local_synced=1 WHERE ID=?',('1',))
@@ -705,10 +963,16 @@ class NativeMetadataStore(unittest.TestCase):
             connection.assert_not_called()
 
     def test_interruption_reconciles_before_and_after_commit_with_same_request_and_one_baseline(self):
+        from soundbox.state_repository import StateRepository
+        repo = StateRepository(self.root / 'data' / 'library.json')
+        repo.load()
         for phase,outcome in (('before-commit','rolled-back'),('after-commit','committed')):
             with self.subTest(phase=phase):
                 before=self.state();expected=self.mutate('SELECT Title FROM djmdContent WHERE ID=?',('1',))[0][0]
                 request=self.request(value=phase,expected=expected)
+                job = dict(id=request['operation_id'], source=str(self.database), library_id='123',
+                           request=request, field='title')
+                repo.save({'settings': {'pending_metadata_edits': [job]}})
                 def interrupt(current):
                     if current==phase:raise OSError('interrupted metadata save')
                 with mock.patch.object(metadata,'_fault',side_effect=interrupt):
@@ -717,7 +981,11 @@ class NativeMetadataStore(unittest.TestCase):
                 if outcome=='rolled-back':self.assertEqual(self.state(),before)
                 saved=self.writer.apply(request);self.assertEqual(saved['Title'],phase)
                 state=self.state();self.writer.apply(request);self.assertEqual(self.state(),state)
-                self.assertEqual(len(list(self.writer.root.glob('*.db'))),1)
+                self.assertEqual(len(list(self.writer.root.rglob('*.db'))),1)
+                ack = self.writer.retirement_entry(request)
+                repo.save({'settings': {'pending_metadata_edits': []}}, native_acks=(ack,))
+                metadata.retire_native_ack(repo, ack)
+                self.assertFalse(list(self.writer.root.rglob('*.db')))
 
     def test_coherent_journal_tampering_is_rejected_against_independent_encrypted_before(self):
         def interrupt(phase):
@@ -776,7 +1044,7 @@ class NativeMetadataStore(unittest.TestCase):
         request=self.writer.capture_request('1',UUID,'/synthetic/song.wav','title','Native 東京')
         self.writer.apply(request)
         self.assertEqual(self.state(),before);self.assertEqual(self.database.read_bytes(),raw)
-        self.assertFalse((self.writer.root/'baseline.db').exists())
+        self.assertFalse(list(self.writer.root.rglob('baseline.db')))
 
     def test_deleted_targets_never_capture_or_acknowledge_an_already_equal_noop(self):
         request=self.request(value='Before')

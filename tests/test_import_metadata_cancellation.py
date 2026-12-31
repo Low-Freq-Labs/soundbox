@@ -249,7 +249,8 @@ class ImportMetadataCancellation(unittest.TestCase):
             self.assertEqual(saved[shared_imports.BINDINGS],[binding])
             self.assertEqual(saved[shared_imports.KEY],[])
             publications.append(library)
-        store=SimpleNamespace(committed_bindings=mock.Mock(return_value=[binding]))
+        store=SimpleNamespace(committed_bindings=mock.Mock(return_value=[binding]),
+                              acknowledgement=mock.Mock(return_value=None))
         with mock.patch.object(w.tag_controller,'_recover_pending'), \
                 mock.patch.object(controller,'_registration',return_value=store), \
                 mock.patch.object(controller,'loader',return_value=fresh), \
@@ -261,6 +262,7 @@ class ImportMetadataCancellation(unittest.TestCase):
                 QTest.qWait(5)
             self.assertFalse(w.tag_controller.owned)
         self.assertEqual(publications,[fresh]);store.committed_bindings.assert_called_once_with(job['request'])
+        store.acknowledgement.assert_called_once_with(job['request'], renewed=False, cancelled=True)
         self.assertEqual(w.settings[KEY],before)
         self.assertEqual(w.settings[shared_imports.KEY],[])
 
