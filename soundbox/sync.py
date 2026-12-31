@@ -1157,6 +1157,10 @@ def _bind_shared_covers(rows, selected, variants):
               and not selected.isdisjoint(row.get('playlists') or ())]
     if not covers:
         return
+    _include_folder_memberships(rows, covers)
+
+
+def _include_folder_memberships(rows, covers):
     folders: dict[str, set[str]] = {_destination_key(path).rsplit('/', 1)[0]: set() for path, _ in covers}
     for path, row in rows.items():
         if row.get('kind') == 'track':
@@ -1170,7 +1174,7 @@ def _bind_shared_covers(rows, selected, variants):
 
 def _export_artwork(
         planned, target, session, rows, memberships, artwork_by_parent,
-        art_cache, rockbox_art_cache, exact_sides, written_dirs, *, reuse_inventory,
+        art_cache, rockbox_art_cache, exact_sides, written_dirs, *, reuse_inventory, installed,
         validate_artwork: Callable[[str], None] | None = None):
     """Artwork follows its own inputs, independently of retained audio."""
     parent = Path(planned.device_path).parent
@@ -1199,10 +1203,22 @@ def _export_artwork(
         digest = prepared.sha256 if prepared else _sha256(payload)
         size = prepared.size if prepared else payload.stat().st_size
         _validate_artwork_choice(validate_artwork, planned.track_id)
-        if not (reuse_inventory and previous.get("owned") is True
-                and previous.get("sha256") == digest and previous.get("size") == size):
+        same_payload = previous.get("sha256") == digest and previous.get("size") == size
+        recovering = entity is not None and 'source_identity' not in previous
+        if recovering or not (reuse_inventory and previous.get("owned") is True and same_payload):
             cover = session.guard(target / path.lstrip("/"))
-            occupant, matches = _destination_payload(cover, size, digest)
+            if recovering:
+                # Only the previous bytes and object can authorize a retry.
+                # Pass that same observation through to a changed installation.
+                prior_size, prior_digest = previous.get('size'), previous.get('sha256')
+                if type(prior_size) is not int or not isinstance(prior_digest, str):
+                    raise _ArtworkChoiceChanged(f'Missing recovery cover evidence: {cover}')
+                occupant, intact = _destination_payload(cover, prior_size, prior_digest)
+                if not intact or occupant is None or manifest.playlist_entity(occupant) != entity:
+                    raise _ArtworkChoiceChanged(f'Cannot verify recovery cover: {cover}')
+                matches = same_payload
+            else:
+                occupant, matches = _destination_payload(cover, size, digest)
             present = occupant is not None
             if not matches:
                 if present and previous.get("owned") is not True:
@@ -1211,6 +1227,7 @@ def _export_artwork(
                                                 replace=present, expected_previous=occupant)
                 _require_install(cover, published)
                 entity = manifest.playlist_entity(published)
+                installed.add(path)
                 written_dirs.update(_dirs_up_to(cover.parent, target / "Music"))
         else:
             present = True
@@ -1536,6 +1553,7 @@ def run(
 
     # --- Copy phase -------------------------------------------------------
     copied_paths: set[str] = set()
+    installed_covers: set[str] = set()
     already: set[str] = set(resume.usable_paths) if resume is not None else set()
     conflicts: set[str] = set()
     global_errors: list[str] = []
@@ -1547,6 +1565,16 @@ def run(
     if _extension_stream is not None:
         _extension_stream.initialize(lib, selected, files, previous_manifest, target=target, session=session)
     consumed_tickets = []
+    incomplete: set[str] = set()
+
+    def interrupted_cover(device_path: str) -> None:
+        # Keep each installed variant's new identity. Its predecessor format
+        # remains referenced until preparation finishes for the whole folder.
+        incomplete.update(memberships.get(device_path, ()))
+        for path in artwork_by_parent.get(str(Path(device_path).parent), ()):
+            row = managed_files[path]
+            prior = previous_manifest['files'][path]
+            row['playlists'] = sorted(set(row['playlists']).union(prior.get('playlists') or ()))
 
     def copy_work():
         """Drain prepared additions without repeating earlier source planning."""
@@ -1643,8 +1671,10 @@ def run(
                         _export_artwork(
                             pf, target, session, managed_files, memberships.get(device_path, set()),
                             artwork_by_parent, art_cache, rockbox_art_cache, exact_art_sides,
-                            written_dirs, reuse_inventory=True, validate_artwork=file_artwork_validator)
+                            written_dirs, reuse_inventory=True, installed=installed_covers,
+                            validate_artwork=file_artwork_validator)
                     except OperationCancelled:
+                        interrupted_cover(device_path)
                         cancelled = True
                         break
                     except _ArtworkChoiceChanged as exc:
@@ -1767,8 +1797,10 @@ def run(
                 _export_artwork(
                     pf, target, session, managed_files, memberships.get(device_path, set()),
                     artwork_by_parent, art_cache, rockbox_art_cache, exact_art_sides,
-                    written_dirs, reuse_inventory=False, validate_artwork=file_artwork_validator)
+                    written_dirs, reuse_inventory=False, installed=installed_covers,
+                    validate_artwork=file_artwork_validator)
             except OperationCancelled:
+                interrupted_cover(device_path)
                 cancelled = True
                 break
             except _ArtworkChoiceChanged as exc:
@@ -1862,15 +1894,24 @@ def run(
         # partial selection. Keep exact completed custody in the result. A
         # current owner may durably record media-only recovery without changing
         # any previously committed playlist intention.
-        if not dry_run and session is not None and copied_paths and not cancelled:
+        if not dry_run and session is not None and (copied_paths or installed_covers) and not cancelled:
             checkpoint()
             recovery_files = {path: dict(row) for path, row in previous_manifest.get('files', {}).items()}
+            recovery_covers = []
             for path, row in managed_files.items():
-                if row.get('kind') not in {'track', 'artwork'}:
-                    continue
-                if path in copied_paths or path not in recovery_files:
+                if path in installed_covers:
+                    # The installed bytes are known, but the set was never
+                    # committed. Revisit the source on retry, even for a
+                    # completed folder preceding or following the failure.
+                    cover = dict(row, playlists=list(recovery_files.get(path, {}).get('playlists', ())))
+                    cover.pop('source_identity', None)
+                    recovery_files[path] = cover
+                    recovery_covers.append((path, cover))
+                elif row.get('kind') == 'track' and (path in copied_paths or path not in recovery_files):
                     recovery_files[path] = dict(row, playlists=list(
                         recovery_files.get(path, {}).get('playlists', ())))
+            if recovery_covers:
+                _include_folder_memberships(recovery_files, recovery_covers)
             try:
                 with destination_io(target, 'manifest'):
                     manifest.record_export(target, [], managed_files=recovery_files,
@@ -1914,8 +1955,8 @@ def run(
     # Runs even after a cancel: every playlist still gets an HONEST m3u8 of what
     # made it onto the device, so finished/partial playlists are usable NOW and
     # the incomplete ones are flagged (poisoned sig) for the next Sync to finish.
-    incomplete: set[str] = set()
     published_selected = []
+    unpublished = selected_keys.copy()
     playlist_payloads = {}
     new_entities: dict[Path, tuple[int, ...]] = {}
 
@@ -2076,6 +2117,8 @@ def run(
                     continue
             pr.playlist_files.append(str(op))
 
+        if not pr.errors:
+            unpublished.discard(playlist_identity)
         if displaced and not dry_run and not pr.errors:
             # Membership publication and retirement can be separated by cancellation.
             successor = '/' + destinations[0].relative_to(target).as_posix()
@@ -2096,10 +2139,19 @@ def run(
 
     # Record what we put on the device (by stable playlist ID) so later syncs can
     # detect drift. Writes only under target (<device>/.soundbox/manifest.json).
+    # A partial batch can omit whole playlists. Their original M3Us still
+    # reference the prior audio and covers, even on a resumed export.
+    if unpublished:
+        for path, prior in previous_manifest.get('files', {}).items():
+            if path in managed_files and isinstance(prior, dict):
+                prior_keys = unpublished.intersection(prior.get('playlists') or ())
+                if prior_keys:
+                    row = managed_files[path]
+                    row['playlists'] = sorted(prior_keys.union(row['playlists']))
     name_retirements = {}
     if concise_playlists:
         from .playlist_retirement import legacy_flat_playlists, remember_retirement
-        for key, (relative, old_row) in legacy_flat_playlists(previous_manifest, selected).items():
+        for key, (relative, old_row) in legacy_flat_playlists(previous_manifest, published_selected).items():
             device_path = '/' + relative.as_posix()
             retained = managed_files.get(device_path)
             if (retained is not None and retained.get('kind') == 'playlist'
