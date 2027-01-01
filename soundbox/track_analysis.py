@@ -626,11 +626,28 @@ def with_imported_cues(data: dict, cues: list[dict]) -> dict:
     return result
 
 
-def equivalent_selected_manifest(old: dict, new: dict) -> bool:
-    """A bulk cook may confirm that an interactive record's empty cue list is authoritative."""
-    return old == new or (
-        old.get('cues') == [] and old.get('cue_import') == {}
-        and new == with_imported_cues(old, []))
+def _imported_cue_provenance(provenance: dict) -> dict:
+    return {**provenance, "owner": "soundbox", "cues": "rekordbox-db",
+            "rekordbox_runtime_dependency": False}
+
+
+def equivalent_selected_manifest(old: dict, new: dict, *, playback=False) -> bool:
+    """Only bulk fill and cue metadata refresh may confirm an empty cue list."""
+    if old == new:
+        return True
+    if old.get('cue_import') != {} or (not playback and old.get('cues') != []):
+        return False
+    confirmed = with_imported_cues(old, [])
+    if playback:
+        # The raw receipt already proved empty cues. Retain every overlaid cue.
+        confirmed['cues'] = old['cues']
+    if new == confirmed:
+        return True
+    provenance = old.get('provenance') or {}
+    updated = _imported_cue_provenance(provenance)
+    return (provenance.get('user_data') != 'soundbox'
+            and provenance.items() <= updated.items()
+            and new == dict(confirmed, provenance=updated))
 
 
 def _read_container_manifest(
@@ -1422,18 +1439,8 @@ def update_imported_cues(
         provenance = dict(manifest.get("provenance") or {})
         if provenance.get("user_data") == "soundbox":
             return False
-        rows = list(cues)
-        manifest["cues"] = rows
-        manifest["cue_import"] = {
-            "source": "rekordbox-db",
-            "fingerprint": cue_fingerprint(rows),
-        }
-        manifest["provenance"] = {
-            **provenance,
-            "owner": "soundbox",
-            "cues": "rekordbox-db",
-            "rekordbox_runtime_dependency": False,
-        }
+        manifest = with_imported_cues(manifest, cues)
+        manifest["provenance"] = _imported_cue_provenance(provenance)
         encoded = json.dumps(
             manifest, ensure_ascii=False, separators=(",", ":"),
             sort_keys=True).encode()

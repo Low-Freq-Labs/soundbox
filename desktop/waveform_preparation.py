@@ -163,7 +163,7 @@ class WaveformWorker(QThread):
         manifest = self._prepare_prep_manifest(manifest, observed_audio)
         self._check_selected_read()
         prior = self._loaded_manifest
-        if prior is not None and not equivalent_selected_manifest(prior, manifest):
+        if prior is not None and not equivalent_selected_manifest(prior, manifest, playback=True):
             raise SelectedRecordChanged('Playback metadata changed during selected preparation')
         self._loaded_manifest = manifest
         if prior is None:

@@ -100,6 +100,7 @@ class SelectedWaveformRead(unittest.TestCase):
                 uploads.append(generation)
                 return True, True
         for mode in ('before', 'after', 'music', 'again', 'partial', 'transient', 'upload',
+                     'detected', 'cue-meta', 'detected-meta', 'overlay-drift', 'provenance-drift',
                      'confirmed-empty', 'changed-cue', 'reverse', 'fingerprint', 'missing'):
             with self.subTest(mode=mode):
                 self.target.write_bytes(self.original)
@@ -108,6 +109,14 @@ class SelectedWaveformRead(unittest.TestCase):
                 uploads.clear()
                 signals = []
                 worker = self.worker(Backend())
+                detected = mode in ('detected', 'detected-meta', 'overlay-drift')
+                if detected:
+                    from soundbox import analysis as detection
+                    analysis.store(self.cache, 'selected', self.audio, dict(self.data, provenance={'owner':'soundbox'}))
+                    worker.detected_analysis = dict(engine=detection.ENGINE, path=str(self.audio),
+                        sha256=hashlib.sha256(self.audio.read_bytes()).hexdigest(), size=self.audio.stat().st_size,
+                        epoch=detection.identity(self.audio.stat()), duration=16, beats=[[1,125,120],[2,625,120]],
+                        bpm=120, key='8B', key_name='C', first_cue=125)
                 worker.transient_analysis = mode == 'transient'
                 worker.manifest_ready.connect(lambda *_: signals.append('manifest'))
                 worker.overview_ready.connect(lambda *_: signals.append('overview'))
@@ -119,6 +128,16 @@ class SelectedWaveformRead(unittest.TestCase):
                     replacement = self.target.with_suffix('.new')
                     if mode == 'missing':
                         self.target.rename(replacement)
+                    elif mode in ('cue-meta', 'detected-meta', 'overlay-drift', 'provenance-drift'):
+                        if mode == 'overlay-drift':
+                            worker.detected_analysis['first_cue'] = None
+                        if mode == 'provenance-drift':
+                            changed = dict(self.data, provenance={'grid':'soundbox-manual'})
+                            analysis.store(self.cache, 'selected', self.audio, changed)
+                        self.assertTrue(analysis.update_imported_cues(self.cache, 'selected', self.audio, []))
+                    elif mode == 'detected':
+                        changed = analysis.with_imported_cues(dict(self.data, provenance={'owner':'soundbox'}), [])
+                        analysis.store(self.cache, 'selected', self.audio, changed)
                     elif mode in ('confirmed-empty', 'changed-cue', 'fingerprint'):
                         cues = [{'position': 417}] if mode == 'changed-cue' else []
                         changed = analysis.with_imported_cues(self.data, cues)
@@ -147,7 +166,9 @@ class SelectedWaveformRead(unittest.TestCase):
                     worker.run()
                 decode.assert_not_called()
                 self.assertEqual(count, 2 if mode == 'again' else 1)
-                complete = mode in ('before', 'after', 'confirmed-empty')
+                complete = mode in ('before', 'after', 'confirmed-empty', 'cue-meta', 'detected', 'detected-meta')
+                if detected:
+                    self.assertEqual([c['position_ms'] for c in worker._loaded_manifest['cues']], [125])
                 if mode == 'confirmed-empty':
                     reopened = analysis.load_manifest(self.cache, 'selected', self.audio)
                     self.assertEqual(worker._loaded_manifest, reopened)
