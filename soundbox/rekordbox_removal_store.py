@@ -1183,9 +1183,9 @@ class RemovalStore:
             conn = _connect(snapshot, readonly=True)
             try:
                 if (_identity(conn) != (self.authority.library_id, '6000')
-                        or _schema(conn) != self.authority.schema_sha256
-                        or not _matches(conn, _edges(plan['changes'])[0])):
-                    raise RecoveryRequired('Rolled-back removal is no longer at the verified original state')
+                        or _schema(conn) != self.authority.schema_sha256):
+                    raise RecoveryRequired('Rolled-back removal library or schema changed')
+                _require_rollback_rows(conn, plan)
             finally:
                 conn.close()
         if _sha(self.xml) != plan['payloads']['before.xml']:
@@ -1260,6 +1260,42 @@ class RemovalStore:
         return value
 
 
+def _require_rollback_rows(conn, plan):
+    if not _matches(conn, _edges(plan['changes'])[0]):
+        raise RecoveryRequired('Rolled-back removal is no longer at the verified original state')
+    if plan.get('native_only'):
+        selected = {row['uuid'] for row in plan['targets']}
+        counts = Counter(uuid for uuid, in conn.execute('SELECT UUID FROM djmdContent') if uuid in selected)
+        if any(counts[uuid] != 1 for uuid in selected):
+            raise RecoveryRequired('Rolled-back Collection identity is ambiguous')
+
+
+def _verify_rollback_files(plan, source, remaining):
+    """Hash only originals whose recovery copies remain, then fence them during retirement."""
+    files = {}
+    if 'before.xml' in remaining or 'after.xml' in remaining:
+        files[source.with_name('masterPlaylists6.xml')] = plan['payloads']['before.xml']
+    for index, resource in enumerate(plan['resources']):
+        if f'resource-{index}' in remaining:
+            path = Path(resource['path'])
+            if plan.get('native_only') or not path.is_relative_to(source.parent/'share'):
+                raise RecoveryRequired('Removal resource escaped its native owner')
+            files[path] = resource['sha256']
+
+    epochs = {}
+    for path, digest in files.items():
+        with _restore_parent(path, _recovery_parent(plan, path)) as (parent, name, _):
+            epochs[path] = native_retirement._check_file(parent, name, digest)
+
+    def recheck():
+        for path, epoch in epochs.items():
+            with _restore_parent(path, _recovery_parent(plan, path)) as (parent, name, _):
+                if native_retirement._epoch(os.stat(name, dir_fd=parent, follow_symlinks=False)) != epoch:
+                    raise RecoveryRequired('Removal rollback file changed during cleanup')
+
+    return recheck
+
+
 def retire_native_ack(repository, ack):
     from .native_ack import checked_root, retire_ack
     if (ack.domain != 'removal' or ack.queue_id not in (None, 'rolled-back') or not ack.archive_seal or not ack.plan_sha256
@@ -1287,6 +1323,7 @@ def retire_native_ack(repository, ack):
         ids = set()
         native_only = False
         recheck = None
+        recheck_files = None
         if prepared is not None and 'plan.json' in prepared.epochs:
             raw = (folder/'plan.json').read_bytes()
             plan = json.loads(raw)
@@ -1296,14 +1333,22 @@ def retire_native_ack(repository, ack):
             native_only = plan.get('native_only', False)
             if not ids:
                 raise RecoveryRequired('Removal plan lacks its confirmed selection')
-            if not rolled_back:
-                def validate(conn):
-                    if _schema(conn) != plan['authority']['schema_sha256']:
-                        raise RecoveryRequired('Removal source schema changed')
+            if (plan['authority']['database'] != ack.source or plan['authority']['library_id'] != ack.library_id
+                    or plan['source_file_id'] != list(ack.source_file_id) or plan['operation_id'] != ack.operation_id):
+                raise RecoveryRequired('Removal source no longer matches its confirmed plan')
+
+            def validate(conn):
+                if _schema(conn) != plan['authority']['schema_sha256']:
+                    raise RecoveryRequired('Removal source schema changed')
+                if rolled_back:
+                    _require_rollback_rows(conn, plan)
+                else:
                     for row in plan['selections']:
                         _require_removed(conn, row['native_id'], row['uuid'], RecoveryRequired)
 
-                recheck = native_retirement.verify_native_rows(ack, validate)
+            recheck = native_retirement.verify_native_rows(ack, validate)
+            if rolled_back:
+                recheck_files = _verify_rollback_files(plan, Path(ack.source), prepared.epochs)
 
         def confirmed(ticket, document):
             if rolled_back or not ids:
@@ -1318,6 +1363,8 @@ def retire_native_ack(repository, ack):
 
         def retire(ticket):
             owner.verify()
+            if recheck_files is not None:
+                recheck_files()
             if recheck is not None:
                 recheck()
             native_retirement.retire_prepared(prepared)

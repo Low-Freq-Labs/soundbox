@@ -23,6 +23,8 @@ from .state_io import atomic_bytes, sync_dir
 
 _SEAL = '.sealed'
 _RETIRING = '.retiring'
+# A removal may have several analysis and artwork resources per selection.
+_MAX_SEAL_BYTES = 64 * 1024 * 1024
 
 
 def _require(condition: bool) -> None:
@@ -43,7 +45,9 @@ def _owner(folder: Path, operation_id: str) -> dict:
 
 
 def _encode(value: dict) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+    raw = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+    _require(len(raw) <= _MAX_SEAL_BYTES)
+    return raw
 
 
 def _present(path: Path, parent: int | None = None) -> bool:
@@ -86,10 +90,12 @@ def _check_file(directory: int, name: str, digest: str) -> list[int]:
 def _read(path: Path) -> bytes:
     info = path.lstat()
     epoch = _epoch(info)
-    _require(info.st_size <= 1024 * 1024)
+    limit = _MAX_SEAL_BYTES if path.name == _SEAL or path.name.endswith(_RETIRING) else 1024 * 1024
+    _require(info.st_size <= limit)
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
         _require(_epoch(os.fstat(stream.fileno())) == epoch)
-        data = stream.read()
+        data = stream.read(info.st_size + 1)
+        _require(len(data) == info.st_size)
         _require(_epoch(os.fstat(stream.fileno())) == epoch and _epoch(path.lstat()) == epoch)
         return data
 

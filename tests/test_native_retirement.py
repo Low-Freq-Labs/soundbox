@@ -243,3 +243,40 @@ class NativeRetirement(unittest.TestCase):
         (self.archive / 'result.json').unlink()
         with self.assertRaises(RecoveryRequired):
             prepare()
+
+    def test_large_resource_inventory_can_resume_retirement(self):
+        digest = hashlib.sha256(b'').hexdigest()
+        for index in range(10_000):
+            name = f'resource-{index}'
+            self.payloads[name] = b''
+            self.expected[name] = digest
+        seal = self.prepare()
+        self.assertGreater((self.archive / '.sealed').stat().st_size, 1024 * 1024)
+        prepared = retirement.prepare_retirement(self.archive, 'op', seal)
+        self.assertEqual(set(prepared.epochs), set(self.expected))
+        with patch.object(os, 'unlink', side_effect=OSError('interrupted payload cleanup')):
+            with self.assertRaisesRegex(OSError, 'interrupted payload cleanup'):
+                retirement.retire_prepared(prepared)
+        resumed = retirement.prepare_retirement(self.archive, 'op', seal)
+        self.assertTrue(resumed.resuming)
+        self.assertEqual(resumed.epochs, prepared.epochs)
+        retirement.retire_prepared(resumed)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_seal_limit_matches_before_and_after_publication(self):
+        retirement.create_archive(self.archive, 'op')
+        self.populate()
+        owner = self.snapshot()
+        with patch.object(retirement, '_MAX_SEAL_BYTES', len(owner['.sealed'][1])):
+            with self.assertRaises(RecoveryRequired):
+                retirement.seal_archive(self.archive, 'op', self.expected)
+            self.assertEqual(self.snapshot(), owner)
+        seal = retirement.seal_archive(self.archive, 'op', self.expected)
+        size = (self.archive / '.sealed').stat().st_size
+        with patch.object(retirement, '_MAX_SEAL_BYTES', size - 1):
+            with self.assertRaises(RecoveryRequired):
+                retirement.prepare_retirement(self.archive, 'op', seal)
+        with patch.object(retirement, '_MAX_SEAL_BYTES', size):
+            self.assertEqual(retirement.seal_archive(self.archive, 'op', self.expected), seal)
+            retirement.retire_archive(self.archive, 'op', seal)
+        self.assertEqual(list(self.root.iterdir()), [])

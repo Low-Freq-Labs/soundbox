@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 import sys,time,hashlib,wave
 from unittest import mock
-from PySide6.QtCore import QStandardPaths,Qt
+from PySide6.QtCore import QStandardPaths,Qt,QEventLoop,QTimer
 QStandardPaths.setTestModeEnabled(True)
 from PySide6.QtWidgets import QApplication,QPushButton
 from PySide6.QtTest import QTest
@@ -173,10 +173,14 @@ with (
             # cursor ACK. Cocoa measurements reach cursors 1/2 at 8.6/15.2s and
             # complete at 22.9s; one 20s total budget falsely rejected healthy work.
             # Only monotonically advancing durable field cursors renew this bound.
+            # Let Qt dispatch events while the Python metadata worker advances.
+            save_wait=QEventLoop()
             deadline=time.monotonic()+20
             last_cursor=-1
             while time.monotonic()<deadline:
-                app.processEvents();QTest.qWait(5)
+                app.processEvents()
+                QTimer.singleShot(5,save_wait.quit)
+                save_wait.exec()
                 cursor=(controller.pending[0]['request']['cursor'] if controller.pending
                     else 3 if not controller.admission_pending else -1)
                 assert -1 <= cursor <= 3

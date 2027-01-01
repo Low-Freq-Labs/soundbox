@@ -110,8 +110,15 @@ with their own stores.
   shared baseline waits for every changed field. Recheck the canonical ticket
   and file identities before removal. Retire the ticket last so a restart can
   finish interrupted cleanup. Preserve unfamiliar or changed evidence.
+- Limit each recovery inventory to 64 MiB both before publishing the seal
+  and when reading it during cleanup or restart. A single removal can cover
+  thousands of analysis and artwork files. Preserve the archive if its
+  inventory exceeds the limit.
 - Before retiring a removal or rolled-back registration, check the affected
   rows on a verified temporary database snapshot under source ownership.
+  For rolled-back removals, verify the original rows and check live XML
+  and analysis or artwork files against any remaining recovery copies.
+  Repeat these checks on restart without opening the original audio.
   Recheck database and sidecar identities under the state lock. Keep the
   removal plan or registration receipt until all other file deletions in
   that archive are durable. If the proof is missing, preserve any payloads.

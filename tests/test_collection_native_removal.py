@@ -84,12 +84,12 @@ class NativeOnlyRemoval(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT TrackNo FROM djmdSongHistory WHERE ContentID='9'").fetchone(),(7,))
         finally:conn.close()
 
-    def _confirmed(self):
-        review = self.prepare()
+    def _confirmed(self, *, native_only=True):
+        review = self.prepare() if native_only else self.case.prepare()
         repo = StateRepository(self.writer.data_root/'library.json')
         job = dict(folder=review['folder'], sha256=review['sha256'],
                    selection_sha256=store.confirmation(review['plan']), source=str(self.writer.database),
-                   library_id='123', ids=[self.entry['id']], error='', native_only=True)
+                   library_id='123', ids=[self.entry['id']], error='', native_only=native_only)
         repo.save({'settings': {'graveyard_delete_intent': job}})
         return review, repo, job
 
@@ -292,6 +292,124 @@ class NativeOnlyRemoval(unittest.TestCase):
             self.assertFalse(pending_acks(repo))
             self.assertTrue((Path(job['folder'])/'after.db').is_file())
         self.assertEqual(self.untouched(), before)
+
+    def _renewed_removal(self, *, native_only=True):
+        if native_only:
+            self.deny_file_disposal()
+        review, repo, job = self._confirmed(native_only=native_only)
+
+        def interrupt(phase):
+            if phase == 'sql':
+                raise RuntimeError('interrupted before commit')
+
+        with mock.patch.object(store, '_fault', interrupt), self.assertRaisesRegex(RuntimeError, 'before commit'):
+            self.apply(review)
+        self.writer.recover()
+        ticket = self.writer.acknowledgement(job, renewed=True)
+        replacement = self.prepare() if native_only else self.case.prepare()
+        successor = {**job, 'folder': replacement['folder'], 'sha256': replacement['sha256'],
+                     'selection_sha256': store.confirmation(replacement['plan'])}
+        repo.save({'settings': {'graveyard_delete_intent': successor}}, native_acks=(ticket,))
+        self.assertEqual(pending_acks(repo), (ticket,))
+        return Path(job['folder']), repo, ticket, successor
+
+    def _refuse_rollback_cleanup(self, sql, *, resume=False, after_snapshot=False):
+        from soundbox import native_ack
+        folder, repo, ticket, _ = self._renewed_removal()
+        if resume:
+            unlink = os.unlink
+
+            def cut(name, **kwargs):
+                if name == 'before.db':
+                    raise OSError('paused cleanup')
+                return unlink(name, **kwargs)
+
+            with mock.patch.object(os, 'unlink', cut), self.assertRaisesRegex(OSError, 'paused cleanup'):
+                store.retire_native_ack(repo, ticket)
+            self.assertFalse((folder/'after.db').exists())
+            self.assertTrue((folder/'before.db').is_file())
+        evidence = {p: p.read_bytes() for p in folder.iterdir()}
+        stat = self.writer.database.stat()
+
+        def mutate():
+            conn = _connect(self.writer.database)
+            try:
+                conn.execute(sql)
+                if sql.startswith('UPDATE'):
+                    self.assertEqual(conn.execute('SELECT changes()').fetchone()[0], 1)
+                conn.commit()
+            finally:
+                conn.close()
+            self.assertEqual(self.writer.database.stat().st_ino, stat.st_ino)
+
+        original = native_ack.retire_ack
+
+        def drift(*args, **kwargs):
+            if after_snapshot:
+                mutate()
+            return original(*args, **kwargs)
+
+        if not after_snapshot:
+            mutate()
+        with mock.patch.object(native_ack, 'retire_ack', drift), self.assertRaises(RecoveryRequired):
+            store.retire_native_ack(StateRepository(repo.path), ticket)
+        self.assertEqual({p: p.read_bytes() for p in folder.iterdir()}, evidence)
+        self.assertEqual(pending_acks(repo), (ticket,))
+
+    def test_renewed_removal_refuses_changed_selection(self):
+        self._refuse_rollback_cleanup("UPDATE djmdContent SET Title='changed' WHERE ID='1'")
+
+    def test_renewed_removal_rechecks_affected_row_on_resume(self):
+        self._refuse_rollback_cleanup("UPDATE djmdCue SET updated_at='later' WHERE ContentID='1'", resume=True)
+
+    def test_renewed_removal_refuses_schema_change(self):
+        self._refuse_rollback_cleanup('CREATE TABLE unrelated(id INTEGER)')
+
+    def test_renewed_removal_refuses_drift_after_snapshot(self):
+        self._refuse_rollback_cleanup("UPDATE djmdContent SET Title='changed' WHERE ID='1'", after_snapshot=True)
+
+    def test_renewed_removal_preserves_prior_proof_after_successor_commit(self):
+        folder, repo, ticket, successor = self._renewed_removal()
+        args = successor['folder'], successor['sha256'], successor['selection_sha256']
+        self.writer.apply(*args, intent=successor)
+        current = self.writer.acknowledgement(successor, self.writer.verify_removed(*args))
+        self._acknowledge(repo, successor, current)
+        evidence = {p: p.read_bytes() for p in folder.iterdir()}
+        with self.assertRaises(RecoveryRequired):
+            store.retire_native_ack(StateRepository(repo.path), ticket)
+        store.retire_native_ack(StateRepository(repo.path), current)
+        self.assertFalse(Path(successor['folder']).exists())
+        self.assertEqual({p: p.read_bytes() for p in folder.iterdir()}, evidence)
+        self.assertEqual(pending_acks(repo), (ticket,))
+
+    def test_renewed_removal_refuses_ambiguous_uuid(self):
+        self._refuse_rollback_cleanup("INSERT INTO djmdContent(ID,UUID,rb_local_deleted) "
+                                      "SELECT 'another',UUID,0 FROM djmdContent WHERE ID='1'")
+
+    def test_renewed_removal_refuses_changed_xml(self):
+        with self.forbid_asset_io():
+            folder, repo, ticket, _ = self._renewed_removal()
+            evidence = {p: p.read_bytes() for p in folder.iterdir()}
+            self.writer.xml.write_bytes(b'<changed/>')
+            with self.assertRaises(RecoveryRequired):
+                store.retire_native_ack(StateRepository(repo.path), ticket)
+            self.assertEqual({p: p.read_bytes() for p in folder.iterdir()}, evidence)
+            self.assertEqual(pending_acks(repo), (ticket,))
+
+    def test_renewed_removal_refuses_changed_resource(self):
+        folder, repo, ticket, _ = self._renewed_removal(native_only=False)
+        original = self.case.resource.read_bytes()
+        evidence = {p: p.read_bytes() for p in folder.iterdir()}
+        self.assertEqual(evidence[folder/'resource-0'], original)
+        self.case.resource.write_bytes(b'changed')
+        with self.assertRaises(RecoveryRequired):
+            store.retire_native_ack(StateRepository(repo.path), ticket)
+        self.assertEqual({p: p.read_bytes() for p in folder.iterdir()}, evidence)
+        self.assertEqual(pending_acks(repo), (ticket,))
+        self.case.resource.write_bytes(original)
+        store.retire_native_ack(StateRepository(repo.path), ticket)
+        self.assertFalse(folder.exists())
+        self.assertFalse(pending_acks(repo))
 
     def test_unresolved_review_does_not_issue_a_rollback_ticket(self):
         self.deny_file_disposal()
