@@ -113,6 +113,39 @@ class AutomaticGraveyardSnapshots(unittest.TestCase):
         self.assertEqual(graveyard.disposed_ids(cold,read_state(w._state_repository.path)['settings'],
             {'local'},imported={}),{'local'})
 
+    def test_browser_checkpoint_preserves_rows_across_replacement_and_clear(self):
+        w = self.window
+        self.incoming()
+        base = w._row_cache['2']
+        original = deepcopy(w._row_cache)
+        key = w._browser_cache_key
+        w._browser_cache_key = None  # The helper must use current display inputs.
+        entered, release = Event(), Event()
+        captured = []
+        write = self.service.write_browser
+
+        def hold(inputs, rows, **options):
+            captured.append(rows)
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('Checkpoint was never released')
+            return write(inputs, rows, **options)
+
+        with mock.patch.object(self.service, 'write_browser', side_effect=hold):
+            try:
+                w._cache_library()
+                # The presentation timer has not yet started the checkpoint.
+                w._row_cache['2'] = {**base, 'title': 'Later'}
+                self.wait(entered.is_set)
+                self.assertIsNot(captured[0], w._row_cache)
+                self.assertIsNot(captured[0]['2'], base)
+                w._row_cache.clear()
+                self.assertEqual(captured[0], original)
+            finally:
+                release.set()
+            self.wait(self.settled)
+        self.assertEqual(browser_cache.load(self.root/'browsercache.json', key), original)
+
     def test_invalidated_browser_skips_checkpoint_but_preserves_cold_pair(self):
         w = self.window
         self.incoming()

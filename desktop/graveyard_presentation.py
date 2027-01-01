@@ -161,8 +161,10 @@ class GraveyardPresentation(QObject):
             self.error='';self._prepared=None
             if ((key is not None or inputs is not None)
                     and not self.closing and not w._shutting_down and not w._state_maintenance):
-                browser=OneShotTask(lambda:service.write_browser(inputs,rows,key=key),
-                                    log_label='Prepared browser row checkpoint')
+                def checkpoint():
+                    private = {tid: dict(row) for tid, row in rows.items()}
+                    return service.write_browser(inputs, private, key=key)
+                browser=OneShotTask(checkpoint, log_label='Prepared browser row checkpoint')
                 self._watch(browser)
             self._deliver_refresh()
         def failed(error):

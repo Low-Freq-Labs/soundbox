@@ -371,6 +371,73 @@ class PreparedBrowserRefresh(unittest.TestCase):
         # A worker never adopts its key onto a possibly newer GUI generation.
         self.assertIsNone(w._browser_cache_key)
 
+    def test_inflight_cache_owns_membership_and_keeps_original_rows_after_edits(self):
+        from soundbox import browser_cache
+
+        w = self.window
+        w._cache_tasks.join()
+        track = w.lib.tracks_by_id["2"]
+        displayed = w._row_for(track)
+        base = w._row_cache["2"]
+        original = dict(base)
+        key = w._browser_cache_key
+        self.assertIsNotNone(key)
+        w._cache_gen += 1  # Only the captured key remains usable.
+        service = w._cache_process
+        write = service.write
+        entered, release = threading.Event(), threading.Event()
+        captured = []
+        ready, proceed = threading.Event(), threading.Event()
+        start = w._cache_tasks.start
+
+        def start_held(task, retired):
+            save = task.fn
+
+            def before_copy():
+                ready.set()
+                if not proceed.wait(5):
+                    raise AssertionError("Snapshot was never released")
+                return save()
+
+            task.fn = before_copy
+            return start(task, retired)
+
+        def hold(library, inputs, rows, **options):
+            captured.append(rows)
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("Cache publication was never released")
+            return write(library, inputs, rows, **options)
+
+        with mock.patch.object(w._cache_tasks, "start", start_held), \
+                mock.patch.object(service, "write", side_effect=hold):
+            w._start_library_cache(w.lib)
+            worker = w._libcache_worker
+            try:
+                self.assertTrue(ready.wait(2))
+                displayed["title"] = "Caller decoration"
+                w.titles["2"] = "New title"
+                w._invalidate_rows(["2"])
+                self.assertEqual(w._row_for(track)["title"], "New title")
+                proceed.set()
+                self.assertTrue(entered.wait(2))
+                self.assertIsNot(captured[0], w._row_cache)
+                self.assertIsNot(captured[0]["2"], base)
+                w._invalidate_rows()
+                self.assertEqual(captured[0]["2"], original)
+            finally:
+                proceed.set()
+                release.set()
+                finished = worker.wait(4000)
+                if not finished:
+                    worker.requestInterruption()
+                    worker.wait()
+        self.assertTrue(finished, "Library cache worker exceeded four seconds")
+        self.assertNotIsInstance(worker.result, Exception)
+        saved = browser_cache.load(w._data_file.with_name("browsercache.json"), key)
+        self.assertIsNotNone(saved)
+        self.assertEqual(saved["2"], original)
+
     def test_unpainted_cache_generation_cannot_publish_rows_under_an_old_fingerprint(self):
         w=self.window
         path=w._data_file.with_name('browsercache.json')
