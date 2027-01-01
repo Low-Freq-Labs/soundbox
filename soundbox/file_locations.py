@@ -467,8 +467,10 @@ def relocation_candidates(old: Path, size: int, bookmark=None, *, title="", limi
     return sorted(found, key=rank)
 
 
-def recording_matches(path: Path, *, title, artist, seconds, sample_rate):
+def recording_matches(path: Path, *, title, artist, seconds, sample_rate, expected_format=None):
     """Compare musical identity hints, independent of file size or tag padding."""
+    import re
+    import unicodedata
     from mutagen import File, MutagenError
     from .media_probe import read_media_header
     from .rockbox_media import _riff_info_values, RockboxMediaError
@@ -476,20 +478,88 @@ def recording_matches(path: Path, *, title, artist, seconds, sample_rate):
     def normalized(text):
         return ' '.join(str(text).casefold().split())
 
+    def comparison_key(text):
+        text = unicodedata.normalize('NFKD', str(text).casefold())
+        text = ''.join(letter for letter in text if not unicodedata.combining(letter))
+        text = text.replace('&', ' and ')
+        return ' '.join(re.findall(r'\w+', text))
+
+    def version_key(text):
+        return comparison_key(str(text).replace('_', ' '))
+
+    def artist_parts(text):
+        text = str(text)
+        feature = re.search(r'\b(?:feat(?:uring)?|ft)\.?(?=\s|$)', text, flags=re.I)
+        main = text[:feature.start()] if feature else text
+        guest = text[feature.end():] if feature else ''
+        def key(part):
+            # A comma before a name suffix is punctuation, not a second artist.
+            part = re.sub(r',\s*(?=(?:jr|sr|ii|iii|iv)\.?\s*$)', ' ',
+                          part, flags=re.I)
+            return comparison_key(re.sub(r'[,/+;]', ' and ', part))
+        main_key, guest_key = key(main), key(guest)
+        return main_key, guest_key, feature is None or bool(guest_key)
+
+    def version_hints(text):
+        text = normalized(text)
+        group = re.compile(r'[([]([^()\[\]]*)[)\]]')
+        ending = re.compile(
+            r'\b(?:remix|original(?: mix)?|vip(?: mix)?|radio (?:edit|mix)'
+            r'|extended mix|club mix|instrumental)$')
+        hints = [key for match in group.finditer(text)
+                 if (key := version_key(match.group(1).strip())) and ending.search(key)]
+        plain = version_key(group.sub(' ', text))
+        for suffix in ('original mix', 'vip mix', 'radio edit', 'radio mix',
+                       'extended mix', 'club mix', 'instrumental',
+                       'original', 'vip', 'remix'):
+            if plain == suffix or plain.endswith(' ' + suffix):
+                hints.append(comparison_key(suffix))
+                return tuple(hints), True
+        return tuple(hints), False
+
     header = read_media_header(path)
+    if expected_format is not None:
+        if not expected_format:
+            return False
+        expected = expected_format.lower().lstrip('.')
+        if expected == 'aif':
+            expected = 'aiff'
+        if header.family != expected:
+            return False
     if not seconds or abs(float(header.duration) - seconds) >= 1:
         return False
     if not sample_rate or header.sample_rate != int(sample_rate):
         return False
-    embedded = ''
+    embedded = candidate_artist = ''
     try:
         if path.suffix.lower() == '.wav':
-            embedded = _riff_info_values(path)[0]
-        if not embedded:
+            embedded, candidate_artist = _riff_info_values(path)
+        if not embedded or not candidate_artist:
             audio = File(path, easy=True)
             if audio is not None and audio.tags:
-                embedded = (audio.tags.get('title') or audio.tags.get('TIT2') or [''])[0]
+                if not embedded:
+                    embedded = (audio.tags.get('title') or audio.tags.get('TIT2') or [''])[0]
+                if not candidate_artist:
+                    candidate_artist = (audio.tags.get('artist') or audio.tags.get('TPE1') or [''])[0]
     except (MutagenError, RockboxMediaError, KeyError, IndexError, TypeError):
         return False
-    candidate = normalized(embedded or path.stem)
-    return bool(title) and candidate in {normalized(title), normalized(f'{artist} - {title}')}
+    candidate = comparison_key(embedded or path.stem)
+    source_title = comparison_key(title)
+    if (not source_title or not candidate
+            or candidate not in {source_title, comparison_key(f'{artist} - {title}')}):
+        return False
+    if artist and candidate_artist:
+        source_main, source_guest, source_valid = artist_parts(artist)
+        candidate_main, candidate_guest, candidate_valid = artist_parts(candidate_artist)
+        if (not source_main or source_main != candidate_main
+                or not source_valid or not candidate_valid
+                or source_guest and candidate_guest and source_guest != candidate_guest):
+            return False
+    named_versions, plain_exact = version_hints(path.stem)
+    source_versions, source_plain_exact = version_hints(title)
+    if plain_exact or (source_plain_exact and named_versions):
+        return version_key(path.stem) in {
+            version_key(title), version_key(f'{artist} - {title}')}
+    if named_versions and named_versions != source_versions:
+        return False
+    return True

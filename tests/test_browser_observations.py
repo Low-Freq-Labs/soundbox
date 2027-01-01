@@ -7,10 +7,22 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFrame
 
 from desktop.browser_observations import BrowserObservations
+
+
+def _retire_import_frame(frame, owner):
+    from desktop.relocation_dialog import RelocationDialog
+    owner.drain()
+    frame._import_task_owner = None
+    for dialog in frame.findChildren(RelocationDialog):
+        dialog.close()
+    frame.close()
+    frame.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
 class BrowserHints(unittest.TestCase):
@@ -231,7 +243,6 @@ class MissingTitle(unittest.TestCase):
         from PySide6.QtWidgets import QMessageBox
         self.app = QApplication.instance() or QApplication([])
         w = QFrame()
-        self.addCleanup(w.close)
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         old = root / 'Song.wav'
         folder = root / 'Versions'
@@ -246,7 +257,7 @@ class MissingTitle(unittest.TestCase):
         w._flash_status = mock.Mock()
         owner = TaskOwner(w)
         w._import_task_owner = lambda: owner
-        self.addCleanup(owner.join)
+        self.addCleanup(_retire_import_frame, w, owner)
         for button in ('Find Automatically', 'Choose File…'):
             if button == 'Choose File…':
                 target = target.rename(folder / 'different name.wav')
@@ -301,8 +312,7 @@ class RelocationFlow(unittest.TestCase):
         self.owner = TaskOwner(w)
         w._import_task_owner = lambda: self.owner
         self.save = self.enterContext(mock.patch('desktop.import_locations._save_native'))
-        self.addCleanup(w.close)
-        self.addCleanup(self.owner.drain)
+        self.addCleanup(_retire_import_frame, w, self.owner)
 
     def open(self):
         from desktop.import_locations import relocate_missing
@@ -378,6 +388,48 @@ class RelocationFlow(unittest.TestCase):
         self.assertEqual(d.primary.text(), 'Relocate')
         self.save.assert_not_called()
         d.reject()
+
+    def test_single_conflicting_artist_needs_picker_and_display_override_is_not_identity(self):
+        import struct
+        target = self.targets[0]
+        original = target.read_bytes()
+
+        def tag_artist(value):
+            raw = value.encode() + b'\0'
+            info = b'INFOIART' + struct.pack('<I', len(raw)) + raw
+            if len(raw) % 2:
+                info += b'\0'
+            result = original + b'LIST' + struct.pack('<I', len(info)) + info
+            target.write_bytes(result[:4] + struct.pack('<I', len(result) - 8) + result[8:])
+
+        tag_artist('Another Artist')
+        dialog = self.search([target])
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(dialog.primary.text(), 'Relocate')
+        self.save.assert_not_called()
+        dialog.reject()
+
+        tag_artist('Artist')
+        self.window.overrides['1'] = 'Curated Display Artist'
+        dialog = self.search([target])
+        self.save.assert_called_once()
+        self.assertFalse(dialog.isVisible())
+
+    def test_empty_native_title_does_not_adopt_curated_display_title(self):
+        target = self.targets[0].rename(self.targets[0].with_name('Curated Display Title.wav'))
+        self.track.name = ''
+        self.window.titles['1'] = 'Curated Display Title'
+        dialog = self.search([target])
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(dialog.primary.text(), 'Relocate')
+        self.save.assert_not_called()
+        with mock.patch('desktop.import_locations._pick', return_value=str(target)):
+            dialog.choose.click()
+            self.owner.join()
+        self.assertEqual(dialog.selected()[0], target)
+        dialog.primary.click()
+        self.owner.join()
+        self.save.assert_called_once()
 
     def test_no_matches_then_manual_picker_and_replaced_file_refused(self):
         d = self.search([])

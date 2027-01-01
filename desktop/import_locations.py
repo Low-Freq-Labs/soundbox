@@ -100,6 +100,8 @@ def relocate_missing(w, tid):
     w._location_request = token
     scope = (lib.source, lib.source_library_id, track.source_uuid, track.native_id, track.native_path)
     title = w.titles.get(tid) or track.name or old.name
+    source_title = track.name
+    source_artist = track.artist
 
     def current():
         return (w._location_request is token and not w._shutting_down and not w._state_maintenance
@@ -171,7 +173,8 @@ def relocate_missing(w, tid):
             if media.epoch != epoch:
                 raise ValueError('Recording changed')
             matched = automatic and file_locations.recording_matches(
-                path, title=title, artist=artist, seconds=seconds, sample_rate=rate)
+                path, title=source_title, artist=source_artist, seconds=seconds, sample_rate=rate,
+                expected_format=old.suffix)
             media.revalidate()
             return media, matched
 

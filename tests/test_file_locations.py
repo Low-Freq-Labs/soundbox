@@ -143,6 +143,214 @@ class LocationRepair(unittest.TestCase):
 
 
 class ReconnectSearch(unittest.TestCase):
+    def test_matching_title_does_not_auto_accept_a_conflicting_artist_or_mix(self):
+        import struct
+        from tests.support.audio import wave
+
+        def tagged(path, title, artist):
+            wave(path)
+            original = path.read_bytes()
+            fields = b''
+            for key, value in ((b'INAM', title), (b'IART', artist)):
+                raw = value.encode() + b'\0'
+                fields += key + struct.pack('<I', len(raw)) + raw
+                if len(raw) % 2:
+                    fields += b'\0'
+            chunk = b'INFO' + fields
+            result = original + b'LIST' + struct.pack('<I', len(chunk)) + chunk
+            path.write_bytes(result[:4] + struct.pack('<I', len(result) - 8) + result[8:])
+
+        facts = dict(title='Track', artist='DJ André', seconds=1, sample_rate=44100)
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            clear = root / 'renamed.wav'
+            tagged(clear, 'Track', 'DJ Andre')
+            self.assertTrue(file_locations.recording_matches(clear, **facts))
+            self.assertFalse(file_locations.recording_matches(clear, **facts, expected_format='.mp3'))
+            tagged(clear, 'Track', 'DJ Other')
+            self.assertFalse(file_locations.recording_matches(clear, **facts))
+            tagged(clear, 'Track', '')
+            self.assertTrue(file_locations.recording_matches(clear, **facts))
+            tagged(clear, 'Tràck!', 'DJ Andre feat. Friend')
+            self.assertTrue(file_locations.recording_matches(clear, **facts))
+            tagged(clear, 'Track', 'DJ Andre, Friend')
+            self.assertTrue(file_locations.recording_matches(
+                clear, **{**facts, 'artist': 'DJ André & Friend'}))
+            version = root / 'Track VIP.wav'
+            tagged(version, 'Track', 'DJ Andre')
+            self.assertFalse(file_locations.recording_matches(version, **facts))
+            tagged(version, 'Track VIP', 'DJ Andre')
+            self.assertTrue(file_locations.recording_matches(version, **{**facts, 'title': 'Track VIP'}))
+            remix = root / 'Track (Other Cool Remix).wav'
+            tagged(remix, 'Track (Some Cool Remix)', 'DJ Andre')
+            self.assertFalse(file_locations.recording_matches(remix, **{**facts, 'title': 'Track (Some Cool Remix)'}))
+            tagged(remix, 'Track (Other Cool Remix)', 'DJ Andre')
+            self.assertTrue(file_locations.recording_matches(remix, **{**facts, 'title': 'Track (Other Cool Remix)'}))
+            plain = root / 'Track - Other Cool Remix.wav'
+            tagged(plain, 'Track', 'DJ Andre')
+            self.assertFalse(file_locations.recording_matches(plain, **facts))
+            self.assertFalse(file_locations.recording_matches(
+                plain, **{**facts, 'title': 'Track - Some Cool Remix'}))
+            tagged(plain, 'Track - Other Cool Remix', 'DJ Andre')
+            self.assertTrue(file_locations.recording_matches(
+                plain, **{**facts, 'title': 'Track - Other Cool Remix'}))
+            bracket = root / 'Track [VIP].wav'
+            tagged(bracket, 'Track', 'DJ Andre')
+            self.assertFalse(file_locations.recording_matches(bracket, **facts))
+            bracket = root / 'Track [Other Cool Remix].wav'
+            tagged(bracket, 'Track', 'DJ Andre')
+            self.assertFalse(file_locations.recording_matches(bracket, **facts))
+            tagged(bracket, 'Track (Other Cool Remix)', 'DJ Andre')
+            self.assertTrue(file_locations.recording_matches(
+                bracket, **{**facts, 'title': 'Track (Other Cool Remix)'}))
+            with self.subTest('VIP behind trailing label'):
+                trailing = root / 'Track (VIP) [Label].wav'
+                tagged(trailing, 'Track', 'DJ Andre')
+                self.assertFalse(file_locations.recording_matches(trailing, **facts))
+                tagged(trailing, 'Track (VIP) [Label]', 'DJ Andre')
+                self.assertTrue(file_locations.recording_matches(
+                    trailing, **{**facts, 'title': 'Track (VIP) [Label]'}))
+            with self.subTest('radio edit before year'):
+                trailing = root / 'Track [Radio Edit] (2026).wav'
+                tagged(trailing, 'Track', 'DJ Andre')
+                self.assertFalse(file_locations.recording_matches(trailing, **facts))
+                tagged(trailing, 'Track [Radio Edit] (2026)', 'DJ Andre')
+                self.assertTrue(file_locations.recording_matches(
+                    trailing, **{**facts, 'title': 'Track [Radio Edit] (2026)'}))
+            for label in ('Radio-Edit', 'Radio_Edit'):
+                for stem in (f'Track [{label}]', f'Track - {label}'):
+                    with self.subTest('punctuated radio label', stem=stem):
+                        versioned = root / f'{stem}.wav'
+                        tagged(versioned, 'Tràck', 'DJ Andre')
+                        self.assertFalse(file_locations.recording_matches(versioned, **facts))
+                        title = ('Track [Radio Edit]' if '[' in stem else 'Track - Radio Edit')
+                        tagged(versioned, title, 'DJ Andre')
+                        self.assertTrue(file_locations.recording_matches(
+                            versioned, **{**facts, 'title': title}))
+            with self.subTest('plain VIP before trailing label'):
+                trailing = root / 'Track VIP [Label].wav'
+                tagged(trailing, 'Track', 'DJ Andre')
+                self.assertFalse(file_locations.recording_matches(trailing, **facts))
+                tagged(trailing, 'Track VIP [Label]', 'DJ Andre')
+                self.assertTrue(file_locations.recording_matches(
+                    trailing, **{**facts, 'title': 'Track VIP [Label]'}))
+            with self.subTest('hyphenated VIP'):
+                trailing = root / 'Track-VIP.wav'
+                tagged(trailing, 'Track', 'DJ Andre')
+                self.assertFalse(file_locations.recording_matches(trailing, **facts))
+                tagged(trailing, 'Track-VIP', 'DJ Andre')
+                self.assertTrue(file_locations.recording_matches(
+                    trailing, **{**facts, 'title': 'Track-VIP'}))
+            with self.subTest('VIP with bracket padding'):
+                trailing = root / 'Track (VIP ).wav'
+                tagged(trailing, 'Track', 'DJ Andre')
+                self.assertFalse(file_locations.recording_matches(trailing, **facts))
+                tagged(trailing, 'Track (VIP )', 'DJ Andre')
+                self.assertTrue(file_locations.recording_matches(
+                    trailing, **{**facts, 'title': 'Track (VIP )'}))
+            for label in ('Extended Mix', 'Club Mix', 'Instrumental'):
+                with self.subTest('different bracketed version', label=label):
+                    versioned = root / f'Track ({label}).wav'
+                    tagged(versioned, 'Track (Original Mix)', 'DJ Andre')
+                    self.assertFalse(file_locations.recording_matches(
+                        versioned, **{**facts, 'title': 'Track (Original Mix)'}))
+                    tagged(versioned, f'Track ({label})', 'DJ Andre')
+                    self.assertTrue(file_locations.recording_matches(
+                        versioned, **{**facts, 'title': f'Track ({label})'}))
+                with self.subTest('different plain version', label=label):
+                    versioned = root / f'Track - {label}.wav'
+                    tagged(versioned, 'Track (Original Mix)', 'DJ Andre')
+                    self.assertFalse(file_locations.recording_matches(
+                        versioned, **{**facts, 'title': 'Track (Original Mix)'}))
+                    tagged(versioned, f'Track - {label}', 'DJ Andre')
+                    self.assertTrue(file_locations.recording_matches(
+                        versioned, **{**facts, 'title': f'Track - {label}'}))
+                with self.subTest('different plain version name', label=label):
+                    versioned = root / f'Track - Other {label}.wav'
+                    tagged(versioned, f'Track - Some {label}', 'DJ Andre')
+                    self.assertFalse(file_locations.recording_matches(
+                        versioned, **{**facts, 'title': f'Track - Some {label}'}))
+            for label in ('Original Mix', 'Radio Edit', 'VIP'):
+                with self.subTest('different existing plain version name', label=label):
+                    versioned = root / f'Track - Other {label}.wav'
+                    tagged(versioned, f'Track - Some {label}', 'DJ Andre')
+                    self.assertFalse(file_locations.recording_matches(
+                        versioned, **{**facts, 'title': f'Track - Some {label}'}))
+                    tagged(versioned, f'Track - Other {label}', 'DJ Andre')
+                    self.assertTrue(file_locations.recording_matches(
+                        versioned, **{**facts, 'title': f'Track - Other {label}'}))
+            with self.subTest('equivalent bracket and plain version'):
+                versioned = root / 'Track - Original Mix.wav'
+                tagged(versioned, 'Track (Original Mix)', 'DJ Andre')
+                self.assertTrue(file_locations.recording_matches(
+                    versioned, **{**facts, 'title': 'Track (Original Mix)'}))
+            with self.subTest('plain remix after unrelated label'):
+                trailing = root / '[Label] Track - Other Remix.wav'
+                tagged(trailing, 'Track - Some Remix', 'DJ Andre')
+                self.assertFalse(file_locations.recording_matches(
+                    trailing, **{**facts, 'title': 'Track - Some Remix'}))
+                tagged(trailing, '[Label] Track - Other Remix', 'DJ Andre')
+                self.assertTrue(file_locations.recording_matches(
+                    trailing, **{**facts, 'title': '[Label] Track - Other Remix'}))
+            with self.subTest('hyphenated plain remix'):
+                trailing = root / 'Track-Remix.wav'
+                tagged(trailing, 'Track', 'DJ Andre')
+                self.assertFalse(file_locations.recording_matches(trailing, **facts))
+                tagged(trailing, 'Track-Remix', 'DJ Andre')
+                self.assertTrue(file_locations.recording_matches(
+                    trailing, **{**facts, 'title': 'Track-Remix'}))
+            with self.subTest('different explicit featured artists'):
+                tagged(clear, 'Track', 'DJ Andre ft. B')
+                self.assertFalse(file_locations.recording_matches(
+                    clear, **{**facts, 'artist': 'DJ André feat. A'}))
+                tagged(clear, 'Track', 'DJ Andre ft. A')
+                self.assertTrue(file_locations.recording_matches(
+                    clear, **{**facts, 'artist': 'DJ André feat. A'}))
+            tagged(clear, 'Track', 'DJ Andre')
+            self.assertTrue(file_locations.recording_matches(
+                clear, **{**facts, 'artist': 'DJ André feat. A'}))
+            with self.subTest('punctuation in artist surname'):
+                tagged(clear, 'Track', 'DJ Andre, Jr.')
+                self.assertTrue(file_locations.recording_matches(
+                    clear, **{**facts, 'artist': 'DJ André Jr.'}))
+            with self.subTest('slash is still a collaborator credit'):
+                tagged(clear, 'Track', 'DJ Andre A B')
+                self.assertFalse(file_locations.recording_matches(
+                    clear, **{**facts, 'artist': 'DJ André A/B'}))
+            with self.subTest('name suffix before another word is still a collaborator'):
+                tagged(clear, 'Track', 'DJ Andre Jr Smith')
+                self.assertFalse(file_locations.recording_matches(
+                    clear, **{**facts, 'artist': 'DJ André, Jr Smith'}))
+            with self.subTest('bracketed source to plain named remix'):
+                equivalent = root / 'Track - Some Cool Remix.wav'
+                tagged(equivalent, 'Track (Some Cool Remix)', 'DJ Andre')
+                self.assertTrue(file_locations.recording_matches(
+                    equivalent, **{**facts, 'title': 'Track (Some Cool Remix)'}))
+            with self.subTest('plain source to bracketed named remix'):
+                reverse = root / 'Track (Some Cool Remix).wav'
+                tagged(reverse, 'Track - Some Cool Remix', 'DJ Andre')
+                self.assertTrue(file_locations.recording_matches(
+                    reverse, **{**facts, 'title': 'Track - Some Cool Remix'}))
+            with self.subTest('different named remixes still conflict'):
+                conflicting = root / 'Track - Other Cool Remix.wav'
+                tagged(conflicting, 'Track (Some Cool Remix)', 'DJ Andre')
+                self.assertFalse(file_locations.recording_matches(
+                    conflicting, **{**facts, 'title': 'Track (Some Cool Remix)'}))
+                conflicting = root / 'Track (Other Cool Remix).wav'
+                tagged(conflicting, 'Track - Some Cool Remix', 'DJ Andre')
+                self.assertFalse(file_locations.recording_matches(
+                    conflicting, **{**facts, 'title': 'Track - Some Cool Remix'}))
+            tagged(clear, 'Track', 'DJ Andre')
+            with self.subTest('explicitly unknown old format'):
+                self.assertFalse(file_locations.recording_matches(
+                    clear, **facts, expected_format=''))
+                self.assertTrue(file_locations.recording_matches(
+                    clear, **facts, expected_format='.wav'))
+            symbols = root / 'symbols.wav'
+            tagged(symbols, '...', '!!!')
+            self.assertFalse(file_locations.recording_matches(
+                symbols, **{**facts, 'title': '!!!', 'artist': '...'}))
+
     def test_nearby_exact_names_are_suggestions_even_with_metadata_changes(self):
         with tempfile.TemporaryDirectory() as root:
             old = Path(root) / 'song.wav'
