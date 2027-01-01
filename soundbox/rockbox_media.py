@@ -1404,27 +1404,45 @@ class RockboxMediaCache:
         ):
             raise RockboxMediaError(
                 f"Refusing to discard unexpected Rockbox staging: {entry}")
-        if prepared._lease is not None:
-            owner=prepared._lease.entry
-            if owner.prepared is None or owner.prepared.payload!=prepared.payload:
-                raise RockboxMediaError('Rockbox staging lease belongs to another entry')
-            prepared._lease.close()
+        if prepared._lease is None:
+            # A stale path alone cannot authorize removing a later occupant.
             return
-        with _MEDIA_ENTRIES_LOCK:
-            owner=_MEDIA_ENTRIES.get(str(entry.resolve(strict=False)))
-        if owner is not None:
-            with owner.lock:
-                if owner.references:
-                    return  # A legacy unleased handle cannot retire another writer's payload.
-        prepared.payload.unlink(missing_ok=True)
-        manifest_path.unlink(missing_ok=True)
-        try:
-            entry.rmdir()
-            profile_root.rmdir()
-            self.root.rmdir()
-        except OSError:
-            # Another exact entry may be active in a concurrent small export.
-            pass
+        owner = prepared._lease.entry
+        if owner.prepared is None or owner.prepared.payload != prepared.payload:
+            raise RockboxMediaError('Rockbox staging lease belongs to another entry')
+        prepared._lease.close()
+
+    def _remove_empty_parents(self, session: _EntryDirectorySession | None = None) -> None:
+        # A different key may be between the parent and child mkdir calls.
+        # Serialize only empty-directory cleanup with acquisition admission.
+        root = session.target if session is not None else self.root.resolve(strict=False)
+        owner = _media_entry(root / '.acquisition-owner', canonical=True)
+        with owner.lock:
+            if session is not None:
+                session.validate_phase()
+                try:
+                    os.rmdir(session.entry_name, dir_fd=session.profile)
+                except OSError:
+                    return
+            if owner.references:
+                return
+            if session is not None:
+                session.base.revalidate()
+                session._require_root_path()
+                profile = os.stat(session.profile_name, dir_fd=session.root,
+                                  follow_symlinks=False)
+                if (not stat_mod.S_ISDIR(profile.st_mode)
+                        or (profile.st_dev, profile.st_ino) != session.profile_identity):
+                    raise RockboxMediaError('Rockbox staging profile changed before cleanup')
+                try:
+                    os.rmdir(session.profile_name, dir_fd=session.root)
+                except OSError:
+                    return
+                session.base.revalidate()
+            try:
+                self.root.rmdir()
+            except OSError:
+                pass  # Other entries or foreign files may remain.
 
     def _verify_entry(self, owner, *, allow_metadata_repair=False, session=None):
         from .stock_delete import capture, verify
@@ -1549,25 +1567,28 @@ class RockboxMediaCache:
         prepared=owner.prepared
         if prepared is None:
             return
+        directory = None
         try:
             if (owner.session is None
                     or (self.root != owner.session.target
                         and self.root.resolve(strict=True) != owner.session.target)):
                 raise RockboxMediaError('Rockbox staging lost its captured root ownership')
+            directory = owner.directory or _open_entry_directory(owner.session, prepared.payload.parent)
             with _entry_directory(owner.session, prepared.payload.parent,
-                                  retained=owner.directory) as session:
+                                  retained=directory) as session:
                 self._verify_entry(owner, session=session)
                 for entity in owner.entities:
                     claim=entity.relative_path.with_name('.discard-'+secrets.token_hex(12))
                     retire(session,entity,claim)
+            owner.prepared=None
+            owner.entities=()
+            owner.session=None
+            self._remove_empty_parents(directory)
         finally:
-            owner.close_directory()
-        owner.prepared=None
-        owner.entities=()
-        owner.session=None
-        for path in (prepared.payload.parent,prepared.payload.parent.parent,self.root):
-            try:path.rmdir()
-            except OSError:pass
+            if owner.directory is not None:
+                owner.close_directory()
+            elif directory is not None:
+                directory.close()
 
     def clear(self) -> None:
         """Retire unleased known entries; active derivatives and foreign files survive."""
@@ -1593,10 +1614,7 @@ class RockboxMediaCache:
                     with owner.lock:
                         if not owner.references:
                             self._discard_entry(owner)
-        try:
-            self.root.rmdir()
-        except OSError:
-            pass
+        self._remove_empty_parents()
 
 
 @dataclass(frozen=True)
