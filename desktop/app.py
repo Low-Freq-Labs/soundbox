@@ -4419,12 +4419,15 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         # publish the library. Avoid copying and transmitting unusable rows.
         rows = {}
         if key is not None or inputs is not None:
-            rows = {tid: dict(row) for tid, row in self._row_cache.items()}
+            # Capture membership now. Invalidation replaces base rows.
+            # _row_for gives callers a private copy for display changes.
+            rows = self._row_cache.copy()
         if presentation is not None and presentation.handles(lib):
             presentation.request(lib,inputs,rows,key=key)
             return
         def save():
-            service.write(lib, inputs, rows, key=key)
+            private = {tid: dict(row) for tid, row in rows.items()}
+            service.write(lib, inputs, private, key=key)
         w = OneShotTask(save,
                         log_label="Library snapshot cache")
         self._libcache_worker = w
