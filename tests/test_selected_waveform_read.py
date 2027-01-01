@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -91,6 +93,91 @@ class SelectedWaveformRead(unittest.TestCase):
                 self.audio.write_bytes(self.audio.read_bytes() + b'changed source')
                 self.assertIsNone(analysis.load_detail(self.cache, 'selected', self.audio))
 
+    def test_selected_worker_reopens_equivalent_record_once_before_upload(self):
+        uploads = []
+        class Backend:
+            def set_complete_analysis(self, overview, detail, generation):
+                uploads.append(generation)
+                return True, True
+        for mode in ('before', 'after', 'music', 'again', 'partial', 'transient', 'upload',
+                     'detected', 'cue-meta', 'detected-meta', 'overlay-drift', 'provenance-drift',
+                     'confirmed-empty', 'changed-cue', 'reverse', 'fingerprint', 'missing'):
+            with self.subTest(mode=mode):
+                self.target.write_bytes(self.original)
+                if mode == 'reverse':
+                    analysis.store(self.cache, 'selected', self.audio, analysis.with_imported_cues(self.data, []))
+                uploads.clear()
+                signals = []
+                worker = self.worker(Backend())
+                detected = mode in ('detected', 'detected-meta', 'overlay-drift')
+                if detected:
+                    from soundbox import analysis as detection
+                    analysis.store(self.cache, 'selected', self.audio, dict(self.data, provenance={'owner':'soundbox'}))
+                    worker.detected_analysis = dict(engine=detection.ENGINE, path=str(self.audio),
+                        sha256=hashlib.sha256(self.audio.read_bytes()).hexdigest(), size=self.audio.stat().st_size,
+                        epoch=detection.identity(self.audio.stat()), duration=16, beats=[[1,125,120],[2,625,120]],
+                        bpm=120, key='8B', key_name='C', first_cue=125)
+                worker.transient_analysis = mode == 'transient'
+                worker.manifest_ready.connect(lambda *_: signals.append('manifest'))
+                worker.overview_ready.connect(lambda *_: signals.append('overview'))
+                worker.detail_ready.connect(lambda *_: signals.append('detail'))
+                count = 0
+                def replace():
+                    nonlocal count
+                    count += 1
+                    replacement = self.target.with_suffix('.new')
+                    if mode == 'missing':
+                        self.target.rename(replacement)
+                    elif mode in ('cue-meta', 'detected-meta', 'overlay-drift', 'provenance-drift'):
+                        if mode == 'overlay-drift':
+                            worker.detected_analysis['first_cue'] = None
+                        if mode == 'provenance-drift':
+                            changed = dict(self.data, provenance={'grid':'soundbox-manual'})
+                            analysis.store(self.cache, 'selected', self.audio, changed)
+                        self.assertTrue(analysis.update_imported_cues(self.cache, 'selected', self.audio, []))
+                    elif mode == 'detected':
+                        changed = analysis.with_imported_cues(dict(self.data, provenance={'owner':'soundbox'}), [])
+                        analysis.store(self.cache, 'selected', self.audio, changed)
+                    elif mode in ('confirmed-empty', 'changed-cue', 'fingerprint'):
+                        cues = [{'position': 417}] if mode == 'changed-cue' else []
+                        changed = analysis.with_imported_cues(self.data, cues)
+                        if mode == 'fingerprint':
+                            changed['cue_import']['fingerprint'] = '0' * 64
+                        analysis.store(self.cache, 'selected', self.audio, changed)
+                    elif mode == 'music':
+                        changed = dict(self.data, beats=[[1, 357, 120], [2, 857, 120]])
+                        analysis.store(self.cache, 'selected', self.audio, changed)
+                    else:
+                        replacement.write_bytes(self.original[:-1] if mode == 'partial' else self.original)
+                        os.replace(replacement, self.target)
+
+                name = 'load_manifest' if mode == 'before' else 'load_overview'
+                read = getattr(analysis, name)
+                def interleave(*args, **kwargs):
+                    value = read(*args, **kwargs)
+                    if mode != 'upload' and (not count or mode == 'again'):
+                        replace()
+                    return value
+                if mode == 'upload':
+                    worker.native_backend.set_complete_analysis = lambda *args: (
+                        replace() or Backend().set_complete_analysis(*args))
+                with mock.patch.object(analysis, name, side_effect=interleave), \
+                        mock.patch.object(analysis, 'analyze_soundfile') as decode:
+                    worker.run()
+                decode.assert_not_called()
+                self.assertEqual(count, 2 if mode == 'again' else 1)
+                complete = mode in ('before', 'after', 'confirmed-empty', 'cue-meta', 'detected', 'detected-meta')
+                if detected:
+                    self.assertEqual([c['position_ms'] for c in worker._loaded_manifest['cues']], [125])
+                if mode == 'confirmed-empty':
+                    reopened = analysis.load_manifest(self.cache, 'selected', self.audio)
+                    self.assertEqual(worker._loaded_manifest, reopened)
+                    self.assertFalse(analysis.imported_cues_need_sync(self.cache, 'selected', self.audio, []))
+                self.assertEqual(signals, ['manifest','overview','detail'] if complete else ['manifest'])
+                self.assertEqual(uploads, [7] if complete or mode == 'upload' else [])
+                self.assertEqual(worker.surface_ready, complete)
+                self.assertEqual(bool(worker.error), not complete)
+
     def test_selected_record_rejects_corrupt_selected_section(self):
         _magic, length = analysis._HEADER.unpack(self.original[:8])
         manifest = json.loads(self.original[8:8 + length])
@@ -100,6 +187,87 @@ class SelectedWaveformRead(unittest.TestCase):
         with analysis.selected_record_read(self.cache, 'selected', self.audio):
             self.assertIsNotNone(analysis.load_manifest(self.cache, 'selected', self.audio))
             self.assertIsNone(analysis.load_overview(self.cache, 'selected', self.audio))
+
+    def _join_selected(self, worker, timeout_ms=15000):
+        if not worker.wait(timeout_ms):
+            worker.requestInterruption()
+            worker.wait()
+            self.fail('Selected preparation timed out')
+
+    def test_bulk_timeout_joins_selected_before_cleanup(self):
+        started, release = Event(), Event()
+        observations = []
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            source = Path(folder) / 'pending.wav'
+            source.write_bytes(b'Generated timeout fixture')
+
+            class DelayedSelection(WaveformWorker):
+                def run(self):
+                    started.set()
+                    release.wait(5)
+                    observations.append((self.isInterruptionRequested(), source.exists()))
+
+                def requestInterruption(self):
+                    super().requestInterruption()
+                    release.set()
+
+            worker = DelayedSelection(str(source), track_id='pending', track_analysis_dir=self.cache)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(5))
+                with self.assertRaisesRegex(AssertionError, 'Selected preparation timed out'):
+                    self._join_selected(worker, timeout_ms=1)
+                self.assertTrue(worker.wait(0))
+                self.assertEqual(observations, [(True, True)])
+            finally:
+                release.set()
+                worker.wait()
+        self.assertFalse(source.exists())
+
+    def test_bulk_fill_confirms_empty_cues_during_selected_load(self):
+        from desktop.workers import WaveformFillWorker
+        from tests.test_pcm_endpoint import wave_bytes
+
+        audio = self.root / 'missing-cache.wav'
+        original = wave_bytes(3 * 48000, 48000, bits=16)
+        audio.write_bytes(original)
+        track = SimpleNamespace(track_id='2', path=audio, source_cues=[], bpm='0')
+        fill = WaveformFillWorker(SimpleNamespace(tracks_by_id={'2': track}), self.cache)
+        selected = WaveformWorker(str(audio), track_id='2', track_analysis_dir=self.cache)
+        selected.setStackSize(fill.STACK_BYTES)
+        ready, published = Event(), Event()
+        events, order, planned = [], [], []
+
+        def hold_manifest(_path, _generation, data):
+            events.append(('manifest', data['cue_import']))
+            ready.set()
+            order.append(published.wait(15))
+
+        def start_selected(count):
+            # The bulk pass already discovered a missing record. Let selection
+            # publish first, then replace it before the selected overview read.
+            planned.append(count)
+            selected.start()
+            order.append(ready.wait(15))
+
+        selected.manifest_ready.connect(hold_manifest, Qt.DirectConnection)
+        selected.overview_ready.connect(lambda *_: events.append('overview'), Qt.DirectConnection)
+        selected.detail_ready.connect(lambda *_: events.append('detail'), Qt.DirectConnection)
+        fill.tasks_ready.connect(start_selected, Qt.DirectConnection)
+        try:
+            fill.run()
+        finally:
+            published.set()
+            self._join_selected(selected)
+        self.assertEqual(planned, [1])
+        self.assertEqual(order, [True, True])
+        self.assertEqual(events, [('manifest', {}), 'overview', 'detail'])
+        self.assertTrue(selected.surface_ready, selected.error)
+        self.assertFalse(selected.error)
+        current = analysis.load_manifest(self.cache, '2', audio)
+        self.assertEqual(current['cue_import'], analysis.with_imported_cues({}, [])['cue_import'])
+        self.assertEqual(selected._loaded_manifest, current)
+        self.assertEqual(audio.read_bytes(), original)
 
     def test_standalone_reads_keep_fresh_identity_and_replacement_checks(self):
         with analysis.manifest_parse_session():

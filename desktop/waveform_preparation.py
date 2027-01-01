@@ -84,6 +84,8 @@ class WaveformWorker(QThread):
         self.detected_analysis = detected_analysis
         self.transient_analysis = False
         self.surface_ready = False
+        self._surface_started = False
+        self._reopened = False
         self.error = ''
         self._selected_read = None
         self._loaded_manifest = None
@@ -98,19 +100,35 @@ class WaveformWorker(QThread):
 
     def _load_stages(self, cache_dir=None) -> tuple[bool, bool, bool]:
         from soundbox.track_analysis import (
-            SelectedRecordCancelled, manifest_parse_session, selected_record_read,
+            SelectedCacheReplaced, SelectedRecordCancelled, SelectedRecordChanged,
+            manifest_parse_session, selected_record_read,
         )
         cache_dir = self.track_analysis_dir if cache_dir is None else cache_dir
         self._loaded_manifest = None
         self._loaded_manifest_receipt = None
-        try:
+
+        def read(previous=None):
             with manifest_parse_session(), selected_record_read(
                     cache_dir, self.track_id, self.path,
                     should_cancel=self.isInterruptionRequested) as receipt:
                 self._selected_read = receipt
+                if previous is not None:
+                    receipt.require_equivalent(previous)
                 result = self._read_stages(cache_dir)
+                if previous is not None and not all(result):
+                    raise SelectedRecordChanged('Incomplete replacement waveform cache')
                 self._loaded_manifest_receipt = receipt
                 return result
+
+        try:
+            try:
+                return read()
+            except SelectedCacheReplaced:
+                if (self.transient_analysis or self._surface_started or self._reopened
+                        or self.isInterruptionRequested()):
+                    raise
+                self._reopened = True
+                return read(self._selected_read)
         except SelectedRecordCancelled:
             return False, False, False
         finally:
@@ -122,7 +140,7 @@ class WaveformWorker(QThread):
 
     def _read_stages(self, cache_dir) -> tuple[bool, bool, bool]:
         from soundbox.track_analysis import (
-            load_detail, load_manifest, load_overview,
+            equivalent_selected_manifest, load_detail, load_manifest, load_overview, SelectedRecordChanged,
         )
 
         cache_dir = self.track_analysis_dir if cache_dir is None else cache_dir
@@ -143,9 +161,13 @@ class WaveformWorker(QThread):
                                 if self.detected_analysis and cache_dir else None),
             should_cancel=self.isInterruptionRequested)
         manifest = self._prepare_prep_manifest(manifest, observed_audio)
-        self._loaded_manifest = manifest
         self._check_selected_read()
-        self.manifest_ready.emit(self.path, self.generation, deepcopy(manifest))
+        prior = self._loaded_manifest
+        if prior is not None and not equivalent_selected_manifest(prior, manifest, playback=True):
+            raise SelectedRecordChanged('Playback metadata changed during selected preparation')
+        self._loaded_manifest = manifest
+        if prior is None:
+            self.manifest_ready.emit(self.path, self.generation, deepcopy(manifest))
         if self.isInterruptionRequested():
             return True, False, False
         overview = load_overview(
@@ -171,6 +193,7 @@ class WaveformWorker(QThread):
         if self.isInterruptionRequested():
             return True, True, True
         self._check_selected_read()
+        self._surface_started = True
         if self.native_backend is not None:
             combined = {**manifest, **overview}
             if (detail is not None
@@ -260,7 +283,7 @@ class WaveformWorker(QThread):
             from soundbox.track_analysis import load_manifest, is_dataless_source
             present = self._load_stages(cache_dir)
             checkpoint = lambda: not self.isInterruptionRequested()
-            if not checkpoint():
+            if self._reopened or not checkpoint():
                 return
             receipt = self._loaded_manifest_receipt
             existing = (self._loaded_manifest if self._loaded_manifest is not None
