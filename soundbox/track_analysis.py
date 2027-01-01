@@ -24,6 +24,7 @@ import os
 import ctypes
 from pathlib import Path
 import re
+import stat
 import struct
 from typing import Callable, Iterable
 
@@ -625,6 +626,13 @@ def with_imported_cues(data: dict, cues: list[dict]) -> dict:
     return result
 
 
+def equivalent_selected_manifest(old: dict, new: dict) -> bool:
+    """A bulk cook may confirm that an interactive record's empty cue list is authoritative."""
+    return old == new or (
+        old.get('cues') == [] and old.get('cue_import') == {}
+        and new == with_imported_cues(old, []))
+
+
 def _read_container_manifest(
         cache_dir: str | Path, track_id: str,
         audio_path: str | Path) -> tuple[Path, dict, bytes] | None:
@@ -702,6 +710,10 @@ def _parse_manifest(encoded: bytes) -> dict:
 
 class SelectedRecordChanged(RuntimeError):
     """A selected load no longer owns the cache/audio bytes it opened."""
+
+
+class SelectedCacheReplaced(SelectedRecordChanged):
+    """A different file now occupies the path of an opened cache record."""
 
 
 class SelectedRecordCancelled(RuntimeError):
@@ -785,12 +797,35 @@ class SelectedRecordRead:
                 target = self.target
                 if target is None:
                     raise SelectedRecordChanged('Selected waveform lost its cache target')
-                if _record_epoch(target.stat()) != self._cache_epoch:
+                current = _record_epoch(target.stat())
+                if current != self._cache_epoch:
+                    if current[:2] != self._cache_epoch[:2] and self._record is not None:
+                        raise SelectedCacheReplaced('Waveform cache changed during selected preparation')
                     raise SelectedRecordChanged('Waveform cache changed during selected preparation')
                 if self._handle is not None and _record_epoch(os.fstat(self._handle.fileno())) != self._cache_epoch:
                     raise SelectedRecordChanged('Opened waveform cache changed during selected preparation')
         except OSError as error:
             raise SelectedRecordChanged('Selected waveform bytes became unavailable') from error
+
+    def require_equivalent(self, previous):
+        """Reopen under a fresh receipt, including the full manifest and section hashes."""
+        if self.should_cancel():
+            raise SelectedRecordCancelled('Selected waveform preparation cancelled')
+        if self.target is None:
+            raise SelectedRecordChanged('Selected waveform lost its cache target')
+        try:
+            info = self.target.lstat()
+        except OSError as exc:
+            raise SelectedRecordChanged('Replacement waveform cache unavailable') from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise SelectedRecordChanged('Unknown replacement waveform cache')
+        record = self.header()
+        old = previous._record
+        if (record is None or old is None or record[0] != old[0]
+                or self._source_epoch != previous._source_epoch or _record_epoch(info) != self._cache_epoch
+                or self._cache_epoch[3] - record[2] != previous._cache_epoch[3] - old[2]
+                or not equivalent_selected_manifest(old[1], record[1])):
+            raise SelectedRecordChanged('Waveform cache changed during selected preparation')
 
     def still_current(self):
         try:

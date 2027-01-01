@@ -12,6 +12,11 @@ for the package identity and verification scope.
   backends initialize on demand. Selected-track preparation follows selection.
 - Complete first frames, selected artwork, waveform/audio readiness, selection,
   scroll, inline drafts and durable saves are part of correctness.
+- If background preparation replaces the selected waveform cache before upload,
+  reopen it at most once. Require unchanged audio, matching waveform sections
+  and the same playback data. A newly confirmed empty cue list is equivalent
+  to the original empty list. Never repeat the grid or cue update. If the
+  replacement fails verification, use Play to retry after preparation settles.
 - Discover each user's paths and bind operations to the actual selected source.
   Provider admission controls personal integrations. Never ship user accounts,
   credentials, curation, photographs, device state or authority files.
