@@ -484,6 +484,9 @@ def recording_matches(path: Path, *, title, artist, seconds, sample_rate, expect
         text = text.replace('&', ' and ')
         return ' '.join(re.findall(r'\w+', text))
 
+    def version_key(text):
+        return comparison_key(str(text).replace('_', ' '))
+
     def artist_parts(text):
         text = str(text)
         feature = re.search(r'\b(?:feat(?:uring)?|ft)\.?(?=\s|$)', text, flags=re.I)
@@ -499,13 +502,13 @@ def recording_matches(path: Path, *, title, artist, seconds, sample_rate, expect
         ending = re.compile(
             r'\b(?:remix|original(?: mix)?|vip(?: mix)?|radio (?:edit|mix)'
             r'|extended mix|club mix|instrumental)$')
-        hints = [comparison_key(content) for match in group.finditer(text)
-                 if (content := match.group(1).strip()) and ending.search(content)]
-        plain = group.sub(' ', text).strip()
+        hints = [key for match in group.finditer(text)
+                 if (key := version_key(match.group(1).strip())) and ending.search(key)]
+        plain = version_key(group.sub(' ', text))
         for suffix in ('original mix', 'vip mix', 'radio edit', 'radio mix',
                        'extended mix', 'club mix', 'instrumental',
                        'original', 'vip', 'remix'):
-            if plain == suffix or plain.endswith((' ' + suffix, '-' + suffix)):
+            if plain == suffix or plain.endswith(' ' + suffix):
                 hints.append(comparison_key(suffix))
                 return tuple(hints), True
         return tuple(hints), False
@@ -553,6 +556,6 @@ def recording_matches(path: Path, *, title, artist, seconds, sample_rate, expect
     if named_versions and named_versions != source_versions:
         return False
     if plain_exact:
-        return comparison_key(path.stem) in {
-            comparison_key(title), comparison_key(f'{artist} - {title}')}
+        return version_key(path.stem) in {
+            version_key(title), version_key(f'{artist} - {title}')}
     return True

@@ -217,6 +217,16 @@ class ReconnectSearch(unittest.TestCase):
                 tagged(trailing, 'Track [Radio Edit] (2026)', 'DJ Andre')
                 self.assertTrue(file_locations.recording_matches(
                     trailing, **{**facts, 'title': 'Track [Radio Edit] (2026)'}))
+            for label in ('Radio-Edit', 'Radio_Edit'):
+                for stem in (f'Track [{label}]', f'Track - {label}'):
+                    with self.subTest('punctuated radio label', stem=stem):
+                        versioned = root / f'{stem}.wav'
+                        tagged(versioned, 'Tràck', 'DJ Andre')
+                        self.assertFalse(file_locations.recording_matches(versioned, **facts))
+                        title = ('Track [Radio Edit]' if '[' in stem else 'Track - Radio Edit')
+                        tagged(versioned, title, 'DJ Andre')
+                        self.assertTrue(file_locations.recording_matches(
+                            versioned, **{**facts, 'title': title}))
             with self.subTest('plain VIP before trailing label'):
                 trailing = root / 'Track VIP [Label].wav'
                 tagged(trailing, 'Track', 'DJ Andre')
