@@ -1,4 +1,5 @@
 import errno
+import json
 import os
 import tempfile
 from unittest import mock
@@ -32,6 +33,95 @@ class TestResync(unittest.TestCase):
 
     def _music(self):
         return sorted(p.name for p in (self.dev / "Music").glob("*/*") if p.is_dir())
+
+    def _sync_publications(self, playlist, keys):
+        from soundbox.sync import DeviceSession
+
+        playlist.keys[:] = keys
+        path = manifest.manifest_path(self.dev.resolve())
+        writes = []
+        atomic_write = DeviceSession.atomic_write
+
+        def record(session, destination, data, **options):
+            result = atomic_write(session, destination, data, **options)
+            if destination == path:
+                self.assertEqual(path.read_bytes(), data)
+                writes.append(json.loads(data))
+            return result
+
+        with mock.patch.object(DeviceSession, 'atomic_write', record):
+            report = engine.resync_device(self._lib(playlist), self.dev)
+        self.assertFalse(report.cancelled or report.device_write_interrupted)
+        self.assertFalse([error for row in report.playlists for error in row.errors])
+        if writes:
+            self.assertEqual(writes[-1], json.loads(path.read_bytes()))
+        return writes
+
+    def test_manifest_publications_for_addition_repeat_and_retirement(self):
+        playlist = Playlist('A', [], ['a'], pid='1')
+        self.assertTrue(engine.export_playlists(self._lib(playlist), [playlist], self.dev).publication_complete)
+        second = '/Music/Artist/B/B.wav'
+        addition, = self._sync_publications(playlist, ['a', 'b'])
+        self.assertEqual(addition['files'][second]['playlists'], ['1'])
+        path = manifest.manifest_path(self.dev)
+        before = path.stat()
+        self.assertEqual(self._sync_publications(playlist, ['a', 'b']), [])
+        self.assertEqual(path.stat().st_ino, before.st_ino)
+        self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(json.loads(path.read_bytes()), addition)
+        published, cleaned = self._sync_publications(playlist, ['a'])
+        self.assertEqual(published['files'][second]['playlists'], [])
+        self.assertNotIn(second, cleaned['files'])
+        self.assertFalse((self.dev / second[1:]).exists())
+
+    def test_forgetting_unowned_media_publishes_without_deleting_file(self):
+        second = '/Music/Artist/B/B.wav'
+        occupant = self.dev / second[1:]
+        occupant.parent.mkdir(parents=True)
+        payload = (self.src / 'B.wav').read_bytes()
+        occupant.write_bytes(payload)
+        original = occupant.stat()
+        playlist = Playlist('A', [], ['a', 'b'], pid='1')
+        self.assertTrue(engine.export_playlists(self._lib(playlist), [playlist], self.dev).publication_complete)
+        self.assertFalse(manifest.load(self.dev)['files'][second]['owned'])
+        published, cleaned = self._sync_publications(playlist, ['a'])
+        self.assertIn(second, published['files'])
+        self.assertNotIn(second, cleaned['files'])
+        self.assertEqual(occupant.stat().st_ino, original.st_ino)
+        self.assertEqual(occupant.read_bytes(), payload)
+        self.assertEqual(self._sync_publications(playlist, ['a']), [])
+
+    def test_forget_removed_playlist_without_owned_rows_or_media_pruning(self):
+        from soundbox import sync
+        from soundbox.sync import DeviceSession
+
+        playlist = Playlist('A', [], ['a'], pid='1')
+        manifest.record_export(self.dev, [playlist])
+        self.assertIn('1', manifest.load(self.dev)['playlists'])
+        path = manifest.manifest_path(self.dev.resolve())
+        writes = []
+        atomic_write = DeviceSession.atomic_write
+
+        def record(session, destination, data, **options):
+            result = atomic_write(session, destination, data, **options)
+            if destination == path:
+                self.assertEqual(path.read_bytes(), data)
+                writes.append(json.loads(data))
+            return result
+
+        with mock.patch.object(DeviceSession, 'atomic_write', record):
+            report = sync.resync(self._lib(), self.dev, prune=False)
+        self.assertFalse(report.cancelled or report.device_write_interrupted)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0]['playlists'], {})
+        self.assertEqual(manifest.load(self.dev)['playlists'], {})
+        before = path.stat()
+        with mock.patch.object(DeviceSession, 'atomic_write', record):
+            repeat = sync.resync(self._lib(), self.dev, prune=False)
+        self.assertFalse(repeat.cancelled or repeat.device_write_interrupted)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual((path.stat().st_ino, path.stat().st_mtime_ns),
+                         (before.st_ino, before.st_mtime_ns))
 
     def _cover_options(self):
         from PIL import Image
