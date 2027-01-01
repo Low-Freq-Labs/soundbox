@@ -12,7 +12,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
 from desktop.track_info import TrackInfoDialog, TrackInfoMixin
-from desktop.workers import ArtFillWorker
+from desktop.workers import ArtFillWorker, StockArtworkPrepWorker
 from soundbox.artwork import ArtCache
 from tests.test_artwork_identity import library, result
 from tests.test_save_shutdown import _Window
@@ -344,3 +344,179 @@ class ArtworkCompletion(unittest.TestCase):
         window.art_cache = b.for_library(library())
         window._on_auto_art_changed(worker, '1')
         window._on_profile_art_changed.assert_not_called()
+
+
+class ArtworkPlaybackWait(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "generated.wav"
+        self.path.touch()
+        self.library = library(path=str(self.path))
+
+    def worker(self, stock, work):
+        cache = Mock()
+        cache.status.return_value = None
+        cache.is_prepared.return_value = False
+        if stock:
+            cache.prepare.side_effect = work
+            worker = StockArtworkPrepWorker(self.library, None, cache, images=(self.path,))
+        else:
+            worker = ArtFillWorker(self.library, cache, {}, {},
+                                   provider=SimpleNamespace(fetch_best=work))
+            worker.DELAY = 0
+        return worker, cache
+
+    def finish(self, worker):
+        worker.stop()
+        worker.set_playback_active(False)
+        # Each test checks its three-second deadline before cleanup.
+        worker.wait()
+
+    def test_pause_resumes_and_stop_interrupts_without_sleep_polling(self):
+        for stock in (False, True):
+            for stop in (False, True):
+                with self.subTest(stock=stock, stop=stop):
+                    work = Mock(return_value=None)
+                    worker, cache = self.worker(stock, work)
+                    waiting = Event()
+                    wait = worker._wait_for_playback
+
+                    def observe():
+                        waiting.set()
+                        wait()
+
+                    worker._wait_for_playback = observe
+                    worker.set_playback_active(True)
+                    with patch.object(time, "sleep", wraps=time.sleep) as sleep:
+                        worker.start()
+                        try:
+                            self.assertTrue(waiting.wait(3))
+                            self.assertFalse(worker.wait(120))
+                            work.assert_not_called()
+                            if stop:
+                                worker.stop()
+                                worker.set_playback_active(True)
+                            else:
+                                worker.set_playback_active(False)
+                            self.assertTrue(worker.wait(3000))
+                        finally:
+                            self.finish(worker)
+                        sleep.assert_not_called()
+                    self.assertEqual(work.call_count, 0 if stop else 1)
+                    if not stock:
+                        self.assertEqual(cache.store_auto_if_unfetched.call_count, 0 if stop else 1)
+
+    def test_stop_before_wait_survives_transport_changes_and_fresh_worker_runs(self):
+        for stock in (False, True):
+            with self.subTest(stock=stock):
+                work = Mock(return_value=None)
+                stopped, _ = self.worker(stock, work)
+                stopped.stop()
+                for active in (True, False, True):
+                    stopped.set_playback_active(active)
+                stopped.start()
+                try:
+                    self.assertTrue(stopped.wait(3000))
+                finally:
+                    self.finish(stopped)
+                work.assert_not_called()
+                fresh, _ = self.worker(stock, work)
+                for active in (True, False, True, False):
+                    fresh.set_playback_active(active)
+                fresh.start()
+                try:
+                    self.assertTrue(fresh.wait(3000))
+                finally:
+                    self.finish(fresh)
+                work.assert_called_once()
+
+    def test_stop_during_fetch_discards_result_and_joins(self):
+        entered, release = Event(), Event()
+
+        def fetch(*_):
+            entered.set()
+            release.wait(3)
+            return object()
+
+        worker, cache = self.worker(False, fetch)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            worker.set_playback_active(True)
+            worker.stop()
+            release.set()
+            self.assertTrue(worker.wait(3000))
+        finally:
+            release.set()
+            self.finish(worker)
+        cache.store_auto_if_unfetched.assert_not_called()
+
+    def test_stock_signature_rechecks_stop_and_playback_before_prepare(self):
+        for stop in (True, False):
+            with self.subTest(stop=stop):
+                entered, release, expired = Event(), Event(), Event()
+                work = Mock(return_value=None)
+                worker, cache = self.worker(True, work)
+
+                def delayed_signature(image):
+                    entered.set()
+                    if not release.wait(3):
+                        expired.set()
+                    return 'generated-signature'
+
+                cache.preparation_signature.side_effect = delayed_signature
+                worker.start()
+                try:
+                    self.assertTrue(entered.wait(3))
+                    if stop:
+                        worker.stop()
+                    else:
+                        worker.set_playback_active(True)
+                    release.set()
+                    if not stop:
+                        self.assertFalse(worker.wait(120))
+                        work.assert_not_called()
+                        worker.set_playback_active(False)
+                    self.assertTrue(worker.wait(3000))
+                finally:
+                    release.set()
+                    self.finish(worker)
+                self.assertFalse(expired.is_set())
+                cache.preparation_signature.assert_called_once_with(self.path)
+                cache.flush_source_index.assert_called_once()
+                if stop:
+                    work.assert_not_called()
+                    cache.remember_prepared.assert_not_called()
+                else:
+                    work.assert_called_once_with(self.path, verify_cache=False, save_index=False)
+                    cache.remember_prepared.assert_called_once_with(self.path, 'generated-signature')
+
+    def test_playback_resuming_between_profiles_holds_remaining_work(self):
+        first, second = Mock(), Mock()
+        for cache in (first, second):
+            cache.is_prepared.return_value = False
+        worker = StockArtworkPrepWorker(None, None, first, images=(self.path,), additional_caches=(second,))
+        waiting = Event()
+
+        def start_playback(*_args, **_kwargs):
+            worker.set_playback_active(True)
+
+        def check_second(_image):
+            waiting.set()
+            return False
+
+        first.prepare.side_effect = start_playback
+        second.is_prepared.side_effect = check_second
+        worker.start()
+        try:
+            self.assertTrue(waiting.wait(3))
+            self.assertFalse(worker.wait(120))
+            second.prepare.assert_not_called()
+            worker.set_playback_active(False)
+            self.assertTrue(worker.wait(3000))
+        finally:
+            self.finish(worker)
+        for cache in (first, second):
+            cache.prepare.assert_called_once()
+            cache.flush_source_index.assert_called_once()
