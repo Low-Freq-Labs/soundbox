@@ -834,7 +834,33 @@ class DeleteWorker(QThread):
         self.done.emit(self.result)
 
 
-class ArtFillWorker(QThread):
+class _ArtworkWorker(QThread):
+    """Wait for a transport change or shutdown without polling the deck."""
+
+    def __init__(self):
+        super().__init__()
+        self._stop = False
+        self._playback_active = False
+        self._playback = threading.Condition()
+
+    def stop(self):
+        with self._playback:
+            self._stop = True
+            self._playback.notify_all()
+
+    def set_playback_active(self, active: bool):
+        with self._playback:
+            self._playback_active = active
+            if not active:
+                self._playback.notify_all()
+
+    def _wait_for_playback(self):
+        with self._playback:
+            while self._playback_active and not self._stop:
+                self._playback.wait()
+
+
+class ArtFillWorker(_ArtworkWorker):
     """Background trickle: fetch missing cover art for the whole library, slowly,
     one track at a time, cached + resumable. Uses the user's curated artist/title
     so matches (and the artist-avatar fallback) keep improving over time."""
@@ -855,24 +881,11 @@ class ArtFillWorker(QThread):
         self.title_overrides = title_overrides
         self.provider = provider
         self.changed_track_ids: set[str] = set()
-        self._stop = False
         self._cancelled = threading.Event()
-        self._playback_active = threading.Event()
 
     def stop(self):
-        self._stop = True
+        super().stop()
         self._cancelled.set()
-
-    def set_playback_active(self, active: bool):
-        if active:
-            self._playback_active.set()
-        else:
-            self._playback_active.clear()
-
-    def _wait_for_playback(self):
-        import time
-        while self._playback_active.is_set() and not self._stop:
-            time.sleep(0.05)
 
     def run(self):
         try:
@@ -981,7 +994,7 @@ class ArtFillWorker(QThread):
         LOG.info("Art fill ended: %d fetched, %d failed", ok, err)
 
 
-class StockArtworkPrepWorker(QThread):
+class StockArtworkPrepWorker(_ArtworkWorker):
     """Pre-render attached devices' disposable artwork off the UI thread.
 
     The curated JPEG cache remains canonical. Identical JPEG bytes converge on
@@ -1005,21 +1018,6 @@ class StockArtworkPrepWorker(QThread):
         self.stock_caches = (stock_cache, *additional_caches)
         self.profiles = profiles
         self.images = images
-        self._stop = False
-        self._playback_active = threading.Event()
-
-    def stop(self):
-        self._stop = True
-
-    def set_playback_active(self, active: bool):
-        if active:
-            self._playback_active.set()
-        else:
-            self._playback_active.clear()
-
-    def _wait_for_playback(self):
-        while self._playback_active.is_set() and not self._stop:
-            time.sleep(0.05)
 
     def run(self):
         # Alternate profile construction loads disposable JSON indexes; keep
@@ -1061,6 +1059,9 @@ class StockArtworkPrepWorker(QThread):
                 if self._stop:
                     break
                 before = cache.preparation_signature(image)
+                self._wait_for_playback()
+                if self._stop:
+                    break
                 # The low-priority whole-library pass validates manifests and
                 # exact payload sizes. A stock sync rehashes/rebuilds the small
                 # selected set before it can enter a device plan.
