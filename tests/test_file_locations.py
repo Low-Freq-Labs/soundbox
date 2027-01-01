@@ -309,6 +309,38 @@ class ReconnectSearch(unittest.TestCase):
             tagged(clear, 'Track', 'DJ Andre')
             self.assertTrue(file_locations.recording_matches(
                 clear, **{**facts, 'artist': 'DJ André feat. A'}))
+            with self.subTest('punctuation in artist surname'):
+                tagged(clear, 'Track', 'DJ Andre, Jr.')
+                self.assertTrue(file_locations.recording_matches(
+                    clear, **{**facts, 'artist': 'DJ André Jr.'}))
+            with self.subTest('slash is still a collaborator credit'):
+                tagged(clear, 'Track', 'DJ Andre A B')
+                self.assertFalse(file_locations.recording_matches(
+                    clear, **{**facts, 'artist': 'DJ André A/B'}))
+            with self.subTest('name suffix before another word is still a collaborator'):
+                tagged(clear, 'Track', 'DJ Andre Jr Smith')
+                self.assertFalse(file_locations.recording_matches(
+                    clear, **{**facts, 'artist': 'DJ André, Jr Smith'}))
+            with self.subTest('bracketed source to plain named remix'):
+                equivalent = root / 'Track - Some Cool Remix.wav'
+                tagged(equivalent, 'Track (Some Cool Remix)', 'DJ Andre')
+                self.assertTrue(file_locations.recording_matches(
+                    equivalent, **{**facts, 'title': 'Track (Some Cool Remix)'}))
+            with self.subTest('plain source to bracketed named remix'):
+                reverse = root / 'Track (Some Cool Remix).wav'
+                tagged(reverse, 'Track - Some Cool Remix', 'DJ Andre')
+                self.assertTrue(file_locations.recording_matches(
+                    reverse, **{**facts, 'title': 'Track - Some Cool Remix'}))
+            with self.subTest('different named remixes still conflict'):
+                conflicting = root / 'Track - Other Cool Remix.wav'
+                tagged(conflicting, 'Track (Some Cool Remix)', 'DJ Andre')
+                self.assertFalse(file_locations.recording_matches(
+                    conflicting, **{**facts, 'title': 'Track (Some Cool Remix)'}))
+                conflicting = root / 'Track (Other Cool Remix).wav'
+                tagged(conflicting, 'Track - Some Cool Remix', 'DJ Andre')
+                self.assertFalse(file_locations.recording_matches(
+                    conflicting, **{**facts, 'title': 'Track - Some Cool Remix'}))
+            tagged(clear, 'Track', 'DJ Andre')
             with self.subTest('explicitly unknown old format'):
                 self.assertFalse(file_locations.recording_matches(
                     clear, **facts, expected_format=''))

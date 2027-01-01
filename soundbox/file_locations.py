@@ -492,7 +492,11 @@ def recording_matches(path: Path, *, title, artist, seconds, sample_rate, expect
         feature = re.search(r'\b(?:feat(?:uring)?|ft)\.?(?=\s|$)', text, flags=re.I)
         main = text[:feature.start()] if feature else text
         guest = text[feature.end():] if feature else ''
-        key = lambda part: comparison_key(re.sub(r'[,/+;]', ' and ', part))
+        def key(part):
+            # A comma before a name suffix is punctuation, not a second artist.
+            part = re.sub(r',\s*(?=(?:jr|sr|ii|iii|iv)\.?\s*$)', ' ',
+                          part, flags=re.I)
+            return comparison_key(re.sub(r'[,/+;]', ' and ', part))
         main_key, guest_key = key(main), key(guest)
         return main_key, guest_key, feature is None or bool(guest_key)
 
@@ -552,10 +556,10 @@ def recording_matches(path: Path, *, title, artist, seconds, sample_rate, expect
                 or source_guest and candidate_guest and source_guest != candidate_guest):
             return False
     named_versions, plain_exact = version_hints(path.stem)
-    source_versions, _ = version_hints(title)
-    if named_versions and named_versions != source_versions:
-        return False
-    if plain_exact:
+    source_versions, source_plain_exact = version_hints(title)
+    if plain_exact or (source_plain_exact and named_versions):
         return version_key(path.stem) in {
             version_key(title), version_key(f'{artist} - {title}')}
+    if named_versions and named_versions != source_versions:
+        return False
     return True
