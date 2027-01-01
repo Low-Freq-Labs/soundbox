@@ -283,8 +283,10 @@ the dedicated grid/BPM actions. These controllers never grant arbitrary source S
   A new tag or prep gesture cancels this tag Quit. Unsaved RAM/storage failures
   remain attention; this path never discards their accepted values.
 - Explicit Quit stops starting native prep transactions and finishes active
-  workers/acknowledgements. Healthy RAM admissions finish; failed RAM gestures and
-  their blocked successors may be abandoned once idle. The last durable grid,
+  workers and acknowledgements. A storage refusal gets one automatic retry
+  only after the previous saved queue and its owner verify. If edits remain
+  unsaved, Cancel Quit keeps them in memory. Retry requires a safe queue.
+  Only Quit Without Saving abandons unsaved edits. The last durable grid,
   intentions and source recovery records stay intact for normal restart. A prep
   error or pending native queue alone cannot hold Quit open. Another gesture
   cancels that pending prep Quit and resumes ordinary admission.

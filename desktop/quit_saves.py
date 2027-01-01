@@ -84,6 +84,13 @@ class QuitSaves(QObject):
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.poll)
 
+    def cancel(self):
+        """A veto ends this Quit, including consent for its exact unsaved edits."""
+        self.requested = False
+        prep = getattr(self.window, 'prep_controller', None)
+        if getattr(prep, 'quit_discard_pending', False):
+            prep.cancel_quit()
+
     def retained(self):
         if self.verified is None:return ()
         repository, proof, values = self.verified
@@ -169,7 +176,7 @@ class QuitSaves(QObject):
                             if self.requested:self.poll()
                         QTimer.singleShot(0,self,finish)
                     def failed(error):
-                        self.checkpoint = None; self.error = error; self.requested = False
+                        self.checkpoint = None; self.error = error; self.cancel()
                         w._flash_status('Could not verify saved edits for Quit — ' + str(error), 20)
                     def capture():
                         return deepcopy(values), expected, ()
@@ -190,9 +197,9 @@ class QuitSaves(QObject):
                     checkpoint_token=w._state_committer.queue_checkpoint(capture, complete, failed, current=current,
                                                                          validate=validate, with_verification=True)
                 else:
-                    self.requested = False  # No canonical proof can authorize this close.
+                    self.cancel()  # No canonical proof can authorize this close.
             elif 'attention' in remaining.lower() or 'retry or discard' in remaining.lower():
-                self.requested = False  # RAM/storage errors need explicit recovery.
+                self.cancel()  # RAM/storage errors need explicit recovery.
         if self.requested and self.error is None:self.timer.start(50)
 
     def poll(self):
