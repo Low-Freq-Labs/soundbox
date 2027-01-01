@@ -375,6 +375,44 @@ def read_state(path: Path) -> dict:
     return _read_document(path)[0]
 
 
+def _encode_manifest(document: dict, specifications: dict) -> bytes:
+    body = dict(document)
+    body['settings'] = dict(document['settings'])
+    for namespace in specifications:
+        body['settings'][namespace] = None
+    # settings=[] causes older state validators to reject this manifest,
+    # rather than silently use a partial library without the song payloads.
+    manifest = {state_records.MARKER: 1, 'settings': [], 'revision': uuid.uuid4().hex,
+                'document': body, 'records': specifications}
+    payload = state_records.encode(manifest)
+    if len(payload) > _MAX_STATE_BYTES:
+        raise InvalidState('Library state exceeds the 64 MiB safety limit; previous state was preserved')
+    return payload
+
+
+def check_restore_capacity(document: dict) -> None:
+    """Verify the next save can represent a validated standalone snapshot."""
+    settings = document.get('settings', {})
+    if any(settings.get(name) for name in state_records.NAMESPACES):
+        specifications = {}
+        count = 0
+        for name, kind in state_records.NAMESPACES.items():
+            if name not in settings:
+                continue
+            values = settings[name]
+            if not isinstance(values, dict if kind == 'map' else list):
+                raise InvalidState(f'{name} must be a {kind}')
+            count += len(values)
+            if count > state_records.MAX_RECORDS:
+                raise InvalidState('Invalid or excessive canonical state records')
+            # Each reference occupies a full digest, even when records share content.
+            keys = values if kind == 'map' else map(str, range(len(values)))
+            specifications[name] = {'kind': kind, 'entries': [[key, '0' * 64] for key in keys]}
+        _encode_manifest(document, specifications)
+    if len(state_records.encode(document)) > _MAX_STATE_BYTES:
+        raise InvalidState('Library JSON exceeds the 64 MiB safety limit')
+
+
 def portable_state(path: Path) -> bytes:
     """Materialize a complete standalone JSON snapshot, including per-song data.
 
@@ -1295,17 +1333,7 @@ class StateRepository:
         if library_cache is None and self._storage_active and _same_json(document, self._document):
             self._record_epochs = epochs
             return
-        body = dict(document)
-        body['settings'] = dict(document['settings'])
-        for namespace in specifications:
-            body['settings'][namespace] = None
-        # settings=[] causes older state validators to reject this manifest,
-        # rather than silently use a partial library without the song payloads.
-        manifest = {state_records.MARKER: 1, 'settings': [], 'revision': uuid.uuid4().hex,
-                    'document': body, 'records': specifications}
-        payload = state_records.encode(manifest)
-        if len(payload) > _MAX_STATE_BYTES:
-            raise InvalidState('Library state exceeds the 64 MiB safety limit; previous state was preserved')
+        payload = _encode_manifest(document, specifications)
         self._check_existing()
         self._assert_record_base()
         epochs = state_records.validate_epochs(self.path, epochs)

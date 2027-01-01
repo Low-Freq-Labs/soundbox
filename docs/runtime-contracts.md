@@ -35,8 +35,13 @@ Those records and the manifest are inseparable.
   Preserve existing backups and damaged state needed for recovery. Keep local
   cleanup tickets out of portable archives. Restore cannot change pending native
   requests, even when a snapshot contains an older copy of the same library.
+- Check the finished ZIP, including its README, against the import limits
+  before replacing an existing backup. A read error must leave the prior ZIP
+  intact. Readable legacy state can still be exported within the archive limits.
 - Enforce the 64 MiB logical-state limit before replacing canonical bytes.
   Preserve legacy readable formats and existing record/digest semantics.
+  Before restoring, also check that the next save fits the logical limit
+  and, for records, the 64 MiB manifest and 100,000-reference limits.
   On load, validate each distinct record once. Count every reference toward
   the logical limit and give each entry an independent copy.
 - Ordinary saves compare the actual canonical owner, generation, revision and
