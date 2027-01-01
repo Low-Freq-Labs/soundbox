@@ -26,7 +26,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 from .state_io import atomic_bytes, copy_state, plain_tree, state_area
-from .state_repository import portable_state, read_state
+from .state_repository import check_restore_capacity, portable_state, read_state
 from .state_records import DIRECTORY as _RECORD_DIRECTORY, MARKER as _RECORD_MARKER
 from .state_records import capture_file as _capture_state_file
 from . import graveyard_history
@@ -123,6 +123,12 @@ def _validate_bundle(root: Path, *, existing_history=()) -> None:
                     raise ValueError("Missing or invalid default photo")
 
 
+def _check_archive_limits(entries: list[zipfile.ZipInfo]) -> None:
+    if (len(entries) > _MAX_FILES or sum(e.file_size for e in entries) > _MAX_BYTES
+            or any(e.file_size > _MAX_FILE_BYTES for e in entries)):
+        raise ValueError("Backup archive exceeds the state size limit")
+
+
 def export_backup(data_dir, dest_zip) -> int:
     """Capture one consistent state under the owner; compress after releasing it.
 
@@ -139,14 +145,15 @@ def export_backup(data_dir, dest_zip) -> int:
             _validate_bundle(data_dir)
             for item in _ITEMS:
                 source = data_dir / item
-                if source.exists():
-                    if item == 'library.json':
-                        _copy_library(source, snapshot / item)
-                    elif item==graveyard_history.DIRECTORY:
-                        for name,(payload,_document) in graveyard_history.directory(source).items():
-                            atomic_bytes(snapshot/item/name,payload)
-                    else:
-                        copy_state(source, snapshot / item)
+                if item == 'library.json':
+                    _copy_library(source, snapshot / item)
+                elif not _present(source):
+                    continue
+                elif item==graveyard_history.DIRECTORY:
+                    for name,(payload,_document) in graveyard_history.directory(source).items():
+                        atomic_bytes(snapshot/item/name,payload)
+                else:
+                    copy_state(source, snapshot / item)
         dest_zip.parent.mkdir(parents=True, exist_ok=True)
         fd, temp_name = tempfile.mkstemp(prefix=f".{dest_zip.name}-", dir=dest_zip.parent)
         os.close(fd)
@@ -157,7 +164,7 @@ def export_backup(data_dir, dest_zip) -> int:
                 z.writestr("README.txt", _README.format(date=time.strftime("%Y-%m-%d")))
                 for item in _ITEMS:
                     source = snapshot / item
-                    if not source.exists():
+                    if item != "library.json" and not _present(source):
                         continue
                     for f in plain_tree(source):
                         if f.name.startswith("."):
@@ -167,6 +174,8 @@ def export_backup(data_dir, dest_zip) -> int:
                         z.write(f, str(f.relative_to(snapshot)), compress_type=kind)
                         n += 1
             with tmp.open("rb") as handle:
+                with zipfile.ZipFile(handle) as archive:
+                    _check_archive_limits(archive.infolist())
                 os.fsync(handle.fileno())
             os.replace(tmp, dest_zip)
             from .state_io import sync_dir
@@ -183,9 +192,7 @@ def _backup_root(src: Path, tmp: Path) -> Path:
     if src.is_file() and src.suffix.lower() == ".zip":
         with zipfile.ZipFile(src) as z:
             entries = z.infolist()
-            if (len(entries) > _MAX_FILES or sum(e.file_size for e in entries) > _MAX_BYTES
-                    or any(e.file_size > _MAX_FILE_BYTES for e in entries)):
-                raise ValueError("Backup archive exceeds the state size limit")
+            _check_archive_limits(entries)
             seen = set()
             for entry in entries:
                 name = entry.filename
@@ -363,6 +370,7 @@ def restore_backup(data_dir, src) -> dict:
             data = read_state(staged / "library.json")
             from .native_ack import guard_restore
             guard_restore(area, previous, data)
+            check_restore_capacity(data)
             restored = {"overrides": len(data.get("artist_overrides", {}))
                         + len(data.get("title_overrides", {})),
                         "custom_playlists": len(data.get("custom", {})),

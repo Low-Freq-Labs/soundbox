@@ -7,8 +7,9 @@ import unittest
 import zipfile
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 
-from soundbox import backup
+from soundbox import backup, state_records, state_repository
 
 
 def _make_data_dir(root: Path) -> Path:
@@ -34,6 +35,125 @@ class BackupRoundtrip(unittest.TestCase):
         self.addCleanup(area.cleanup)
         self.tmp = Path(area.name)
         self.data = _make_data_dir(self.tmp)
+
+    def test_export_lookup_errors_preserve_existing_archive(self):
+        import errno
+        import os
+        from functools import partial
+
+        dest = self.tmp / 'previous.zip'
+        backup.export_backup(self.data, dest)
+        original = dest.read_bytes()
+        inode = dest.stat().st_ino
+        missing = self.tmp / 'missing'
+        missing.mkdir()
+        with self.assertRaisesRegex(ValueError, 'No valid library.json'):
+            backup.export_backup(missing, dest)
+        self.assertEqual(dest.read_bytes(), original)
+
+        def lookup(call, path, *args, **kwargs):
+            if armed and not failed and isinstance(path, Path) and path.name == item:
+                if (path.parent == self.data) == source:
+                    failed.append(path)
+                    raise OSError(errno.EIO, 'lookup failed')
+            return call(path, *args, **kwargs)
+
+        def arm(*args, **kwargs):
+            nonlocal armed
+            result = original_method(*args, **kwargs)
+            armed = True
+            return result
+
+        for source in (True, False):
+            owner, method = (backup, '_validate_bundle') if source else (zipfile.ZipFile, 'writestr')
+            # Arm after validation for source capture, or after README for compression.
+            original_method = getattr(owner, method)
+            for item in ('library.json', 'art', 'backups'):
+                armed, failed = False, []
+                with (self.subTest(source=source, item=item),
+                      patch.object(owner, method, arm),
+                      patch('os.stat', partial(lookup, os.stat)),
+                      patch('os.lstat', partial(lookup, os.lstat))):
+                    with self.assertRaises(OSError) as error:
+                        backup.export_backup(self.data, dest)
+                    self.assertTrue(failed)
+                    self.assertEqual(error.exception.errno, errno.EIO)
+                    self.assertEqual(dest.read_bytes(), original)
+                    self.assertEqual(dest.stat().st_ino, inode)
+
+    def test_finished_archive_limits_include_readme_and_keep_previous_backup(self):
+        reference = self.tmp / 'reference.zip'
+        backup.export_backup(self.data, reference)
+        with zipfile.ZipFile(reference) as archive:
+            sizes = [item.file_size for item in archive.infolist()]
+            self.assertEqual(archive.getinfo('README.txt').file_size, max(sizes))
+        limits = {'_MAX_FILES': len(sizes), '_MAX_BYTES': sum(sizes), '_MAX_FILE_BYTES': max(sizes)}
+        for key, size in limits.items():
+            for offset in (1, 0, -1):
+                folder = self.tmp / f'{key}-{offset}'
+                folder.mkdir()
+                dest = folder / 'manual.zip'
+                dest.write_bytes(b'prior archive')
+                before = dest.stat()
+                with self.subTest(key=key, offset=offset), patch.object(backup, key, size + offset):
+                    if offset < 0:
+                        with self.assertRaisesRegex(ValueError, 'archive exceeds'):
+                            backup.export_backup(self.data, dest)
+                        self.assertEqual(list(folder.iterdir()), [dest])
+                        self.assertEqual(dest.read_bytes(), b'prior archive')
+                        self.assertEqual(dest.stat().st_ino, before.st_ino)
+                        self.assertEqual(dest.stat().st_mtime_ns, before.st_mtime_ns)
+                    else:
+                        backup.export_backup(self.data, dest)
+                        backup.restore_backup(folder / 'clean', dest)
+                        self.assertEqual(state_repository.read_state(folder / 'clean/library.json'),
+                                         state_repository.read_state(self.data / 'library.json'))
+
+    def test_restore_checks_next_save_capacity_and_preserves_legacy_export(self):
+        row = {'title': 'Été "東京"'}
+        pending = [{'id': 'first'}, {'id': 'second'}]
+        records = {'pending_prep_edits': pending,
+                   'source_truth_alias_targets': {str(i): row for i in range(7)},
+                   'source_truth_artist_origins': {'🎵': row}}
+        large = {'settings': records, 'choice': 'A'}
+        compact = {'settings': {}, 'choice': 'A', 'custom': {'List': [str(i) for i in range(75)]}}
+        # Empty record namespaces stay inline at the exact logical byte limit.
+        empty = {'choice': 'A', 'settings': {key: [] if kind == 'list' else {}
+                                            for key, kind in state_records.NAMESPACES.items()}}
+        calibration = self.tmp / 'calibrate/library.json'
+        state_repository.StateRepository(calibration).save(large)
+        physical = calibration.stat().st_size
+        self.assertGreater(physical, len(state_records.encode(large)))
+        cases = ((large, state_records, 'MAX_RECORDS', 10),
+                 (large, state_repository, '_MAX_STATE_BYTES', physical),
+                 (compact, state_repository, '_MAX_STATE_BYTES', len(state_records.encode(compact))),
+                 (empty, state_repository, '_MAX_STATE_BYTES', len(state_records.encode(empty))))
+        for index, (data, module, key, limit) in enumerate(cases):
+            source = self.tmp / f'legacy-{index}'
+            source.mkdir()
+            raw = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode()
+            (source / 'library.json').write_bytes(raw)
+            for offset in (1, 0, -1):
+                target = self.tmp / f'restore-{index}-{offset}'
+                current = target / 'library.json'
+                previous = {'settings': {'pending_prep_edits': pending}} if data is large else {}
+                state_repository.StateRepository(current).save({**previous, 'choice': 'X'})
+                original = current.read_bytes()
+                archive = self.tmp / f'rescue-{index}-{offset}.zip'
+                with self.subTest(index=index, offset=offset), patch.object(module, key, limit + offset):
+                    backup.export_backup(source, archive)
+                    with zipfile.ZipFile(archive) as saved:
+                        self.assertEqual(saved.read('library.json'), raw)
+                    if offset < 0:
+                        with self.assertRaises(state_repository.InvalidState):
+                            backup.restore_backup(target, archive)
+                        self.assertEqual(current.read_bytes(), original)
+                        continue
+                    backup.restore_backup(target, archive)
+                    owner = state_repository.StateRepository(current)
+                    self.assertEqual(owner.load(), data)
+                    owner.save({'choice': 'B'})
+                    self.assertEqual(state_repository.read_state(current), {**data, 'choice': 'B'})
 
     def test_export_zip_contents(self):
         z = self.tmp / "b.zip"
