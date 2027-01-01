@@ -390,6 +390,32 @@ class RemovalStore(unittest.TestCase):
         with self.assertRaises(RecoveryRequired):self.writer.recover()
         self.assertTrue((second_folder/'before.db').exists())
 
+    def test_pre_marker_saved_legacy_confirmation_executes_once_without_retirement(self):
+        review = self.prepare()
+        folder = Path(review['folder'])
+        plan = review['plan']
+        plan.pop('archive_format')
+        for index, resource in enumerate(plan['resources']):
+            nested = folder/'resources'/str(index)
+            nested.parent.mkdir(exist_ok=True)
+            (folder/f'resource-{index}').rename(nested)
+            resource['backup'] = str(nested)
+        (folder/'plan.json').write_bytes(store._json(plan))
+        review['sha256'] = store._sha(folder/'plan.json')
+        original = self.audio.read_bytes()
+        self.assertEqual(self.writer._load(folder), plan)
+        with self.assertRaises(RecoveryRequired):
+            self.apply(review)
+        (folder/'.sealed').unlink()
+        result = self.apply(review)
+        self.assertEqual((result['operation_id'], result['outcome']), (folder.name, 'committed'))
+        self.assertEqual(self.apply(review), result)
+        self.assertEqual((self.trash/self.audio.name).read_bytes(), original)
+        self.assertFalse(self.audio.exists())
+        self.assertTrue((folder/'before.db').exists())
+        self.assertTrue((folder/'after.db').exists())
+        self.assertFalse((folder/'.sealed').exists())
+
     def test_cancel_discards_only_unstarted_review_copies_and_preserves_originals(self):
         before=self.state();raw=self.audio.read_bytes();review=self.prepare();folder=Path(review['folder'])
         with mock.patch.object(self.writer.lease,'_connect',side_effect=AssertionError('No source SQL for Cancel')):

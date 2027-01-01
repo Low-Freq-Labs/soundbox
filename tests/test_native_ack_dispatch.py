@@ -54,6 +54,18 @@ class NativeAckDispatch(unittest.TestCase):
         self.assertEqual(events, [(self.ack, True)])
         self.assertFalse(pending_acks(self.repo))
 
+    def test_inventory_isolates_deep_malformed_ticket_on_worker_stack(self):
+        malformed = self.repo.path.parent / '.native-acks' / ('0' * 64 + '.json')
+        payload = b'[' * 32767 + b'0' + b']' * 32767
+        malformed.write_bytes(payload)
+        worker = dispatch._Inventory(dispatch._scope(self.window))
+        with self.assertLogs('soundbox.native_ack', level='ERROR'):
+            worker.start()
+            worker.wait()
+        self.assertIsNone(worker.error)
+        self.assertEqual(worker.tickets, (self.ack,))
+        self.assertEqual(malformed.read_bytes(), payload)
+
     def test_unverified_other_and_replaced_sources_retain_ticket(self):
         self.window._rekordbox_source_verified = False
         dispatch.schedule_retirement(self.window, (self.ack,))

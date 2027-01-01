@@ -24,9 +24,11 @@ from soundbox.rekordbox_write import (_connect, _json, _state, _LINK_COLUMNS,
 from soundbox.state_io import atomic_bytes
 import test_analysis_workspace as db_fixture
 import test_mp3_analysis_plan as packet_fixture
+from test_analysis_store import LegacyAnalysisRetry
 
 
-class CBRAnalysisPublication(unittest.TestCase):
+class CBRAnalysisPublication(LegacyAnalysisRetry, unittest.TestCase):
+    backend = store
     def setUp(self):
         self.area = tempfile.TemporaryDirectory(); self.addCleanup(self.area.cleanup)
         self.root = Path(self.area.name).resolve(); self.raw = (bytes.fromhex('fffb9000') + bytes(413)) * 1226

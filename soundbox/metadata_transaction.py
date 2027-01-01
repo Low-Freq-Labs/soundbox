@@ -208,7 +208,9 @@ def apply(store, requests):
                 for step in proof[1]:
                     native.check_record_size(_receipt(record, step), native._MAX_RECORD - 4096)
 
-            store.lease._backup(initial[0]['counter']['int_1'], intent=requests, preflight=rehearse)
+            first = next(r for r in requests if r['value'] != r['expected'])
+            store.lease._backup(initial[0]['counter']['int_1'], intent=store._baseline_owner(first),
+                                preflight=rehearse)
             if proof is None:
                 raise RecoveryRequired('Missing metadata batch rehearsal')
             record.update(store.lease._baseline)

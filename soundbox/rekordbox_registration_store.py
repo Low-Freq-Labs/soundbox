@@ -215,15 +215,20 @@ class RegistrationStore:
             conn.rollback()
         finally:conn.close()
         self.lease._guard()
-        receipt={**record,'outcome':outcome,'inactive_sqlite_journal':_inactive_journal_proof(self.database)}
-        archive=self.root/record['archive'];atomic_bytes(archive/'result.json',_json(receipt))
-        current = {key: receipt[key] for key in ('format', 'source', 'library_id', 'source_file_id',
-                                                 'outcome', 'inactive_sqlite_journal')}
-        current['operation_id'] = record['request']['operation_id']
-        atomic_bytes(self.root/'current-result.json', _json(current))
-        _fault('receipt-ready')
+        self._publish_result(record, outcome)
         self.journal.unlink();sync_dir(self.root);_fault('journal-retired')
         return outcome
+
+    def _publish_result(self, record, outcome, *, publish_current=True):
+        receipt={**record,'outcome':outcome,'inactive_sqlite_journal':_inactive_journal_proof(self.database)}
+        archive=self.root/record['archive'];atomic_bytes(archive/'result.json',_json(receipt))
+        if publish_current:
+            current = {key: receipt[key] for key in ('format', 'source', 'library_id', 'source_file_id',
+                                                     'outcome', 'inactive_sqlite_journal')}
+            current['operation_id'] = record['request']['operation_id']
+            atomic_bytes(self.root/'current-result.json', _json(current))
+        _fault('receipt-ready')
+        return receipt
 
     def recover(self):
         with self.lease._lock():return self._recover_locked()
@@ -342,17 +347,31 @@ class RegistrationStore:
                     return self._bindings_current(record['bindings'])
                 if receipt.get('outcome')=='rolled-back':return []
                 raise RecoveryRequired('Unknown registration cancellation outcome')
-            self._validate_record(record)
-            # An archive can precede journal publication. Source SQL cannot. A
-            # claimed new row without its journal/receipt is an unknown state.
-            with encrypted_backup(self.database) as snapshot:
-                conn=_connect(snapshot,readonly=True)
-                try:
-                    if any(c['table']=='djmdContent' and planner.encoded_row(conn,'djmdContent',c['id']) is not None
-                           for c in record['changes']):
-                        raise RecoveryRequired('Unreceipted registration rows block cancellation')
-                finally:conn.close()
+            self._require_unpublished(record)
             return []
+
+    def _require_unpublished(self, record):
+        """A payload-ready archive alone cannot prove that no SQL was published."""
+        self._validate_record(record)
+        self.lease._guard()
+        self._guard_xml()
+        if _sha(self.xml) != record['payload_sha256']['before.xml']:
+            raise RecoveryRequired('Registration XML changed before cancellation')
+        first, _ = _affected(record['changes'])
+        inserted = {key: row for key, row in first.items() if key[0] == 'djmdContent'}
+        if not inserted:
+            raise RecoveryRequired('Registration has no planned insertion to cancel')
+        with encrypted_backup(self.database) as snapshot:
+            conn=_connect(snapshot,readonly=True)
+            try:
+                conn.execute('PRAGMA query_only=ON')
+                conn.execute('BEGIN')
+                if (_identity(conn)!=(self.authority.library_id,'6000')
+                        or _schema(conn)!=self.authority.schema_sha256
+                        or not _matches(conn, inserted)):
+                    raise RecoveryRequired('Unreceipted registration rows block cancellation')
+            finally:conn.close()
+        self.lease._guard()
 
     def apply(self,request):
         request=json.loads(_json(request));self._scope(request)
@@ -402,10 +421,18 @@ class RegistrationStore:
                 if not a.retain_full_backups:
                     record['archive_format'] = ARCHIVE_FORMAT
                 atomic_bytes(archive/'operation.json',_json(record));sync_dir(archive);sync_dir(self.root);_fault('payload-ready')
-            if record.get('retain_full_backups') is not True:
-                if record.get('archive_format') != ARCHIVE_FORMAT:
+            if type(record.get('retain_full_backups')) is not bool:
+                raise RecoveryRequired('Unknown registration backup policy')
+            if record['retain_full_backups'] is False:
+                if 'archive_format' in record:
+                    if record['archive_format'] != ARCHIVE_FORMAT:
+                        raise RecoveryRequired('Unknown registration archive format')
+                    native_retirement.require_unsealed(archive, request['operation_id'])
+                elif ('retention_predecessor_sha256' not in record
+                        or _evidence_present(archive/'.sealed')):
                     raise RecoveryRequired('Unresolved historical registration requires reconciliation')
-                native_retirement.require_unsealed(archive, request['operation_id'])
+                else:
+                    native_retirement.require_not_retiring(archive)
             conn=self.lease._connect()
             try:
                 conn.execute('BEGIN IMMEDIATE');self.lease._guard();first,final=_affected(record['changes'])
@@ -492,15 +519,27 @@ class RegistrationStore:
                     or record['application_version'] != self.authority.application_version
                     or set(record['payload_sha256']) != set(PAYLOADS)):
                 raise RecoveryRequired('Registration operation differs from its acknowledgement')
-            if record.get('retain_full_backups') is not False or record.get('archive_format') != ARCHIVE_FORMAT:
+            if record.get('retain_full_backups') is not False:
                 return None
+            if 'archive_format' not in record:
+                native_retirement.require_not_retiring(archive)
+                if 'retention_predecessor_sha256' not in record or _evidence_present(archive/'.sealed'):
+                    raise RecoveryRequired('Unknown registration archive format')
+                return None  # Historical pair is not enrolled for retirement.
+            if record['archive_format'] != ARCHIVE_FORMAT:
+                raise RecoveryRequired('Unknown registration archive format')
             result = archive / 'result.json'
             try:
                 _regular(result)
             except FileNotFoundError:
-                if renewed:
-                    return None  # Unresolved preparation. No authority to retire it.
-                raise
+                if renewed or cancelled:
+                    native_retirement.require_unsealed(archive, operation)
+                    self._require_unpublished(record)
+                    self._require_pending(request)
+                    self._publish_result(record, 'rolled-back', publish_current=False)
+                    _regular(result)
+                else:
+                    raise
             receipt = json.loads(result.read_bytes())
             rolled_back = renewed or (cancelled and receipt.get('outcome') == 'rolled-back')
             outcome = 'rolled-back' if rolled_back else 'committed'
@@ -549,12 +588,20 @@ def retire_native_ack(repository, ack):
         prepared = native_retirement.prepare_retirement(archive, ack.operation_id,
             ack.archive_seal, receipt_sha256=ack.receipt_sha256)
         required = []
+        absent = {}
         if prepared is not None and 'result.json' in prepared.epochs:
             receipt = json.loads((archive / 'result.json').read_bytes())
             if _digest(receipt) != ack.receipt_sha256:
                 raise RecoveryRequired('Registration receipt changed during retirement')
             if receipt['outcome'] == 'committed':
                 required = [{k: v for k, v in row.items() if k != 'registered'} for row in receipt['bindings']]
+            elif receipt['outcome'] == 'rolled-back':
+                first, _ = _affected(receipt['changes'])
+                absent = {key: row for key, row in first.items() if key[0] == 'djmdContent'}
+                if not absent:
+                    raise RecoveryRequired('Registration rollback lacks planned insertions')
+            else:
+                raise RecoveryRequired('Unknown registration retirement outcome')
 
         def confirmed(ticket, document):
             bindings = registration_bindings(document['settings'], (ticket.source, ticket.library_id))
@@ -562,6 +609,17 @@ def retire_native_ack(repository, ack):
 
         def retire(ticket):
             owner.verify()
+            if absent:
+                conn = _connect(Path(ticket.source), readonly=True)
+                try:
+                    conn.execute('PRAGMA query_only=ON')
+                    conn.execute('BEGIN')
+                    if (_identity(conn) != (ticket.library_id, '6000')
+                            or _schema(conn) != receipt['schema_sha256']
+                            or not _matches(conn, absent)):
+                        raise RecoveryRequired('Registration rollback rows changed before retirement')
+                finally:
+                    conn.close()
             native_retirement.retire_prepared(prepared)
 
         retire_ack(repository, ack, validate=confirmed, retire=retire)

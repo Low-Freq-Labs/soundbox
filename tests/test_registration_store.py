@@ -432,6 +432,203 @@ class RegistrationStore(unittest.TestCase):
         self.assertFalse(archive.exists())
         self.assertTrue(writer.apply(successor))
 
+    def test_pre_marker_legacy_payload_ready_replays_exact_registration_without_retirement(self):
+        def stop(phase):
+            if phase == 'payload-ready':
+                raise RuntimeError('legacy preparation interrupted')
+        with mock.patch.object(store, '_fault', side_effect=stop), self.assertRaises(RuntimeError):
+            self.writer.apply(self.request)
+        archive = self.writer.root/('registration-'+self.request['operation_id'])
+        record_path = archive/'operation.json'
+        record = json.loads(record_path.read_bytes())
+        self.assertFalse(record['retain_full_backups'])
+        record.pop('archive_format')
+        record['retention_predecessor_sha256'] = None
+        record_path.write_bytes(store._json(record))
+        with self.assertRaises(RecoveryRequired):
+            store.RegistrationStore(self.authority, self.writer.root).apply(self.request)
+        (archive/'.sealed').unlink()
+        backups = {name: store._sha(archive/name) for name in ('before.db', 'after.db')}
+        audio = self.audio.read_bytes()
+        fresh = store.RegistrationStore(self.authority, self.writer.root)
+        self.assertEqual(fresh.apply(self.request), record['bindings'])
+        self.assertEqual({name: store._sha(archive/name) for name in backups}, backups)
+        self.assertEqual(self.audio.read_bytes(), audio)
+        self.assertFalse((archive/'.sealed').exists())
+
+    def test_pre_journal_registration_cancellation_retires_only_after_durable_ack(self):
+        writer, repo, archive, job = self._desktop()
+        before = _inventory(writer.database)
+        audio = self.audio.read_bytes()
+        current = writer.root/'current-result.json'
+        prior_result = store._json(dict(format=store.FORMAT, source=str(writer.database),
+                                        library_id='123', source_file_id=list(writer.file_id),
+                                        operation_id=str(uuid4()), outcome='committed',
+                                        inactive_sqlite_journal=None))
+        current.write_bytes(prior_result)
+        def stop(phase):
+            if phase == 'payload-ready':
+                raise RuntimeError('pre-journal preparation interrupted')
+        with mock.patch.object(store, '_fault', side_effect=stop), self.assertRaises(RuntimeError):
+            writer.apply(self.request)
+        self.assertEqual(writer.committed_bindings(self.request), [])
+        ticket = writer.acknowledgement(self.request, cancelled=True)
+        self.assertEqual(json.loads((archive/'result.json').read_bytes())['outcome'], 'rolled-back')
+        self.assertEqual(current.read_bytes(), prior_result)
+        self.assertTrue((archive/'before.db').exists())
+        self.assertEqual(_inventory(writer.database), before)
+        self.assertFalse(pending_acks(repo))
+        writer = store.RegistrationStore(self.authority, writer.root)
+        self.assertEqual(writer.acknowledgement(self.request, cancelled=True), ticket)
+        repo.save({'settings': {shared_imports.KEY: []}}, native_acks=(ticket,))
+        self.assertEqual(pending_acks(repo), (ticket,))
+        store.retire_native_ack(repo, ticket)
+        self.assertFalse(archive.exists())
+        self.assertFalse(pending_acks(repo))
+        self.assertEqual(_inventory(writer.database), before)
+        self.assertEqual(self.audio.read_bytes(), audio)
+
+    def test_unstarted_registration_renewal_retains_pair_until_queue_replacement(self):
+        writer, repo, archive, job = self._desktop()
+        def stop(phase):
+            if phase == 'payload-ready':
+                raise RuntimeError('pre-journal preparation interrupted')
+        with mock.patch.object(store, '_fault', side_effect=stop), self.assertRaises(RuntimeError):
+            writer.apply(self.request)
+        successor = writer.prepare_retry(self.request)
+        ticket = writer.acknowledgement(self.request, renewed=True)
+        self.assertTrue((archive/'after.db').exists())
+        job['request'] = successor
+        repo.save({'settings': {shared_imports.KEY: [job]}}, native_acks=(ticket,))
+        self.assertEqual(pending_acks(repo), (ticket,))
+        store.retire_native_ack(repo, ticket)
+        self.assertFalse(archive.exists())
+        self.assertTrue(writer.apply(successor))
+
+    def test_unstarted_registration_receipt_and_seal_restart_boundaries(self):
+        writer, repo, archive, _ = self._desktop()
+        def stop(phase):
+            if phase in ('payload-ready', 'receipt-ready'):
+                raise RuntimeError(phase)
+        with mock.patch.object(store, '_fault', side_effect=stop), self.assertRaisesRegex(RuntimeError, 'payload-ready'):
+            writer.apply(self.request)
+        with mock.patch.object(store, '_fault', side_effect=stop), self.assertRaisesRegex(RuntimeError, 'receipt-ready'):
+            writer.acknowledgement(self.request, cancelled=True)
+        first = (archive/'result.json').read_bytes()
+        self.assertFalse(pending_acks(repo))
+        writer = store.RegistrationStore(self.authority, writer.root)
+        ticket = writer.acknowledgement(self.request, cancelled=True)
+        self.assertEqual((archive/'result.json').read_bytes(), first)
+        writer = store.RegistrationStore(self.authority, writer.root)
+        self.assertEqual(writer.acknowledgement(self.request, cancelled=True), ticket)
+        repo.save({'settings': {shared_imports.KEY: []}}, native_acks=(ticket,))
+        store.retire_native_ack(repo, ticket)
+        self.assertFalse(archive.exists())
+        self.assertFalse(pending_acks(repo))
+
+    def test_unstarted_cancellation_process_exits_at_result_and_seal(self):
+        writer, repo, archive, _ = self._desktop()
+        def stop(phase):
+            if phase == 'payload-ready':
+                raise RuntimeError('pre-journal preparation interrupted')
+        with mock.patch.object(store, '_fault', side_effect=stop), self.assertRaises(RuntimeError):
+            writer.apply(self.request)
+        authority = self.root/'registration-authority-child.json'
+        request = self.root/'registration-request-child.json'
+        authority.write_bytes(store._json(asdict(self.authority)))
+        request.write_bytes(store._json(self.request))
+        child = '''import json,os,sys
+from pathlib import Path
+from soundbox import rekordbox_registration_store as s,rekordbox_cue_store as c
+c._closed=lambda:None;c._installed_version=lambda:'6.8.7.0303'
+a=json.loads(Path(sys.argv[1]).read_bytes());a['file_types']=tuple(a['file_types'])
+w=s.RegistrationStore(s.RegistrationAuthority(**a),Path(sys.argv[2]))
+if sys.argv[4]=='result':
+ s._fault=lambda phase:os._exit(73) if phase=='receipt-ready' else None
+else:
+ original=s.native_retirement.seal_archive
+ def after_seal(*args,**kwargs):
+  original(*args,**kwargs);os._exit(74)
+ s.native_retirement.seal_archive=after_seal
+w.acknowledgement(json.loads(Path(sys.argv[3]).read_bytes()),cancelled=True)
+'''
+        for phase, exit_code in (('result', 73), ('seal', 74)):
+            run = subprocess.run([sys.executable, '-B', '-P', '-c', child, str(authority),
+                                  str(writer.root), str(request), phase], check=False,
+                                 env=dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1])))
+            self.assertEqual(run.returncode, exit_code)
+            self.assertFalse(pending_acks(repo))
+        writer = store.RegistrationStore(self.authority, writer.root)
+        ticket = writer.acknowledgement(self.request, cancelled=True)
+        repo.save({'settings': {shared_imports.KEY: []}}, native_acks=(ticket,))
+        store.retire_native_ack(repo, ticket)
+        self.assertFalse(archive.exists())
+        self.assertFalse(pending_acks(repo))
+
+    def test_sealed_registration_with_missing_result_cannot_invent_new_rollback(self):
+        writer, repo, archive, _ = self._desktop()
+        def stop(phase):
+            if phase == 'payload-ready':
+                raise RuntimeError('pre-journal preparation interrupted')
+        with mock.patch.object(store, '_fault', side_effect=stop), self.assertRaises(RuntimeError):
+            writer.apply(self.request)
+        ticket = writer.acknowledgement(self.request, cancelled=True)
+        self.assertEqual(ticket.operation_id, self.request["operation_id"])
+        evidence = (archive/'.sealed').read_bytes()
+        (archive/'result.json').unlink()
+        with self.assertRaises(RecoveryRequired):
+            writer.acknowledgement(self.request, cancelled=True)
+        self.assertEqual((archive/'.sealed').read_bytes(), evidence)
+        self.assertFalse((archive/'result.json').exists())
+        self.assertFalse(pending_acks(repo))
+
+    def test_cancelled_registration_does_not_retire_if_planned_row_appears_later(self):
+        writer, repo, archive, _ = self._desktop()
+        def stop(phase):
+            if phase == 'payload-ready':
+                raise RuntimeError('pre-journal preparation interrupted')
+        with mock.patch.object(store, '_fault', side_effect=stop), self.assertRaises(RuntimeError):
+            writer.apply(self.request)
+        ticket = writer.acknowledgement(self.request, cancelled=True)
+        repo.save({'settings': {shared_imports.KEY: []}}, native_acks=(ticket,))
+        record = json.loads((archive/'operation.json').read_bytes())
+        conn = _connect(writer.database)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            writer._apply_sql(conn, record['changes'])
+            conn.commit()
+        finally:
+            conn.close()
+        changed = _inventory(writer.database)
+        with self.assertRaisesRegex(RecoveryRequired, 'rollback rows changed'):
+            store.retire_native_ack(repo, ticket)
+        self.assertEqual(_inventory(writer.database), changed)
+        self.assertTrue((archive/'before.db').exists())
+        self.assertEqual(pending_acks(repo), (ticket,))
+
+    def test_unstarted_registration_with_published_sql_cannot_claim_cancellation(self):
+        writer, repo, archive, _ = self._desktop()
+        def stop(phase):
+            if phase == 'payload-ready':
+                raise RuntimeError('pre-journal preparation interrupted')
+        with mock.patch.object(store, '_fault', side_effect=stop), self.assertRaises(RuntimeError):
+            writer.apply(self.request)
+        record = json.loads((archive/'operation.json').read_bytes())
+        conn = _connect(writer.database)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            writer._apply_sql(conn, record['changes'])
+            conn.commit()
+        finally:
+            conn.close()
+        changed = _inventory(writer.database)
+        with self.assertRaisesRegex(RecoveryRequired, 'Unreceipted registration rows'):
+            writer.acknowledgement(self.request, cancelled=True)
+        self.assertEqual(_inventory(writer.database), changed)
+        self.assertFalse((archive/'result.json').exists())
+        self.assertTrue((archive/'before.db').exists())
+        self.assertFalse(pending_acks(repo))
+
     def test_registration_holds_the_existing_tag_lane_and_pending_domain_blocks_its_sql(self):
         tag=tags.LiveTagStore(tags.TagWriteAuthority(str(self.writer.database),'123',self.authority.schema_sha256),self.writer.root)
         with self.writer.lease._lock(),self.assertRaises(WriteProofError):tag.check_ready()

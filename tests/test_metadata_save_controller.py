@@ -129,6 +129,30 @@ class CompleteSaveController(unittest.TestCase):
         self.w._state_committer = self.case.coordinator
         self.w._save_state()
 
+    def test_cleanup_joins_pending_ticket_inventory_before_fixture_removal(self):
+        from desktop import native_ack
+        from PySide6.QtCore import QTimer
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed_inventory(repository):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('Inventory release timed out')
+            return ()
+
+        self.w._rekordbox_source_verified = True
+        with mock.patch.object(native_ack, 'pending_acks', side_effect=delayed_inventory):
+            native_ack.schedule_retirement(self.w, startup=True)
+            dispatcher = self.w._native_ack_dispatch
+            try:
+                self.assertTrue(entered.wait(2))
+                QTimer.singleShot(0, release.set)
+                self.case.cleanup()
+                self.assertFalse(dispatcher.owner.pending)
+            finally:
+                release.set()
+                dispatcher.owner.join()
+
     def wait(self, predicate):self.case.wait(predicate)
 
     def enqueue_durable(self, *args, **kwargs):

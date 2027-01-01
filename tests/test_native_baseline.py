@@ -17,6 +17,43 @@ def captured_baseline(store):
 
 
 class NativeBaseline(unittest.TestCase):
+    def test_retry_after_failed_baseline_receipt_uses_durable_cue_once(self):
+        from dataclasses import asdict
+        from uuid import uuid4
+        from soundbox import native_edit_ack as edits
+        from soundbox.rekordbox_cue_store import PilotCueStore
+        from soundbox.state_repository import StateRepository
+        from tests.test_rekordbox_cue_store import PilotCueTransactions
+
+        case = PilotCueTransactions()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        repo = StateRepository(case.root / 'app/library.json')
+        library = case.authority.library_id
+        root = edits._root(repo.path.parent, str(case.source), library)
+        op = str(uuid4())
+        request = case.request()
+        payload = asdict(request)
+        job = dict(source=str(case.source), library_id=library, operations=[dict(id=op, kind='cue')],
+                   prepared=dict(kind='cue', operation_id=op, request=payload))
+        repo.save({'settings': {'pending_prep_edits': [job]}})
+        before = case.source.read_bytes()
+        store = PilotCueStore(case.authority, root)
+        with patch.object(baseline, 'atomic_bytes', side_effect=OSError('receipt write failed')), \
+                self.assertRaisesRegex(OSError, 'receipt write failed'):
+            store.apply(request)
+        self.assertEqual(case.source.read_bytes(), before)
+        self.assertFalse(store.journal.exists())
+        repo = StateRepository(repo.path)
+        self.assertEqual(repo.load()['settings']['pending_prep_edits'], [job])
+        store = PilotCueStore(case.authority, root)
+        self.assertTrue(store.apply(request))
+        self.assertEqual([row['InMsec'] for row in store.snapshot().cues], [9449])
+        ticket, = edits.edit_acks(root, case.source, library, payload, queue_id=op, kind='cue')
+        repo.save({'settings': {'pending_prep_edits': []}}, native_acks=(ticket,))
+        edits.retire_native_ack(repo, ticket)
+        self.assertEqual(list((root / 'baselines').iterdir()), [])
+
     def setUp(self):
         base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.root = base / 'recovery'
@@ -166,3 +203,58 @@ class NativeBaseline(unittest.TestCase):
         baseline.retire_baseline(self.root, record)
         self.assertFalse(folder.exists())
         self.assertEqual(list(folder.parent.iterdir()), [])
+    def test_exact_unsealed_capture_resumes_after_receipt_copy_or_seal_interruption(self):
+        publish = baseline.atomic_bytes
+
+        def receipt(path, data):
+            publish(path, data)
+            raise OSError('receipt interrupted')
+
+        def partial(src, dst, size):
+            dst.write(src.read(157))
+            raise OSError('copy interrupted')
+
+        for phase, stop in (
+            ('receipt', patch.object(baseline, 'atomic_bytes', receipt)),
+            ('partial', patch.object(baseline.shutil, 'copyfileobj', partial)),
+            ('full', patch.object(baseline, 'seal_archive', side_effect=OSError('seal interrupted'))),
+        ):
+            with self.subTest(phase=phase), stop, self.assertRaises(OSError):
+                self.capture(phase)
+            folder, = (self.root / 'baselines').iterdir()
+            path = folder / 'baseline.db'
+            info = path.stat()
+            self.assertEqual(info.st_size, {'receipt': 0, 'partial': 157, 'full': len(self.original)}[phase])
+            self.assertNotIn('files', json.loads((folder / '.sealed').read_bytes()))
+            saved = self.capture(phase)
+            self.assertEqual(saved['baseline_id'], folder.name)
+            self.assertEqual(baseline.verify_baseline(self.root, saved).stat().st_ino, info.st_ino)
+            self.assertEqual(path.read_bytes(), self.original)
+            baseline.retire_baseline(self.root, saved)
+            self.assertEqual(list(folder.parent.iterdir()), [])
+
+    def test_unsealed_capture_refuses_substitution_damage_and_unfamiliar_evidence(self):
+        seen = set()
+        for kind in ('replacement', 'damage', 'unknown', 'missing'):
+            with patch.object(baseline, 'seal_archive', side_effect=OSError('seal interrupted')), \
+                    self.assertRaises(OSError):
+                self.capture(kind)
+            scope = next(p.parent for p in (self.root / 'baselines').glob('*/baseline.db')
+                         if p.parent not in seen)
+            seen.add(scope)
+            path = scope / 'baseline.db'
+            if kind == 'replacement':
+                replacement = scope / 'replacement'
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
+            elif kind == 'damage':
+                path.write_bytes(b'unfamiliar prefix')
+            elif kind == 'unknown':
+                (scope / 'other').write_bytes(b'unrelated')
+            else:
+                (scope / 'baseline.json').unlink()
+            before = {p: (p.stat().st_ino, p.read_bytes()) for p in scope.iterdir()}
+            with self.subTest(kind=kind), self.assertRaises(RecoveryRequired):
+                self.capture(kind)
+            self.assertEqual({p: (p.stat().st_ino, p.read_bytes()) for p in scope.iterdir()}, before)
+            self.assertEqual(self.db.read_bytes(), self.original)

@@ -171,6 +171,58 @@ class NativeMetadataStore(unittest.TestCase):
             self.assertFalse(list(self.writer.root.rglob('baseline.db')))
             self.assertFalse(list(self.writer.root.rglob('result.json')))
 
+    def test_journal_failure_then_refreshed_retry_retires_only_its_baseline(self):
+        self._retry_before_journal(batch=False)
+
+    def test_journal_failure_then_individual_batch_retry_retires_only_its_baseline(self):
+        self._retry_before_journal(batch=True)
+
+    def _retry_before_journal(self, *, batch):
+        from soundbox import metadata_transaction
+        from soundbox.state_repository import StateRepository
+        repo = StateRepository(self.root / 'data' / 'library.json')
+        repo.load()
+        jobs, requests = self._paired_requests()
+        if not batch:
+            jobs, requests = jobs[:1], requests[:1]
+        key = 'pending_metadata_edits'
+        repo.save({'settings': {key: jobs}})
+        original = self.state()
+        module = metadata_transaction if batch else metadata
+        publish = module.atomic_bytes
+
+        def fail_journal(path, payload):
+            if path == self.writer.journal:
+                raise OSError('journal publication failed')
+            return publish(path, payload)
+
+        with mock.patch.object(module, 'atomic_bytes', side_effect=fail_journal):
+            with self.assertRaisesRegex(OSError, 'journal publication failed'):
+                if batch:
+                    metadata_transaction.apply(self.writer, requests)
+                else:
+                    self.writer.apply(requests[0])
+        self.assertEqual(self.state(), original)
+        self.assertFalse(self.writer.journal.exists())
+        self.assertEqual(len(list(self.writer.root.rglob('baseline.db'))), 1)
+        unrelated = self.writer.root / 'baselines' / 'historical'
+        unrelated.mkdir()
+        evidence = unrelated / 'baseline.db'
+        evidence.write_bytes(b'keep')
+        writer = metadata.SourceMetadataStore(self.authority, self.root / 'data')
+        for index, request in enumerate(requests):
+            retry = writer.retry_request(request)
+            self.assertNotEqual(retry['timestamp'], request['timestamp'])
+            jobs[index]['request'] = retry
+            repo.save({'settings': {key: jobs[index:]}})
+            writer.apply(retry)
+            ticket = writer.retirement_entry(retry)
+            repo.save({'settings': {key: jobs[index+1:]}}, native_acks=(ticket,))
+            metadata.retire_native_ack(repo, ticket)
+        self.assertFalse(StateRepository(repo.path).load()['settings'][key])
+        self.assertEqual(evidence.read_bytes(), b'keep')
+        self.assertEqual(list(writer.root.rglob('baseline.db')), [evidence])
+
     def test_batch_rollback_cleanup_resumes_before_ordered_individual_retry(self):
         from soundbox import metadata_transaction
         from soundbox.state_repository import StateRepository

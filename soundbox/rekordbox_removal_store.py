@@ -1022,9 +1022,12 @@ class RemovalStore:
             plan=self._load(folder)
             if (_sha(folder/'plan.json')!=confirmed_sha256 or confirmation(plan)!=confirmed_selection_sha256):
                 raise WriteProofError('Delete confirmation does not match this exact plan and selection')
-            if plan.get('archive_format') != ARCHIVE_FORMAT:
+            if 'archive_format' in plan:
+                native_retirement.require_unsealed(folder, folder.name)
+            elif _evidence_present(folder/'.sealed'):
                 raise RecoveryRequired('Unresolved historical removal requires reconciliation')
-            native_retirement.require_unsealed(folder, folder.name)
+            else:
+                native_retirement.require_not_retiring(folder)
             if _evidence_present(folder/'result.json') or _evidence_present(folder/'progress.json'):
                 raise RecoveryRequired('Removal was already attempted; retain its recovery evidence')
             _require_recovery_parents(plan,self.xml)

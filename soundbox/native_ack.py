@@ -161,7 +161,7 @@ def _tickets(area, *, strict):
             if re.fullmatch(r'[0-9a-f]{64}\.json', path.name):
                 try:
                     result.append(_read(area.path(_DIRECTORY + '/' + path.name)))
-                except (ValueError, TypeError, OSError) as exc:
+                except (ValueError, TypeError, OSError, RecursionError) as exc:
                     if strict:
                         raise ValueError('Reconcile unreadable native acknowledgement before restore') from exc
                     logging.getLogger(__name__).exception('Unreadable native acknowledgement preserved')

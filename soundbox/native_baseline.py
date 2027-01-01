@@ -14,7 +14,10 @@ import re
 import shutil
 from uuid import uuid4
 
-from .native_retirement import check_archive, create_archive, prepare_retirement, read_seal, retire_prepared, seal_archive
+from .native_retirement import (
+    _epoch, _identity, _present, _read, check_archive, create_archive, prepare_retirement,
+    read_seal, require_unsealed, retire_prepared, seal_archive,
+)
 from .rekordbox_write import RecoveryRequired, WriteProofError, _captured_sha, _digest, _json, _regular, encrypted_backup
 from .state_io import atomic_bytes, sync_dir
 
@@ -47,16 +50,23 @@ def check_record_size(record, limit):
 
 
 def _earlier_generations(parent: Path, scope: str, binding: dict, digest: str,
-                         counter: int) -> tuple[dict[str, str], dict[str, str] | None]:
+                         counter: int) -> tuple[dict[str, str], dict[str, str] | None, str | None]:
     """Accept only enrolled generations of the same still-pending intent."""
     earlier = {}
     reusable = None
+    interrupted = None
     for name in sorted(os.listdir(parent)):
         if not name.startswith(scope):
             continue
         _require(re.fullmatch('[0-9a-f]{96}', name) is not None)
         folder = parent / name
-        seal = read_seal(folder)
+        try:
+            seal = read_seal(folder)
+        except RecoveryRequired:
+            require_unsealed(folder, name)
+            _require(interrupted is None)
+            interrupted = name
+            continue
         metadata = folder / 'baseline.json'
         _regular(metadata)
         raw = metadata.read_bytes()
@@ -68,11 +78,52 @@ def _earlier_generations(parent: Path, scope: str, binding: dict, digest: str,
             if reusable is None or len(receipt['earlier']) > len(reusable['earlier']):
                 reusable = receipt
         earlier[name] = seal
-    if reusable is not None:
+    if reusable is not None and interrupted is None:
         name = reusable['baseline_id']
         if reusable['earlier'] == {key: value for key, value in earlier.items() if key != name}:
-            return earlier, dict(baseline_id=name, baseline_sha256=digest, baseline_seal=earlier[name])
-    return earlier, None
+            return earlier, dict(baseline_id=name, baseline_sha256=digest, baseline_seal=earlier[name]), None
+    return earlier, None, interrupted
+
+
+def _transfer(folder: Path, source: Path, record: dict) -> bytes:
+    """Bind the private file before copying. Resume a proven prefix without truncation."""
+    database = folder / 'baseline.db'
+    metadata = folder / 'baseline.json'
+    names = set(os.listdir(folder))
+    fresh = names == {'.sealed'}
+    if fresh:
+        output = database.open('x+b')
+    else:
+        _require(names == {'.sealed', 'baseline.db', 'baseline.json'})
+        _epoch(database.lstat())
+        output = os.fdopen(os.open(database, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), 'r+b')
+    with output as dst:
+        info = os.fstat(dst.fileno())
+        _require(_epoch(info) == _epoch(database.lstat()))
+        receipt = _json(dict(record, capture_file_id=_identity(info)))
+        if fresh:
+            try:
+                os.fchmod(dst.fileno(), 0o600)
+                atomic_bytes(metadata, receipt)
+            except OSError:
+                # An unbound empty allocation is ours only while we still hold it.
+                require_unsealed(folder, record['baseline_id'])
+                held = os.fstat(dst.fileno())
+                if not _present(metadata) and not held.st_size and _epoch(database.lstat()) == _epoch(held):
+                    database.unlink()
+                    sync_dir(folder)
+                raise
+        with source.open('rb') as src:
+            if not fresh:
+                _require(_read(metadata) == receipt)
+                while chunk := dst.read(1024 * 1024):
+                    _require(chunk == src.read(len(chunk)))
+                _require(_epoch(info) == _epoch(os.fstat(dst.fileno())))
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+        dst.flush()
+        os.fsync(dst.fileno())
+        _require(_epoch(database.lstat()) == _epoch(os.fstat(dst.fileno())))
+        return receipt
 
 
 def capture_baseline(root: Path, database: Path, library_id: str, counter: int,
@@ -91,24 +142,20 @@ def capture_baseline(root: Path, database: Path, library_id: str, counter: int,
     binding = dict(format=format_name, source=str(database), library_id=library_id,
                    source_file_id=[info.st_dev, info.st_ino])
     scope = _digest([binding, intent if intent is not None else uuid4().hex])
-    generation = scope + uuid4().hex
-    folder = parent / generation
     standalone: list[str] = []
     with encrypted_backup(database, standalone_digest=standalone) as source:
         digest = standalone[0] if standalone else _captured_sha(source)
         if preflight is not None:
             preflight(source, digest)
-        earlier, existing = _earlier_generations(parent, scope, binding, digest, counter)
+        earlier, existing, interrupted = _earlier_generations(parent, scope, binding, digest, counter)
         if existing is not None:
             return existing
-        create_archive(folder, generation)
-        with source.open('rb') as src, (folder / 'baseline.db').open('xb') as dst:
-            os.fchmod(dst.fileno(), 0o600)
-            shutil.copyfileobj(src, dst, 1024 * 1024)
-            dst.flush()
-            os.fsync(dst.fileno())
-    receipt = _json(dict(binding, baseline_id=generation, earlier=earlier, sha256=digest, counter=counter))
-    atomic_bytes(folder / 'baseline.json', receipt)
+        generation = interrupted or scope + uuid4().hex
+        folder = parent / generation
+        if interrupted is None:
+            create_archive(folder, generation)
+        record = dict(binding, baseline_id=generation, earlier=earlier, sha256=digest, counter=counter)
+        receipt = _transfer(folder, source, record)
     try:
         seal = seal_archive(folder, generation, _contents(digest, receipt))
     except RecoveryRequired as exc:

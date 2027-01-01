@@ -111,6 +111,9 @@ class MetadataBatch(unittest.TestCase):
     def cleanup(self):
         self.w._shutting_down=True;self.controller.timer.stop()
         self.tags.owner.drain();self.coordinator.owner.drain();self.controller.stop()
+        dispatcher = getattr(self.w, '_native_ack_dispatch', None)
+        if dispatcher is not None:
+            dispatcher.finish_shutdown()
 
     def wait(self,predicate,seconds=20):
         loop=QEventLoop();poll=QTimer();poll.setInterval(10)

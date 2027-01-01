@@ -497,6 +497,19 @@ class SourceMetadataStore:
         info=self.database.stat();self.file_id=info.st_dev,info.st_ino;self.lease=_Lease(self)
         self._verified_before=None
 
+    def _baseline_owner(self, first):
+        """Keep pre-journal generations reachable across a refreshed or split retry.
+
+        The first changed field owns the allocation. A refreshed clock, expected
+        value or artist seed changes the SQL plan, not the queued edit identity.
+        The lease binds source file and library. Full requests still govern CAS,
+        rehearsal, journal verification and durable acknowledgement.
+        """
+        return dict(domain='metadata', profile=self.authority.profile,
+                    schema=self.authority.schema_sha256,
+                    **{key: first[key] for key in (
+                        'operation_id', 'track_id', 'track_uuid', 'path', 'field', 'value')})
+
     def _accepted(self):
         if not self.authority.accepted or self.authority.profile not in planner.PROFILES:
             raise WriteProofError('Native metadata requires separate exact-profile/library acceptance')
@@ -870,7 +883,7 @@ class SourceMetadataStore:
                     source_file_id=list(self.file_id),profile=self.authority.profile,request=request,before=before,after=after,
                     changes=changes,desktop_ack=desktop_ack,xml_sha256=self._xml_sha())
                 check_record_size(record, _MAX_RECORD - 4096)
-                self.lease._backup(before['counter']['int_1'], intent=[request])
+                self.lease._backup(before['counter']['int_1'], intent=self._baseline_owner(request))
                 record.update(self.lease._baseline)
                 payload = _json(record)
                 atomic_bytes(self.journal,payload);_fault('journal-ready');self.lease._guard()

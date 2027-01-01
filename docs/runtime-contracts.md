@@ -110,6 +110,14 @@ with their own stores.
   shared baseline waits for every changed field. Recheck the canonical ticket
   and file identities before removal. Retire the ticket last so a restart can
   finish interrupted cleanup. Preserve unfamiliar or changed evidence.
+- Resume an interrupted database copy only after verifying its allocation,
+  source identity and exact byte prefix. Verify the complete copy before SQL.
+  For metadata, the first changed field owns the allocation across a retry
+  with refreshed preconditions or a batch split into individual writes.
+  The full requests still govern rehearsal, mutation and acknowledgement.
+- Preserve verified legacy analysis evidence separately when a retry needs
+  its original path. Refuse a conflicting destination. An older preparation
+  cannot grant permission to retire historical files.
 - Joined source releases offer waiting domains a rotating turn scoped to the
   selected library, using the same cursor between analysis phases. An ineligible
   head retains its place in its domain. Active transactions, outstanding ACKs

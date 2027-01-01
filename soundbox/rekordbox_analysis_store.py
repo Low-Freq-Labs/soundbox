@@ -22,6 +22,7 @@ from .rekordbox_write import (_evidence_present, ConflictError, RecoveryRequired
     _inactive_journal_proof, _json, _quote, _regular, _state, _rows, _cell, _backup,
     assert_rekordbox_closed, encrypted_backup)
 from .state_io import atomic_bytes, copy_state, sync_dir
+from .device_staging import exclusive_rename
 from .rekordbox_playlist_store import _sha
 from . import native_analysis_plan as planner
 from .native_registration_plan import _uuid
@@ -209,6 +210,33 @@ def _seeds():
         file_stamps={ext:stamp(i) for i,ext in enumerate(planner.FILE_ORDER,2)})
 
 
+def _verify_legacy(folder, expected):
+    _native_directory(folder)
+    info = folder.lstat()
+    if (native_retirement.enrolled(folder) or info.st_mode & 0o077
+            or set(os.listdir(folder)) != set(expected)):
+        raise RecoveryRequired('Unknown historical analysis evidence')
+    for name, digest in expected.items():
+        path = folder / name
+        _regular(path)
+        if path.lstat().st_uid != os.getuid() or _sha(path) != digest:
+            raise RecoveryRequired('Historical analysis evidence changed')
+    return info
+
+
+def _preserve_legacy(folder, expected):
+    """Keep the original directory intact. Never grant a new ACK custody of it."""
+    original = _verify_legacy(folder, expected)
+    parent = os.open(folder.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not os.path.samestat(original, os.stat(folder.name, dir_fd=parent, follow_symlinks=False)):
+            raise RecoveryRequired('Historical analysis directory changed')
+        exclusive_rename(parent, folder.name, parent, folder.name + '.legacy')
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
 def begin_preparation(output, intent):
     """Retry an exact intent only while there are no unverified payloads."""
     operation = intent['operation_id']
@@ -216,15 +244,19 @@ def begin_preparation(output, intent):
     try:
         output.lstat()
     except FileNotFoundError:
-        native_retirement.create_archive(output, operation)
-        atomic_bytes(path, _json(intent))
-        return
-    native_retirement.require_unsealed(output, operation)
-    if set(os.listdir(output)) != {'.sealed', 'intent.json'}:
-        raise RecoveryRequired('Interrupted analysis payloads need verification')
-    _regular(path)
-    if path.read_bytes() != _json(intent):
-        raise RecoveryRequired('Interrupted analysis intent changed')
+        pass
+    else:
+        if native_retirement.enrolled(output):
+            native_retirement.require_unsealed(output, operation)
+            if set(os.listdir(output)) != {'.sealed', 'intent.json'}:
+                raise RecoveryRequired('Interrupted analysis payloads need verification')
+            _regular(path)
+            if path.read_bytes() != _json(intent):
+                raise RecoveryRequired('Interrupted analysis intent changed')
+            return
+        _preserve_legacy(output, {'intent.json': hashlib.sha256(_json(intent)).hexdigest()})
+    native_retirement.create_archive(output, operation)
+    atomic_bytes(path, _json(intent))
 
 
 def prepare(authority, track_id, track_uuid, result, output, *, data_root, operation_id, renderer=None):
@@ -414,6 +446,10 @@ class AnalysisStore:
                     continue
                 return False
             operation = self.plan['operation_id']
+            if not native_retirement.enrolled(self.folder):
+                self.lease._guard()
+                _preserve_legacy(self.folder, _plan_hashes(self))
+                return True
             native_retirement.require_unsealed(self.folder, operation)
             seal = _seal_plan(self)
             if not seal:
@@ -467,13 +503,16 @@ class AnalysisStore:
 
     def _record(self):
         self._approved(); _regular(self.journal); record = json.loads(self.journal.read_bytes())
+        self._validate_record(record)
+        self._payloads(); return record
+
+    def _validate_record(self, record):
         if ({k:record.get(k) for k in self._manifest()} != self._manifest()
                 or set(record) != {*self._manifest(),'directory_id','cleanup_started'}
                 or type(record['cleanup_started']) is not bool
                 or (record['directory_id'] is not None and (not isinstance(record['directory_id'],list)
                     or len(record['directory_id']) != 2 or any(type(n) is not int or n < 0 for n in record['directory_id'])))):
             raise RecoveryRequired('Unknown domain or saved-components journal identity')
-        self._payloads(); return record
 
     def _locations(self):
         uuid = self.plan['track_uuid']
@@ -556,13 +595,41 @@ class AnalysisStore:
 
     def apply(self):
         with self.lease._lock():
-            if self._recover() == 'committed': return 'already-completed'
+            recovered = self._recover()
+            if recovered == 'committed': return 'already-completed'
             MediaIdentity.from_dict(self.plan['audio']).revalidate()
             if self._snapshot() != self.plan['before'] or _sha(self.xml) != self.plan['payload_sha256']['before.xml']:
                 raise ConflictError('Saved-component source changed since review')
             stage,target = self._locations()
             if any(_evidence_present(p) for p in (stage,target)):
                 raise ConflictError('Saved-component destination is occupied')
+            if recovered == 'rolled-back' and not native_retirement.enrolled(self.archive):
+                self.lease._guard()
+                _verify_legacy(self.folder, _plan_hashes(self))
+                self._payloads()
+                receipt = json.loads((self.archive / 'result.json').read_bytes())
+                record = dict(receipt)
+                if (record.pop('outcome', None) != 'rolled-back'
+                        or record.pop('native_acceptance', None) is not False
+                        or 'inactive_sqlite_journal' not in record):
+                    raise RecoveryRequired('Historical analysis rollback changed')
+                proof = record.pop('inactive_sqlite_journal')
+                if proof is not None and (
+                        not isinstance(proof, dict) or set(proof) != {'identity', 'sha256'}
+                        or not isinstance(proof['identity'], list) or len(proof['identity']) != 5
+                        or any(type(n) is not int for n in proof['identity'])
+                        or not isinstance(proof['sha256'], str) or len(proof['sha256']) != 64
+                        or any(c not in '0123456789abcdef' for c in proof['sha256'])):
+                    raise RecoveryRequired('Unknown historical analysis journal proof')
+                self._validate_record(record)
+                # Recovery consumes only an exact inactive sidecar. A new transaction
+                # must not claim any remaining journal as its own.
+                if _evidence_present(self.database.with_name('master.db-journal')):
+                    raise RecoveryRequired('Unresolved SQLite journal before analysis retry')
+                _preserve_legacy(self.archive, {
+                    **self.plan['payload_sha256'],
+                    'operation.json': hashlib.sha256(_json(self._manifest())).hexdigest(),
+                    'result.json': hashlib.sha256(_json(receipt)).hexdigest()})
             self._install_payloads(); _fault('payload-ready')
             native_retirement.require_unsealed(self.archive, self.plan['operation_id'])
             record = {**self._manifest(),'directory_id':None,'cleanup_started':False}
@@ -623,12 +690,16 @@ class AnalysisStore:
 
 
 
-def _seal_plan(store):
+def _plan_hashes(store):
     plan = store.plan
     intent = {key: plan[key] for key in ('format', 'operation_id', 'track_id', 'track_uuid', 'result')}
-    return native_retirement.seal_archive(store.folder, plan['operation_id'], {
+    return {
         **plan['payload_sha256'], 'plan.json': store.plan_sha,
-        'intent.json': hashlib.sha256(_json(intent)).hexdigest()})
+        'intent.json': hashlib.sha256(_json(intent)).hexdigest()}
+
+
+def _seal_plan(store):
+    return native_retirement.seal_archive(store.folder, store.plan['operation_id'], _plan_hashes(store))
 
 
 def completion_evidence(store):
