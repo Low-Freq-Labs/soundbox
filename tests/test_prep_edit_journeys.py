@@ -1124,3 +1124,41 @@ class NativePrepJourneys(unittest.TestCase):
         self.assertEqual(self.window.bpm_value.text(),'120.00')
         self.assertEqual(self.window.player_bar.wave._beat_times,[row.time_ms for row in rows])
         self.assertEqual(read_state(self.repository.path)['settings'][prep_edits.KEY],[])
+
+
+class FirstFramePrep(unittest.TestCase):
+    def cold_launch(self, *, navigation=False):
+        import subprocess
+        from scripts.check_tests import qt_test_python_command
+        from tests.support.first_frame_prep import seed, untouched
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='first-frame-prep-'))).resolve()
+        paths = seed(root, navigation=navigation)
+        before = untouched(root, paths)
+        command = qt_test_python_command(
+            'from pathlib import Path; import sys; from tests.support.first_frame_prep import run, switching; '
+            'print(run(Path(sys.argv[1]), switching, count=3) if sys.argv[2]=="switch" else run(Path(sys.argv[1])))',
+            root, 'switch' if navigation else 'quantized', platform='cocoa')
+        output = subprocess.run(command, capture_output=True, text=True, timeout=45)
+        self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
+        self.assertEqual(untouched(root, paths), before)
+        self.assertFalse(StateRepository(root / 'app/library.json').load()['settings'][prep_edits.KEY])
+        conn = writer._connect(root / 'source/master.db', readonly=True)
+        try:
+            cues = conn.execute("SELECT Kind,InMsec FROM djmdCue WHERE ContentID='1' ORDER BY Kind").fetchall()
+        finally:
+            conn.close()
+        beats = [b.time_ms for b in grid.read_grid(paths[0][1].read_bytes())]
+        return beats, cues, output.stdout
+
+    def test_quantized_hot_cues_use_pending_grid_before_next_load(self):
+        beats, cues, _ = self.cold_launch()
+        self.assertEqual(beats, [ms + 30 for ms in range(100, 31000, 400)])
+        self.assertEqual(cues, [(1, 130), (2, 25730)])
+
+    def test_late_releases_and_waves_cannot_retarget_held_nudges(self):
+        beats, cues, log = self.cold_launch(navigation=True)
+        count = int(log.splitlines()[-1])
+        self.assertGreaterEqual(count, 2)
+        self.assertEqual(beats, [ms + 10 * count for ms in range(100, 31000, 400)])
+        self.assertEqual(cues, [(1, 1000)])
