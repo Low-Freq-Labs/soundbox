@@ -84,6 +84,112 @@ class KeyboardCaptureLifecycle(unittest.TestCase):
         self.assertEqual(StateRepository(self.w._data_file).load()['settings'].get('keyboard'),
                          self.w.settings.get('keyboard'))
 
+    def populate_hot_cues(self):
+        track = self.w.lib.tracks_by_id['1']
+        track.source_cue_revision = 'a' * 64
+        track.source_cues = [dict(kind='hot', slot=0, position_ms=500),
+                             dict(kind='hot', slot=1, position_ms=1600)]
+        self.pb.refresh_live_cues(track.track_id, track.path, track.source_cues)
+
+    def test_alternating_hot_taps_and_overlap_preserve_playback(self):
+        panel = self.pb.cue_panel
+        self.populate_hot_cues()
+        QTest.keyClick(self.w.table, Qt.Key_Space)
+        self.assertEqual(self.deck.state, PlaybackState.PLAYING)
+        self.deck.seeks.clear()
+        expected = []
+        for slot, key in [(0, Qt.Key_1), (1, Qt.Key_2)] * 4:
+            self.key(key)
+            expected.append((500, 1600)[slot])
+            self.assertTrue(panel.hot_slots[slot].isDown())
+            self.assertEqual(self.deck.seeks, expected)
+            self.key(key, QEvent.KeyRelease)
+            self.assertFalse(panel.hot_slots[slot].isDown())
+            self.assertEqual(self.deck.state, PlaybackState.PLAYING)
+            self.assertEqual(self.deck.seeks, expected)
+        self.key(Qt.Key_2)
+        self.key(Qt.Key_1)
+        self.key(Qt.Key_2, QEvent.KeyRelease)
+        self.assertTrue(panel.hot_slots[0].isDown())
+        self.assertFalse(panel.hot_slots[1].isDown())
+        self.assertEqual(self.deck.state, PlaybackState.PLAYING)
+        self.key(Qt.Key_1, QEvent.KeyRelease)
+        self.assertEqual(self.deck.seeks, expected + [1600, 500])
+        self.assertEqual(self.deck.state, PlaybackState.PLAYING)
+        self.assertFalse(self.w._keyboard_router.held)
+        self.assertFalse(panel._pressed_controls)
+
+    def test_search_and_reactivation_keep_late_release_off_new_preview(self):
+        panel = self.pb.cue_panel
+        self.populate_hot_cues()
+        self.key(Qt.Key_1)
+        QTest.mouseClick(self.w.search, Qt.LeftButton)
+        QTest.keyClicks(self.w.search, '2 c')
+        self.assertEqual(self.w.search.text(), '2 c')
+        self.assertEqual(self.deck.seeks, [500])
+        self.assertTrue(panel.hot_slots[0].isDown())
+        self.app.sendEvent(self.app, QEvent(QEvent.ApplicationDeactivate))
+        self.assertFalse(panel.hot_slots[0].isDown())
+        self.assertEqual(self.deck.state, PlaybackState.PAUSED)
+        self.app.sendEvent(self.app, QEvent(QEvent.ApplicationActivate))
+        self.w.table.setFocus()
+        self.app.processEvents()
+        self.assertIs(QApplication.focusWidget(), self.w.table)
+        self.key(Qt.Key_2)
+        self.key(Qt.Key_1, QEvent.KeyRelease)
+        self.assertEqual(self.deck.seeks, [500, 500, 1600])
+        self.assertTrue(panel.hot_slots[1].isDown())
+        self.assertEqual(self.deck.state, PlaybackState.PLAYING)
+        self.key(Qt.Key_2, QEvent.KeyRelease)
+        self.assertEqual(self.deck.seeks, [500, 500, 1600, 1600])
+        self.assertEqual(self.deck.state, PlaybackState.PAUSED)
+        self.assertFalse(panel.hot_slots[1].isDown())
+        self.assertFalse(self.w._keyboard_router.held)
+
+    def test_overlapping_page_holds_keep_newest_preview_and_space_latch(self):
+        from desktop.keyboard import Keymap
+
+        panel = self.pb.cue_panel
+        panel.set_cues([dict(kind='hot', slot=0, position_ms=500),
+                        dict(kind='memory', slot=1, position_ms=1600)])
+        mapping = Keymap(self.w._keyboard_router.keymap.dump())
+        mapping.assign('cues.slot.0', 'V', replace='1')
+        self.assertTrue(self.w._save_keyboard(mapping.dump()))
+        buttons = {Qt.Key_V: panel.hot_slots[0], Qt.Key_2: panel.memory_slots[1]}
+        for first in buttons:
+            for latch in (False, True):
+                with self.subTest(release_first=first, latch=latch):
+                    QTest.keyClick(self.w.table, Qt.Key_9)
+                    self.deck.seeks.clear()
+                    self.key(Qt.Key_V)
+                    self.assertTrue(buttons[Qt.Key_V].isDown())
+                    self.assertEqual(self.deck.seeks, [500])
+                    QTest.keyClick(self.w.table, Qt.Key_0)
+                    self.key(Qt.Key_2)
+                    self.key(Qt.Key_2, QEvent.KeyRelease, repeat=True)
+                    self.key(Qt.Key_2, repeat=True)
+                    self.assertEqual(self.deck.seeks, [500, 1600])
+                    self.assertEqual(panel._pressed_controls, {('hot', 0), ('memory', 1)})
+                    self.assertTrue(buttons[Qt.Key_2].isDown())
+                    if latch:
+                        QTest.keyClick(self.w.table, Qt.Key_Space)
+                    other = Qt.Key_V if first == Qt.Key_2 else Qt.Key_2
+                    self.key(first, QEvent.KeyRelease)
+                    self.assertFalse(buttons[first].isDown())
+                    self.assertTrue(buttons[other].isDown())
+                    self.assertEqual(self.pb._cue_preview_active, other == Qt.Key_2)
+                    expected = PlaybackState.PLAYING if latch or other == Qt.Key_2 else PlaybackState.PAUSED
+                    self.assertEqual(self.deck.state, expected)
+                    self.key(other, QEvent.KeyRelease)
+                    self.assertFalse(self.w._keyboard_router.held)
+                    self.assertFalse(panel._pressed_controls)
+                    self.assertFalse(buttons[other].isDown())
+                    self.assertFalse(self.pb._cue_preview_active)
+                    self.assertEqual(self.deck.seeks, [500, 1600] if latch else [500, 1600, 1600])
+                    self.assertEqual(self.deck.state, PlaybackState.PLAYING if latch else PlaybackState.PAUSED)
+                    if latch:
+                        QTest.keyClick(self.w.table, Qt.Key_Space)
+
     def test_capture_retires_session_cue_before_consuming_its_old_key_release(self):
         self.assert_hold_retired(Qt.Key_C)
 
