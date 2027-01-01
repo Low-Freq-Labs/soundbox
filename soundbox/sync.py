@@ -2736,21 +2736,25 @@ def resync(
                     if destination_write_failed(error):
                         raise
                     raise _CleanupConflict(str(error)) from error
-                for k in removed_keys:
-                    mm["playlists"].pop(k, None)
-                for row in rows.values():
-                    row["playlists"] = [
-                        key for key in row["playlists"]
-                        if key not in removed_keys
-                    ]
+                if removed_keys:
+                    for k in removed_keys:
+                        mm["playlists"].pop(k, None)
+                    for row in rows.values():
+                        row["playlists"] = [
+                            key for key in row["playlists"]
+                            if key not in removed_keys
+                        ]
                 media_prune = media_prune or prune and any(
                     not row.get("playlists") and row.get("kind") in {"track", "artwork"}
                     for row in rows.values())
                 preserved: list[str] = []
+                # Pruning only drops rows, including references to files we leave in place.
+                rows_before_prune = len(rows)
                 _prune_manifest_owned(session, rows, media=media_prune, retry_only=retry_only,
                                       should_cancel=should_cancel, preserved=preserved)
                 session.revalidate()
-                manifest.save(target, mm, session=session)
+                if removed_keys or len(rows) != rows_before_prune:
+                    manifest.save(target, mm, session=session)
                 if preserved:
                     report.publication_complete = False
                     report.playlists.append(PlaylistReport(name='Rockbox cleanup', errors=[
