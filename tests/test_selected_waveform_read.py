@@ -188,6 +188,42 @@ class SelectedWaveformRead(unittest.TestCase):
             self.assertIsNotNone(analysis.load_manifest(self.cache, 'selected', self.audio))
             self.assertIsNone(analysis.load_overview(self.cache, 'selected', self.audio))
 
+    def _join_selected(self, worker, timeout_ms=15000):
+        if not worker.wait(timeout_ms):
+            worker.requestInterruption()
+            worker.wait()
+            self.fail('Selected preparation timed out')
+
+    def test_bulk_timeout_joins_selected_before_cleanup(self):
+        started, release = Event(), Event()
+        observations = []
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            source = Path(folder) / 'pending.wav'
+            source.write_bytes(b'Generated timeout fixture')
+
+            class DelayedSelection(WaveformWorker):
+                def run(self):
+                    started.set()
+                    release.wait(5)
+                    observations.append((self.isInterruptionRequested(), source.exists()))
+
+                def requestInterruption(self):
+                    super().requestInterruption()
+                    release.set()
+
+            worker = DelayedSelection(str(source), track_id='pending', track_analysis_dir=self.cache)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(5))
+                with self.assertRaisesRegex(AssertionError, 'Selected preparation timed out'):
+                    self._join_selected(worker, timeout_ms=1)
+                self.assertTrue(worker.wait(0))
+                self.assertEqual(observations, [(True, True)])
+            finally:
+                release.set()
+                worker.wait()
+        self.assertFalse(source.exists())
+
     def test_bulk_fill_confirms_empty_cues_during_selected_load(self):
         from desktop.workers import WaveformFillWorker
         from tests.test_pcm_endpoint import wave_bytes
@@ -222,7 +258,7 @@ class SelectedWaveformRead(unittest.TestCase):
             fill.run()
         finally:
             published.set()
-            self.assertTrue(selected.wait(15000))
+            self._join_selected(selected)
         self.assertEqual(planned, [1])
         self.assertEqual(order, [True, True])
         self.assertEqual(events, [('manifest', {}), 'overview', 'detail'])
