@@ -26,11 +26,13 @@ The marker is a decoration. It never enters the title, editor,
 search index or export. Background file checks do not open audio for playback.
 
 **Find Automatically** searches nearby folders and Spotlight. A single native
-candidate with matching title, duration and sample rate reconnects without
-another prompt. Tag edits that change file size alone do not prevent a match.
-For multiple candidates or an uncertain match, review the file name, folder
-and modification date. **Choose File** opens the macOS picker for a renamed
-recording. Select **Relocate** to use the reviewed file.
+candidate with matching source title, media format, duration and sample rate
+reconnects without another prompt when its available artist and version hints
+agree. Missing artist tags, accent and punctuation differences, and tag edits
+that change file size alone do not prevent a match. For conflicting artists,
+different mixes, multiple candidates or an uncertain match, review the file
+name, folder and modification date. **Choose File** opens the macOS picker for
+a renamed recording. Select **Relocate** to use the reviewed file.
 
 The header shows the missing song’s saved artwork. One player previews the
 selected file. Switching rows during playback starts the new preview. Switching
