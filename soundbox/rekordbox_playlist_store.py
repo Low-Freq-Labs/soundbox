@@ -26,11 +26,13 @@ from . import playlist_membership_replay as membership_replay
 from .rekordbox_cue_store import CueWriteAuthority, PilotCueStore
 from .rekordbox_tags import NATIVE_VERSION, _schema
 from .rekordbox_write import (
+    _evidence_present,
     ConflictError, RecoveryRequired, WriteProofError, _connect, _identity, _inactive_journal_proof, _integrity, _state,
     _json, _quote, _regular, _rows, encrypted_backup,
 )
 from .state_io import atomic_bytes, copy_state, sync_dir
 from .native_transaction import hash_evidence
+from . import native_retirement
 
 FORMAT = 'soundbox-native-playlists-v1'
 PAYLOADS = ('before.db','after.db','before.xml','after.xml')
@@ -235,8 +237,8 @@ class PlaylistAuthority:
     # Acceptance is explicit; selecting a database or an old pilot receipt never
     # manufactures permission. Optional pilot bindings narrow first publication.
     pilot_playlist_ids: tuple[str, ...] = ()
-    # Native acceptance keeps its complete pairs. Normal editing keeps the
-    # latest verified full pair plus permanent row/XML/operation receipts.
+    # Retain this field for legacy authorities. Desktop edits release only
+    # newly enrolled pairs after verified readback and durable acknowledgement.
     retain_full_backups: bool = False
     # Reordering has its own native reference/acceptance. Existing CRUD
     # authorities remain readable and never silently acquire this capability.
@@ -639,8 +641,29 @@ class PlaylistStore:
         except (OSError,ValueError,KeyError,TypeError) as exc:
             raise RecoveryRequired('Playlist recovery is incomplete; evidence preserved') from exc
 
+    @staticmethod
+    def _archive_hashes(record, outcome):
+        return {**record['payload_sha256'],
+                'operation.json': hashlib.sha256(_json(record)).hexdigest(),
+                'result.json': hashlib.sha256(_json(dict(record, outcome=outcome))).hexdigest()}
+
+    def _publish_outcome(self, archive, record, outcome):
+        result = archive / 'result.json'
+        payload = _json(dict(record, outcome=outcome))
+        if _evidence_present(result):
+            _regular(result)
+            if result.read_bytes() != payload:
+                raise RecoveryRequired('Playlist recovery outcome changed')
+        else:
+            atomic_bytes(result, payload)
+        # Pin the verified noncommit now. A later external edit can legitimately
+        # change the target before the user renews this intent.
+        if outcome != 'committed':
+            native_retirement.seal_archive(archive, record['request']['operation_id'],
+                                           self._archive_hashes(record, outcome))
+
     def _recover_locked(self):
-        if not self.journal.exists() and not self.journal.is_symlink():return None
+        if not _evidence_present(self.journal):return None
         record=self._record();self._guard_xml();archive=self.root/record['archive']
         current_xml=_sha(self.xml)
         if current_xml not in (record['payload_sha256']['before.xml'],record['payload_sha256']['after.xml']):
@@ -678,11 +701,11 @@ class PlaylistStore:
             conn.rollback()
         finally:conn.close()
         self.lease._guard()
-        atomic_bytes(self.root/'last-result.json',_json(
-            {**record,'outcome':outcome,'inactive_sqlite_journal':_inactive_journal_proof(self.database)}))
-        atomic_bytes(archive/'result.json',_json({**record,'outcome':outcome}))
+        current = {key: record[key] for key in ('format', 'source', 'library_id', 'source_file_id')}
+        atomic_bytes(self.root/'current-result.json', _json(dict(current, outcome=outcome,
+            operation_id=record['request']['operation_id'], inactive_sqlite_journal=_inactive_journal_proof(self.database))))
+        self._publish_outcome(archive, record, outcome)
         self.journal.unlink();sync_dir(self.root)
-        if outcome=='committed':self._rotate_backups(archive)
         return outcome
 
     def recover(self):
@@ -698,11 +721,11 @@ class PlaylistStore:
         """
         validate_request(request)
         with xml.parsing_session(),self.lease._lock():
-            if self.journal.exists() or self.journal.is_symlink():
+            if _evidence_present(self.journal):
                 raise RecoveryRequired('Finish native playlist recovery before proving a committed transition')
             self._guard_xml();self._check_scope(request)
             archive=self.root/('playlist-'+request['operation_id'])
-            if not archive.exists() and not archive.is_symlink():return None
+            if not _evidence_present(archive):return None
             operation=archive/'operation.json'
             archive,record=self._receipt(dict(archive=archive.name,operation_sha256=_sha(operation)))
             info=self.database.stat()
@@ -713,7 +736,7 @@ class PlaylistStore:
                 raise RecoveryRequired('Playlist transition receipt identity changed')
             self._check_changes(record['changes'])
             marker=archive/'retired.json'
-            retired=marker.exists() or marker.is_symlink()
+            retired=_evidence_present(marker)
             if retired:
                 _regular(marker)
                 expected=dict(format='soundbox-retired-playlist-payloads-v1',operation_sha256=_sha(operation),
@@ -722,7 +745,7 @@ class PlaylistStore:
                     raise RecoveryRequired('Playlist transition retirement proof changed')
             for name in PAYLOADS:
                 payload=archive/name
-                if retired and name.endswith('.db') and not payload.exists() and not payload.is_symlink():continue
+                if retired and name.endswith('.db') and not _evidence_present(payload):continue
                 if _sha(payload)!=record['payload_sha256'][name]:
                     raise RecoveryRequired('Playlist transition payload changed')
             if retired:return None
@@ -779,10 +802,10 @@ class PlaylistStore:
         validate_request(request)
         if request['operation'] not in ('delete','delete_tree'):raise WriteProofError('Collection retention capture requires an exact playlist deletion')
         archive=self.root/('playlist-'+request['operation_id'])
-        committed=archive.exists() or archive.is_symlink()
+        committed=_evidence_present(archive)
         from .rekordbox_db import _copy_stable_snapshot
         with xml.parsing_session(),self.lease._lock():
-            if self.journal.exists() or self.journal.is_symlink():
+            if _evidence_present(self.journal):
                 raise RecoveryRequired('Finish native playlist recovery before capturing Collection identities')
             self._guard_xml();self._check_scope(request)
             with tempfile.TemporaryDirectory(prefix='soundbox-playlist-pins-') as area:
@@ -796,7 +819,7 @@ class PlaylistStore:
                             or archive.stat().st_mode&0o077
                             or set(record.get('payload_sha256',{}))!=set(PAYLOADS)):
                         raise RecoveryRequired('Playlist Collection retention request identity changed')
-                    if (archive/'retired.json').exists() or (archive/'retired.json').is_symlink():
+                    if _evidence_present(archive/'retired.json'):
                         raise RecoveryRequired('Legacy deleted playlist identities need their exact retained before-pair')
                     for name in PAYLOADS:
                         if _sha(archive/name)!=record['payload_sha256'][name]:
@@ -861,7 +884,7 @@ class PlaylistStore:
             validate_collection_pins(collection_pins)
             if request['operation'] not in ('delete','delete_tree'):raise WriteProofError('Captured Collection retention belongs only to playlist deletion')
             archive=self.root/('playlist-'+request['operation_id'])
-            if archive.exists() or archive.is_symlink():
+            if _evidence_present(archive):
                 replay_receipt_sha=self._retired_collection_pins(request,collection_pins)
                 if replay_receipt_sha is None:
                     replay_receipt_sha=_sha(archive/'operation.json')
@@ -872,9 +895,8 @@ class PlaylistStore:
         # immutable parse of identical bytes across this one transaction.
         with xml.parsing_session(), self.lease._lock():
             if expected_state is not None:
-                if (self.journal.exists() or self.journal.is_symlink()
-                        or (self.root/('playlist-'+request['operation_id'])).exists()
-                        or (self.root/('playlist-'+request['operation_id'])).is_symlink()):
+                if (_evidence_present(self.journal)
+                        or _evidence_present(self.root / ('playlist-' + request['operation_id']))):
                     raise RecoveryRequired('A reviewed publication cannot recover or replay an older operation')
                 with encrypted_backup(self.database) as baseline:
                     conn=_connect(baseline,readonly=True)
@@ -883,9 +905,9 @@ class PlaylistStore:
                             raise ConflictError('The reviewed complete native baseline changed before planning')
                     finally:conn.close()
             self._recover_locked();self._guard_xml()
-            self._resume_retirement()
+            self._require_pending(request)
             archive=self.root/('playlist-'+request['operation_id'])
-            if archive.exists():
+            if _evidence_present(archive):
                 _regular(archive/'operation.json');prior=json.loads((archive/'operation.json').read_bytes())
                 if prior['request']!=request:
                     raise RecoveryRequired('Playlist operation identity was reused')
@@ -895,7 +917,6 @@ class PlaylistStore:
                             or _sha(archive/'operation.json')!=replay_receipt_sha):
                         raise ConflictError('Playlist deletion receipt changed during Collection identity verification; retry')
                     self._guard_smart_replay(request, changes=prior['changes'])
-                    self._rotate_backups(archive)
                     return self.snapshot(collection_pins=collection_pins),None
                 raise ConflictError('This playlist attempt rolled back; refresh and retry explicitly')
             self._check_scope(request)
@@ -918,7 +939,8 @@ class PlaylistStore:
                     return plan['catalog'],(request['revision'],plan['catalog']['revision'])
                 if _sha(before)!=before_sha:
                     raise RecoveryRequired('Playlist planning backup changed during verification')
-                archive.mkdir(mode=0o700);copy_state(before,archive/'before.db')
+                native_retirement.create_archive(archive, request['operation_id'])
+                copy_state(before,archive/'before.db')
                 if _sha(archive/'before.db')!=before_sha:
                     raise RecoveryRequired('Playlist recovery transfer differs from verified payload')
                 atomic_bytes(archive/'before.xml',before_xml)
@@ -958,14 +980,13 @@ class PlaylistStore:
                 library_id=self.authority.library_id,schema_sha256=self.authority.schema_sha256,
                 application_version=self.authority.application_version,archive=archive.name,request=request,
                 changes=plan['changes'],retain_full_backups=self.authority.retain_full_backups,
-                retention_predecessor_sha256=(_sha(self.root/'playlist-latest.json')
-                    if (self.root/'playlist-latest.json').exists() else None),
                 payload_sha256=payload_sha256)
             atomic_bytes(archive/'operation.json',_json(record));sync_dir(archive);sync_dir(self.root)
             self._verified_recovery_record_key=(hashlib.sha256(_json(record)).hexdigest(),self.authority)
             conn=None;journal_started=False
             try:
                 _fault('archive-prepared')
+                native_retirement.require_unsealed(archive, request['operation_id'])
                 conn=self.lease._connect()
                 conn.execute('BEGIN IMMEDIATE');self.lease._guard()
                 if _sha(self.xml)!=record['payload_sha256']['before.xml']:
@@ -1013,17 +1034,17 @@ class PlaylistStore:
                 conn.commit();_fault('sql-committed')
             except BaseException:
                 if conn is not None:conn.rollback()
-                if not journal_started and not self.journal.exists() and not self.journal.is_symlink():
+                if not journal_started and not _evidence_present(self.journal):
                     # This process has not entered its SQL/XML publication
                     # boundary. Record that fact; a later explicit retry may
                     # fork the intent even if external source state changed.
-                    atomic_bytes(archive/'result.json',_json({**record,'outcome':'not-started'}))
+                    native_retirement.require_unsealed(archive, request['operation_id'])
+                    self._publish_outcome(archive, record, 'not-started')
                     sync_dir(archive)
                 raise
             finally:
                 if conn is not None:conn.close()
             if self._recover_locked()!='committed':raise RecoveryRequired('Native playlist save did not verify')
-            self._rotate_backups(archive)
             observed=(self.snapshot(_transition_request=request,_transition_changes=plan['changes'])
                       if prove_transition else self.snapshot())
             if not prove_transition:return observed,None
@@ -1040,9 +1061,9 @@ class PlaylistStore:
         Legacy jobs without captured intentions still need the retained pair.
         """
         archive=self.root/('playlist-'+request['operation_id'])
-        if not (archive/'retired.json').exists() and not (archive/'retired.json').is_symlink():return None
+        if not _evidence_present(archive/'retired.json'):return None
         with self.lease._lock():
-            if self.journal.exists() or self.journal.is_symlink():raise RecoveryRequired('Finish playlist recovery before verifying retained Collection intentions')
+            if _evidence_present(self.journal):raise RecoveryRequired('Finish playlist recovery before verifying retained Collection intentions')
             self._guard_xml();self._check_scope(request)
             digest=_sha(archive/'operation.json')
             archive,record=self._receipt(dict(archive=archive.name,operation_sha256=digest))
@@ -1058,25 +1079,14 @@ class PlaylistStore:
             if json.loads(marker.read_bytes())!=expected:raise RecoveryRequired('Retired playlist Collection identity proof changed')
             for name in PAYLOADS:
                 path=archive/name
-                if name.endswith('.db') and not path.exists() and not path.is_symlink():continue
+                if name.endswith('.db') and not _evidence_present(path):continue
                 if _sha(path)!=record['payload_sha256'][name]:raise RecoveryRequired('Retired playlist Collection identity payload changed')
             self._check_changes(record['changes'])
             if set(pins)!=_deleted_collection_ids(record['changes']):
                 raise ConflictError('Captured Collection retention differs from the exact deleted membership receipt')
             self.snapshot(collection_pins=pins);self.lease._guard();return digest
 
-    def _retention_record(self):
-        path=self.root/'playlist-latest.json'
-        if not path.exists() and not path.is_symlink():return None
-        _regular(path);record=json.loads(path.read_bytes());a=self.authority
-        if (record.get('format')!='soundbox-playlist-retention-v1'
-                or record.get('source')!=str(self.database) or record.get('library_id')!=a.library_id
-                or record.get('schema_sha256')!=a.schema_sha256
-                or record.get('application_version')!=a.application_version):
-            raise RecoveryRequired('Unknown playlist backup retirement; evidence preserved')
-        return record
-
-    def _receipt(self,entry):
+    def _receipt(self,entry,*,outcome='committed'):
         archive=self.root/entry['archive']
         if archive.parent!=self.root or archive!=archive.resolve():
             raise RecoveryRequired('Playlist retirement archive redirects')
@@ -1088,57 +1098,72 @@ class PlaylistStore:
         if (record.get('format')!=FORMAT or record.get('source')!=str(self.database)
                 or record.get('library_id')!=a.library_id or record.get('schema_sha256')!=a.schema_sha256
                 or record.get('application_version')!=a.application_version
-                or result!={**record,'outcome':'committed'}):
-            raise RecoveryRequired('Playlist retirement lacks an exact committed receipt')
+                or result!={**record,'outcome':outcome}):
+            raise RecoveryRequired('Playlist retirement lacks an exact outcome receipt')
         return archive,record
 
-    def _resume_retirement(self):
-        if self.authority.retain_full_backups:return
-        pointer=self._retention_record()
-        if pointer is None:return
-        self._receipt(pointer['current'])
-        previous=pointer.get('retiring')
-        if previous is None:return
-        if self.journal.exists():raise RecoveryRequired('Finish source recovery before backup retirement')
-        archive,record=self._receipt(previous)
-        if record.get('retain_full_backups') is not False:
-            raise RecoveryRequired('Native acceptance backups are protected from retirement')
-        marker=archive/'retired.json'
-        expected=dict(format='soundbox-retired-playlist-payloads-v1',operation_sha256=previous['operation_sha256'],
-                      payload_sha256={name:record['payload_sha256'][name] for name in ('before.db','after.db')})
-        if marker.exists() or marker.is_symlink():
-            _regular(marker)
-            if json.loads(marker.read_bytes())!=expected:raise RecoveryRequired('Unknown retired playlist payloads')
-        else:
-            for name in expected['payload_sha256']:
-                if _sha(archive/name)!=expected['payload_sha256'][name]:
-                    raise RecoveryRequired('Completed playlist backup changed; it will not be deleted')
-            atomic_bytes(marker,_json(expected))
-        for name in expected['payload_sha256']:
-            path=archive/name
-            if not path.exists() and not path.is_symlink():continue
-            if _sha(path)!=expected['payload_sha256'][name]:
-                raise RecoveryRequired('Playlist backup changed during retirement')
-            path.unlink()
-        sync_dir(archive)
-        atomic_bytes(self.root/'playlist-latest.json',_json({**pointer,'retiring':None}))
+    def _require_pending(self, request):
+        # The desktop owns the canonical queue. Standalone acceptance fixtures
+        # use a separate root and cannot receive a desktop retirement ticket.
+        if self.root.parent.name != 'tag-writes' or self.root.parent.parent.name != 'rekordbox_recovery':
+            return
+        from .native_ack import pending_document
+        settings = pending_document(self.root.parents[2])['settings']
+        heads = []
+        for queue, field in (('rekordbox_playlist_edits', 'request'), ('shared_import_jobs', 'membership')):
+            if field == 'membership' and request['operation'] != 'append':
+                continue
+            jobs = settings.get(queue, [])
+            if jobs and (jobs[0]['source'], jobs[0]['library_id']) == (str(self.database), self.authority.library_id):
+                if _json(jobs[0].get(field)) == _json(request):
+                    heads.append(queue)
+        if len(heads) != 1:
+            raise RecoveryRequired('Playlist request must match exactly one durable queue head')
 
-    def _rotate_backups(self,archive):
-        if self.authority.retain_full_backups:return
-        prior=self._retention_record()
-        entry=dict(archive=archive.name,operation_sha256=_sha(archive/'operation.json'))
-        _,record=self._receipt(entry)
-        if record.get('retain_full_backups') is not False or (archive/'retired.json').exists():return
-        if prior and prior['current']==entry:
-            self._resume_retirement();return
-        predecessor=record.get('retention_predecessor_sha256')
-        current_hash=_sha(self.root/'playlist-latest.json') if prior else None
-        if predecessor!=current_hash:return  # Replaying an older committed intent cannot retire a newer pair.
-        a=self.authority
-        pointer=dict(format='soundbox-playlist-retention-v1',source=str(self.database),library_id=a.library_id,
-                     schema_sha256=a.schema_sha256,application_version=a.application_version,
-                     current=entry,retiring=prior['current'] if prior else None)
-        atomic_bytes(self.root/'playlist-latest.json',_json(pointer));self._resume_retirement()
+        return heads[0]
+
+    def acknowledgement(self, request, *, renewed=False, cancelled=False):
+        """Seal a verified outcome before its corresponding durable queue change."""
+        from .native_ack import NativeAck
+        operation = request['operation_id']
+        archive = self.root / ('playlist-' + operation)
+        with self.lease._lock():
+            if _evidence_present(self.journal):
+                raise RecoveryRequired('Playlist recovery is pending')
+            native_retirement.require_not_retiring(archive)
+            try:
+                archive.lstat()
+            except FileNotFoundError:
+                return None  # Verified no-op.
+            outcome = 'committed'
+            if renewed or cancelled:
+                queue = self._require_pending(request)
+                if cancelled and (renewed or queue != 'shared_import_jobs'):
+                    raise RecoveryRequired('Expected a pending import membership')
+                _regular(archive / 'result.json')
+                outcome = json.loads((archive / 'result.json').read_bytes())['outcome']
+                if outcome not in ('rolled-back', 'not-started') and not (cancelled and outcome == 'committed'):
+                    raise RecoveryRequired('Cannot renew a completed playlist transaction')
+            archive, record = self._receipt(
+                dict(archive=archive.name, operation_sha256=_sha(archive/'operation.json')), outcome=outcome)
+            if (record['request'] != request or record['source_file_id'] != list(self.file_id)
+                    or record['archive'] != archive.name or set(record['payload_sha256']) != set(PAYLOADS)):
+                raise RecoveryRequired('Playlist publication differs from saved request')
+            if record.get('retain_full_backups') is not False:
+                return None
+            hashes = self._archive_hashes(record, outcome)
+            digest = hashes['result.json']
+            if outcome == 'committed':
+                proof = native_retirement.seal_archive(archive, operation, hashes)
+                if proof is None:
+                    return None
+            else:
+                if not native_retirement.enrolled(archive):
+                    return None
+                proof = native_retirement.read_seal(archive)
+                native_retirement.check_archive(archive, operation, hashes, proof)
+            return NativeAck('playlist', str(self.database), self.authority.library_id, operation,
+                             digest, archive_seal=proof, source_file_id=self.file_id)
 
     def prepare_retry(self,request):
         """Explicit renewed intent, or unchanged receipt replay after a local crash.
@@ -1154,7 +1179,7 @@ class PlaylistStore:
         with xml.parsing_session(), self.lease._lock():
             self._recover_locked();self._check_scope(request)
             archive=self.root/('playlist-'+request['operation_id'])
-            if archive.exists():
+            if _evidence_present(archive):
                 _regular(archive/'operation.json');record=json.loads((archive/'operation.json').read_bytes())
                 if record['request']!=request:raise RecoveryRequired('Playlist retry identity changed')
                 _regular(archive/'result.json');result=json.loads((archive/'result.json').read_bytes())
@@ -2707,3 +2732,21 @@ def validate_request(request):
             if any(not _canonical_uuid(track[key]) for key in names):raise ValueError('UUID')
         except (ValueError,TypeError,AttributeError) as exc:
             raise WriteProofError('Invalid native membership UUID') from exc
+
+
+def retire_native_ack(repository, ack):
+    from .native_ack import checked_root, retire_ack
+    from .rekordbox_analysis_store import shared_root
+    if ack.domain != 'playlist' or not ack.archive_seal or not re.fullmatch('[a-f0-9]{32}', ack.operation_id):
+        raise RecoveryRequired('Invalid playlist acknowledgement')
+    root = shared_root(checked_root(repository), ack.source, ack.library_id)
+    archive = root / ('playlist-' + ack.operation_id)
+    with native_retirement.retirement_lease(root, ack) as owner:
+        prepared = native_retirement.prepare_retirement(archive, ack.operation_id,
+            ack.archive_seal, receipt_sha256=ack.receipt_sha256)
+
+        def retire(ticket):
+            owner.verify()
+            native_retirement.retire_prepared(prepared)
+
+        retire_ack(repository, ack, retire=retire)

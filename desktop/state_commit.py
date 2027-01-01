@@ -71,8 +71,9 @@ def _prepare_gui_publication(repository, commit, *, prepare_prep=False, prep_cap
 
 class _CommitTask(QThread):
     """An admitted durable continuation finishes even during shutdown drain."""
-    def __init__(self,repository,patch,expected_queues=None,library_cache=None,*,verified=None,ready=None,prepare_prep=False,prep_capture=None,prepare=None):
+    def __init__(self,repository,patch,expected_queues=None,library_cache=None,*,verified=None,ready=None,prepare_prep=False,prep_capture=None,prepare=None, native_acks=()):
         super().__init__();self.repository=repository;self.patch=patch;self.result=None
+        self.native_acks = native_acks
         self.expected_queues=expected_queues
         self.library_cache=library_cache
         self.verified=verified;self.ready=ready
@@ -88,7 +89,7 @@ class _CommitTask(QThread):
             if self.verified is not None:
                 library,service=self.verified
                 self.patch,self.library_cache=prepare_cache_patch(self.repository,self.patch,library,service,retain=True)
-            self.result=_checked_commit(self.repository,self.patch,self.expected_queues,self.library_cache)
+            self.result=_checked_commit(self.repository,self.patch,self.expected_queues,self.library_cache,native_acks=self.native_acks)
         except Exception as exc:self.result=exc
         if self.result is not None and not isinstance(self.result,Exception):
             try:
@@ -101,8 +102,8 @@ class _CommitTask(QThread):
 
 class _SaveTask(_CommitTask):
     """Accepted full checkpoints keep their inputs through joined delivery."""
-    def __init__(self,repository,patch,changes,verified,ready,*,preserve_prep=False):
-        super().__init__(repository,patch,verified=verified,ready=ready);self.changes=changes;self.presentation=None
+    def __init__(self,repository,patch,changes,verified,ready,*,preserve_prep=False, native_acks=()):
+        super().__init__(repository,patch,verified=verified,ready=ready,native_acks=native_acks);self.changes=changes;self.presentation=None
         self.preserve_prep = preserve_prep
 
     def run(self):
@@ -124,7 +125,7 @@ class _SaveTask(_CommitTask):
             from soundbox import graveyard
             self.presentation=self.repository.capture_patch_values(self.patch,[('settings',graveyard.PRESENTATION_KEY)]).get(
                 ('settings',graveyard.PRESENTATION_KEY))
-            self.result=_checked_commit(self.repository,self.patch,None,self.library_cache)
+            self.result=_checked_commit(self.repository,self.patch,None,self.library_cache,native_acks=self.native_acks)
         except Exception as exc:self.result=exc
 
 
@@ -175,10 +176,11 @@ def load_owned_prep_state(repository):
 
 class _PrepCommitTask(QThread):
     """Compose, encode, commit and prepare publication on the reserved lane."""
-    def __init__(self, repository, request, view_owner):
+    def __init__(self, repository, request, view_owner, *, native_acks=()):
         super().__init__()
         self.repository = repository
         self.request = request
+        self.native_acks = native_acks
         self.view_owner = view_owner
         self.commit = None
         self.ack = None
@@ -190,16 +192,21 @@ class _PrepCommitTask(QThread):
             proof, prepared = prepare_captured_request(self.repository, self.request)
             update = self.repository.prepare_prep_record_update(prepared.queue,
                 changed_id=self.request.job_owner.job_id, base=proof)
-            self.commit = self.repository.commit_prep_record_update(update)
+            self.commit = self.repository.commit_prep_record_update(update, **_ack_options(self.native_acks))
             self.ack = bind_publication(prepared, self.view_owner)
         except Exception as error:
             self.error = error
 
 
-def save_verified_state(window,library):
+def save_verified_state(window,library, *, native_acks=()):
     """Carry a fresh readback through production saves; isolated hosts stay local."""
     save=getattr(window,'_save_verified_state',None)
-    return save(library) if library is not None and callable(save) else window._save_state()
+    options = _ack_options(native_acks)
+    return save(library, **options) if library is not None and callable(save) else window._save_state(**options)
+
+
+def _ack_options(tickets):
+    return {'native_acks': tickets} if tickets else {}
 
 
 def prepare_cache_patch(repository,patch,library,service,*,retain=False):
@@ -235,11 +242,13 @@ def prepare_cache_patch(repository,patch,library,service,*,retain=False):
     return repository.amend_patch(patch,{('settings',graveyard.PRESENTATION_KEY):record}),payload
 
 
-def _checked_commit(repository,patch,expected_queues,library_cache=None):
+def _checked_commit(repository,patch,expected_queues,library_cache=None, *, native_acks=()):
     """Selected queue comparison and replacement share the canonical lock."""
     def commit():
-        return (repository.commit_patch(patch) if library_cache is None else
-                repository.commit_patch(patch,library_cache=library_cache))
+        options = _ack_options(native_acks)
+        if library_cache is not None:
+            options['library_cache'] = library_cache
+        return repository.commit_patch(patch, **options)
     if not expected_queues:result=commit()
     else:
         with repository.area.lock:
@@ -465,9 +474,9 @@ class StateCommitter(QObject):
         self.owner.drain()
         return not self.preferences_pending
 
-    def submit(self,replacements,removals,committed,failed,*,current=None,expected_queues=None,verified=None):
+    def submit(self,replacements,removals,committed,failed,*,current=None,expected_queues=None,verified=None, native_acks=()):
         return self._submit(replacements,removals,committed,failed,current=current,
-                            expected_queues=expected_queues,verified=verified)
+                            expected_queues=expected_queues,verified=verified,native_acks=native_acks)
 
     def submit_local_playlist(self,name,track_ids,committed,failed,*,current=None):
         """Accept one local playlist intention; only its callback means saved."""
@@ -482,7 +491,7 @@ class StateCommitter(QObject):
         self._save_token = token
         self.window._state_publication = False
 
-    def submit_prep_grid(self, request, committed, failed, *, current):
+    def submit_prep_grid(self, request, committed, failed, *, current, native_acks=()):
         """Reserve first; only a joined durable ACK can publish prepared prep."""
         from soundbox import prep_edits
         from soundbox.prep_grid_admission import (
@@ -534,6 +543,9 @@ class StateCommitter(QObject):
                 return
             try:
                 w._state_publication = False
+                if native_acks and task.commit is not None:
+                    from .native_ack import schedule_retirement
+                    schedule_retirement(w, native_acks)
                 if task.error is not None:
                     failed(durable_error(task.error, task.commit) if task.commit is not None else task.error)
                     return
@@ -567,7 +579,7 @@ class StateCommitter(QObject):
 
         try:
             view_owner = w.prep_controller.current_grid_owner(request.job_owner.track_id)
-            worker = _PrepCommitTask(repository, request, view_owner)
+            worker = _PrepCommitTask(repository, request, view_owner,native_acks=native_acks)
             if self.owner.stopping:
                 # An admitted source result still needs worker preparation while
                 # teardown joins it; never fall back to GUI row encoding.
@@ -591,10 +603,10 @@ class StateCommitter(QObject):
             raise
         return True
 
-    def submit_prepared_cache(self,patch,payload,committed,failed,*,current,publish_gui=True):
+    def submit_prepared_cache(self,patch,payload,committed,failed,*,current,publish_gui=True, native_acks=()):
         replacements,removals=patch.edits()
         return self._submit(replacements,removals,committed,failed,current=current,
-                            prepared_patch=patch,library_cache=payload,publish_gui=publish_gui)
+                            prepared_patch=patch,library_cache=payload,publish_gui=publish_gui,native_acks=native_acks)
 
     @property
     def direct_active(self):return self._direct_owner is not None
@@ -604,14 +616,14 @@ class StateCommitter(QObject):
         if token is None or self.direct_active:return
         self._save_token=None;self.window.tag_controller.release_state_commit(token)
 
-    def save_verified(self,changes,library,service,*,preserve_prep=False):
-        return self._save_checkpoint(changes, (library, service), preserve_prep=preserve_prep)
+    def save_verified(self,changes,library,service,*,preserve_prep=False, native_acks=()):
+        return self._save_checkpoint(changes, (library, service), preserve_prep=preserve_prep,native_acks=native_acks)
 
-    def save_preserving_prep(self, changes):
+    def save_preserving_prep(self, changes, *, native_acks=()):
         """Quit checkpoint saves unrelated curation without replacing prep."""
-        return self._save_checkpoint(changes, None, preserve_prep=True)
+        return self._save_checkpoint(changes, None, preserve_prep=True,native_acks=native_acks)
 
-    def _save_checkpoint(self, changes, verified, *, preserve_prep=False):
+    def _save_checkpoint(self, changes, verified, *, preserve_prep=False, native_acks=()):
         """Join a checkpoint and optional verified cache before model publication.
 
         A canonical continuation may borrow only its own explicitly identified
@@ -637,7 +649,7 @@ class StateCommitter(QObject):
         try:
             patch=repository.capture_save_revision()
             worker=_SaveTask(repository,patch,deepcopy(changes),verified,ready,
-                preserve_prep=preserve_prep)
+                preserve_prep=preserve_prep,native_acks=native_acks)
             w._oneshots=getattr(w,'_oneshots',[]);w._oneshots.append(worker)
             owner.start(worker)
             with self.synchronous_priority():owner.drain()
@@ -745,7 +757,7 @@ class StateCommitter(QObject):
             reject(exc);return False
 
     def _submit(self,replacements,removals,committed,failed,*,publish_gui=True,current=None,expected_queues=None,
-                prepared_patch=None,library_cache=None,verified=None,prepare=None):
+                prepared_patch=None,library_cache=None,verified=None,prepare=None, native_acks=()):
         w=self.window
         if self._active or getattr(w,'_state_publication',False):return False
         if library_cache is not None and self.owner.stopping:return False
@@ -811,6 +823,9 @@ class StateCommitter(QObject):
                 # continuation; the separate source token stays owned until it
                 # returns, so no other domain can interleave a native write.
                 w._state_publication=False
+                if native_acks and not isinstance(result, Exception):
+                    from .native_ack import schedule_retirement
+                    schedule_retirement(w, native_acks)
                 if isinstance(result,Exception):failed(result)
                 elif w._state_repository is not repository or not repository.current_commit(result):
                     attention=StatePublicationChangedError('Details were saved; the canonical owner changed before publication')
@@ -855,7 +870,7 @@ class StateCommitter(QObject):
             if verified is not None:
                 owner=TaskOwner(self);worker=_CommitTask(repository,patch,expected_queues,library_cache,
                                                         verified=verified,ready=ready,
-                                                        prepare_prep=prepare_prep,prep_capture=prep_capture)
+                                                        prepare_prep=prepare_prep,prep_capture=prep_capture,native_acks=native_acks)
                 w._oneshots=getattr(w,'_oneshots',[]);w._oneshots.append(worker)
                 owner.start(worker,lambda task:complete(task.result,task.publication,task.publication_error))
                 try:owner.drain()
@@ -864,10 +879,10 @@ class StateCommitter(QObject):
                     owner.deleteLater()
                 return True
             try:
-                result=_checked_commit(repository,patch,expected_queues,library_cache)
+                result=_checked_commit(repository,patch,expected_queues,library_cache,native_acks=native_acks)
             except Exception as exc:result=exc
             complete(result);return True
         worker=_CommitTask(repository,patch,expected_queues,library_cache,verified=verified,ready=ready,
-                           prepare_prep=prepare_prep,prep_capture=prep_capture,prepare=prepare)
+                           prepare_prep=prepare_prep,prep_capture=prep_capture,prepare=prepare,native_acks=native_acks)
         self.owner.start(worker,lambda task:complete(task.result,task.publication,task.publication_error))
         return True

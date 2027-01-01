@@ -27,6 +27,8 @@ class CopiedAnalysedSave(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        from tests.support.native_retention import validated_field_markers
+        self.markers = validated_field_markers(self)
         self.case = fixture.CompleteSaveController()
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
@@ -115,6 +117,21 @@ class CopiedAnalysedSave(unittest.TestCase):
                     files={path: path.read_bytes() for path in
                         (self.audio, *self.companions, self.database.with_name('masterPlaylists6.xml'))})
 
+    def verify_retirement(self, requests):
+        from soundbox.native_ack import pending_acks
+        from soundbox.rekordbox_metadata_store import retire_native_ack
+
+        # The lightweight host has no MainWindow retirement dispatcher.
+        repository = self.w._state_repository
+        tickets = pending_acks(repository)
+        self.assertCountEqual([(t.domain, t.operation_id) for t in tickets],
+                              [('metadata', r['operation_id']) for r in requests])
+        for ticket in tickets:
+            retire_native_ack(repository, ticket)
+        self.assertFalse(pending_acks(repository))
+        for name in ('baseline.db', 'edit-results/*'):
+            self.assertFalse(list(repository.area.root.rglob(name)))
+
     def test_default_prepared_selection_causal_off_on_reaches_durable_ack_and_exact_retirement(self):
         before = self.raw()
         controls = self.untouched()
@@ -152,10 +169,10 @@ class CopiedAnalysedSave(unittest.TestCase):
         self.assertEqual(saved[KEY], [])
         self.assertEqual(saved[ACKS], [])
         self.assertEqual(self.w.lib.tracks_by_id['1'].source_metadata_raw['HotCueAutoLoad'], 'ON')
-        store = self.tags.make_metadata_profile_store(self.w.lib, 'hot_cue_auto_load', profile=analysed.PROFILE)
         for request in applied:
-            marker = json.loads(store._receipt_path(request['operation_id']).read_bytes())
+            marker = self.markers[request['operation_id']]
             self.assertEqual((marker['format'], marker['profile']), (native.ACK_FORMAT_V2, analysed.PROFILE))
+        self.verify_retirement(applied)
 
     def test_default_genuine_on_noop_keeps_lowercase_and_writes_no_native_sql(self):
         before = self.raw()
@@ -278,9 +295,9 @@ class CopiedAnalysedSave(unittest.TestCase):
             self.wait(self.case.done)
         self.assertEqual(self.counter(), 42)
         self.assertEqual(self.raw()['HotCueAutoLoad'], '')
-        store = self.tags.make_metadata_profile_store(self.w.lib, 'hot_cue_auto_load', profile=analysed.PROFILE)
-        marker = json.loads(store._receipt_path(request['operation_id']).read_bytes())
+        marker = self.markers[request['operation_id']]
         self.assertEqual(marker['format'], native.ACK_FORMAT_V2)
+        self.verify_retirement([request])
 
     def test_verification_loss_after_frozen_capture_fences_default_factory_and_sql(self):
         with mock.patch.object(self.controller, 'schedule'):

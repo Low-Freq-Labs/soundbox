@@ -15,6 +15,7 @@ from soundbox import rekordbox_ordinary_scalar as ordinary
 from soundbox import rekordbox_ordinary_related as ordinary_related
 from soundbox import rekordbox_ordinary_text as ordinary_text
 from soundbox.rekordbox_write import RecoveryRequired, WriteProofError, assert_rekordbox_closed, _digest
+from soundbox.native_ack import NativeAck
 from soundbox.state_repository import StateChangedError, VerificationChanged
 
 FORMAT = 'soundbox-native-metadata-save-job-v1'
@@ -549,7 +550,8 @@ class MetadataSaveController:
                 from .metadata_controller import _validate_queue
                 _validate_queue(queue)
                 ledger = w.settings.get(ACKS, [])
-                if result['retirement'] is not None:
+                ticket = result['retirement'] if isinstance(result['retirement'], NativeAck) else None
+                if result['retirement'] is not None and ticket is None:
                     native.validate_retirement(result['retirement'])
                     if len(ledger) >= 256:raise WriteProofError('Metadata receipt retirement queue is full')
                     ledger = [*ledger, dict(entry=result['retirement'], error='')]
@@ -583,7 +585,7 @@ class MetadataSaveController:
                     else:w._publish_metadata_library(result['library'], (job['local_id'],),
                             projected_bindings_owner=bindings_owner, projected_scope=(job['source'], job['library_id']))
             c._commit_background_state(dict(settings=prior,titles=prior_titles,overrides=prior_artists), replacements, removals=removals,
-                committed=committed, verified_library=result['library'],
+                committed=committed, verified_library=result['library'], native_acks=(ticket,) if ticket else (),
                 failed=lambda: c.fail(job, 'Native metadata saved; canonical acknowledgement needs storage attention'),
                 message='Native metadata saved; complete acknowledgement needs storage attention')
         if not c.tags._run_source_job('metadata', work, completed):c.timer.start(2000)

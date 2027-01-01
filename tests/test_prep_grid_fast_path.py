@@ -1096,6 +1096,13 @@ class PrepGridFastPath(unittest.TestCase):
         restored_repository = StateRepository(restored / 'library.json')
         restored_repository.save({'settings': {prep_edits.KEY: [self.jobs[1]],
             'theme_accent': '#1234ab', 'rekordbox_db_path': str(self.source)}})
+        with self.assertRaisesRegex(ValueError, 'pending native edits'):
+            backup.restore_backup(old_repository.path.parent, restored)
+        self.assertEqual(read_state(old_repository.path)['settings'][prep_edits.KEY], self.jobs)
+        # Simulate an independent completed head, then preserve its exact remaining queue.
+        other = StateRepository(old_repository.path)
+        other.load()
+        other.save({'settings': {prep_edits.KEY: [self.jobs[1]]}})
         backup.restore_backup(old_repository.path.parent, restored)
         self.window._load_state()
         self.repository = self.window._state_repository

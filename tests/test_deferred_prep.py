@@ -97,6 +97,31 @@ class DurablePrep(unittest.TestCase):
         patch=mock.patch('desktop.prep_controller.validate_track_path');patch.start();self.addCleanup(patch.stop)
         self.addCleanup(self.close)
 
+    def enable_native_repository(self):
+        """Use canonical admission and ACK only for the real encrypted stores."""
+        from soundbox.native_ack import pending_acks
+        from soundbox.native_edit_ack import retire_native_ack
+        from soundbox.state_repository import StateRepository
+
+        window = self.window
+        repository = StateRepository(self.native.shared.data_root / 'library.json')
+        repository.save({'settings': deepcopy(window.settings)})
+        window._state_repository = repository
+        self.native.shared._tag_intent_owner = window
+        save_fixture = window._save_state
+
+        def save(*, native_acks=()):
+            if not save_fixture():
+                return False
+            repository.save({'settings': deepcopy(window.settings)}, native_acks=native_acks)
+            for ticket in native_acks:
+                self.assertIn(ticket, pending_acks(repository))
+                retire_native_ack(repository, ticket)
+                self.assertNotIn(ticket, pending_acks(repository))
+            return True
+
+        window._save_state = save
+
     def close(self):
         if self.gate:self.gate.set()
         self.controller.stop();self.native.shared.shutdown();self.window.close();self.window.deleteLater();self.app.processEvents()
@@ -417,7 +442,7 @@ class DurablePrep(unittest.TestCase):
             self.controller._stores(lib,track)
         self.assertFalse(self.controller._cue_stores)
 
-    def test_real_cached_cue_store_retains_fresh_guards_and_counter_bound_backup_reuse(self):
+    def test_real_cached_cue_store_retains_fresh_guards_and_separate_unacknowledged_captures(self):
         from test_rekordbox_cue_store import PilotCueTransactions
         from soundbox import rekordbox_cue_store as cues
         from soundbox.rekordbox_cues import CueEdit
@@ -428,7 +453,8 @@ class DurablePrep(unittest.TestCase):
                           location_uri='file:///synthetic/audio')
             self.native.shared._cue_store_factory=mock.Mock(
                 side_effect=lambda *_:cues.PilotCueStore(fixture.authority,fixture.root/'cached-recovery'))
-            with mock.patch.object(cues,'encrypted_backup',wraps=cues.encrypted_backup) as backup:
+            from soundbox import native_baseline
+            with mock.patch.object(native_baseline, 'encrypted_backup', wraps=native_baseline.encrypted_backup) as backup:
                 first=None
                 for slot in range(2):
                     store=self.controller._stores(lib,track)[1]
@@ -436,7 +462,8 @@ class DurablePrep(unittest.TestCase):
                     self.assertIs(store,first)
                     snapshot=store.snapshot()
                     store.apply(CueEdit('2','track-two',snapshot.revision,'hot',slot,'add',5000+slot*5000))
-                self.assertEqual(backup.call_count,1)
+                self.assertEqual(backup.call_count, 2)
+                self.assertEqual(len(list((first.root / 'baselines').glob('*/baseline.db'))), 2)
                 self.assertEqual(len(first.snapshot().cues),2)
             with mock.patch.object(cues,'_closed',side_effect=WriteProofError('native owner opened')), \
                     mock.patch.object(first,'_connect') as connection, \

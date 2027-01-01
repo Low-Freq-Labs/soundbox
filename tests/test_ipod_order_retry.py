@@ -425,6 +425,14 @@ class ActualDualOrderSave(unittest.TestCase):
         self.assertEqual(len(self.order), 2)
         self.assertTrue(self.pages._playlist_order_ready())
 
+    def _assert_durable_acknowledgement(self):
+        from desktop.ipod_order_intentions import KEY
+        from soundbox.state_repository import read_state
+        # An idle device can still have a local state publication in flight.
+        self.case.until(lambda: not self.host._state_committer.pending)
+        with self.host._state_repository.area.lock:
+            self.assertEqual(read_state(self.host._data_file)['settings'].get(KEY, {}), {})
+
     def test_two_save_clicks_while_first_writer_is_held_publish_once_without_stale_error(self):
         from threading import Event
         from soundbox import dual_ipod
@@ -473,7 +481,7 @@ class ActualDualOrderSave(unittest.TestCase):
         wanted = [manifest['playlists'][key]['native_device_name'] for key in self.order]
         observed = [row['Title'] for row in read_ipod(self.device)['mhlp'] if row['Title'] in wanted]
         self.assertEqual(observed, wanted)
-        self.assertEqual(read_state(self.host._data_file)['settings'].get(KEY, {}), {})
+        self._assert_durable_acknowledgement()
         self.assertNotIn('playlist selection changed', self.target.status_label.text())
 
     def test_newer_different_intention_survives_older_save_then_uses_fresh_baseline(self):
@@ -532,7 +540,7 @@ class ActualDualOrderSave(unittest.TestCase):
         self.assertEqual(commits[1].generation, commits[0].generation + 1)
         self.assertTrue(all(not plan.stock.copies and not plan.media_copies for plan in commits))
         self.assertEqual(tuple(load_composite(self.device)['playlist_order']), self.original)
-        self.assertEqual(read_state(self.host._data_file)['settings'].get(KEY, {}), {})
+        self._assert_durable_acknowledgement()
 
     def test_stale_manifest_guard_keeps_durable_order_and_fresh_save_retries_without_audio(self):
         from copy import deepcopy
@@ -575,8 +583,7 @@ class ActualDualOrderSave(unittest.TestCase):
         self.assertFalse(plan.stock.copies)
         self.assertFalse(plan.media_copies)
         self.assertEqual(tuple(load_composite(self.device)['playlist_order']), self.order)
-        with self.host._state_repository.area.lock:
-            self.assertEqual(read_state(self.host._data_file)['settings'].get(KEY, {}), {})
+        self._assert_durable_acknowledgement()
 
     def test_changed_native_capture_before_commit_cannot_ack_a_newer_order(self):
         from pathlib import Path
@@ -656,4 +663,4 @@ class ActualDualOrderSave(unittest.TestCase):
                 and not self.host.settings.get(KEY))
         self.assertEqual(len(commits), 2)
         self.assertEqual(tuple(load_composite(self.device)['playlist_order']), self.original)
-        self.assertEqual(read_state(self.host._data_file)['settings'].get(KEY, {}), {})
+        self._assert_durable_acknowledgement()

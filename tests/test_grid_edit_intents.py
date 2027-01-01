@@ -319,6 +319,12 @@ class DurableGridWitnesses(unittest.TestCase):
         selected = self.root / 'selected'
         selected.mkdir()
         (selected / 'library.json').write_text(json.dumps({'settings': {prep_edits.KEY: [self.job]}}))
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, 'pending native edits'):
+            backup.restore_backup(self.repository.path.parent, selected)
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue(self.current(witness))
+        (selected / 'library.json').write_text(json.dumps({'settings': {prep_edits.KEY: [self.job, self.other]}}))
         backup.restore_backup(self.repository.path.parent, selected)
         before = self.snapshot()
         self.assertFalse(self.current(witness))

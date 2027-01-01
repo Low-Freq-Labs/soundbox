@@ -9,6 +9,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from tests.support.native_retention import unreadable_evidence
 from unittest import mock
 
 from test_playlist_transaction import fixture
@@ -29,6 +30,13 @@ class SourcePlaylists(unittest.TestCase):
         self.recovery=self.root/'shared';self.writer=store.PlaylistStore(self.authority,self.recovery)
         for name,value in (('_closed',None),('_installed_version',NATIVE_VERSION)):
             patch=mock.patch.object(cues,name,return_value=value);patch.start();self.addCleanup(patch.stop)
+
+    def test_unreadable_journal_blocks_recovery(self):
+        writer = self.writer
+
+        with unreadable_evidence(writer.journal):
+            with self.assertRaisesRegex(OSError, 'unreadable recovery evidence'):
+                writer._recover_locked()
 
     def request(self,op,**kwargs):
         return store.request_for(self.writer.snapshot(),op,**kwargs)
@@ -342,19 +350,94 @@ class SourcePlaylists(unittest.TestCase):
         self.writer.apply(self.request('append',identity='1000',tracks=[two]))
         self.assertGreater(int(codec._target(self.writer.xml.read_bytes(),'1000')[0]['Timestamp']),0)
 
-    def test_committed_retirement_is_bounded_and_old_receipt_replay_keeps_latest_pair(self):
-        first=self.request('create',name='First');self.writer.apply(first)
-        second=self.request('create',name='Second');self.writer.apply(second)
-        one=self.recovery/('playlist-'+first['operation_id']);two=self.recovery/('playlist-'+second['operation_id'])
-        self.assertFalse((one/'before.db').exists());self.assertTrue((one/'retired.json').exists())
-        self.assertTrue((one/'before.xml').exists());self.assertTrue((one/'result.json').exists())
-        self.assertTrue((two/'before.db').exists());self.assertTrue((two/'after.db').exists())
-        self.writer.apply(first)
-        self.assertTrue((two/'before.db').exists());self.assertTrue((two/'after.db').exists())
-        pointer=json.loads((self.recovery/'playlist-latest.json').read_bytes())
-        self.assertEqual(pointer['current']['archive'],two.name)
+    def test_each_durable_playlist_ack_retires_its_own_pair_and_refuses_replay(self):
+        from soundbox.native_ack import pending_acks
+        from soundbox.state_repository import StateRepository
+        from soundbox.rekordbox_analysis_store import shared_root
+        data = self.root / 'data'
+        data.mkdir()
+        source = str(self.database)
+        library = self.authority.library_id
+        self.recovery = shared_root(data, source, library)
+        self.writer = store.PlaylistStore(self.authority, self.recovery)
+        repo = StateRepository(data / 'library.json')
+        repo.load()
+        legacy = self.recovery / 'playlist-latest.json'
+        legacy.write_bytes(b'{"retiring":"preserved"}')
+        key = 'rekordbox_playlist_edits'
+        for name in ('First', 'Second'):
+            request = self.request('create', name=name)
+            row = dict(source=source, library_id=library, request=request)
+            repo.save({'settings': {key: [row]}})
+            self.writer.apply(request)
+            ack = self.writer.acknowledgement(request)
+            self.assertIsNotNone(ack)
+            self.assertEqual(self.writer.acknowledgement(request), ack)
+            archive = self.recovery / ('playlist-' + request['operation_id'])
+            self.assertTrue(all((archive / filename).exists() for filename in store.PAYLOADS))
+            current = self.database.read_bytes(), self.writer.xml.read_bytes()
+            self.writer.apply(request)
+            self.assertEqual(pending_acks(repo), ())
+            repo.save({'settings': {key: []}}, native_acks=(ack,))
+            repo = StateRepository(repo.path)
+            repo.load()
+            self.assertEqual(pending_acks(repo), (ack,))
+            store.retire_native_ack(repo, ack)
+            self.assertEqual(pending_acks(repo), ())
+            self.assertFalse(archive.exists())
+            with self.assertRaisesRegex(RecoveryRequired, 'durable queue'):
+                self.writer.apply(request)
+            self.assertEqual(current, (self.database.read_bytes(), self.writer.xml.read_bytes()))
+            self.assertEqual(legacy.read_bytes(), b'{"retiring":"preserved"}')
 
-    def test_desktop_legacy_permission_preserves_scope_but_rotates_new_database_pairs(self):
+    def test_import_membership_must_be_the_unique_durable_head_before_ack(self):
+        from soundbox.state_repository import StateRepository
+        from soundbox.rekordbox_analysis_store import shared_root
+        data = self.root / 'data'
+        data.mkdir()
+        source = str(self.database)
+        library = self.authority.library_id
+        self.recovery = shared_root(data, source, library)
+        self.writer = store.PlaylistStore(self.authority, self.recovery)
+        repo = StateRepository(data / 'library.json')
+        repo.load()
+        track = SimpleNamespace(track_id='track', source_uuid='uuid')
+        request = self.request('append', identity='1000', tracks=[track])
+        job = dict(source=source, library_id=library, membership=request)
+        other = dict(source=source, library_id=library, request=request)
+        repo.save({'settings': {'shared_import_jobs': [job], 'rekordbox_playlist_edits': [other]}})
+        before = self.inspect()
+        with self.assertRaisesRegex(RecoveryRequired, 'durable queue'):
+            self.writer.apply(request)
+        self.assertEqual(before, self.inspect())
+        repo.save({'settings': {'shared_import_jobs': [job]}})
+        archive = self.recovery / ('playlist-' + request['operation_id'])
+        marker = archive.with_name(archive.name + '.retiring')
+        marker.write_bytes(b'interrupted')
+        with self.subTest('missing folder with retirement in progress'):
+            with self.assertRaises(RecoveryRequired):
+                self.writer.acknowledgement(request, cancelled=True)
+        self.assertEqual(marker.read_bytes(), b'interrupted')
+        marker.unlink()
+        self.writer.apply(request)
+        result = archive / 'result.json'
+        original = result.read_bytes()
+        committed = self.inspect()
+        for outcome in ('rolled-back', 'not-started'):
+            result.write_bytes(store._json(dict(json.loads(original), outcome=outcome)))
+            for action in ('cancelled', 'renewed'):
+                with self.subTest(outcome=outcome, action=action):
+                    with self.assertRaises(RecoveryRequired):
+                        self.writer.acknowledgement(request, **{action: True})
+        self.assertEqual(self.inspect(), committed)
+        result.write_bytes(original)
+        ticket = self.writer.acknowledgement(request)
+        self.assertEqual(self.writer.acknowledgement(request, cancelled=True), ticket)
+        repo.save({'settings': {'shared_import_jobs': []}}, native_acks=(ticket,))
+        store.retire_native_ack(repo, ticket)
+        self.assertFalse((self.recovery / ('playlist-' + request['operation_id'])).exists())
+
+    def test_legacy_permission_never_authorizes_cleanup_without_ack(self):
         from dataclasses import asdict
         path=self.root/'rekordbox-playlist-authority.json'
         raw=json.dumps({**asdict(self.authority),'retain_full_backups':True})
@@ -364,8 +447,8 @@ class SourcePlaylists(unittest.TestCase):
         self.writer=store.PlaylistStore(authority,self.recovery)
         for name in ('First','Second','Third'):
             self.writer.apply(self.request('create',name=name))
-        self.assertEqual(len(list(self.recovery.glob('playlist-*/before.db'))),1)
-        self.assertEqual(len(list(self.recovery.glob('playlist-*/after.db'))),1)
+        self.assertEqual(len(list(self.recovery.glob('playlist-*/before.db'))),3)
+        self.assertEqual(len(list(self.recovery.glob('playlist-*/after.db'))),3)
         self.assertEqual(len(list(self.recovery.glob('playlist-*/result.json'))),3)
         self.assertEqual(path.read_text(),raw)
 
@@ -376,6 +459,130 @@ class SourcePlaylists(unittest.TestCase):
         self.writer.apply(self.request('create',name='Ordinary'))
         archive=self.recovery/('playlist-'+first['operation_id'])
         self.assertTrue((archive/'before.db').exists());self.assertTrue((archive/'after.db').exists())
+
+    def test_archive_marker_loss_blocks_playlist_mutation(self):
+        request = self.request('rename', identity='1000', name='Changed')
+        archive = self.recovery / ('playlist-' + request['operation_id'])
+        before = self.inspect()
+        xml = self.writer.xml.read_bytes()
+
+        def displace(phase):
+            if phase == 'archive-prepared':
+                (archive / '.sealed').rename(self.root / 'saved-marker')
+
+        with mock.patch.object(store, '_fault', side_effect=displace):
+            with self.assertRaises(RecoveryRequired):
+                self.writer.apply(request)
+        self.assertEqual(self.inspect(), before)
+        self.assertEqual(self.writer.xml.read_bytes(), xml)
+        self.assertFalse(self.writer.journal.exists())
+        self.assertFalse((archive / 'result.json').exists())
+
+    def _renew_after_drift(self, *, started):
+        request = self.request('rename', identity='1000', name='Wanted')
+
+        def external_edit():
+            conn = _connect(self.database)
+            try:
+                conn.execute("UPDATE djmdPlaylist SET Name='External' WHERE ID='1000'")
+            finally:
+                conn.close()
+
+        def interrupt(phase):
+            if not started and phase == 'archive-prepared':
+                external_edit()
+            if started and phase == 'xml-published':
+                raise RuntimeError('interrupt')
+
+        with mock.patch.object(store, '_fault', side_effect=interrupt):
+            with self.assertRaisesRegex(RuntimeError if started else ConflictError,
+                                        'interrupt' if started else 'selection changed'):
+                self.writer.apply(request)
+        if started:
+            self.assertEqual(self.writer.recover(), 'rolled-back')
+            external_edit()
+        before = self.inspect()
+        retry = self.writer.prepare_retry(request)
+        self.assertNotEqual(request['operation_id'], retry['operation_id'])
+        self.assertIsNotNone(self.writer.acknowledgement(request, renewed=True))
+        self.assertEqual(self.inspect(), before)
+
+    def test_rollback_seal_survives_interruption_before_journal_removal(self):
+        request = self.request('rename', identity='1000', name='Interrupted')
+
+        def interrupt(phase):
+            if phase == 'xml-published':
+                raise RuntimeError('interrupt')
+
+        with mock.patch.object(store, '_fault', side_effect=interrupt):
+            with self.assertRaisesRegex(RuntimeError, 'interrupt'):
+                self.writer.apply(request)
+        unlink = Path.unlink
+
+        def fail_journal(path, *args, **kwargs):
+            if path == self.writer.journal:
+                raise OSError('journal retained')
+            return unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'unlink', fail_journal):
+            with self.assertRaisesRegex(OSError, 'journal retained'):
+                self.writer.recover()
+        archive = self.recovery / ('playlist-' + request['operation_id'])
+        proof = store.native_retirement.read_seal(archive)
+        result = archive / 'result.json'
+        inode = result.stat().st_ino
+        reopened = store.PlaylistStore(self.authority, self.recovery)
+        self.assertEqual(reopened.recover(), 'rolled-back')
+        self.assertEqual(result.stat().st_ino, inode)
+        self.assertEqual(reopened.acknowledgement(request, renewed=True).archive_seal, proof)
+
+    def test_renew_after_drift_before_first_sql(self):
+        self._renew_after_drift(started=False)
+
+    def test_renew_after_drift_following_rollback(self):
+        self._renew_after_drift(started=True)
+
+    def test_rolled_back_playlist_pair_waits_for_durable_replacement(self):
+        from soundbox.native_ack import pending_acks
+        from soundbox.state_repository import StateRepository
+        from soundbox.rekordbox_analysis_store import shared_root
+        data = self.root / 'data'
+        data.mkdir()
+        source = str(self.database)
+        library = self.authority.library_id
+        self.recovery = shared_root(data, source, library)
+        self.writer = store.PlaylistStore(self.authority, self.recovery)
+        repo = StateRepository(data / 'library.json')
+        repo.load()
+        request = self.request('rename', identity='1000', name='Renewed')
+        row = dict(source=source, library_id=library, request=request)
+        key = 'rekordbox_playlist_edits'
+        repo.save({'settings': {key: [row]}})
+
+        def stop(phase):
+            if phase == 'xml-published':
+                raise RuntimeError('rollback')
+
+        with mock.patch.object(store, '_fault', side_effect=stop):
+            with self.assertRaisesRegex(RuntimeError, 'rollback'):
+                self.writer.apply(request)
+        retry = self.writer.prepare_retry(request)
+        self.assertNotEqual(retry['operation_id'], request['operation_id'])
+        with unreadable_evidence(self.writer.journal):
+            with self.assertRaisesRegex(OSError, 'unreadable recovery evidence'):
+                self.writer.acknowledgement(request, renewed=True)
+        ticket = self.writer.acknowledgement(request, renewed=True)
+        archive = self.writer.root / ('playlist-' + request['operation_id'])
+        self.assertTrue((archive / 'before.db').is_file())
+        self.assertEqual(pending_acks(repo), ())
+        repo.save({'settings': {key: [dict(row, request=retry)]}}, native_acks=(ticket,))
+        repo = StateRepository(repo.path)
+        repo.load()
+        store.retire_native_ack(repo, ticket)
+        self.assertFalse(archive.exists())
+        self.assertEqual(pending_acks(repo), ())
+        self.writer.apply(retry)
+        self.assertEqual(self.writer.prepare_retry(retry), retry)
 
     def test_explicit_retry_forks_rolled_back_intent_but_replays_committed_intent_unchanged(self):
         request=self.request('rename',identity='1000',name='New')

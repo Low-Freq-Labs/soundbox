@@ -14,13 +14,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 from typing import Iterator
 from uuid import uuid4
 
+from .native_retirement import _present, require_not_retiring
+from .native_edit_ack import completion_path, current_receipt, publish_completion, require_intent
+from .native_baseline import capture_baseline, check_record_size, verify_baseline
 from .rekordbox_write import (
-    ConflictError, RecoveryRequired, WriteProofError, assert_rekordbox_closed, encrypted_backup,
+    ConflictError, RecoveryRequired, WriteProofError, assert_rekordbox_closed,
     _LINK_COLUMNS, _digest, _guard_grid_recovery, _identity, _json,
     _owned_inactive_journal, _inactive_journal_proof, _quote, _regular,
 )
@@ -123,9 +125,10 @@ def _fault(_phase: str) -> None:
 
 
 class LiveTagStore:
-    def __init__(self, authority: TagWriteAuthority, recovery_root: Path):
+    def __init__(self, authority: TagWriteAuthority, recovery_root: Path, *, repository=None):
         self.authority = authority
         self.database = Path(authority.database)
+        self.repository = repository
         self.root = Path(recovery_root).absolute()
         if self.root != self.root.resolve():
             raise WriteProofError('Tag recovery must not follow symlinks')
@@ -137,31 +140,6 @@ class LiveTagStore:
             raise WriteProofError('Tag recovery directory must be private')
         self.journal = self.root / 'transaction.json'
         self._source_ownership: NativeSourceOwnership | None = None
-        self._backed_up = False
-        self._last_counter: int | None = None
-        self._baseline_proof = None
-        self._baseline_sha = ""
-
-    def _backup_identity(self):
-        return tuple((p.stat().st_dev, p.stat().st_ino, p.stat().st_size,
-                      p.stat().st_mtime_ns, p.stat().st_ctime_ns)
-                     for p in (self.root / 'baseline.db', self.root / 'baseline.json'))
-
-    def _verify_backup(self, expected_sha: str) -> None:
-        try:
-            before = self._backup_identity()
-            if before == self._baseline_proof and expected_sha == self._baseline_sha:
-                return
-            record = json.loads((self.root / 'baseline.json').read_bytes())
-            if (record.get('source') != str(self.database)
-                    or record.get('library_id') != self.authority.library_id
-                    or record.get('sha256') != expected_sha
-                    or _file_sha(self.root / 'baseline.db') != expected_sha
-                    or before != self._backup_identity()):
-                raise RecoveryRequired('Tag backup does not verify; evidence preserved')
-            self._baseline_proof, self._baseline_sha = before, expected_sha
-        except (OSError, ValueError, KeyError) as exc:
-            raise RecoveryRequired('Tag backup is missing or damaged; evidence preserved') from exc
 
     def _validate_delta(self, record, request):
         changes = record['changes']
@@ -241,7 +219,8 @@ class LiveTagStore:
                     or record.get('operation_id') != restored.operation_id)):
                 raise RecoveryRequired('Tag recovery operation identity changed')
             self._validate_delta(record, restored)
-            if pending:self._verify_backup(record['baseline_sha256'])
+            if pending:
+                verify_baseline(self.root, record)
             return record
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise RecoveryRequired('Tag recovery record is damaged; evidence preserved') from exc
@@ -259,11 +238,11 @@ class LiveTagStore:
             raise WriteProofError('Source database is not owned by the current user')
         for suffix in ('-wal', '-shm', '-journal'):
             p = self.database.with_name(self.database.name + suffix)
-            if p.exists() or p.is_symlink():
+            if _present(p):
                 _regular(p)
-        for name in ('baseline.db', 'baseline.json', 'transaction.json', 'last-result.json'):
+        for name in ('baseline.db', 'baseline.json', 'transaction.json', 'last-result.json', 'current-result.json'):
             p = self.root / name
-            if p.exists() or p.is_symlink():
+            if _present(p):
                 _regular(p)
         if self.root.is_symlink() or self.root != self.root.resolve():
             raise WriteProofError('Recovery directory changed')
@@ -271,7 +250,7 @@ class LiveTagStore:
         if not native_versions_compatible(a.application_version, _installed_version()):
             raise WriteProofError('This rekordbox version has not passed tag-write acceptance')
         _assert_closed()
-        if self.journal.exists():
+        if _present(self.journal):
             self._record()  # validate evidence before SQLite may recover a hot journal
 
     @contextmanager
@@ -300,7 +279,7 @@ class LiveTagStore:
         from sqlcipher3 import dbapi2 as sqlcipher
         self._guard()
         hot = self.database.with_name('master.db-journal')
-        if (hot.exists() and not self.journal.exists()
+        if (_present(hot) and not _present(self.journal)
                 and not _owned_inactive_journal(self.database, self.root, self.authority.library_id)):
             raise RecoveryRequired('An unowned SQLite journal needs rekordbox recovery first')
         conn = sqlcipher.connect(f'{self.database.as_uri()}?mode=rw', uri=True,
@@ -326,49 +305,15 @@ class LiveTagStore:
     def check_ready(self) -> None:
         """Called off the GUI thread before exposing writable checkboxes."""
         with self._lock():
-            if self.journal.exists():
+            if _present(self.journal):
                 conn = self._connect()
                 try:
                     self._recover(conn)
                 finally:
                     conn.close()
-            elif (self.database.with_name('master.db-journal').exists()
+            elif (_present(self.database.with_name('master.db-journal'))
                   and not _owned_inactive_journal(self.database, self.root, self.authority.library_id)):
                 raise RecoveryRequired('Open rekordbox to recover its interrupted database first')
-
-    def _backup(self, counter: int) -> None:
-        if self._backed_up and counter == self._last_counter:
-            try:
-                self._verify_backup(self._baseline_sha)
-                return
-            except RecoveryRequired:
-                # No transaction is pending here. A new verified snapshot of
-                # the current source safely replaces an unavailable old backup.
-                self._backed_up = False
-        self._guard()
-        standalone_digest: list[str] = []
-        with encrypted_backup(self.database, standalone_digest=standalone_digest) as source:
-            temp = self.root / 'baseline-new.db'
-            if temp.exists() or temp.is_symlink():
-                raise RecoveryRequired('An unfinished baseline publication is preserved')
-            with source.open('rb') as src, temp.open('xb') as dst:
-                os.chmod(temp, 0o600)
-                shutil.copyfileobj(src, dst, 1024 * 1024)
-                dst.flush()
-                os.fsync(dst.fileno())
-            sha = standalone_digest[0] if standalone_digest else _file_sha(source)
-            if _file_sha(temp) != sha:
-                raise WriteProofError('The encrypted rekordbox backup did not verify')
-            os.replace(temp, self.root / 'baseline.db')
-            sync_dir(self.root)
-            atomic_bytes(self.root / 'baseline.json', _json({
-                'format': _FORMAT, 'source': str(self.database),
-                'library_id': self.authority.library_id, 'sha256': sha,
-                'counter': counter,
-            }))
-            self._backed_up = True
-            self._last_counter = counter
-            self._baseline_proof, self._baseline_sha = self._backup_identity(), sha
 
     @staticmethod
     def _row(conn, table: str, pk: str, key: str):
@@ -484,7 +429,7 @@ class LiveTagStore:
                              (*[row[n] for n in names], c['key']))
 
     def _recover(self, conn) -> str | None:
-        if not self.journal.exists():
+        if not _present(self.journal):
             return None
         record = self._record()
         request = record['request']
@@ -504,11 +449,12 @@ class LiveTagStore:
         else:
             raise RecoveryRequired('Tag recovery found unexpected rows; evidence preserved')
         receipt={**record,'outcome':outcome,'inactive_sqlite_journal':_inactive_journal_proof(self.database)}
-        atomic_bytes(self.root / 'last-result.json', _json(receipt))
+        publish_completion(self.root, receipt)
+        atomic_bytes(self.root / 'current-result.json', _json(receipt))
         if outcome == 'committed' and request.get('operation_id'):
             # One desktop assignment can be outstanding. Keep its own bounded
             # receipt while cue/grid/playlist work rotates the common receipt.
-            atomic_bytes(self.root / 'tag-assignment-completed.json', _json(receipt))
+            atomic_bytes(self.root / 'current-assignment.json', _json(receipt))
         self.journal.unlink()
         sync_dir(self.root)
         return outcome
@@ -516,8 +462,9 @@ class LiveTagStore:
     def _replay(self, conn, request) -> int | None:
         if not request.operation_id:
             return None
-        path = self.root / 'tag-assignment-completed.json'
-        if not path.exists() and not path.is_symlink():
+        require_not_retiring(completion_path(self.root, request.operation_id).parent)
+        path = current_receipt(self.root, 'tag_assignment')
+        if not _present(path):
             return None
         metadata = _record_json(path)
         if (not isinstance(metadata, dict) or metadata.get('format') != _FORMAT
@@ -576,13 +523,18 @@ class LiveTagStore:
                     conn.rollback()
                     return 0
                 counter = changes[-1]['before']['int_1']
-                self._backup(counter)
+                self._guard()
+                require_intent(self.root, self.database, self.authority.library_id, 'tag_assignment',
+                               asdict(request), repository=self.repository)
                 record = {'format': _FORMAT, 'source': str(self.database),
                           'library_id': request.library_id, 'operation_id': request.operation_id or str(uuid4()),
                           'source_file_id': list(file_id),
-                          'baseline_sha256': self._baseline_sha,
                           'request': asdict(request),
                           'changes': changes}
+                check_record_size(record, 16 * 1024**2)
+                intent = asdict(request) if request.operation_id else None
+                record.update(capture_baseline(self.root, self.database, self.authority.library_id,
+                                               counter, _FORMAT, intent=intent))
                 payload=_json(record)
                 if len(payload)>16*1024**2:raise WriteProofError('Tag transaction exceeds its supported record bound')
                 atomic_bytes(self.journal, payload)
@@ -603,7 +555,6 @@ class LiveTagStore:
                 conn = self._connect()
                 if self._recover(conn) != 'committed':
                     raise RecoveryRequired('Tag commit could not be independently verified')
-                self._last_counter = changes[-1]['after']['int_1']
                 return len(changes) - 1
             except BaseException:
                 if conn is not None:

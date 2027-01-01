@@ -147,6 +147,11 @@ class StatePatches(unittest.TestCase):
         patch = self.patch()
         selected = self.root / 'selected'; selected.mkdir()
         (selected / 'library.json').write_text('{"title_overrides":{"song":"Restored"}}')
+        with self.assertRaisesRegex(ValueError, 'pending native edits'):
+            backup.restore_backup(self.repository.path.parent, selected)
+        current = read_state(self.repository.path)
+        current['title_overrides']['song'] = 'Restored'
+        StateRepository(selected / 'library.json').save(current)
         backup.restore_backup(self.repository.path.parent, selected)
         with self.assertRaises(StateChangedError):
             self.repository.commit_patch(patch)

@@ -17,6 +17,9 @@ from pathlib import Path
 import sqlite3
 from uuid import UUID, uuid4
 
+from .device_staging import exclusive_rename
+from .native_edit_ack import completion_folder, current_receipt, publish_completion, require_intent
+from .native_retirement import _identity as _payload_id, _present, require_unsealed
 from .rekordbox_cue_store import CueWriteAuthority, PilotCueStore, _encode_row
 from .rekordbox_grid import (
     AmbiguousGridEnd, GridEdit, GridSnapshot, decode_grid_edit, mp3_grid_target, plan_grid_edit, read_grid,
@@ -31,8 +34,9 @@ from .state_io import atomic_bytes, sync_dir
 from . import rekordbox_prep_read as prep_read
 
 _FORMAT = 'soundbox-native-grid-v1'
-_PAYLOADS = frozenset(('operation.json', 'before.DAT', 'before.EXT', 'after.DAT',
-                       'after.EXT', 'publish.DAT', 'publish.EXT'))
+_ARCHIVED = frozenset(('before.DAT', 'before.EXT', 'after.DAT', 'after.EXT'))
+_EVIDENCE = _ARCHIVED | {'operation.json'}
+_PAYLOADS = _EVIDENCE | {'publish.DAT', 'publish.EXT'}
 
 
 def _grid_endpoint(track, audio_path):
@@ -121,44 +125,7 @@ class _GridLease(PilotCueStore):
     """Share existing guarded SQL/backup ownership, without cue operations."""
     def __init__(self, authority, root, grid):
         self.grid = grid
-        self._grid_source_id = None
         super().__init__(authority, root)
-
-    def _guard(self):
-        super()._guard()
-        self._check_grid_source()
-
-    def _check_grid_source(self):
-        from .native_media import epoch
-        current_id = epoch(self.database.stat())
-        if current_id != self._grid_source_id:
-            self._last_counter = None
-            self._backup_proof = None
-            self._backup_sha = ''
-            self._grid_source_id = current_id
-
-    def _backup(self, counter):
-        # Recheck under BEGIN IMMEDIATE. An unrelated writer can leave
-        # the registry counter unchanged. A WAL can also hide new pages.
-        self._check_grid_source()
-        if self._last_counter == counter and not self._can_reuse_baseline():
-            self._last_counter = None
-        # Stat identity can reject a replacement, but cannot prove the bytes
-        # survived another writer lock. Recheck the receipt and digest on reuse.
-        self._backup_proof = None
-        super()._backup(counter)
-
-    def _can_reuse_baseline(self):
-        for suffix in ('-wal', '-journal'):
-            try:
-                _regular(self.database.with_name(self.database.name + suffix))
-            except FileNotFoundError:
-                continue
-            return False
-        try:
-            return self._backup_proof == self._baseline_identity()
-        except FileNotFoundError:
-            return False
 
     def _guard_other_recovery(self):
         # This domain retires its payloads under the shared writer lock.
@@ -178,13 +145,15 @@ class _GridLease(PilotCueStore):
 
 
 class PilotGridStore:
-    def __init__(self, authority: GridWriteAuthority, recovery_root: Path, *, audio_path: Path | None = None):
+    def __init__(self, authority: GridWriteAuthority, recovery_root: Path, *,
+                 audio_path: Path | None = None, repository=None):
+        self.repository = repository
         self.audio_path = audio_path
         self.authority = authority
         self.root = Path(recovery_root).absolute()
         self.payloads = self.root / 'grid-transaction'
         self.journal = self.root / 'transaction.json'
-        self.completed = self.root / 'grid-completed.json'
+        self.completed = self.root / 'current-grid.json'
         self.database = Path(authority.database)
         self.lease = _GridLease(authority, self.root, self)
         self._record_proof: tuple[bytes, str] | None = None
@@ -276,7 +245,7 @@ class PilotGridStore:
 
     def _copy_for_publish(self, role, raw, record):
         path = self.payloads / ('publish.' + role)
-        if path.exists() or path.is_symlink():
+        if _present(path):
             _regular(path)
             if _sha(path.read_bytes()) not in (record['files'][role][s] for s in ('before', 'after')):
                 raise RecoveryRequired('Unknown grid publication staging bytes')
@@ -306,7 +275,7 @@ class PilotGridStore:
             # staging path and its filesystem checks; never chmod the source.
             if mode == current.st_mode & 0o777 and mtime == current.st_mtime_ns:
                 staged = self.payloads / ('publish.' + role)
-                if staged.exists() or staged.is_symlink():
+                if _present(staged):
                     _regular(staged)
                     if _sha(staged.read_bytes()) not in (
                             record['files'][role][side] for side in ('before', 'after')):
@@ -363,11 +332,14 @@ class PilotGridStore:
                     target = mp3_grid_target(before)
                     if target is not None:
                         raise WriteProofError(f'Set {target / 100:.2f} BPM or double the grid before moving it')
-                self.lease._backup(counter['int_1'])
-                if self.payloads.exists() or self.payloads.is_symlink():
+                queue_id = require_intent(self.root, self.database, self.authority.library_id, 'grid',
+                                          asdict(edit), repository=self.repository)
+                if _present(self.payloads):
                     raise RecoveryRequired('Previous grid preparation is preserved')
+                intent = ['grid', queue_id, asdict(edit)] if queue_id else None
+                self.lease._backup(counter['int_1'], intent=intent)
                 self.payloads.mkdir(mode=0o700)
-                operation_id = str(uuid4())
+                operation_id = queue_id or str(uuid4())
                 atomic_bytes(self.payloads / 'operation.json', _json({'operation_id': operation_id}))
                 paths = self._paths(before.track)
                 after_track = candidate.changes[0].after if candidate.changes else before.track
@@ -376,7 +348,7 @@ class PilotGridStore:
                 record = {'format': _FORMAT, 'source': str(self.database),
                     'library_id': self.authority.library_id, 'track_id': edit.track_id,
                     'source_file_id': [info.st_dev, info.st_ino], 'operation_id': operation_id,
-                    'baseline_sha256': self.lease._backup_sha, 'request': asdict(edit),
+                    **self.lease._baseline, 'queue_id': queue_id, 'request': asdict(edit),
                     'timestamp': now, 'decision': 'prepared',
                     'track_before': _encode_row(before.track), 'track_after': _encode_row(after_track),
                     'counter_before': _encode_row(counter), 'counter_after': _encode_row(after_counter),
@@ -394,6 +366,8 @@ class PilotGridStore:
                     atomic_bytes(self.payloads / ('before.' + role), old)
                     atomic_bytes(self.payloads / ('after.' + role), new)
                     record['files'][role].update(before=_sha(old), after=_sha(new))
+                record['payload_ids'] = {name: _payload_id((self.payloads / name).lstat())
+                                         for name in _EVIDENCE}
                 sync_dir(self.root)
                 atomic_bytes(self.journal, _json(record))
                 _fault('journal-ready')
@@ -420,7 +394,7 @@ class PilotGridStore:
             # Independent connection and complete byte read-back before success.
             conn = self.lease._connect()
             try:
-                if self._recover(conn, post_commit=True) != 'committed':
+                if self._recover(conn) != 'committed':
                     raise RecoveryRequired('Grid save did not commit')
             finally:
                 conn.close()
@@ -452,8 +426,11 @@ class PilotGridStore:
                     or str(UUID(record['operation_id'])) != record['operation_id']
                     or set(record['files']) != {'DAT', 'EXT'}):
                 raise ValueError('Mismatched grid journal identity')
-            self.lease._verify_backup(record['baseline_sha256'])
+            self.lease._verify_backup(record)
             self._payload_guard()
+            if 'baseline_id' in record:
+                for name in _EVIDENCE:
+                    self._check_payload_id(record, self.payloads / name)
             marker = json.loads((self.payloads / 'operation.json').read_bytes())
             if marker != {'operation_id': record['operation_id']}:
                 raise ValueError('Mismatched grid payload generation')
@@ -514,12 +491,9 @@ class PilotGridStore:
         return (len(rows) == 1 and _encode_row(rows[0]) == record['track_' + side]
                 and _encode_row(self._counter(conn)) == record['counter_' + side])
 
-    def _recover(self, conn, *, post_commit=False):
-        if not self.journal.exists():
+    def _recover(self, conn):
+        if not _present(self.journal):
             return None
-        # Only immediate readback shares the lock that verified the backup.
-        if not post_commit:
-            self.lease._backup_proof = None
         record = self._record()
         conn.execute('BEGIN IMMEDIATE')
         try:
@@ -548,7 +522,7 @@ class PilotGridStore:
             receipt = {**record, 'outcome': outcome,
                        'inactive_sqlite_journal': _inactive_journal_proof(self.database)}
             atomic_bytes(self.completed, _json(receipt))
-            atomic_bytes(self.root / 'last-result.json', _json(receipt))
+            atomic_bytes(self.root / 'current-result.json', _json(receipt))
             conn.commit()
             self.journal.unlink()
             sync_dir(self.root)
@@ -566,19 +540,75 @@ class PilotGridStore:
                 raise RecoveryRequired('Unknown grid recovery payload')
             _regular(p)
 
+    def _preserve_legacy_payloads(self, receipt, children):
+        """Relocate only a completely verified pre-upgrade folder without changing its files."""
+        expected = {side + '.' + role: receipt['files'][role][side]
+                    for role in ('DAT', 'EXT') for side in ('before', 'after')}
+        if ({p.name for p in children} != set(expected) | {'operation.json'}
+                or any(_sha((self.payloads / name).read_bytes()) != digest for name, digest in expected.items())):
+            raise RecoveryRequired('Incomplete legacy grid evidence is preserved in place')
+        parent = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            destination = 'legacy-grid-' + _sha(_json(receipt))
+            exclusive_rename(parent, self.payloads.name, parent, destination)
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+
+    @staticmethod
+    def _check_payload_id(record, path):
+        if record['payload_ids'][path.name] != _payload_id(path.lstat()):
+            raise RecoveryRequired('Grid payload was replaced; evidence preserved')
+
+    def _check_payload(self, receipt, path):
+        _regular(path)
+        self._check_payload_id(receipt, path)
+        if path.name != 'operation.json':
+            side, role = path.name.split('.')
+            if side not in ('before', 'after') or _sha(path.read_bytes()) != receipt['files'][role][side]:
+                raise RecoveryRequired('Unverified grid payload is preserved')
+
+    def _archive_payloads(self, receipt, children):
+        """Move the four exact files into ACK custody, resuming between any two renames."""
+        operation = receipt['operation_id']
+        folder = completion_folder(self.root, operation)
+        pending = [p for p in children if p.name != 'operation.json']
+        # A crash can split the set between the two directories. Prove both
+        # halves before moving anything else, including already moved files.
+        for name in _ARCHIVED - {p.name for p in pending}:
+            self._check_payload(receipt, folder / name)
+        if pending:
+            require_unsealed(folder, operation)
+            source = os.open(self.payloads, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                target = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    for path in pending:
+                        exclusive_rename(source, path.name, target, path.name)
+                        _fault('payload-retired')
+                    os.fsync(target)
+                    os.fsync(source)
+                finally:
+                    os.close(target)
+            finally:
+                os.close(source)
+        for name in _ARCHIVED:
+            self._check_payload_id(receipt, folder / name)
+        publish_completion(self.root, receipt)
+
     def _cleanup_completed(self):
         if self.root != self.root.resolve():
             raise WriteProofError('Grid recovery root redirects')
-        if (self.journal.exists() or self.journal.is_symlink()
-                or not (self.payloads.exists() or self.payloads.is_symlink())):
+        if _present(self.journal) or not _present(self.payloads):
             return
         self._payload_guard()
         try:
-            _regular(self.completed)
-            receipt = json.loads(self.completed.read_bytes())
+            path = current_receipt(self.root, 'grid')
+            _regular(path)
+            receipt = json.loads(path.read_bytes())
             children = list(self.payloads.iterdir())
             marker_path = self.payloads / 'operation.json'
-            marker = json.loads(marker_path.read_bytes()) if marker_path.exists() else None
+            marker = json.loads(marker_path.read_bytes()) if _present(marker_path) else None
             info = self.database.stat()
             if (receipt['format'] != _FORMAT or receipt['source'] != str(self.database)
                     or receipt['library_id'] != self.authority.library_id
@@ -588,11 +618,19 @@ class PilotGridStore:
                     or (marker is None and children)
                     or receipt['outcome'] not in ('committed', 'rolled-back')):
                 raise ValueError('Unknown grid retirement')
-            # Only disposal after durable verified completion, never source edits.
-            for p in list(self.payloads.iterdir()):
-                if p.name != 'operation.json':
-                    p.unlink()
-                    _fault('payload-retired')
+            if 'baseline_id' not in receipt:
+                self._preserve_legacy_payloads(receipt, children)
+                return
+            # Verify the entire remaining set before moving or retiring a single file.
+            for child in children:
+                self._check_payload(receipt, child)
+            if receipt['outcome'] == 'committed':
+                self._archive_payloads(receipt, children)
+            else:
+                for p in children:
+                    if p.name != 'operation.json':
+                        p.unlink()
+                        _fault('payload-retired')
             if marker is not None:
                 marker_path.unlink()
                 _fault('marker-retired')

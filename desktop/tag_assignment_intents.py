@@ -46,6 +46,7 @@ class _VerifiedTagReadback:
     source: str
     request: TagWriteRequest
     promotions: smart_playlist_order.Promotions | None
+    native_acks: tuple = ()
 
 
 def restore_request(raw):
@@ -264,7 +265,7 @@ class TagAssignmentIntents:
             self._tag_timer.start(100)
             return
         if state=='error':
-            self._tag_ack=(deepcopy(self.pending[0]),None,None,message,self._tag_state_epoch(),None)
+            self._tag_ack=(deepcopy(self.pending[0]),None,None,message,self._tag_state_epoch(),None,())
             self._try_tag_ack()
             return
         if (self.busy or self.checking or self.prep_priority or self.admission_paused
@@ -309,6 +310,7 @@ class TagAssignmentIntents:
         request = restore_request(job['request'])
         library = worker.result
         promotions = None
+        tickets = ()
         if isinstance(library, _VerifiedTagReadback):
             worker.result = None  # Consume the unpublished proof before any callbacks.
             proof = library;library = proof.library
@@ -316,6 +318,7 @@ class TagAssignmentIntents:
                      and library.source_kind == 'rekordbox-db'
                      and (str(library.source), library.source_library_id) == (job['source'], job['library_id']))
             promotions = proof.promotions
+            tickets = proof.native_acks
         else:
             valid = verified_readback(library, job['source'], request) if not worker.error else False
         if not worker.error and not valid:
@@ -323,7 +326,7 @@ class TagAssignmentIntents:
         if not worker.error and not self._tag_source_current(job):
             worker.error = 'My Tags saved in the original library; switch back to acknowledge'
         if self.durable_assignment_ack:
-            self._tag_ack = (job, library, promotions, worker.error, self._tag_state_epoch(), getattr(worker, 'timing', None))
+            self._tag_ack = (job, library, promotions, worker.error, self._tag_state_epoch(), getattr(worker, 'timing', None), tickets)
             self._try_tag_ack()
             return
         if not worker.error and not self._persist_tag_intent(self.pending[1:]):
@@ -345,7 +348,7 @@ class TagAssignmentIntents:
         """One ordered queue/order delta; admission never publishes completion."""
         if self._tag_ack is None or self._tag_ack_inflight:
             return
-        job, library, promotions, error, epoch, timing = self._tag_ack
+        job, library, promotions, error, epoch, timing, tickets = self._tag_ack
         if not self.pending or self.pending[0] != job:
             self._tag_ack = None;self._pending = None
             self.changed.emit();self.idle.emit()
@@ -433,7 +436,8 @@ class TagAssignmentIntents:
                     else:timing.publication(publish)
             self.changed.emit();self.idle.emit()
         try:
-            accepted = owner._commit_tag_state(replacements, (), lambda:finish(), finish, current=current)
+            native = {'native_acks': tickets} if tickets and not error else {}
+            accepted = owner._commit_tag_state(replacements, (), lambda:finish(), finish, current=current, **native)
         except (OSError, ValueError, RuntimeError) as exc:
             finish(exc);return
         if not accepted:

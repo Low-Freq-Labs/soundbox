@@ -4,19 +4,25 @@ Metadata uses its desktop admission/readback/canonical ACK/retirement pipeline.
 Cue/grid operations use qualified stores on TagEditController's source lane;
 this does not exercise MainWindow prep admission or player previews.
 """
+from dataclasses import asdict
 import hashlib
+import json
 import random
 import struct
 import unittest
 from unittest import mock
+from uuid import uuid4
 
 from desktop.metadata_controller import ACKS, KEY, MetadataController
 from soundbox import rekordbox_cue_store as cues, rekordbox_cues
 from soundbox import rekordbox_db, rekordbox_grid_store as grids, rekordbox_tags
-from soundbox import rekordbox_metadata_field_store as native
+from soundbox import rekordbox_metadata_field_store as native, rekordbox_metadata_store
 from soundbox import rekordbox_ordinary_scalar as scalar
 from soundbox import rekordbox_ordinary_related as related
 from soundbox import rekordbox_ordinary_text as text
+from soundbox.native_ack import pending_acks
+from soundbox.native_edit_ack import edit_acks, retire_native_ack
+from soundbox.prep_edits import KEY as PREP_QUEUE
 from soundbox.rekordbox_analysis_store import shared_root
 from soundbox.rekordbox_grid import AnalysisImage, Beat, GridEdit, read_grid, transform_grid
 from soundbox.rekordbox_write import _connect
@@ -32,6 +38,7 @@ class MixedTrackNativeWrites(unittest.TestCase):
 
     def setUp(self):
         self.case = metadata_fixture.MetadataBatch()
+        self.case.canonical_data = True
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
         self.case.choose_manual_mode('original')
@@ -96,7 +103,7 @@ class MixedTrackNativeWrites(unittest.TestCase):
         def factory(lib, field, *, profile):
             authority = native.FieldAuthority(str(lib.source), lib.source_library_id, self.schema,
                 field, profile, True, format=native.profile_formats(profile)[2])
-            return native.SourceMetadataFieldStore(authority, self.tags.data_root)
+            return native.SourceMetadataFieldStore(authority, self.tags.data_root, require_queue=True)
         self.controller = MetadataController(self.w, loader=self.case.controller.loader,
                                              field_store_factory=lambda *_: None)
         route = self.controller.whole_saves
@@ -141,6 +148,29 @@ class MixedTrackNativeWrites(unittest.TestCase):
         return next(row['int_1'] for row in self.database_state()['agentRegistry']
                     if row['registry_id'] == 'localUpdateCount')
 
+    def apply_prepared(self, store, kind, edit):
+        # Exercise the persisted head and ACK boundary on the same canonical
+        # repository as metadata. The player gesture is outside this fixture.
+        repository = self.w._state_repository
+        operation = str(uuid4())
+        request = json.loads(json.dumps(asdict(edit)))
+        library_id = store.authority.library_id
+        job = dict(source=str(self.source), library_id=library_id,
+                   operations=[dict(id=operation, kind=kind)],
+                   prepared=dict(operation_id=operation, kind=kind, request=request))
+        key = ('settings', PREP_QUEUE)
+        self.assertFalse(read_state(repository.path)['settings'].get(PREP_QUEUE))
+        repository.commit_patch(repository.prepare_patch({key: [job]}))
+        self.assertEqual(read_state(repository.path)['settings'][PREP_QUEUE], [job])
+        result = store.apply(edit)
+        ticket, = edit_acks(self.root, self.source, library_id, request, queue_id=operation, kind=kind)
+        repository.commit_patch(repository.prepare_patch({key: []}), native_acks=(ticket,))
+        self.assertEqual(read_state(repository.path)['settings'][PREP_QUEUE], [])
+        self.assertIn(ticket, pending_acks(repository))
+        retire_native_ack(repository, ticket)
+        self.assertNotIn(ticket, pending_acks(repository))
+        return result
+
     def prep_turn(self, callback):
         result = []
         self.assertFalse(self.tags.owned)
@@ -152,6 +182,14 @@ class MixedTrackNativeWrites(unittest.TestCase):
         self.tags.lib = self.w.lib
         self.assertFalse((self.root / 'transaction.json').exists())
 
+    def retire_metadata(self):
+        # This fixture has no MainWindow retirement dispatcher.
+        repository = self.w._state_repository
+        ticket, = pending_acks(repository)
+        self.assertEqual(ticket.domain, 'metadata')
+        rekordbox_metadata_store.retire_native_ack(repository, ticket)
+        self.assertFalse(pending_acks(repository))
+
     def metadata_turn(self, field, value):
         before = self.counter()
         album_context = field == 'artist' and bool(self.target()['AlbumID'])
@@ -160,6 +198,7 @@ class MixedTrackNativeWrites(unittest.TestCase):
         self.assertEqual(self.counter() - before, 3 if album_context else 2)
         self.assertFalse(self.controller.pending)
         self.assertFalse(self.w.settings.get(ACKS))
+        self.retire_metadata()
         self.tags.lib = self.w.lib
 
     def grid_turn(self, operation, value):
@@ -169,7 +208,8 @@ class MixedTrackNativeWrites(unittest.TestCase):
         before = self.counter()
         def work():
             snapshot = self.grid.snapshot()
-            return self.grid.apply(GridEdit('1', self.uuid, snapshot.revision, operation, value))
+            edit = GridEdit('1', self.uuid, snapshot.revision, operation, value)
+            return self.apply_prepared(self.grid, 'grid', edit)
         self.prep_turn(work)
         self.assertEqual(self.counter() - before, 4 if operation == 'bpm' else 2 if operation in ('double', 'halve') else 0)
         self.assertEqual(self.dat_path.read_bytes(), self.expected_dat)
@@ -180,8 +220,8 @@ class MixedTrackNativeWrites(unittest.TestCase):
         def work():
             snapshot = self.cue.snapshot()
             selected = sum(row['Kind'] == 0 for row in snapshot.cues) if page == 'memory' else slot
-            return self.cue.apply(rekordbox_cues.CueEdit('1', self.uuid, snapshot.revision,
-                page, selected, 'add', position))
+            edit = rekordbox_cues.CueEdit('1', self.uuid, snapshot.revision, page, selected, 'add', position)
+            return self.apply_prepared(self.cue, 'cue', edit)
         self.prep_turn(work)
         self.assertEqual(self.counter() - before, 2)
 
@@ -190,8 +230,9 @@ class MixedTrackNativeWrites(unittest.TestCase):
         def work():
             snapshot = self.cue.snapshot()
             selected = rekordbox_cues.cue_at_slot(snapshot, page, slot)
-            return self.cue.apply(rekordbox_cues.CueEdit('1', self.uuid, snapshot.revision,
-                page, slot, 'delete', None, selected['ID'], selected['UUID']))
+            edit = rekordbox_cues.CueEdit('1', self.uuid, snapshot.revision,
+                                          page, slot, 'delete', None, selected['ID'], selected['UUID'])
+            return self.apply_prepared(self.cue, 'cue', edit)
         self.prep_turn(work)
         self.assertEqual(self.counter() - before, 2)
 
@@ -297,6 +338,7 @@ class MixedTrackNativeWrites(unittest.TestCase):
         self.assertTrue(self.controller.retry())
         self.case.wait(self.case.manual_idle)
         self.assertEqual(self.counter(), before + 2, 'Canonical ACK replay repeated a native mutation')
+        self.retire_metadata()
         self.grid_turn('bpm', 9100)
         self.cue_turn('memory', 0, 0)
         self.assertEqual(self.target()['Commnt'], 'Committed once')

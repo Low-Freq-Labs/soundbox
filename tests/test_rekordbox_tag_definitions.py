@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tests.test_native_baseline import captured_baseline
 from soundbox import rekordbox_tag_definitions as definitions
 from soundbox import rekordbox_tags as assignments
 from soundbox import rekordbox_write as writer
@@ -126,7 +127,7 @@ class DefinitionTransactions(unittest.TestCase):
         self.assertEqual((row['created_at'],row['updated_at']), (self.request['timestamp'],self.request['timestamp']))
         self.assertEqual(self.query("SELECT int_1,updated_at,other FROM agentRegistry WHERE registry_id='localUpdateCount'"),
                          [(44,'counter-time','keep')])
-        self.assertNotEqual((self.store.root/'baseline.db').read_bytes()[:16], b'SQLite format 3\0')
+        self.assertNotEqual(captured_baseline(self.store).read_bytes()[:16], b'SQLite format 3\0')
         self.assertFalse(self.store.journal.exists())
 
     def test_remote_category_counter_does_not_constrain_the_independent_local_writer_clock(self):
@@ -329,7 +330,7 @@ class DefinitionTransactions(unittest.TestCase):
         with mock.patch.object(self.store.lease,'_connect') as connect:
             with self.assertRaises(writer.RecoveryRequired):self.store.check_ready()
             connect.assert_not_called()
-        self.store.journal.write_bytes(valid);(self.store.root/'baseline.db').write_bytes(b'damaged encrypted recovery')
+        self.store.journal.write_bytes(valid);captured_baseline(self.store).write_bytes(b'damaged encrypted recovery')
         with mock.patch.object(self.store.lease,'_connect') as connect:
             with self.assertRaises(writer.RecoveryRequired):self.store.check_ready()
             connect.assert_not_called()

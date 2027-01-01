@@ -418,11 +418,11 @@ class CompositionPermissionRevocation(unittest.TestCase):
         repository = self.w._state_repository
         original = repository.commit_patch
         epoch = self.tags.metadata_permission_epoch
-        def held(patch):
+        def held(patch, **kwargs):
             entered.set()
             if not release.wait(10):
                 raise RuntimeError('Generated RAM admission fixture timed out')
-            return original(patch)
+            return original(patch, **kwargs)
         with mock.patch.object(repository, 'commit_patch', side_effect=held):
             try:
                 self.assertTrue(self.metadata.enqueue('1', {'year': '2026'}))

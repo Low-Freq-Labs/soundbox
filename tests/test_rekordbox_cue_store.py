@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from soundbox import native_baseline, native_retirement
+from tests.test_native_baseline import captured_baseline
 from soundbox import rekordbox_cue_store as store_module
 from soundbox import rekordbox_cues as cues
 from soundbox import rekordbox_tags as tags
@@ -93,19 +95,18 @@ class PilotCueTransactions(unittest.TestCase):
         self.assertEqual(state.aggregate['Cues'], '[]')
         self.assertEqual(state.track['CueUpdated'], '2')
         self.assertFalse(self.store.journal.exists())
-        self.assertTrue((self.store.root / 'baseline.db').is_file())
+        self.assertTrue(captured_baseline(self.store).is_file())
 
     def test_backup_transfer_uses_verified_capture_digest_and_hashes_the_destination(self):
-        original = store_module._file_sha
-        with mock.patch.object(store_module, '_file_sha', wraps=original) as hashing:
+        with mock.patch.object(native_retirement, '_check_file', wraps=native_retirement._check_file) as hashing, \
+                mock.patch.object(native_baseline, '_captured_sha', wraps=native_baseline._captured_sha) as fallback:
             self.store.apply(self.request())
-        self.assertTrue(any(call.args[0].name == 'baseline-new.db' for call in hashing.call_args_list))
-        self.assertFalse(any(call.args[0].parent.name.startswith('soundbox-encrypted-backup-')
-                             for call in hashing.call_args_list))
+        self.assertTrue(any(call.args[1] == 'baseline.db' for call in hashing.call_args_list))
+        fallback.assert_not_called()
 
     def test_changed_capture_or_corrupt_transfer_never_publishes_a_baseline_or_edits_source(self):
-        original_backup = store_module.encrypted_backup
-        original_copy = store_module.shutil.copyfileobj
+        original_backup = native_baseline.encrypted_backup
+        original_copy = native_baseline.shutil.copyfileobj
         request = self.request(); before = self.source.read_bytes()
         @contextmanager
         def changed_capture(source, **kwargs):
@@ -114,14 +115,14 @@ class PilotCueTransactions(unittest.TestCase):
                 yield path
         def corrupt_transfer(source, destination, *args):
             original_copy(source, destination, *args)
-            if Path(destination.name).name == 'baseline-new.db':
+            if Path(destination.name).name == 'baseline.db' and Path(destination.name).parent.parent.name == 'baselines':
                 destination.seek(0);destination.write(b'corrupt destination bytes')
         for target, replacement in (('encrypted_backup', changed_capture),
                                     ('shutil.copyfileobj', corrupt_transfer)):
             with self.subTest(target=target):
-                patch = (mock.patch.object(store_module, target, side_effect=replacement)
+                patch = (mock.patch.object(native_baseline, target, side_effect=replacement)
                          if target == 'encrypted_backup' else
-                         mock.patch.object(store_module.shutil, 'copyfileobj', side_effect=replacement))
+                         mock.patch.object(native_baseline.shutil, 'copyfileobj', side_effect=replacement))
                 with patch:
                     with self.assertRaisesRegex(offline.WriteProofError, 'backup did not verify'):
                         self.store.apply(request)
@@ -129,7 +130,9 @@ class PilotCueTransactions(unittest.TestCase):
                 self.assertFalse((self.store.root / 'baseline.db').exists())
                 self.assertFalse((self.store.root / 'baseline.json').exists())
                 self.assertFalse(self.store.journal.exists())
-                (self.store.root / 'baseline-new.db').unlink()
+                self.assertFalse((self.store.root / 'current-result.json').exists())
+                for marker in self.store.root.glob('baselines/*/.sealed'):
+                    self.assertNotIn('files', json.loads(marker.read_bytes()))
 
     def test_library_authority_requires_acceptance_and_exact_source_identity(self):
         path = self.root / 'cue-authority.json'
@@ -159,6 +162,7 @@ class PilotCueTransactions(unittest.TestCase):
         before = self.source.read_bytes()
         self.assertFalse(self.store.apply(self.remove()))
         self.assertEqual(self.source.read_bytes(), before)
+        self.assertFalse((self.store.root / 'baselines').exists())
         self.assertFalse((self.store.root / 'baseline.db').exists())
 
     def test_mixed_hot_memory_and_chronological_delete_preserve_other_rows(self):
@@ -258,7 +262,7 @@ class PilotCueTransactions(unittest.TestCase):
                 raise OSError('injected')
         with mock.patch.object(store_module, '_fault', fault), self.assertRaises(OSError):
             self.store.apply(edit)
-        (self.store.root / 'baseline.db').write_bytes(b'damaged')
+        captured_baseline(self.store).write_bytes(b'damaged')
         before = self.state()
         with self.assertRaises(offline.RecoveryRequired):
             self.store.snapshot()

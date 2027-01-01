@@ -22,10 +22,10 @@ from .native_registration_plan import _native_id, _uuid
 from .rekordbox_cue_store import CueWriteAuthority, PilotCueStore
 from .rekordbox_grid import AnalysisImage
 from .rekordbox_tags import NATIVE_VERSION, _installed_version, _schema
-from .rekordbox_write import (ConflictError, RecoveryRequired, WriteProofError,
+from .rekordbox_write import (_evidence_present, ConflictError, RecoveryRequired, WriteProofError,
     _connect, _identity, _json, _regular, assert_rekordbox_closed, encrypted_backup)
 from .source_acquisition import SourceContract, acquire_source
-from .state_io import atomic_bytes, sync_dir
+from .state_io import atomic_bytes
 from .immutable_plan_proof import verify_once
 from .native_transaction import hash_evidence
 from .rekordbox_compatibility import is_rekordbox_6, native_versions_compatible
@@ -147,14 +147,14 @@ def prepare(authority, track_id, track_uuid, result, output, *, data_root, opera
     source, output, data_root = Path(authority.database), Path(output).absolute(), Path(data_root).absolute()
     transport._paths(source, output, data_root); _regular(source); _closed()
     root = transport.shared_root(data_root, source, authority.library_id)
-    if (root / 'transaction.json').exists() or (root / 'grid-transaction').exists():
+    if _evidence_present(root / 'transaction.json') or _evidence_present(root / 'grid-transaction'):
         raise RecoveryRequired('Pending native edit')
     xml = source.with_name('masterPlaylists6.xml'); _regular(xml); xml_bytes = xml.read_bytes()
     share = source.parent / 'share'; transport._native_directory(share)
     source_id = [source.stat().st_dev, source.stat().st_ino]
-    output.mkdir(mode=0o700, parents=True)
-    atomic_bytes(output / 'intent.json', _json(dict(format=PLAN_FORMAT, operation_id=operation_id,
-        track_id=track_id, track_uuid=track_uuid, result=result)))
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    transport.begin_preparation(output, dict(format=PLAN_FORMAT, operation_id=operation_id,
+        track_id=track_id, track_uuid=track_uuid, result=result))
     with tempfile.TemporaryDirectory(prefix='soundbox-cbr-analysis-') as area:
         scratch = Path(area).resolve(); before, after = scratch / 'before.db', scratch / 'after.db'
         with encrypted_backup(source) as copy:
@@ -325,58 +325,6 @@ class CBRAnalysisStore(transport.AnalysisStore):
     def _payloads(self):
         for name in ('operation.json', 'result.json'):
             path = self.archive / name
-            if path.exists() or path.is_symlink():
+            if _evidence_present(path):
                 _read_json(path)
         return super()._payloads()
-
-
-def retire_confirmed(store, confirmed_operations):
-    """Retain first/latest CBR full pairs and all permanent operation receipts."""
-    if not isinstance(store, CBRAnalysisStore):
-        raise WriteProofError('CBR retention requires its own accepted store')
-    confirmed = set(confirmed_operations)
-    with store.lease._lock():
-        if store.journal.exists():
-            raise RecoveryRequired('CBR retention cannot run during recovery')
-        reference = store.root / 'cbr-analysis-reference.json'
-        if not reference.exists():
-            atomic_bytes(reference, _json(dict(format=FORMAT, operation_id=store.plan['operation_id'], source=str(store.database))))
-        protected = _read_json(reference)
-        if protected.get('format') != FORMAT or protected.get('source') != str(store.database):
-            raise RecoveryRequired('Unknown CBR analysis reference retention')
-        _uuid(protected['operation_id'])
-        for archive in store.root.glob('cbr-analysis-*'):
-            if not archive.is_dir() or archive.is_symlink():
-                continue
-            operation = archive.name.removeprefix('cbr-analysis-')
-            if operation not in confirmed or operation == store.plan['operation_id']:
-                continue
-            _uuid(operation); transport._native_directory(archive)
-            result = _read_json(archive / 'result.json')
-            if (result.get('format') != FORMAT or result.get('source') != str(store.database)
-                    or result.get('operation_id') != operation or result.get('outcome') != 'committed'):
-                raise RecoveryRequired('Unknown confirmed CBR archive')
-            plan_folder = Path(result['plan_folder'])
-            if plan_folder.parent != store.folder.parent or plan_folder.name != operation or plan_folder != plan_folder.resolve():
-                raise RecoveryRequired('CBR analysis retention redirects')
-            choices = [(plan_folder, 'plan')]
-            if operation != protected['operation_id']:
-                choices.append((archive, 'archive'))
-            for folder, kind in choices:
-                marker = folder / 'retirement.json'
-                payload = {name: result['payload_sha256'][name] for name in ('before.db', 'after.db', 'before.xml', 'after.xml')}
-                receipt = dict(format=FORMAT, operation_id=operation, kind=kind, payload_sha256=payload)
-                if marker.exists():
-                    if _read_json(marker) != receipt:
-                        raise RecoveryRequired('Unknown CBR retirement prefix')
-                else:
-                    for name, digest in payload.items():
-                        if transport._sha(folder / name) != digest:
-                            raise RecoveryRequired('CBR retention payload changed')
-                    atomic_bytes(marker, _json(receipt))
-                for name, digest in payload.items():
-                    path = folder / name
-                    if path.exists() or path.is_symlink():
-                        if transport._sha(path) != digest:
-                            raise RecoveryRequired('CBR retirement bytes changed')
-                        store.lease._guard(); path.unlink(); sync_dir(folder)

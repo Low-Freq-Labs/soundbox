@@ -153,10 +153,13 @@ class PlaylistSparseState(unittest.TestCase):
         fixture=fixtures.SmartMetadataCandidate();fixture.setUp();self.addCleanup(fixture.doCleanups)
         authority=replace(fixture.case.authority,smart_rename_accepted=True,smart_rename_profile=stores.SMART_RENAME_PROFILE,
             smart_reorder_accepted=True,smart_reorder_profile=stores.SMART_REORDER_PROFILE,
-            smart_delete_accepted=True,smart_delete_profile=stores.SMART_DELETE_PROFILE,retain_full_backups=True)
-        self.writer=stores.PlaylistStore(authority,fixture.case.root/'desktop-recovery')
-        catalog=self.writer.snapshot();w=self.window
-        w.lib=replace(w.lib,source=str(fixture.database),source_library_id=authority.library_id,
+            smart_delete_accepted=True,smart_delete_profile=stores.SMART_DELETE_PROFILE,retain_full_backups=False)
+        from soundbox.native_ack import pending_acks
+        w = self.window
+        w.lib = replace(w.lib, source=str(fixture.database), source_library_id=authority.library_id)
+        self.writer = stores.PlaylistStore(authority, self.tags._write_root(w.lib))
+        catalog = self.writer.snapshot()
+        w.lib=replace(w.lib,
             source_playlist_catalog=catalog,playlists=[Playlist(row['Name'],['Proof folder'],[],row['ID'])
                 for row in catalog['nodes'] if row['Attribute'] in (0,4)])
         self.tags.lib=w.lib
@@ -173,6 +176,11 @@ class PlaylistSparseState(unittest.TestCase):
                         self.assertEqual(w.lib.source_playlist_catalog,before);release.set()
                     self.settle();self.assertFalse(self.controller.pending)
                     self.assertEqual(w.lib.source_playlist_catalog,self.writer.snapshot())
+                    ticket, = pending_acks(w._state_repository)
+                    self.assertEqual(ticket.operation_id, request['operation_id'])
+                    stores.retire_native_ack(w._state_repository, ticket)
+                    self.assertFalse(pending_acks(w._state_repository))
+                    self.assertFalse(list(self.writer.root.rglob('*.db')))
         self.tags.readback_library.assert_not_called();w._save_state.assert_not_called()
 
     def test_lost_admission_ack_keeps_mapping_and_queue_atomic_until_exact_retry(self):

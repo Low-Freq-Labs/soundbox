@@ -11,6 +11,8 @@ import unittest
 from unittest import mock
 from sqlcipher3 import dbapi2 as sqlcipher
 
+from soundbox import native_baseline, native_retirement
+from tests.test_native_baseline import captured_baseline
 from soundbox import prep_edits
 from soundbox import rekordbox_cue_store as cues
 from soundbox import rekordbox_grid_store as grids
@@ -694,6 +696,7 @@ store.apply(edit)
     def test_path_redirect_noop_and_process_guard(self):
         self.assertFalse(self.store.apply(self.request(value=0)))
         self.assertFalse(self.root.joinpath('baseline.db').exists())
+        self.assertFalse((self.root / 'baselines').exists())
         with mock.patch.object(cues, '_closed', side_effect=offline.WriteProofError('running')):
             with self.assertRaises(offline.WriteProofError):
                 self.store.snapshot()
@@ -739,7 +742,7 @@ store.apply(edit)
                 for marker in (b'first', b'second'):
                     conn.execute('UPDATE unknown_table SET opaque=? WHERE id=1', (marker,))
                     self.assertTrue(self.store.apply(self.request()))
-                    with closing(offline._connect(self.root / 'baseline.db', readonly=True)) as baseline:
+                    with closing(offline._connect(captured_baseline(self.store), readonly=True)) as baseline:
                         self.assertEqual(baseline.execute('SELECT opaque FROM unknown_table WHERE id=1').fetchone(),
                                          (marker,))
 
@@ -747,9 +750,9 @@ store.apply(edit)
         import errno
         self.assertTrue(self.store.apply(self.request()))
         lease = self.store.lease
-        counter = lease._last_counter
+        counter = json.loads(captured_baseline(self.store).with_suffix('.json').read_bytes())['counter']
         self.assertIsNotNone(counter)
-        baseline = (self.root / 'baseline.db').read_bytes()
+        baseline = captured_baseline(self.store).read_bytes()
         original = Path.lstat
         wal = self.source.with_name('master.db-wal')
         def unavailable(path):
@@ -763,19 +766,25 @@ store.apply(edit)
         with self.assertRaises(offline.WriteProofError):
             lease._backup(counter)
         self.assertTrue(journal.is_symlink())
-        self.assertEqual((self.root / 'baseline.db').read_bytes(), baseline)
+        self.assertEqual(captured_baseline(self.store).read_bytes(), baseline)
+
+    @staticmethod
+    def _stable_times():
+        epoch = native_retirement._epoch
+        return lambda info: [*epoch(info)[:-2], 1, 1]
 
     def test_warm_backup_rechecks_bytes_even_when_stat_identity_matches(self):
         self.assertTrue(self.store.apply(self.request()))
-        baseline = self.root / 'baseline.db'
+        baseline = captured_baseline(self.store)
         original = baseline.read_bytes()
         lease = self.store.lease
-        with mock.patch.object(lease, '_baseline_identity', return_value=lease._baseline_identity()):
+        with mock.patch.object(native_retirement, '_epoch', side_effect=self._stable_times()):
             baseline.write_bytes(bytes([original[0] ^ 1]) + original[1:])
-            with mock.patch.object(cues, 'encrypted_backup', wraps=cues.encrypted_backup) as capture:
+            with mock.patch.object(native_baseline, 'encrypted_backup', wraps=native_baseline.encrypted_backup) as capture:
                 self.assertTrue(self.store.apply(self.request()))
                 self.assertEqual(capture.call_count, 1)
-        self.assertEqual(cues._file_sha(baseline), lease._backup_sha)
+        self.assertNotEqual(captured_baseline(self.store), baseline)
+        self.assertEqual(tags._file_sha(captured_baseline(self.store)), lease._baseline['baseline_sha256'])
 
     def test_interrupted_grid_rechecks_backup_and_receipt_when_stat_identity_matches(self):
         self.assertTrue(self.store.apply(self.request()))
@@ -788,12 +797,12 @@ store.apply(edit)
         lease = self.store.lease
         paths = self.dat_path, self.ext_path, self.store.journal
         interrupted = [path.read_bytes() for path in paths]
-        with mock.patch.object(lease, '_baseline_identity', return_value=lease._baseline_identity()):
+        with mock.patch.object(native_retirement, '_epoch', side_effect=self._stable_times()):
             for name in ('baseline.db', 'baseline.json'):
-                path = self.root / name
+                path = captured_baseline(self.store).parent / name
                 original = path.read_bytes()
                 damaged = bytearray(original)
-                index = 0 if name == 'baseline.db' else original.index(lease._backup_sha.encode())
+                index = 0 if name == 'baseline.db' else original.index(lease._baseline['baseline_sha256'].encode())
                 damaged[index] = ord('0') if damaged[index] != ord('0') else ord('1')
                 path.write_bytes(damaged)
                 with self.assertRaises(offline.RecoveryRequired):
@@ -801,7 +810,7 @@ store.apply(edit)
                 self.assertEqual([p.read_bytes() for p in paths], interrupted)
                 path.write_bytes(original)
                 # Re-establish a verified proof before testing the next collision.
-                lease._verify_backup(lease._backup_sha)
+                lease._verify_backup(json.loads(self.store.journal.read_bytes()))
         self.assertEqual(self.store.recover(), 'rolled-back')
         self.assertEqual(self.store.snapshot(), before)
 
@@ -813,7 +822,7 @@ store.apply(edit)
                 raise OSError('Interrupted after DAT')
         with mock.patch.object(grids, '_fault', interrupt), self.assertRaisesRegex(OSError, 'after DAT'):
             self.store.apply(self.request())
-        baseline = self.root / 'baseline.db'
+        baseline = captured_baseline(self.store)
         original = baseline.read_bytes()
         baseline.write_bytes(b'damaged')
         interrupted = self.dat_path.read_bytes(), self.ext_path.read_bytes(), self.store.journal.read_bytes()

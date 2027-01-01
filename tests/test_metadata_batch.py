@@ -51,6 +51,7 @@ def generated_source(root, count=3):
 
 class MetadataBatch(unittest.TestCase):
     track_count=3
+    canonical_data = False
     @classmethod
     def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
 
@@ -67,14 +68,14 @@ class MetadataBatch(unittest.TestCase):
         self.tags._recover_pending=mock.Mock()
         self.w.tag_controller=self.tags
         self.writer=native.SourceMetadataStore(native.MetadataAuthority(str(self.w.lib.source),self.w.lib.source_library_id,self.schema,
-            True,native.ALBUM_PROFILE),self.root/'data')
+            True,native.ALBUM_PROFILE),self.root/'data', require_queue=self.canonical_data)
         self.reader=create_reader(self.root/'reader');self.reader.start();self.addCleanup(self.reader.close)
         self.reads=0;self.applies=0;self.published=[]
         def read(_source):
             self.reads+=1;return self.reader.read_metadata(self.w.lib)
         self.controller=MetadataController(self.w,store_factory=lambda _:self.writer,loader=read,batch_size=8)
         self.w.metadata_controller=self.controller
-        self.w._state_repository=StateRepository(self.root/'state/library.json');self.w._state_repository.load()
+        self.w._state_repository=StateRepository(self.root/('data' if self.canonical_data else 'state')/'library.json');self.w._state_repository.load()
         def save():
             self.w._state_repository.save(dict(settings=self.w.settings,title_overrides=self.w.titles,
                 artist_overrides=self.w.overrides,artist_aliases=self.w.aliases))
@@ -110,6 +111,9 @@ class MetadataBatch(unittest.TestCase):
     def cleanup(self):
         self.w._shutting_down=True;self.controller.timer.stop()
         self.tags.owner.drain();self.coordinator.owner.drain();self.controller.stop()
+        dispatcher = getattr(self.w, '_native_ack_dispatch', None)
+        if dispatcher is not None:
+            dispatcher.finish_shutdown()
 
     def wait(self,predicate,seconds=20):
         loop=QEventLoop();poll=QTimer();poll.setInterval(10)

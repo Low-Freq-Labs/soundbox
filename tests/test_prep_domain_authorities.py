@@ -38,7 +38,6 @@ class IndependentPrepAuthorities(unittest.TestCase):
         self.schema=rekordbox_tags._schema(conn);conn.close()
         self.dat=self.source.parent/'share'/relative.lstrip('/');self.dat.parent.mkdir(parents=True)
         self.dat.write_bytes(self.native.dat);self.ext=self.dat.with_suffix('.EXT');self.ext.write_bytes(self.native.ext)
-        self.root=area/'native-recovery';self.native.shared._write_root=lambda _:self.root
         self.enterContext(mock.patch.object(cues,'_closed'))
         self.enterContext(mock.patch.object(cues,'_installed_version',return_value=rekordbox_tags.NATIVE_VERSION))
         self.enterContext(mock.patch.object(rekordbox_tags,'_assert_closed'))
@@ -50,6 +49,8 @@ class IndependentPrepAuthorities(unittest.TestCase):
             source_uuid=uuid,source_analysis_path=relative,**rekordbox_db.cue_snapshot_fields(snapshot))
         self.window.lib=replace(self.window.lib,source=self.source,source_library_id='synthetic-library',tracks_by_id={self.tid:track})
         self.native.shared.lib=self.window.lib
+        self.root=self.native.shared._write_root(self.window.lib)
+        self.case.enable_native_repository()
         self.native.grid._stores.clear();self.controller._cue_stores.clear()
         self.native.shared._requires_cue_authority=True;self.native.shared._cue_authority=None
         self.native.grid._requires_authority=True;self.native.grid._authority=None

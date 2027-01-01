@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tests.test_native_baseline import captured_baseline
 from soundbox import rekordbox_tag_definitions as definitions
 from soundbox import rekordbox_tags as assignments
 from soundbox import rekordbox_write as writer
@@ -92,7 +93,7 @@ class DeletionTransactions(unittest.TestCase):
         receipt = json.loads(self.store._receipt_path(self.request['operation_id']).read_bytes())
         self.assertEqual(receipt['changes'], expected)
         self.assertEqual(receipt['format'], definitions.DELETE_FORMAT)
-        self.assertFalse((self.store.root / 'baseline.db').read_bytes().startswith(b'SQLite format 3'))
+        self.assertFalse(captured_baseline(self.store).read_bytes().startswith(b'SQLite format 3'))
 
     def test_last_leaf_has_deletion_increment_only_and_no_sibling_mutations(self):
         self.mutate("DELETE FROM djmdMyTag WHERE ID IN ('31','32')")

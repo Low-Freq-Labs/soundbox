@@ -200,6 +200,9 @@ class OwnedIngressController(_IngressFixture, unittest.TestCase):
         replacement = self.root / 'restore'
         restored = StateRepository(replacement / 'library.json')
         restored.save({'settings': {prep_edits.KEY: [self.jobs[1]]}})
+        with self.assertRaisesRegex(ValueError, 'pending native edits'):
+            backup.restore_backup(self.data_dir, replacement)
+        restored.save({'settings': {prep_edits.KEY: self.jobs, 'restored': True}})
         backup.restore_backup(self.data_dir, replacement)
         self.repository.load()
         with ThreadValidationVisits() as visits:

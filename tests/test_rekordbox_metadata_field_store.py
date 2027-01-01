@@ -167,7 +167,7 @@ class AnalysedFieldStore(unittest.TestCase):
         writer.apply(request)
         journal = case.database.with_name('master.db-journal')
         journal.write_bytes(b'\0' * 512)
-        receipt = writer.root / 'last-result.json'
+        receipt = writer.root / 'current-result.json'
         record = json.loads(receipt.read_bytes())
         self.assertEqual(record['format'], fields.FORMAT_V2)
         record['inactive_sqlite_journal'] = _inactive_journal_proof(case.database)
@@ -213,7 +213,7 @@ class AnalysedFieldStore(unittest.TestCase):
         self.assertEqual(observed['ServiceID'], 0)
         self.assertEqual(case.state(), before)
         self.assertFalse(writer.journal.exists())
-        self.assertFalse((writer.root / 'baseline.db').exists())
+        self.assertFalse(list(writer.root.rglob('baseline.db')))
         self.assertFalse(writer._receipt_path(request['operation_id']).exists())
         for values in ({'HotCueAutoLoad': 'ON'}, {'HotCueAutoLoad': 'on', 'ReleaseYear': '0'}):
             with self.subTest(values=values), self.assertRaises((ConflictError, WriteProofError)):
@@ -292,6 +292,16 @@ class OrdinaryTextStore(unittest.TestCase):
                     altered = {**record, 'format': foreign}
                     writer._receipt_path(request['operation_id']).write_text(json.dumps(altered))
                     with self.assertRaises(RecoveryRequired):writer.apply(request)
+
+    def test_desktop_field_requires_manifest_before_first_sql_write(self):
+        case, store, request = self.fixture()
+        before = case.state()
+        writer = fields.SourceMetadataFieldStore(store.authority, case.root / 'data', require_queue=True)
+        with self.assertRaisesRegex(RecoveryRequired, 'queue is unavailable'):
+            writer.apply(request)
+        self.assertEqual(case.state(), before)
+        self.assertFalse(writer.journal.exists())
+        self.assertFalse(list(writer.root.rglob('*.db')))
 
     def test_mixed_captures_before_first_sql_apply_preserve_exact_frozen_text_and_other_rows(self):
         case, title, title_request = self.fixture(revision='2')
@@ -387,7 +397,7 @@ class OrdinaryTextStore(unittest.TestCase):
                                      raw_expected='', preceding=[first])
         with self.assertRaises(WriteProofError):year.apply(first, following=[last])
         self.assertEqual(case.state(), before)
-        self.assertFalse(year.journal.exists()); self.assertFalse((year.root/'baseline.db').exists())
+        self.assertFalse(year.journal.exists()); self.assertFalse(list(year.root.rglob('baseline.db')))
         self.assertFalse(year._receipt_path(first['operation_id']).exists())
         case.mutate("UPDATE agentRegistry SET int_1=41 WHERE registry_id='localUpdateCount'")
         case.mutate("UPDATE djmdContent SET TrackInfoUpdated=? WHERE ID='1'", (str(2**31-2),))
@@ -396,7 +406,7 @@ class OrdinaryTextStore(unittest.TestCase):
         before = case.state()
         with self.assertRaises(WriteProofError):year.apply(first, following=[last])
         self.assertEqual(case.state(), before)
-        self.assertFalse(year.journal.exists()); self.assertFalse((year.root/'baseline.db').exists())
+        self.assertFalse(year.journal.exists()); self.assertFalse(list(year.root.rglob('baseline.db')))
 
     def test_bad_late_request_and_unproved_dependency_combinations_refuse_current_write(self):
         case, title, first = self.fixture(revision='2')
@@ -451,7 +461,7 @@ class OrdinaryTextStore(unittest.TestCase):
                 raw_expected=0, assertions=[assertion])
         with self.assertRaises(ConflictError):year.apply(request, assertions=[assertion])
         self.assertEqual(case.state(), before)
-        self.assertFalse(year.journal.exists()); self.assertFalse((year.root/'baseline.db').exists())
+        self.assertFalse(year.journal.exists()); self.assertFalse(list(year.root.rglob('baseline.db')))
         self.assertFalse(year._receipt_path(request['operation_id']).exists())
 
     def test_text_noop_assertions_require_no_seed_and_cannot_grant_text_write_authority(self):
@@ -751,7 +761,7 @@ class OrdinaryFieldStore(unittest.TestCase):
                 with self.assertRaises(WriteProofError):writer.apply(request)
                 self.assertEqual(case.case.state(), before)
                 self.assertFalse(writer.journal.exists())
-                self.assertFalse((writer.root / 'baseline.db').exists())
+                self.assertFalse(list(writer.root.rglob('baseline.db')))
                 self.assertFalse(writer._receipt_path(request['operation_id']).exists())
 
     def test_ordinary_on_refusal_preserves_historical_scalar_request_and_plan_reconstruction(self):
@@ -885,7 +895,7 @@ class OrdinaryFieldStore(unittest.TestCase):
                         captured['value'], captured['expected'], raw_expected=captured['raw_expected'],
                         expected_catalog=captured['catalog_expected'])
                 self.assertEqual(case.case.state(), before)
-                self.assertFalse(writer.journal.exists()); self.assertFalse((writer.root / 'baseline.db').exists())
+                self.assertFalse(writer.journal.exists()); self.assertFalse(list(writer.root.rglob('baseline.db')))
 
     def test_late_noop_key_and_color_catalog_assertions_refuse_all_earlier_sql(self):
         for name, table, caption in (('key','djmdKey','ScaleName'), ('color','djmdColor','Commnt')):
@@ -905,7 +915,7 @@ class OrdinaryFieldStore(unittest.TestCase):
                     year.capture_request('1',reference['track_uuid'],reference['path'],'year',2026,0,
                         raw_expected=0,assertions=[assertion])
                 self.assertEqual(case.case.state(),before)
-                self.assertFalse(year.journal.exists()); self.assertFalse((year.root/'baseline.db').exists())
+                self.assertFalse(year.journal.exists()); self.assertFalse(list(year.root.rglob('baseline.db')))
 
     def test_completed_related_uuid_assertions_refuse_same_id_and_name_replacement_before_later_sql(self):
         for name in ('album','genre','label'):
@@ -957,7 +967,7 @@ w.apply(json.loads(sys.argv[3]))
         database_journal = case.database.with_name('master.db-journal')
         database_journal.write_bytes(b'\0' * 512)
         from soundbox.rekordbox_write import _inactive_journal_proof
-        receipt = writer.root / 'last-result.json'; record = json.loads(receipt.read_bytes())
+        receipt = writer.root / 'current-result.json'; record = json.loads(receipt.read_bytes())
         record['inactive_sqlite_journal'] = _inactive_journal_proof(case.database)
         receipt.write_text(json.dumps(record))
         self.assertTrue(_owned_inactive_journal(case.database, writer.root, '123'))

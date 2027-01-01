@@ -7,6 +7,24 @@ from desktop.tag_controller import TagEditController as TagController
 
 
 class RemovalSourceTurn(unittest.TestCase):
+    def test_prepared_ack_forwards_cleanup_proof_only_in_the_same_commit(self):
+        from unittest.mock import Mock
+        from desktop.removal_checkpoint import RemovalConfirmationCheckpoint
+        ticket = object()
+        submit = Mock(return_value=True)
+        committer = SimpleNamespace(submit_prepared_cache=submit, _active=False, direct_active=False)
+        idle = SimpleNamespace(pending=False)
+        window = SimpleNamespace(_state_committer=committer, _state_publication=False, _cache_tasks=idle)
+        request = SimpleNamespace(native_acks=(ticket,))
+        prepared = SimpleNamespace(patch=object(), payload=object())
+        owner = SimpleNamespace(window=window, request=request, _current=lambda value: value is request,
+                                _committer=committer, prepared=prepared, active=False, tasks=idle)
+        RemovalConfirmationCheckpoint.pump(owner)
+        submit.assert_called_once()
+        self.assertEqual(submit.call_args.args[:2], (prepared.patch, prepared.payload))
+        self.assertEqual(submit.call_args.kwargs.get('native_acks'), (ticket,))
+        self.assertFalse(submit.call_args.kwargs['publish_gui'])
+
     def host(self,token):
         host=SimpleNamespace(_source_ack_tokens={token},source_ack_pending=True,
             busy=False,checking=False,admission_paused=False,state_commit_owned=False,

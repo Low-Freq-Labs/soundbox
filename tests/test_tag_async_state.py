@@ -424,7 +424,7 @@ class TagAsyncState(unittest.TestCase):
         self.assertIs(self.w.lib,foreign);self.assertFalse(self.saved)
         self.assertTrue(self.w.settings[KEY]);self.assertNotIn(order.KEY,self.w.settings)
 
-    def test_actual_restore_before_delivery_preserves_even_an_identical_restored_intent(self):
+    def test_restore_before_delivery_cannot_reintroduce_an_acknowledged_intent(self):
         original=self.w._state_repository.commit_patch;finished=threading.Event()
         def hold_delivery(patch):
             result=original(patch)
@@ -438,10 +438,14 @@ class TagAsyncState(unittest.TestCase):
             self.assertTrue(finished.wait(2))
             retained=deepcopy(self.w.settings[KEY]);selected=self.root/'selected';selected.mkdir()
             (selected/'library.json').write_text(json.dumps({'settings':{KEY:retained,'restored':True}}))
+            with self.assertRaisesRegex(ValueError, 'pending native edits'):
+                backup.restore_backup(self.w._state_repository.path.parent,selected)
+            self.assertFalse(read_state(self.w._state_repository.path)['settings'][KEY])
+            (selected/'library.json').write_text(json.dumps({'settings':{KEY:[],'restored':True}}))
             backup.restore_backup(self.w._state_repository.path.parent,selected)
             loaded=self.w._state_repository.load();self.w.settings=loaded['settings']
             self.settled()
-        self.assertEqual(self.w.settings,{KEY:retained,'restored':True})
+        self.assertEqual(self.w.settings,{KEY:[],'restored':True})
         self.assertFalse(self.saved);self.assertEqual(len(self.writes),1)
         self.assertEqual(read_state(self.w._state_repository.path)['settings'],self.w.settings)
 

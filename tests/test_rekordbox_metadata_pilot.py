@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import json
+from tests.support.native_retention import journal_baseline
 import shutil
 import subprocess
 import sys
@@ -222,7 +223,7 @@ w.apply(json.loads(sys.argv[3]))
             if phase=='journal-ready':raise Interrupted()
         with mock.patch.object(metadata,'_fault',side_effect=stop):
             with self.assertRaises(Interrupted):writer.apply(request)
-        path=writer.root/'baseline.db';original=path.read_bytes()
+        path,_,_=journal_baseline(writer);original=path.read_bytes()
         broken=bytearray(original);broken[0]^=1;path.write_bytes(broken)
         with mock.patch.object(writer.lease,'_connect') as connection:
             with self.assertRaises(RecoveryRequired):writer.recover()
@@ -237,7 +238,7 @@ w.apply(json.loads(sys.argv[3]))
         changed=self.case.state()
         with self.assertRaisesRegex(ConflictError,'Whole native library changed'):writer.apply(request)
         self.assertEqual(self.case.state(),changed);self.assertFalse(writer.journal.exists())
-        self.assertFalse((writer.root/'baseline.db').exists())
+        self.assertFalse(list(writer.root.rglob('baseline.db')))
 
     def test_external_precondition_runs_inside_sql_transaction_before_any_pilot_mutation(self):
         request=self.case.request();events=[]
@@ -252,4 +253,4 @@ w.apply(json.loads(sys.argv[3]))
         with mock.patch.object(writer,'_before_apply',side_effect=check):
             with self.assertRaisesRegex(OSError,'fresh container'):writer.apply(request)
         self.assertEqual(events,['checked']);self.assertEqual(self.case.state(),before)
-        self.assertFalse(writer.journal.exists());self.assertFalse((writer.root/'baseline.db').exists())
+        self.assertFalse(writer.journal.exists());self.assertFalse(list(writer.root.rglob('baseline.db')))

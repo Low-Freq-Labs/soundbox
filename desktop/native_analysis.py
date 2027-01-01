@@ -14,9 +14,10 @@ from .task_owner import DeferredCall
 from .native_permissions import capture_attention, attention_reason
 from soundbox.state_repository import StateChangedError, VerificationChanged
 
+from soundbox.native_ack import NativeAck, pending_document
 from soundbox import analysis, analysis_jobs, local_grid, track_analysis
 from soundbox.native_media import metadata_identity_proof, METADATA_PENDING
-from soundbox.rekordbox_analysis_store import AnalysisStore, load_authority, prepare, retire_confirmed, load_plan
+from soundbox.rekordbox_analysis_store import AnalysisStore, load_authority, prepare, completion_evidence, load_plan
 from soundbox.rekordbox_analysis_store import INITIAL_WAV_PROFILE, PLAN_FORMAT as WAV_PLAN_FORMAT
 from soundbox import rekordbox_cbr_analysis_store as cbr
 from soundbox.rekordbox_write import (WriteProofError, assert_rekordbox_closed, encrypted_backup,
@@ -28,7 +29,6 @@ from soundbox.rekordbox_db import cue_snapshot_fields
 
 KEY='native_analysis_jobs'
 DONE='native_analysis_published'
-RECEIPTS='native_analysis_receipts'
 CTIME_CONFLICT='Captured media identity changed'
 
 
@@ -42,11 +42,11 @@ def publication(profile):
     if profile == INITIAL_WAV_PROFILE:
         return SimpleNamespace(profile=profile,plan_format=WAV_PLAN_FORMAT,
             authority_file='rekordbox-analysis-authority.json',load_authority=load_authority,
-            prepare=prepare,load_plan=load_plan,store=AnalysisStore,retire=retire_confirmed)
+            prepare=prepare,load_plan=load_plan,store=AnalysisStore)
     if profile == cbr.PROFILE:
         return SimpleNamespace(profile=profile,plan_format=cbr.PLAN_FORMAT,
             authority_file='rekordbox-cbr-analysis-authority.json',load_authority=cbr.load_authority,
-            prepare=cbr.prepare,load_plan=cbr.load_plan,store=cbr.CBRAnalysisStore,retire=cbr.retire_confirmed)
+            prepare=cbr.prepare,load_plan=cbr.load_plan,store=cbr.CBRAnalysisStore)
     raise WriteProofError('Unknown native analysis profile')
 
 
@@ -407,7 +407,6 @@ class NativeAnalysisController(QObject):
             index = next(index for index, row in enumerate(self.pending) if row['id'] == job['id'])
             permission = self.tags.capture_native_permission_intent(
                 lib, (domain,), {('settings', KEY, index): job})
-        confirmed=tuple(w.settings.get(RECEIPTS,[]))
         payload=publication_record(job['record'])
         def work():
             nonlocal authority
@@ -427,20 +426,15 @@ class NativeAnalysisController(QObject):
             self.tags._recover_pending(lib)
             if self.factory:
                 return dict(detection_pending=True) if reconcile_only else self.factory(job)
+            if self._production_permission_admission:
+                settings = pending_document(self.tags.data_root)['settings']
+                rows = [row for row in settings.get(KEY, ()) if row['id'] == job['id']]
+                if len(rows) != 1 or digest(rows[0]) != digest(job):
+                    raise WriteProofError('Analysis differs from the durable song intent')
             with metadata_identity_proof([payload]):return publish()
         def publish():
             def prepare_store():
                 if (folder/'plan.json').exists():return
-                if folder.exists():
-                    _regular(folder/'intent.json');intent=json.loads((folder/'intent.json').read_bytes())
-                    if (intent['operation_id']!=job['id'] or intent['result']!=payload
-                            or intent['track_id']!=job['native_id'] or intent.get('track_uuid')!=job['uuid']
-                            or intent.get('format')!=backend.plan_format):raise WriteProofError('Unknown interrupted analysis preparation')
-                    allowed={'intent.json','before.db','after.db','before.xml','after.xml','ANLZ0000.DAT','ANLZ0000.EXT','ANLZ0000.2EX'}
-                    if folder!=folder.resolve() or folder.stat().st_mode&0o077 or any(p.name not in allowed for p in folder.iterdir()):
-                        raise WriteProofError('Unknown analysis preparation files')
-                    for p in folder.iterdir():_regular(p);p.unlink()
-                    folder.rmdir()
                 backend.prepare(authority,job['native_id'],job['uuid'],payload,folder,
                         data_root=self.tags.data_root,operation_id=job['id'])
             def intended_store():
@@ -463,12 +457,15 @@ class NativeAnalysisController(QObject):
                     backend.prepare(authority,job['native_id'],job['uuid'],payload,folder,
                             data_root=self.tags.data_root,operation_id=job['id'])
                     store=intended_store();store.apply()
-            selected_backend=prepared_publication(folder,profile)
-            selected_backend.retire(store,confirmed)
             result=readback(job['source'],job['native_id'],job['uuid'])
             w._prepare_grid_cache(tid)
             track_analysis.confirm_published_grid(w._track_analysis_dir,tid,track.path,
                 result['beats'],local_grid.effective_result(job['record'])['beats'])
+            evidence = completion_evidence(store)
+            if evidence:
+                domain = 'analysis' if profile == INITIAL_WAV_PROFILE else 'cbr-analysis'
+                result['native_ack'] = NativeAck(domain, job['source'], job['library_id'], job['id'],
+                    completion_key=completion_key(job), completion_digest=digest(job['record']), **evidence)
             return result
         def completed(worker):
             self.active=''
@@ -509,9 +506,10 @@ class NativeAnalysisController(QObject):
             try:
                 w.settings[KEY]=[j for j in self.pending if j['id']!=job['id']]
                 w.settings[DONE]={**w.settings.get(DONE,{}),completion_key(job):digest(job['record'])}
-                w.settings[RECEIPTS]=list(dict.fromkeys([*w.settings.get(RECEIPTS,[]),job['id']]))
                 if prep:prep.ack_initial(tid,job['record'])
-                if not w._save_state():raise OSError('Analysis saved; local receipt could not be saved')
+                ack = result.get('native_ack')
+                saved = w._save_state(native_acks=(ack,)) if ack is not None else w._save_state()
+                if not saved:raise OSError('Analysis saved; local receipt could not be saved')
             except (OSError,ValueError) as exc:
                 w.settings.clear();w.settings.update(old);self.fail(str(exc),job['id']);return
             current=w.lib.tracks_by_id.get(tid)

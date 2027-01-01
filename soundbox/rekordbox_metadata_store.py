@@ -18,11 +18,14 @@ from uuid import UUID,uuid4
 
 from . import native_metadata_plan as planner
 from .rekordbox_analysis_store import shared_root
+from . import native_edit_ack, native_retirement
+from .native_ack import checked_root, metadata_group, pending_document, pending_acks, retire_ack
+from .native_baseline import check_record_size, prepare_baseline
 from .rekordbox_cue_store import CueWriteAuthority,PilotCueStore
 from .rekordbox_tags import NATIVE_VERSION,_schema,_file_sha
 from .rekordbox_write import (ConflictError,RecoveryRequired,WriteProofError,_cell,_connect,
     _digest,_identity,_inactive_journal_proof,_json,_quote,_regular)
-from .state_io import atomic_bytes,copy_state,sync_dir
+from .state_io import atomic_bytes,copy_state,state_area,sync_dir
 
 FORMAT='soundbox-native-metadata-v1'
 BATCH_FORMAT='soundbox-native-metadata-batch-v1'
@@ -157,6 +160,15 @@ def request_for(library_id,track_id,track_uuid,path,field,value,expected,*,now=N
 def new_artist_seed(*,now=None):
     return dict(ID=str(secrets.randbelow(2**32-1)+1),UUID=str(uuid4()),
                 timestamp=_stamp(now))
+
+
+def _present(path):
+    """A failed stat cannot grant permission to apply a previously saved edit."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _read_json(path,limit=_MAX_RECORD):
@@ -435,7 +447,8 @@ def retire_acknowledged_receipt(data_root,entry):
     if _file_sha(path)!=entry['proof_sha256']:raise RecoveryRequired('Acknowledged metadata proof changed before retirement')
     marker=_compact_marker(record,entry)
     if _digest(marker)!=entry['marker_sha256']:raise RecoveryRequired('Metadata retirement marker differs from its durable fingerprint')
-    atomic_bytes(path,_json(marker));sync_dir(folder)
+    if 'baseline_id' in record:
+        atomic_bytes(path,_json(marker));sync_dir(folder)
 
 
 class _Lease(PilotCueStore):
@@ -473,13 +486,29 @@ class SourceMetadataStore:
     @staticmethod
     def _apply_rows(conn,changes,field,*,profile=PROFILE):return _apply(conn,changes,field,profile=profile)
 
-    def __init__(self,authority,data_root):
+    _require_queue = False  # Offline pilots have their own frozen authority.
+
+    def __init__(self,authority,data_root, *, require_queue=False):
+        self._require_queue = require_queue
         if type(authority) is not MetadataAuthority:raise WriteProofError('Metadata requires its own accepted authority')
         self.authority=authority;self.database=Path(authority.database)
         self.root=shared_root(Path(data_root).absolute(),self.database,authority.library_id)
         self.xml=self.database.with_name('masterPlaylists6.xml');self.journal=self.root/'transaction.json'
         info=self.database.stat();self.file_id=info.st_dev,info.st_ino;self.lease=_Lease(self)
         self._verified_before=None
+
+    def _baseline_owner(self, first):
+        """Keep pre-journal generations reachable across a refreshed or split retry.
+
+        The first changed field owns the allocation. A refreshed clock, expected
+        value or artist seed changes the SQL plan, not the queued edit identity.
+        The lease binds source file and library. Full requests still govern CAS,
+        rehearsal, journal verification and durable acknowledgement.
+        """
+        return dict(domain='metadata', profile=self.authority.profile,
+                    schema=self.authority.schema_sha256,
+                    **{key: first[key] for key in (
+                        'operation_id', 'track_id', 'track_uuid', 'path', 'field', 'value')})
 
     def _accepted(self):
         if not self.authority.accepted or self.authority.profile not in planner.PROFILES:
@@ -503,6 +532,8 @@ class SourceMetadataStore:
     def _record(self):
         try:
             record=_read_json(self.journal)
+            if self._resolved_rollback(record):
+                return record
             if record.get('format')==BATCH_FORMAT:
                 from . import metadata_transaction
                 metadata_transaction.verify(self,record)
@@ -516,11 +547,11 @@ class SourceMetadataStore:
             changes,after=self._plan_for(record['before'],record['request'],profile=record['profile'])
             if not self._same_snapshot(changes,record['changes']) or not self._same_snapshot(after,record['after']):
                 raise RecoveryRequired('Metadata recovery exceeds its captured semantic transition')
-            self.lease._verify_backup(record['baseline_sha256'])
+            baseline = self.lease._verify_backup(record)
             key=record['baseline_sha256'],_digest(record)
             if key!=self._verified_before:
                 with tempfile.TemporaryDirectory(prefix='soundbox-metadata-before-') as area:
-                    path=Path(area).resolve()/'baseline.db';copy_state(self.root/'baseline.db',path)
+                    path=Path(area).resolve()/'baseline.db';copy_state(baseline,path)
                     if _file_sha(path)!=record['baseline_sha256']:raise RecoveryRequired('Metadata baseline changed')
                     conn=_connect(path,readonly=True)
                     try:
@@ -533,21 +564,142 @@ class SourceMetadataStore:
         except (OSError,ValueError,TypeError,KeyError,AttributeError,WriteProofError) as exc:
             raise RecoveryRequired('Metadata recovery is invalid; preserve its evidence') from exc
 
+    def _resolved_rollback(self, record):
+        if record.get('desktop_ack') is not True:
+            return False
+        path = self.root / 'current-result.json'
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return False
+        receipt = _read_json(path)
+        if receipt.get('rollback_sha256') != _digest(record):
+            return False
+        if (record['source'] != str(self.database) or record['source_file_id'] != list(self.file_id)
+                or record['library_id'] != self.authority.library_id or record['profile'] != self.authority.profile
+                or record['schema_sha256'] != self.authority.schema_sha256
+                or record['application_version'] != self.authority.application_version
+                or receipt['outcome'] != 'rolled-back'
+                or receipt['inactive_sqlite_journal'] != _inactive_journal_proof(self.database)
+                or any(receipt[key] != record[key] for key in ('format', 'source', 'source_file_id', 'library_id'))):
+            raise RecoveryRequired('Metadata rollback acknowledgement changed')
+        return True
+
+    def _finish_rollback(self, record, before=None):
+        """A resolved attempt can release its copy without consuming the pending edits."""
+        requests = record['requests'] if record['format'] == BATCH_FORMAT else [record['request']]
+        for request in requests:
+            self._scope(request)
+        if before is not None:
+            fresh = self.lease._connect()
+            try:
+                observed = [self._snapshot_for(fresh, request) for request in requests]
+            finally:
+                fresh.close()
+            if (not self._same_snapshot(observed, before) or self._xml_sha() != record['xml_sha256']
+                    or not self._require_pending(requests)):
+                raise RecoveryRequired('Metadata rollback has not been independently verified')
+            receipt = {k: record[k] for k in ('format', 'source', 'source_file_id', 'library_id')}
+            receipt.update(outcome='rolled-back', rollback_sha256=_digest(record),
+                           inactive_sqlite_journal=_inactive_journal_proof(self.database))
+            atomic_bytes(self.root / 'current-result.json', _json(receipt))
+            _fault('rollback-confirmed')
+        copies = prepare_baseline(self.root, record)
+        with state_area(self.root.parents[2]).lock:
+            self.lease._guard()
+            if (not self._require_pending(requests) or not self._resolved_rollback(record)
+                    or _json(_read_json(self.journal)) != _json(record)):
+                raise RecoveryRequired('Metadata rollback changed before retirement')
+            native_retirement.retire_prepared(*copies)
+            self.journal.unlink()
+            sync_dir(self.root)
+        return 'rolled-back'
+
+    def _require_pending(self, requests):
+        """Require the precise persisted requests on every desktop mutation."""
+        data = self.root.parents[2]
+        try:
+            (data / 'library.json').lstat()
+        except FileNotFoundError:
+            if self._require_queue:
+                raise RecoveryRequired('Desktop metadata queue is unavailable')
+            # A standalone pilot has neither canonical ACKs nor retirement authority.
+            try:
+                (self.root / 'edit-results').lstat()
+            except FileNotFoundError:
+                return False
+            raise RecoveryRequired('Desktop metadata queue is unavailable')
+        settings = pending_document(data)['settings']
+        expected = [request['operation_id'] for request in requests]
+        jobs = settings.get('pending_metadata_edits', ())
+        if len(requests) > 1 and [row['id'] for row in jobs[:len(requests)]] != expected:
+            raise RecoveryRequired('Metadata batch differs from the durable intent prefix')
+        pending = []
+        for job in jobs:
+            if (job['source'], job['library_id']) != (str(self.database), self.authority.library_id):
+                continue
+            item = job['request']
+            if job['field'] == 'save':
+                cursor = item['cursor']
+                if type(cursor) is not int or not 0 <= cursor < len(item['fields']):
+                    raise RecoveryRequired('Metadata field cursor changed')
+                row = item['fields'][cursor]
+                operation, value = row['operation_id'], row['request']
+            else:
+                operation, value = job['id'], item
+            if operation in expected:
+                pending.append((operation, value))
+        if ([operation for operation, _ in pending] != expected
+                or _json([value for _, value in pending]) != _json(requests)):
+            raise RecoveryRequired('Metadata request differs from the durable intent')
+        return True
+
+    def _publish_current(self, receipt):
+        if receipt.get('desktop_ack') is True:
+            receipt = {key: receipt[key] for key in (
+                'format', 'source', 'source_file_id', 'library_id', 'outcome', 'inactive_sqlite_journal')}
+        atomic_bytes(self.root / 'current-result.json', _json(receipt))
+
+    def _publish_receipt(self, receipt):
+        operation = receipt['request']['operation_id']
+        if receipt.get('desktop_ack') is True:
+            native_edit_ack.publish_completion(self.root, dict(receipt, operation_id=operation))
+        else:
+            atomic_bytes(self._receipt_path(operation), _json(receipt))
+
     def _receipt_path(self,operation):
         if not _operation(operation):raise WriteProofError('Invalid metadata receipt identity')
+        completion = native_edit_ack.completion_path(self.root, operation)
+        native_retirement.require_not_retiring(completion.parent)
+        if _present(completion):
+            _regular(completion)
+            return completion
+        if _present(completion.parent):
+            if not _present(self.journal):
+                raise RecoveryRequired('Incomplete metadata completion evidence')
+            native_retirement.require_unsealed(completion.parent, operation)
         folder=self.root/'metadata-receipts'
         if folder.is_symlink() or folder!=folder.resolve():raise RecoveryRequired('Metadata receipts redirect')
         folder.mkdir(mode=0o700,exist_ok=True)
         if folder.stat().st_mode&0o077:raise RecoveryRequired('Metadata receipts are not private')
         path=folder/(operation+'.json')
-        if path.exists() or path.is_symlink():_regular(path)
+        if _present(path):_regular(path)
         return path
+
+    def _ticket(self, request):
+        tickets = native_edit_ack.edit_acks(self.root, self.database, self.authority.library_id,
+                                             request, kind='metadata')
+        if len(tickets) != 1:
+            raise RecoveryRequired('Missing metadata completion')
+        return tickets[0]
 
     def retirement_entry(self,request):
         """Return a proof fingerprint for the controller's next atomic ACK."""
         self._scope(request);path=self._receipt_path(request['operation_id'])
-        if not path.exists():return None
+        if not _present(path):return None
         record=_read_json(path)
+        if record.get('desktop_ack') is True:
+            return self._ticket(request)
         proof=record.get('proof_sha256') if record.get('format')==ACK_FORMAT else _file_sha(path)
         entry=dict(source=str(self.database),library_id=self.authority.library_id,
                    request=deepcopy(request),proof_sha256=proof,marker_sha256='0'*64)
@@ -584,8 +736,10 @@ class SourceMetadataStore:
         self.lease._guard();return target
 
     def _recover(self,conn):
-        if not self.journal.exists():return None
+        if not _present(self.journal):return None
         record=self._record()
+        if self._resolved_rollback(record):
+            return self._finish_rollback(record)
         if record['format']==BATCH_FORMAT:
             from . import metadata_transaction
             return metadata_transaction.recover(self,conn,record)
@@ -596,9 +750,15 @@ class SourceMetadataStore:
             if self._same_snapshot(current,record['after']):outcome='committed'
             elif self._same_snapshot(current,record['before']):outcome='rolled-back'
             else:raise RecoveryRequired('Unexpected metadata state; exact recovery evidence retained')
+            if outcome == 'rolled-back' and record.get('desktop_ack') is True:
+                self._finish_rollback(record, [record['before']])
+                conn.rollback()
+                return outcome
             receipt={**record,'outcome':outcome,'inactive_sqlite_journal':_inactive_journal_proof(self.database)}
-            if outcome=='committed':atomic_bytes(self._receipt_path(record['request']['operation_id']),_json(receipt))
-            atomic_bytes(self.root/'last-result.json',_json(receipt));self.journal.unlink();sync_dir(self.root)
+            if outcome=='committed':self._publish_receipt(receipt)
+            self._publish_current(receipt)
+            self.journal.unlink()
+            sync_dir(self.root)
             conn.commit();return outcome
         except BaseException:conn.rollback();raise
 
@@ -661,8 +821,9 @@ class SourceMetadataStore:
             conn=self.lease._connect()
             try:
                 self._recover(conn)
+                self._require_pending([request])
                 path=self._receipt_path(request['operation_id'])
-                if path.exists():
+                if _present(path):
                     marker=_read_json(path)
                     if marker.get('format')==self._ack_format:self._acknowledged(conn,marker,request)
                     return deepcopy(request)
@@ -681,8 +842,10 @@ class SourceMetadataStore:
         with self.lease._lock():
             conn=self.lease._connect()
             try:
-                self._recover(conn);path=self._receipt_path(request['operation_id'])
-                if path.exists():
+                self._recover(conn)
+                desktop_ack = self._require_pending([request])
+                path=self._receipt_path(request['operation_id'])
+                if _present(path):
                     receipt=_read_json(path)
                     if receipt.get('format')==self._ack_format:return self._acknowledged(conn,receipt,request)
                     if (receipt.get('format')!=self._format or receipt.get('source')!=str(self.database)
@@ -712,14 +875,17 @@ class SourceMetadataStore:
                 conn.execute('BEGIN IMMEDIATE');self.lease._guard()
                 self._before_apply(conn,request)
                 before=self._snapshot_for(conn,request);changes,after=self._plan_for(before,request,profile=self.authority.profile)
-                if not changes:conn.rollback();return after['target']
-                self.lease._last_counter=None;self.lease._backup(before['counter']['int_1'])
+                if not changes:
+                    conn.rollback()
+                    return after['target']
                 record=dict(format=self._format,source=str(self.database),library_id=self.authority.library_id,
                     schema_sha256=self.authority.schema_sha256,application_version=self.authority.application_version,
                     source_file_id=list(self.file_id),profile=self.authority.profile,request=request,before=before,after=after,
-                    changes=changes,baseline_sha256=self.lease._backup_sha,xml_sha256=self._xml_sha())
-                payload=_json(record)
-                if len(payload)>_MAX_RECORD:raise WriteProofError('Metadata proof exceeds its bounded record size')
+                    changes=changes,desktop_ack=desktop_ack,xml_sha256=self._xml_sha())
+                check_record_size(record, _MAX_RECORD - 4096)
+                self.lease._backup(before['counter']['int_1'], intent=self._baseline_owner(request))
+                record.update(self.lease._baseline)
+                payload = _json(record)
                 atomic_bytes(self.journal,payload);_fault('journal-ready');self.lease._guard()
                 self._apply_rows(conn,changes,request['field'],profile=self.authority.profile)
                 if not self._same_snapshot(self._snapshot_for(conn,request),after):raise WriteProofError('Native metadata after-readback differs')
@@ -733,3 +899,54 @@ class SourceMetadataStore:
                 raise
             finally:
                 if conn is not None:conn.close()
+
+
+def _prepared_completion(root, ack, *, required):
+    path = native_edit_ack.completion_path(root, ack.operation_id)
+    result = native_retirement.prepare_retirement(
+        path.parent, ack.operation_id, ack.archive_seal, receipt_sha256=ack.receipt_sha256)
+    if not result or result.resuming:
+        if required:
+            raise RecoveryRequired('Metadata completion is missing')
+        return result, ()
+    receipt = _read_json(path)
+    keys = ('operation_id', 'source', 'library_id', 'baseline_id', 'baseline_sha256', 'baseline_seal')
+    if (receipt.get('desktop_ack') is not True or receipt.get('outcome') != 'committed'
+            or receipt.get('source_file_id') != list(ack.source_file_id)
+            or any(receipt.get(key) != getattr(ack, key) for key in keys)):
+        raise RecoveryRequired('Metadata completion differs from acknowledgement')
+    batch = tuple(receipt.get('batch_ids', [ack.operation_id]))
+    if ack.operation_id not in batch or len(batch) != len(set(batch)):
+        raise RecoveryRequired('Metadata batch differs from acknowledgement')
+    return result, batch
+
+
+def retire_native_ack(repository, ack):
+    """A bulk save shares one baseline until every changed step is acknowledged."""
+    if ack.domain != 'metadata' or not ack.baseline_id or not ack.archive_seal:
+        raise RecoveryRequired('Invalid metadata retirement')
+    root = shared_root(checked_root(repository), ack.source, ack.library_id)
+    with native_retirement.retirement_lease(root, ack) as owner:
+        baselines = prepare_baseline(root, vars(ack))
+        result, batch = _prepared_completion(root, ack, required=bool(baselines))
+        siblings = {}
+        if baselines and len(batch) > 1:
+            group = metadata_group(ack)
+            for entry in pending_acks(repository):
+                if entry == ack or metadata_group(entry) != group:
+                    continue
+                evidence, members = _prepared_completion(root, entry, required=True)
+                if members != batch:
+                    raise RecoveryRequired('Metadata batch members disagree')
+                siblings[entry] = evidence
+
+        def confirmed(ticket, document):
+            if not baselines or len(batch) == 1:
+                return True
+            return {ticket.operation_id, *(entry.operation_id for entry in siblings)} == set(batch)
+
+        def retire(ticket):
+            owner.verify()
+            native_retirement.retire_prepared(*baselines, result, *siblings.values())
+
+        retire_ack(repository, ack, companions=tuple(siblings), validate=confirmed, retire=retire)

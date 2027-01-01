@@ -225,6 +225,13 @@ class RemovalController(QObject):
         if authority is None:raise RuntimeError('Collection deletion awaits its separate native acceptance')
         return RemovalStore(authority,self.tags.data_root,trash=move_to_trash)
 
+    def _with_ack(self, store, job, result):
+        if self.factory is None:
+            ticket = store.acknowledgement(job, result)
+            if ticket is not None:
+                return {**result, 'native_acks': (ticket,)}
+        return result
+
     def _readback(self,baseline):
         """Complete fresh inventory on the source worker, without media repair."""
         library=(self.tags.readback_library(baseline) if self.collection_loader is self._default_collection_loader
@@ -657,8 +664,10 @@ class RemovalController(QObject):
             turn['checkpoint_active']=False;self._confirmation_error=str(error)
             self.status('Delete receipt needs attention — '+str(error));self._pending_changed()
         try:
+            options = {'native_acks': result['native_acks']} if 'native_acks' in result else {}
             accepted=self.window._commit_removal_ack(job,result,committed,failed,
-                current=lambda:self._turn_current(turn) and (self._retains(job) or turn.get('ack_saved',False)))
+                current=lambda:self._turn_current(turn) and (self._retains(job) or turn.get('ack_saved',False)),
+                **options)
         except (OSError,ValueError,TypeError) as error:
             failed(error);return True
         if not accepted:
@@ -697,7 +706,10 @@ class RemovalController(QObject):
         bindings=[] if native_only else deepcopy(w.settings.get(shared_imports.BINDINGS,[]))
         prior=deepcopy(w.settings.get(KEY))
         area=w._state_repository.area;data_root=self.tags.data_root;loader=self.collection_loader
-        if prior and (set(prior['ids'])!=set(ids) or prior.get('native_only',False)!=native_only):prior=None
+        if prior and (set(prior['ids']) != set(ids) or prior.get('native_only', False) != native_only
+                      or (prior['source'], prior['library_id']) != (job['source'], job['library_id'])):
+            self.status('Finish the existing removal before replacing its confirmation')
+            return
         prepared_store=None
         permission = None
         if self.factory is None and self.tags.native_permission_intent_required(lib, 'removal'):
@@ -745,15 +757,26 @@ class RemovalController(QObject):
                     if physical!=expected:
                         raise ConflictError('An approved file changed or appeared; refresh the Graveyard before Delete')
             store=self.store(lib);prepared_store=store
+            old_ticket = None
             if prior:
-                try:saved=store.completed(prior['folder'],prior['sha256'],prior['selection_sha256'])
-                except ConflictError:saved=None
+                try:
+                    saved = store.completed(prior['folder'], prior['sha256'], prior['selection_sha256'])
+                except ConflictError:
+                    saved = None
+                    if self.factory is None:
+                        old_ticket = store.acknowledgement(prior, renewed=True)
                 if saved:
                     if native_only:
                         plan=json.loads((Path(prior['folder'])/'plan.json').read_bytes())
-                        return dict(completed=self._collection_readback(store,plan,prior,loader,data_root,area,lib))
-                    return dict(completed={**saved,'library':self._readback(lib)})
+                        result = self._collection_readback(store, plan, prior, loader, data_root, area, lib)
+                    else:
+                        result = {**saved, 'library': self._readback(lib)}
+                    return dict(completed=self._with_ack(store, prior, result))
+                if self.factory is None and (approval is not None or old_ticket is None):
+                    raise ConflictError('Existing removal confirmation needs reconciliation')
             prepared=store.prepare(selected,native_only=True) if native_only else store.prepare(selected)
+            if old_ticket is not None:
+                prepared['native_acks'] = (old_ticket,)
             if approval is not None:rekordbox_removal_plan.verify_approved_plan(approval,prepared['plan'])
             return {**prepared,'skipped':skipped,'before_library':self._readback(lib) if not native_only else None}
         def finished(worker):
@@ -831,11 +854,12 @@ class RemovalController(QObject):
             if native_only:w.settings[KEY]['native_only']=True
             w.settings[REVIEW]=[j for j in w.settings.get(REVIEW,[]) if j['id']!=job['id']]
             try:
-                if native_only:saved=w._save_state()
+                options = {'native_acks': result['native_acks']} if 'native_acks' in result else {}
+                if native_only:saved=w._save_state(**options)
                 else:
                     observed=shared_imports.project(result['before_library'],w.settings.get(shared_imports.BINDINGS,[]),unavailable={})
                     imports.inject(observed,w.imported,repair_missing=False)
-                    saved=w._accept_source_curation(observed,verified=True,force_save=True)
+                    saved=w._accept_source_curation(observed,verified=True,force_save=True,**options)
             except (OSError,ValueError,TypeError) as exc:
                 self.status('The confirmed source identity needs reconciliation — '+str(exc));saved=False
             if not saved:
@@ -1052,11 +1076,14 @@ class RemovalController(QObject):
             if hashlib.sha256(raw).hexdigest()!=job['sha256'] or [s['id'] for s in plan['selections']]!=job['ids']:
                 raise RuntimeError('The confirmed deletion selection changed; evidence retained')
             if bool(plan.get('native_only'))!=job.get('native_only',False):raise RuntimeError('The confirmed removal file policy changed')
-            result=store.apply(job['folder'],job['sha256'],job['selection_sha256'])
+            options = {'intent': job} if self.factory is None else {}
+            result = store.apply(job['folder'], job['sha256'], job['selection_sha256'], **options)
             if job.get('native_only'):
-                return self._collection_readback(store,plan,job,loader,data_root,area,lib)
-            return {**result,'library':self._readback(lib),'prepared_plan':plan,
-                'prepared_plan_raw':raw,'approved_delete':True}
+                verified = self._collection_readback(store, plan, job, loader, data_root, area, lib)
+            else:
+                verified = {**result, 'library': self._readback(lib), 'prepared_plan': plan,
+                            'prepared_plan_raw': raw, 'approved_delete': True}
+            return self._with_ack(store, job, verified)
         def finished(worker):
             if not worker.error and worker.result.get('permission_recheck'):
                 self.schedule()
@@ -1128,6 +1155,7 @@ class RemovalController(QObject):
         if not w.lib or (str(w.lib.source),w.lib.source_library_id)!=(job['source'],job['library_id']):
             self._fail(job,'Saved in the original library; switch back to finish Delete')
             return
+        options = {'native_acks': result['native_acks']} if 'native_acks' in result else {}
         library=result.get('library')
         if (library is None or library.source_kind!='rekordbox-db'
                 or (str(library.source),library.source_library_id)!=(job['source'],job['library_id'])):
@@ -1153,7 +1181,7 @@ class RemovalController(QObject):
                 w.settings[key]=[entry for entry in w.settings.get(key,[])
                     if (entry.get('source'),entry.get('library_id'))!=(job['source'],job['library_id'])
                     or entry.get(field) not in job['ids']]
-            if not save_verified_state(w,library):
+            if not save_verified_state(w,library,**options):
                 w.settings.clear();w.settings.update(before);w.hidden.clear();w.hidden.update(old_hidden)
                 w.hidden_dates.clear();w.hidden_dates.update(before_dates)
                 self._fail(job,'Removed from native Collection; local acknowledgement failed. Retry to finish');return
@@ -1191,7 +1219,7 @@ class RemovalController(QObject):
             w.settings[key]=[j for j in w.settings.get(key,[])
                 if (j.get('source'),j.get('library_id'))!=(job['source'],job['library_id'])
                 or j.get(field) not in job['ids']]
-        if not save_verified_state(w,library):
+        if not save_verified_state(w,library,**options):
             w.settings.clear();w.settings.update(before);w.hidden.clear();w.hidden.update(old_hidden)
             self.status('Files were deleted; the local receipt could not be saved. Retry Delete to finish');return
         if w.player_bar.current_track() in job['ids']:w.player_bar.stop()

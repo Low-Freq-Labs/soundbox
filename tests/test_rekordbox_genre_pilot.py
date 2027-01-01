@@ -2,6 +2,7 @@
 from dataclasses import asdict,replace
 import hashlib
 import json
+from tests.support.native_retention import journal_baseline
 from pathlib import Path
 import subprocess
 import sys
@@ -168,11 +169,11 @@ class GenrePilot(unittest.TestCase):
                 connection.assert_not_called()
         self.case.mutate("UPDATE djmdContent SET Title='Newer' WHERE ID='2'");before=self.case.state()
         with self.assertRaises(ConflictError):writer.apply(request)
-        self.assertEqual(self.case.state(),before);self.assertFalse((writer.root/'baseline.db').exists())
+        self.assertEqual(self.case.state(),before);self.assertFalse(list(writer.root.rglob('baseline.db')))
         def refuse(_request):raise OSError('Generated changed audio')
         writer=self.writer(request,before_write=refuse)
         with self.assertRaisesRegex(OSError,'changed audio'):writer.apply(request)
-        self.assertEqual(self.case.state(),before);self.assertFalse((writer.root/'baseline.db').exists())
+        self.assertEqual(self.case.state(),before);self.assertFalse(list(writer.root.rglob('baseline.db')))
 
     def test_uuid_replacement_and_same_name_retarget_refuse_saved_receipt_replay(self):
         request=self.request();writer=self.writer(request);writer.apply(request)
@@ -222,7 +223,7 @@ w.apply(json.loads(sys.argv[3]))
         with mock.patch.object(writer.lease,'_connect') as connection:
             with self.assertRaises(RecoveryRequired):writer.recover()
             connection.assert_not_called()
-        writer.journal.write_bytes(raw);baseline=writer.root/'baseline.db';original=baseline.read_bytes();broken=bytearray(original);broken[0]^=1;baseline.write_bytes(broken)
+        writer.journal.write_bytes(raw);baseline=journal_baseline(writer)[0];original=baseline.read_bytes();broken=bytearray(original);broken[0]^=1;baseline.write_bytes(broken)
         with mock.patch.object(writer.lease,'_connect') as connection:
             with self.assertRaises(RecoveryRequired):writer.recover()
             connection.assert_not_called()

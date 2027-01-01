@@ -80,7 +80,7 @@ class RemovalStore(unittest.TestCase):
         self.assertEqual(self.state(),before);self.assertEqual(self.audio.read_bytes(),raw);self.assertEqual(self.writer.xml.read_bytes(),xml)
         result=self.apply(review);self.assertEqual(result['outcome'],'committed');self.assertFalse(self.audio.exists())
         self.assertEqual((self.trash/self.audio.name).read_bytes(),raw);self.assertFalse(self.resource.exists())
-        self.assertTrue((Path(review['folder'])/'resources/0').exists());self.assertEqual(self.apply(review),result)
+        self.assertTrue((Path(review['folder'])/'resource-0').exists());self.assertEqual(self.apply(review),result)
         after=self.state();self.assertEqual(before['tables']['unknown_table'],after['tables']['unknown_table'])
         conn=_connect(self.source/'master.db',readonly=True)
         try:
@@ -310,7 +310,7 @@ class RemovalStore(unittest.TestCase):
     def test_warm_plan_proof_hashes_every_payload_despite_repeated_stat_identity(self):
         review=self.prepare();folder=Path(review['folder']);self.writer._load(folder)
         payloads=[folder/name for name in ('before.db','after.db','before.xml','after.xml')]
-        payloads.append(folder/'resources/0')
+        payloads.append(folder/'resource-0')
         original_identity=store.identity
         epochs={(p.stat().st_dev,p.stat().st_ino):original_identity(p.stat()) for p in payloads}
         repeated=lambda info:epochs.get((info.st_dev,info.st_ino),original_identity(info))
@@ -349,7 +349,7 @@ class RemovalStore(unittest.TestCase):
             again=self.writer._load(folder)
         self.assertEqual(again['changes'],review['plan']['changes'])
         self.assertEqual({Path(call.args[0]) for call in hashes.call_args_list},
-            {folder/name for name in ('before.db','after.db','before.xml','after.xml','resources/0')})
+            {folder/name for name in ('before.db','after.db','before.xml','after.xml','resource-0')})
 
     def test_missing_audio_can_remove_collection_but_a_new_occupant_invalidates_review(self):
         self.audio.unlink();review=self.prepare();self.assertEqual(review['plan']['missing'],[str(self.audio)])
@@ -357,16 +357,64 @@ class RemovalStore(unittest.TestCase):
         with self.assertRaises(ConflictError):self.apply(review)
         self.audio.unlink();self.assertEqual(self.apply(self.prepare())['outcome'],'committed')
 
-    def test_old_full_pairs_retire_without_losing_replay_or_latest_recovery(self):
-        first=self.prepare();result=self.apply(first);first_folder=Path(first['folder'])
+    def test_new_removal_never_rotates_a_historical_pair_or_advances_legacy_pointers(self):
+        first = self.prepare()
+        first_folder = Path(first['folder'])
+        result = self.apply(first)
+        # Emulate the previous nested archive and retained pointers.
+        plan = first['plan']
+        del plan['archive_format']
+        nested = first_folder/'resources'/'0'
+        nested.parent.mkdir()
+        (first_folder/'resource-0').rename(nested)
+        plan['resources'][0]['backup'] = str(nested)
+        (first_folder/'plan.json').write_bytes(store._json(plan))
+        first['sha256'] = store._sha(first_folder/'plan.json')
+        result['plan_sha256'] = first['sha256']
+        (first_folder/'result.json').write_bytes(store._json(result))
+        self.assertEqual(self.writer._load(first_folder), plan)
+        current = dict(id=first_folder.name, sha256=first['sha256'], selection_sha256=store.confirmation(plan))
+        pointer = self.writer.root/'removal-latest.json'
+        value = dict(format='soundbox-removal-retention-v1', source=str(self.writer.database),
+                     library_id='123', current=current, retiring=None)
+        pointer.write_bytes(store._json(value))
+        legacy = self.writer.root/'removal-completed.json'
+        legacy.write_bytes(store._json(result))
+        evidence = [pointer, legacy, nested, first_folder/'before.db', first_folder/'after.db']
+        before = {path: (store._sha(path), path.stat().st_ino) for path in evidence}
         shutil.move(self.trash/self.audio.name,self.audio)
         second=self.prepare();self.apply(second);second_folder=Path(second['folder'])
-        self.assertFalse((first_folder/'before.db').exists());self.assertFalse((first_folder/'after.db').exists())
-        self.assertTrue((first_folder/'retired.json').exists());self.assertTrue((first_folder/'resources/0').exists())
+        self.assertEqual({path: (store._sha(path), path.stat().st_ino) for path in evidence}, before)
         self.assertTrue((second_folder/'before.db').exists());self.assertEqual(self.apply(first),result)
-        pointer=self.writer.root/'removal-latest.json';value=json.loads(pointer.read_bytes());value['retiring']=value['current'];pointer.write_text(json.dumps(value))
+        value['retiring']=value['current'];pointer.write_text(json.dumps(value))
         with self.assertRaises(RecoveryRequired):self.writer.recover()
         self.assertTrue((second_folder/'before.db').exists())
+
+    def test_pre_marker_saved_legacy_confirmation_executes_once_without_retirement(self):
+        review = self.prepare()
+        folder = Path(review['folder'])
+        plan = review['plan']
+        plan.pop('archive_format')
+        for index, resource in enumerate(plan['resources']):
+            nested = folder/'resources'/str(index)
+            nested.parent.mkdir(exist_ok=True)
+            (folder/f'resource-{index}').rename(nested)
+            resource['backup'] = str(nested)
+        (folder/'plan.json').write_bytes(store._json(plan))
+        review['sha256'] = store._sha(folder/'plan.json')
+        original = self.audio.read_bytes()
+        self.assertEqual(self.writer._load(folder), plan)
+        with self.assertRaises(RecoveryRequired):
+            self.apply(review)
+        (folder/'.sealed').unlink()
+        result = self.apply(review)
+        self.assertEqual((result['operation_id'], result['outcome']), (folder.name, 'committed'))
+        self.assertEqual(self.apply(review), result)
+        self.assertEqual((self.trash/self.audio.name).read_bytes(), original)
+        self.assertFalse(self.audio.exists())
+        self.assertTrue((folder/'before.db').exists())
+        self.assertTrue((folder/'after.db').exists())
+        self.assertFalse((folder/'.sealed').exists())
 
     def test_cancel_discards_only_unstarted_review_copies_and_preserves_originals(self):
         before=self.state();raw=self.audio.read_bytes();review=self.prepare();folder=Path(review['folder'])
@@ -458,7 +506,7 @@ s._fault=fault;p=data['review'];w.apply(p['folder'],p['sha256'],s.confirmation(p
             self._fresh_writer().recover()
         self.assertEqual(store._entity(self.resource.stat()),foreign)
         self.assertFalse(self.audio.exists());self.assertEqual(self.state(),before)
-        self.assertEqual((Path(review['folder'])/'resources/0').read_bytes(),original)
+        self.assertEqual((Path(review['folder'])/'resource-0').read_bytes(),original)
         self.assertTrue(self.writer.journal.exists())
         retained=self.root/'equal-byte-foreign-resource';self.resource.rename(retained)
         self.assertEqual(self._fresh_writer().recover()['outcome'],'rolled-back')
@@ -627,7 +675,7 @@ s._fault=fault;p=data['review'];w.apply(p['folder'],p['sha256'],s.confirmation(p
                 replacement.replace(self.resource);arrived.append(True)
         with mock.patch.object(store,'_fault',side_effect=fault),self.assertRaises(RecoveryRequired):self.apply(review)
         self.assertEqual(self.resource.read_bytes(),b'foreign resource before claim')
-        self.assertEqual((Path(review['folder'])/'resources/0').read_bytes(),original)
+        self.assertEqual((Path(review['folder'])/'resource-0').read_bytes(),original)
         self.assertEqual(self.state(),before);self.assertTrue(self.writer.journal.exists())
         external=self.root/'retained-native-resource';self.resource.rename(external)
         fresh=self._fresh_writer();self.assertEqual(fresh.recover()['outcome'],'rolled-back')
@@ -661,7 +709,7 @@ s._fault=fault;p=data['review'];w.apply(p['folder'],p['sha256'],s.confirmation(p
                 self.resource.write_bytes(b'other native resource');arrived.append(True)
         with mock.patch.object(store,'_fault',side_effect=fault),self.assertRaises(RecoveryRequired):self.apply(review)
         self.assertEqual(self.resource.read_bytes(),b'other native resource')
-        self.assertEqual((Path(review['folder'])/'resources/0').read_bytes(),original)
+        self.assertEqual((Path(review['folder'])/'resource-0').read_bytes(),original)
         self.assertTrue(self.audio.exists());self.assertEqual(self.state(),before);self.assertTrue(self.writer.journal.exists())
         fresh=self._fresh_writer()
         with self.assertRaises(RecoveryRequired):fresh.recover()

@@ -21,13 +21,13 @@ def _admit(store, count):
 
 
 @contextmanager
-def _private(store, digest=None):
+def _private(store, baseline=None, digest=None):
     with tempfile.TemporaryDirectory(prefix='soundbox-metadata-plan-') as folder:
         path = Path(folder).resolve() / 'master.db'
-        if digest is None:
+        if baseline is None:
             _copy_stable_snapshot(store.database, path)
         else:
-            copy_state(store.root / 'baseline.db', path)
+            copy_state(baseline, path)
             if native._file_sha(path) != digest:
                 raise RecoveryRequired('Metadata batch baseline changed')
         with closing(_connect(path)) as conn:
@@ -86,8 +86,8 @@ def _snapshot(store, conn, requests):
     return [store._snapshot_for(conn, request) for request in requests]
 
 
-def _proof(store, requests, digest):
-    with _private(store, digest) as conn:
+def _proof(store, requests, baseline, digest):
+    with _private(store, baseline, digest) as conn:
         initial = _snapshot(store, conn, requests)
         steps = [_step(store, conn, request) for request in requests]
         final = _snapshot(store, conn, requests)
@@ -103,14 +103,16 @@ def verify(store, record):
     if any(_json(record.get(key)) != _json(value) for key, value in scope.items()):
         raise RecoveryRequired('Metadata batch source or authority changed')
     digest = record['baseline_sha256']
-    store.lease._verify_backup(digest)
+    baseline = store.lease._verify_backup(record)
     key = _digest(record)
     cached = getattr(store, '_batch_proof', None)
     if cached and cached[0] == key:
         return cached[1]
-    proof = _proof(store, requests, digest)
+    proof = _proof(store, requests, baseline, digest)
     expected = dict(scope, format=native.BATCH_FORMAT, requests=requests,
                     baseline_sha256=digest, xml_sha256=store._xml_sha(), proof_sha256=_digest(proof))
+    if 'baseline_id' in record:
+        expected.update(desktop_ack=record['desktop_ack'], baseline_id=record['baseline_id'], baseline_seal=record['baseline_seal'])
     if _json(record) != _json(expected):
         raise RecoveryRequired('Batch journal differs from the verified transitions')
     store._batch_proof = key, proof
@@ -142,16 +144,25 @@ def recover(store, conn, record):
         for step in steps:
             path = store._receipt_path(step['request']['operation_id'])
             receipt = _receipt(record, step)
-            if path.exists():
+            if record.get('desktop_ack') is True:
+                receipt['operation_id'] = step['request']['operation_id']
+                receipt['batch_ids'] = [item['request']['operation_id'] for item in steps if item['changes']]
+            if native._present(path):
                 existing = native._read_json(path)
-                existing.pop('inactive_sqlite_journal', None)
+                journal = existing.pop('inactive_sqlite_journal', None)
                 if outcome != 'committed' or _json(existing) != _json(receipt):
                     raise RecoveryRequired('Conflicting batch receipt')
+                if record.get('desktop_ack') is True:
+                    store._publish_receipt(dict(existing, inactive_sqlite_journal=journal))
             elif outcome == 'committed' and step['changes']:
-                atomic_bytes(path, _json(dict(receipt, inactive_sqlite_journal=inactive)))
+                store._publish_receipt(dict(receipt, inactive_sqlite_journal=inactive))
                 native._fault('batch-receipt')
-        atomic_bytes(store.root / 'last-result.json',
-                     _json(dict(record, outcome=outcome, inactive_sqlite_journal=inactive)))
+        if outcome == 'rolled-back' and record.get('desktop_ack') is True:
+            store._batch_proof = None
+            store._finish_rollback(record, initial)
+            conn.rollback()
+            return outcome
+        store._publish_current(dict(record, outcome=outcome, inactive_sqlite_journal=inactive))
         store.journal.unlink()
         sync_dir(store.root)
         conn.commit()
@@ -169,7 +180,8 @@ def apply(store, requests):
     with store.lease._lock():
         with closing(store.lease._connect()) as conn:
             store._recover(conn)
-            if any(store._receipt_path(r['operation_id']).exists() for r in requests):
+            desktop_ack = store._require_pending(requests)
+            if any(native._present(store._receipt_path(r['operation_id'])) for r in requests):
                 raise RecoveryRequired('Existing metadata receipts require ordered reconciliation')
             conn.execute('BEGIN IMMEDIATE')
             store.lease._guard()
@@ -182,19 +194,28 @@ def apply(store, requests):
                         raise ConflictError('Unexpected metadata no-op transition')
                 conn.rollback()
                 return
-            store.lease._last_counter = None
-            store.lease._backup(initial[0]['counter']['int_1'])
-            digest = store.lease._backup_sha
-            proof = _proof(store, requests, digest)
-            before, steps, final = proof
-            if not store._same_snapshot(initial, before):
-                raise ConflictError('Metadata batch differs from its recovery copy')
-            record = dict(scope, format=native.BATCH_FORMAT, requests=requests, baseline_sha256=digest,
-                          xml_sha256=xml, proof_sha256=_digest(proof))
+            record = dict(scope, format=native.BATCH_FORMAT, requests=requests, desktop_ack=desktop_ack,
+                          xml_sha256=xml)
+            proof = None
+
+            def rehearse(source, digest):
+                nonlocal proof
+                proof = _proof(store, requests, source, digest)
+                if not store._same_snapshot(initial, proof[0]):
+                    raise ConflictError('Metadata batch differs from its recovery copy')
+                record['proof_sha256'] = _digest(proof)
+                native.check_record_size(record, native._MAX_RECORD)
+                for step in proof[1]:
+                    native.check_record_size(_receipt(record, step), native._MAX_RECORD - 4096)
+
+            first = next(r for r in requests if r['value'] != r['expected'])
+            store.lease._backup(initial[0]['counter']['int_1'], intent=store._baseline_owner(first),
+                                preflight=rehearse)
+            if proof is None:
+                raise RecoveryRequired('Missing metadata batch rehearsal')
+            record.update(store.lease._baseline)
             payload = _json(record)
-            if len(payload) > native._MAX_RECORD or any(
-                    len(_json(_receipt(record, step))) + 4096 > native._MAX_RECORD for step in steps):
-                raise WriteProofError('Metadata batch exceeds its recovery budget')
+            before, steps, final = proof
             store._batch_proof = _digest(record), proof
             atomic_bytes(store.journal, payload)
             native._fault('journal-ready')

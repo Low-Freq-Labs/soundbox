@@ -24,9 +24,11 @@ from soundbox.rekordbox_write import (_connect, _json, _state, _LINK_COLUMNS,
 from soundbox.state_io import atomic_bytes
 import test_analysis_workspace as db_fixture
 import test_mp3_analysis_plan as packet_fixture
+from test_analysis_store import LegacyAnalysisRetry
 
 
-class CBRAnalysisPublication(unittest.TestCase):
+class CBRAnalysisPublication(LegacyAnalysisRetry, unittest.TestCase):
+    backend = store
     def setUp(self):
         self.area = tempfile.TemporaryDirectory(); self.addCleanup(self.area.cleanup)
         self.root = Path(self.area.name).resolve(); self.raw = (bytes.fromhex('fffb9000') + bytes(413)) * 1226
@@ -233,12 +235,13 @@ class CBRAnalysisPublication(unittest.TestCase):
         self.assertEqual(self.state(), obj.plan['before']); self.assertFalse(obj._locations()[1].exists())
         self.assertEqual(obj.apply(), '123')
 
-    def test_bounded_cbr_retention_preserves_its_first_latest_and_all_pilot_or_wav_archives(self):
+    def test_new_analysis_retires_both_pairs_only_after_independent_ack(self):
+        from tests.support.native_retention import acknowledge_analysis
         source, authority, folder = self.prepare(self.root / 'retention', extra=True)
-        first = store.CBRAnalysisStore(authority, folder); first.apply(); store.retire_confirmed(first, [])
+        first = store.CBRAnalysisStore(authority, folder); first.apply()
         untouched = first.root / 'cbr-analysis-pilot-reference'; untouched.mkdir(); (untouched / 'keep').write_bytes(b'pilot')
         wav_archive = first.root / 'analysis-unrelated'; wav_archive.mkdir(); (wav_archive / 'keep').write_bytes(b'wav')
-        confirmed, objects = [first.plan['operation_id']], [first]
+        objects = [first]
         from soundbox.rekordbox_write import _rows
         for tid in ('124', '125'):
             conn = _connect(source / 'master.db', readonly=True)
@@ -252,12 +255,12 @@ class CBRAnalysisPublication(unittest.TestCase):
             operation = str(uuid4()); current = first.folder.parent / operation
             store.prepare(authority, tid, row['UUID'], result, current, data_root=Path(first.plan['data_root']),
                           operation_id=operation, renderer=self.renderer)
-            obj = store.CBRAnalysisStore(authority, current); obj.apply(); store.retire_confirmed(obj, confirmed)
-            confirmed.append(operation); objects.append(obj)
-        self.assertTrue((objects[0].archive / 'before.db').exists())
-        self.assertFalse((objects[1].archive / 'before.db').exists())
-        self.assertTrue((objects[2].archive / 'before.db').exists())
-        self.assertTrue(all((obj.archive / 'result.json').exists() and (obj.archive / 'ANLZ0000.DAT').exists() for obj in objects))
+            obj = store.CBRAnalysisStore(authority, current); obj.apply()
+            objects.append(obj)
+        for current in objects:
+            self.assertTrue((current.archive / 'result.json').exists())
+            self.assertTrue((current.archive / 'ANLZ0000.DAT').exists())
+            acknowledge_analysis(self, current, 'cbr-analysis')
         self.assertEqual((untouched / 'keep').read_bytes(), b'pilot'); self.assertEqual((wav_archive / 'keep').read_bytes(), b'wav')
 
     def test_actual_process_exit_recovers_directory_and_sql_prefixes(self):

@@ -27,11 +27,14 @@ Those records and the manifest are inseparable.
 - Use `read_state` for logical reads and `portable_state` under the actual area
   lock for a complete standalone snapshot. Copying only a manifest loses data.
 - Preserve exact physical bytes and referenced records for an in-flight migration
-  or installation. Backups materialize complete logical state.
-- Ordinary saves keep current state without creating or rotating snapshots.
-  Preserve existing history. A damaged library or a missing library with
-  recovery evidence opens read-only. Restore requires explicit selection and
-  confirmation in Settings. Never choose a historical snapshot by timestamp.
+  or installation. A user-requested ZIP materializes complete logical state.
+  Ordinary saves and successful restores do not create historical copies.
+  A damaged library or a missing library with recovery evidence opens read-only.
+  Restore requires explicit selection and confirmation in Settings. Never choose
+  a historical snapshot by timestamp.
+  Preserve existing backups and damaged state needed for recovery. Keep local
+  cleanup tickets out of portable archives. Restore cannot change pending native
+  requests, even when a snapshot contains an older copy of the same library.
 - Enforce the 64 MiB logical-state limit before replacing canonical bytes.
   Preserve legacy readable formats and existing record/digest semantics.
   On load, validate each distinct record once. Count every reference toward
@@ -90,10 +93,43 @@ removal retain separate authority types and protocol restrictions.
 exclusion and recovery transport. Domain-specific SQL, payloads and replay remain
 with their own stores.
 
-- Desktop playlist edits and song registrations each rotate one verified
-  before/after database pair, even with a legacy full-backup permission file.
-  Keep operation receipts and XML. Explicit acceptance stores retain their own
-  pairs. Never prune unknown, uncommitted or interrupted recovery by age.
+- Keep the current library, its integrity metadata and unresolved recovery.
+  A native edit may need temporary database copies, XML, analysis files and
+  receipts. A completed edit must not leave an automatic database backup.
+  Preserve existing user backups and historical recovery evidence.
+- For queued writes, persist the exact intent before mutation. After independent
+  readback, publish the local acknowledgement ticket atomically with the
+  successful queue change. Queue absence, cancellation and an in-memory
+  callback cannot authorize cleanup.
+- Explicit reconnect has no desktop queue. Verify the unchanged XML, the
+  exact SQL outcome and the saved receipt. Confirm the location through a
+  fresh connection and persist the receipt digest in the recovery journal
+  before retiring temporary files. Clear the journal last.
+- Reacquire source ownership before the state lock. Check the source identity,
+  committed receipt and every sealed file before retiring a transaction. A
+  shared baseline waits for every changed field. Recheck the canonical ticket
+  and file identities before removal. Retire the ticket last so a restart can
+  finish interrupted cleanup. Preserve unfamiliar or changed evidence.
+- Limit each recovery inventory to 64 MiB both before publishing the seal
+  and when reading it during cleanup or restart. A single removal can cover
+  thousands of analysis and artwork files. Preserve the archive if its
+  inventory exceeds the limit.
+- Before retiring a removal or rolled-back registration, check the affected
+  rows on a verified temporary database snapshot under source ownership.
+  For rolled-back removals, verify the original rows and check live XML
+  and analysis or artwork files against any remaining recovery copies.
+  Repeat these checks on restart without opening the original audio.
+  Recheck database and sidecar identities under the state lock. Keep the
+  removal plan or registration receipt until all other file deletions in
+  that archive are durable. If the proof is missing, preserve any payloads.
+- Resume an interrupted database copy only after verifying its allocation,
+  source identity and exact byte prefix. Verify the complete copy before SQL.
+  For metadata, the first changed field owns the allocation across a retry
+  with refreshed preconditions or a batch split into individual writes.
+  The full requests still govern rehearsal, mutation and acknowledgement.
+- Preserve verified legacy analysis evidence separately when a retry needs
+  its original path. Refuse a conflicting destination. An older preparation
+  cannot grant permission to retire historical files.
 - Joined source releases offer waiting domains a rotating turn scoped to the
   selected library, using the same cursor between analysis phases. An ineligible
   head retains its place in its domain. Active transactions, outstanding ACKs
@@ -160,11 +196,10 @@ strings remain distinct through reader IPC, cache and canonical requests.
 - Same-field successors name the exact earlier operation. Transfer its verified
   raw result and advance the cursor in the same canonical patch; arbitrary later
   equality cannot rebase an intention.
-- Receipt compaction requires a fresh exact canonical retirement proof. Failed
-  local acknowledgement replays receipts rather than repeating native SQL.
-  A refused worker launch or compaction exception retains the unretired
-  entries with an explicit error, even when the exception has no message.
-  Only the verified prefix may leave the retirement ledger.
+- A failed local acknowledgement leaves the committed receipt available for
+  replay. Check the exact persisted request before applying it again. A value
+  returning to an earlier title or artist cannot authorize an old request.
+  Retain unresolved legacy receipt entries and their recovery evidence.
 
 Frozen title/artist cleanup can share a bounded transaction on the original
 metadata authority. The complete ordered requests must match canonical queue

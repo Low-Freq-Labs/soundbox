@@ -344,18 +344,25 @@ def restore_backup(data_dir, src) -> dict:
             # JSON or missing/corrupt per-song records. Preserve exact physical
             # evidence instead of requiring that broken state to materialize.
             live_specifications: dict = {}
+            previous = None
             if _present(current):
                 checkpoint = f"pre-restore-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
                 try:
                     from .state_repository import _read_document
-                    _, _, live_specifications, _, _, _ = _read_document(current)
+                    previous, _, live_specifications, _, _, _ = _read_document(current)
                 except (FileNotFoundError, ValueError):
+                    from .native_ack import has_damaged_intents
+                    original = _capture_state_file(current)[0]
+                    if has_damaged_intents(original):
+                        raise ValueError('Repair pending native edits before replacing damaged state')
                     damaged = staged / 'backups' / f'{checkpoint}-damaged'
-                    atomic_bytes(damaged / 'library.json', _capture_state_file(current)[0])
+                    atomic_bytes(damaged / 'library.json', original)
                     records = data_dir / _RECORD_DIRECTORY
                     if _present(records):
                         copy_state(records, damaged / _RECORD_DIRECTORY)
             data = read_state(staged / "library.json")
+            from .native_ack import guard_restore
+            guard_restore(area, previous, data)
             restored = {"overrides": len(data.get("artist_overrides", {}))
                         + len(data.get("title_overrides", {})),
                         "custom_playlists": len(data.get("custom", {})),

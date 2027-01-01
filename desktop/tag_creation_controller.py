@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QMessageBox
 from soundbox import rekordbox_tag_definitions as definitions
 from soundbox import rekordbox_tag_order as tag_order
 from soundbox import rekordbox_tag_rename as tag_rename
+from soundbox.native_edit_ack import edit_acks
 from soundbox.rekordbox_write import WriteProofError, assert_rekordbox_closed
 from soundbox.state_repository import StateChangedError, VerificationChanged
 from .native_permissions import capture_attention, attention_reason
@@ -671,28 +672,32 @@ class TagDefinitionController(QObject):
                 authority=tag_rename.load_authority(self.tags.data_root/tag_rename.AUTHORITY_FILE,
                                                    Path(lib.source),lib.source_library_id)
                 store=(self.rename_factory(lib) if self.rename_factory else
-                       tag_rename.TagRenameStore(authority,self.tags._write_root(lib)))
+                       tag_rename.TagRenameStore(authority,self.tags._write_root(lib), repository=self.tags.prep_repository))
             elif self._ordering(job['request']):
                 authority=tag_order.load_authority(self.tags.data_root/'rekordbox-tag-order-authority.json',
                                                   Path(lib.source),lib.source_library_id)
                 store=(self.order_factory(lib) if self.order_factory else
-                       tag_order.TagOrderStore(authority,self.tags._write_root(lib)))
+                       tag_order.TagOrderStore(authority,self.tags._write_root(lib), repository=self.tags.prep_repository))
             elif self._deleting(job['request']):
                 authority = definitions.load_deletion_authority(
                     self.tags.data_root / 'rekordbox-tag-definition-delete-authority.json',
                     Path(lib.source), lib.source_library_id)
                 store = (self.deletion_factory(lib) if self.deletion_factory else
-                         definitions.TagDeletionStore(authority, self.tags._write_root(lib)))
+                         definitions.TagDeletionStore(authority, self.tags._write_root(lib), repository=self.tags.prep_repository))
             else:
                 authority = definitions.load_authority(
                     self.tags.data_root / 'rekordbox-tag-definition-authority.json',
                     Path(lib.source), lib.source_library_id)
                 store = (self.factory(lib) if self.factory else
-                         definitions.TagDefinitionStore(authority, self.tags._write_root(lib)))
+                         definitions.TagDefinitionStore(authority, self.tags._write_root(lib), repository=self.tags.prep_repository))
             created = store.apply(job['request'])
             library = (self.loader(Path(lib.source)) if self.loader is not None
                        else self.tags.readback_library(lib))
-            return dict(created=created, library=library)
+            tickets = ()
+            if isinstance(store, definitions.TagDefinitionStore):
+                tickets = edit_acks(store.root, Path(lib.source), lib.source_library_id, job['request'],
+                                    legacy_path=store._receipt_path(job['request']['operation_id']))
+            return dict(created=created, library=library, native_acks=tickets)
 
         def completed(worker):
             if (submitted_scope[1:]!=self.admission._context()[1:]
@@ -762,7 +767,8 @@ class TagDefinitionController(QObject):
                         queued['request']['operation_id']==job['request']['operation_id']
                         for queued in w.settings.get(QUEUE,[])):
                     QTimer.singleShot(0,self,self._record_publication_blocker)
-            self.ack.start(previous,list(previous[1:]),acknowledged,acknowledgement_failed,current=current)
+            native = {'native_acks': worker.result['native_acks']} if worker.result.get('native_acks') else {}
+            self.ack.start(previous,list(previous[1:]),acknowledged,acknowledgement_failed,current=current,**native)
 
         if not self.tags._run_source_job('tag-definitions', work, completed):
             self.timer.start(2000)

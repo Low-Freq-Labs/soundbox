@@ -509,7 +509,7 @@ class NativeAnalysisQueue(unittest.TestCase):
             cue_fields=dict(source_cues=[],source_cue_revision='verified-cues',source_cue_refs=[]))
         with mock.patch.object(native,'load_authority',return_value=object()), \
                 mock.patch.object(native,'prepare',side_effect=prepare), \
-                mock.patch.object(native,'AnalysisStore',Store),mock.patch.object(native,'retire_confirmed'), \
+                mock.patch.object(native,'AnalysisStore',Store),mock.patch.object(native,'completion_evidence',return_value=None), \
                 mock.patch.object(native,'readback',return_value=saved), \
                 mock.patch.object(native.track_analysis,'confirm_published_grid'):
             yield events
@@ -910,7 +910,7 @@ class NativeAnalysisQueue(unittest.TestCase):
                 mock.patch.object(native.cbr,'load_authority',return_value=cbr_authority), \
                 mock.patch.object(native,'prepare',side_effect=prepare), \
                 mock.patch.object(native,'load_plan',side_effect=AssertionError('Store already verified the full plan')), \
-                mock.patch.object(native,'AnalysisStore',Store),mock.patch.object(native,'retire_confirmed'), \
+                mock.patch.object(native,'AnalysisStore',Store),mock.patch.object(native,'completion_evidence',return_value=None), \
                 mock.patch.object(native,'readback',return_value=result), \
                 mock.patch.object(native.track_analysis,'confirm_published_grid'), \
                 mock.patch.object(native.cbr,'prepare') as forbidden:
@@ -959,7 +959,7 @@ class NativeAnalysisQueue(unittest.TestCase):
                 mock.patch.object(native.cbr,'load_plan',side_effect=AssertionError('Store already verified the full plan')), \
                 mock.patch.object(native.cbr,'CBRAnalysisStore',return_value=store) as constructor, \
                 mock.patch.object(native.cbr,'prepare') as prepare, \
-                mock.patch.object(native.cbr,'retire_confirmed'), \
+                mock.patch.object(native,'completion_evidence',return_value=None), \
                 mock.patch.object(native,'readback',return_value=saved), \
                 mock.patch.object(native.track_analysis,'confirm_published_grid'), \
                 mock.patch.object(native,'AnalysisStore') as wav:

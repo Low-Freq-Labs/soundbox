@@ -951,6 +951,11 @@
         "test_prep_record_update"
       ],
       "integration": [
+        "test_native_ack",
+        "test_native_ack_dispatch",
+        "test_native_baseline",
+        "test_native_edit_ack",
+        "test_native_retirement",
         "test_background_scheduling",
         "test_backup",
         "test_cache_process",

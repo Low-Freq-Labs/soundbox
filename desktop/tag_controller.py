@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 
 from PySide6.QtCore import QObject, QThread, Signal, QEventLoop, QTimer
 
 from soundbox import rekordbox_db, smart_playlist_order
+from soundbox.native_ack import checked_root
+from soundbox.native_edit_ack import current_receipt, edit_acks
 from soundbox.native_paths import validate_track_path
 from soundbox.rekordbox_cue_store import PilotCueStore, load_cue_authority
 from soundbox.rekordbox_cues import CueEdit
@@ -85,7 +87,9 @@ class TagEditController(TagAssignmentIntents, QObject):
     def __init__(self, data_root: Path, parent=None, *, store_factory=None, loader=None,
                  cue_store_factory=None, intent_owner=None):
         super().__init__(parent)
-        self.data_root = data_root
+        # Bind the application directory once. Never resolve recovery descendants.
+        self._data_path = data_root
+        self.data_root = data_root.resolve()
         self.owner = TaskOwner(self)
         self.lib = None
         self.prep_priority = False
@@ -275,9 +279,10 @@ class TagEditController(TagAssignmentIntents, QObject):
 
     def configure(self, lib, verified: bool):
         identity = (str(lib.source), lib.source_library_id) if lib else None
-        if identity != self._store_identity:
+        store_identity = (identity, self.prep_repository) if lib else None
+        if store_identity != self._store_identity:
             self._store = None
-            self._store_identity = identity
+            self._store_identity = store_identity
             self._ready = not self._requires_authority
             self._probe_error = ""
             self._cue_store = None
@@ -483,9 +488,17 @@ class TagEditController(TagAssignmentIntents, QObject):
             raise RuntimeError('The background native reader is unavailable; restart SoundBox before retrying the saved edit')
         return rekordbox_db.load_metadata_readback(previous)
 
+    def _checked_data_root(self):
+        repository = self.prep_repository
+        root = checked_root(repository, self._data_path) if repository is not None else self._data_path.resolve()
+        if root != self.data_root:
+            raise StateChangedError('Native writer directory changed')
+        return root
+
     def _write_root(self, lib):
+        root = self._checked_data_root()
         key = hashlib.sha256((str(lib.source) + '\0' + lib.source_library_id).encode()).hexdigest()[:24]
-        return self.data_root / 'rekordbox_recovery' / 'tag-writes' / key
+        return root / 'rekordbox_recovery' / 'tag-writes' / key
 
     def _start_source_task(self, worker, finished, *, priority=None):
         def completed(captured):
@@ -500,7 +513,7 @@ class TagEditController(TagAssignmentIntents, QObject):
                                    Path(lib.source), lib.source_library_id)
         if authority is None:
             raise RuntimeError('Tag editing is not enabled for this rekordbox library')
-        return LiveTagStore(authority, self._write_root(lib))
+        return LiveTagStore(authority, self._write_root(lib), repository=self.prep_repository)
 
     def metadata_fields_available(self, lib, names):
         """Prepared admission facts only; no source/config IO during a gesture."""
@@ -547,11 +560,12 @@ class TagEditController(TagAssignmentIntents, QObject):
         """Fresh permission and physical-source guards belong on the worker."""
         if lib is not self.lib or not self.metadata_fields_available(lib,(field,)):
             raise WriteProofError('Refresh the native library before saving metadata')
+        root = self._checked_data_root()
         from soundbox import rekordbox_metadata_field_store as metadata_fields
-        authority=metadata_fields.load_current_authority(self.data_root,
+        authority=metadata_fields.load_current_authority(root,
                                                lib.source,lib.source_library_id,field)
         if authority is None:raise WriteProofError('Saving this field is unavailable for this library')
-        return metadata_fields.SourceMetadataFieldStore(authority,self.data_root)
+        return metadata_fields.SourceMetadataFieldStore(authority, root, require_queue=True)
 
     def metadata_profile_capabilities(self, lib):
         """Return prepared exact-pair permissions without gesture-time IO."""
@@ -571,20 +585,25 @@ class TagEditController(TagAssignmentIntents, QObject):
         """Reload the requested profile's permission on the source worker."""
         if not self.metadata_profile_identity_current(lib):
             raise WriteProofError('Refresh the native library before saving this metadata profile')
+        root = self._checked_data_root()
         from soundbox import rekordbox_metadata_field_store as metadata_fields
         authority = metadata_fields.load_current_authority(
-            self.data_root,
+            root,
             lib.source, lib.source_library_id, field, profile=profile)
         if authority is None:
             raise WriteProofError('Saving this metadata profile is unavailable for this library')
-        return metadata_fields.SourceMetadataFieldStore(authority, self.data_root)
+        return metadata_fields.SourceMetadataFieldStore(authority, root, require_queue=True)
+
+    @property
+    def prep_repository(self):
+        return getattr(self._tag_intent_owner, '_state_repository', None)
 
     def _make_cue_store(self, lib, track_id):
         authority = load_cue_authority(self.data_root / 'rekordbox-cue-authority.json',
                                        Path(lib.source), lib.source_library_id)
         if authority is None:
             raise RuntimeError('Cue editing is not enabled for this rekordbox library')
-        return PilotCueStore(authority.bind(track_id), self._write_root(lib))
+        return PilotCueStore(authority.bind(track_id), self._write_root(lib), repository=self.prep_repository)
 
     def _recover_pending(self, lib):
         root = self._write_root(lib)
@@ -599,7 +618,7 @@ class TagEditController(TagAssignmentIntents, QObject):
                 return
             # A crash can leave only verified private retirement after the
             # common journal was removed. The grid store owns that cleanup.
-            receipt = root / 'grid-completed.json'
+            receipt = current_receipt(root, 'grid')
             _regular(receipt)
             record = json.loads(receipt.read_bytes())
             authority = load_grid_authority(self.data_root / 'rekordbox-grid-authority.json',
@@ -651,7 +670,7 @@ class TagEditController(TagAssignmentIntents, QObject):
                                            Path(lib.source), lib.source_library_id)
             if authority is None:
                 raise RuntimeError('Metadata recovery needs its accepted library authority; evidence preserved')
-            SourceMetadataStore(authority, self.data_root).recover()
+            SourceMetadataStore(authority, self.data_root, require_queue=True).recover()
         elif record.get('format') in ('soundbox-native-metadata-field-v1', 'soundbox-native-metadata-field-v2',
                                      'soundbox-native-metadata-field-v3', 'soundbox-native-metadata-field-v4',
                                      'soundbox-native-metadata-field-v5'):
@@ -672,7 +691,7 @@ class TagEditController(TagAssignmentIntents, QObject):
                 authority = None
             if authority is None:
                 raise RuntimeError('Metadata field recovery needs its separately accepted field authority; evidence preserved')
-            metadata_fields.SourceMetadataFieldStore(authority,self.data_root).recover()
+            metadata_fields.SourceMetadataFieldStore(authority, self.data_root, require_queue=True).recover()
         elif record.get('format') == 'soundbox-native-playlists-v1':
             from soundbox.rekordbox_playlist_store import PlaylistStore, load_authority as load_playlist_authority
             authority = load_playlist_authority(self.data_root/'rekordbox-playlist-authority.json',
@@ -968,7 +987,7 @@ class TagEditController(TagAssignmentIntents, QObject):
                 if self._store is None:
                     self._store = self._store_factory(lib)
             with phase('apply_tags'):
-                try:self._store.apply(request)
+                try:changed = self._store.apply(request)
                 except WriteProofError as exc:
                     if self._tag_intent_owner and str(exc) == 'Close rekordbox and its background agent before editing':
                         return dict(waiting=True)
@@ -978,8 +997,12 @@ class TagEditController(TagAssignmentIntents, QObject):
                 if not verified_readback(library, str(lib.source), request):
                     raise WriteProofError('My Tag source readback differs from the saved intention; retry to reconcile')
                 if durable_ack:
+                    tickets = ()
+                    if changed and isinstance(self._store, LiveTagStore) and request.operation_id:
+                        tickets = edit_acks(self._store.root, Path(lib.source), lib.source_library_id,
+                                            asdict(request), kind='tag_assignment')
                     return _VerifiedTagReadback(library, str(lib.source), request,
-                                                smart_playlist_order.prepare(assignment, library))
+                                                smart_playlist_order.prepare(assignment, library), tickets)
                 return library
 
         # The direct API has no preceding durable FIFO. A restored intention's

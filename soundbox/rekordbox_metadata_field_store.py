@@ -629,7 +629,8 @@ class SourceMetadataFieldStore(metadata.SourceMetadataStore):
     @staticmethod
     def _same_snapshot(left, right):return _digest(left) == _digest(right)
 
-    def __init__(self, authority, data_root):
+    def __init__(self, authority, data_root, *, require_queue=False):
+        self._require_queue = require_queue
         if type(authority) is not FieldAuthority:
             raise WriteProofError('Native field saves require their own independent authority')
         self.authority = authority
@@ -842,7 +843,7 @@ class SourceMetadataFieldStore(metadata.SourceMetadataStore):
             try:
                 self._recover(conn)
                 path = self._receipt_path(request['operation_id'])
-                if path.exists():
+                if metadata._present(path):
                     record = metadata._read_json(path)
                     if record.get('format') == self._ack_format:
                         self._acknowledged(conn, record, request)
@@ -884,8 +885,11 @@ class SourceMetadataFieldStore(metadata.SourceMetadataStore):
 
     def retirement_entry(self, request):
         self._scope(request); path = self._receipt_path(request['operation_id'])
-        if not path.exists():return None
+        if not metadata._present(path):return None
         record = metadata._read_json(path)
+        if record.get('desktop_ack') is True:
+            self._retirement(request, path, record)
+            return self._ticket(request)
         if record.get('format') == self._ack_format:self._check_marker(record, request)
         return self._retirement(request, path, record)
 
@@ -991,4 +995,5 @@ def retire_acknowledged_receipt(data_root, entry, *, repository, verification, a
         marker = _compact_marker(record, entry)
         if _digest(marker) != entry['marker_sha256']:
             raise RecoveryRequired('Native field marker differs from its canonical fingerprint')
-        atomic_bytes(path, _json(marker)); sync_dir(folder)
+        if 'baseline_id' in record:
+            atomic_bytes(path, _json(marker)); sync_dir(folder)

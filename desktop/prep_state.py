@@ -733,9 +733,9 @@ class PrepStateLane(QObject):
         self.schedule()
         return True
 
-    def save_native(self, request, committed, failed):
+    def save_native(self, request, committed, failed, *, native_acks=()):
         row = self._fast_row(request)
-        row.update(committed=committed, failed=failed)
+        row.update(committed=committed, failed=failed, native_acks=native_acks)
         # A joined native result must become durable before later gestures.
         # Never displace an already active row from the queue's head.
         if self.active:
@@ -863,7 +863,8 @@ class PrepStateLane(QObject):
 
         self.active = True
         try:
-            accepted = w._commit_prep_grid(request, committed, failed, current=current)
+            native = {'native_acks': row['native_acks']} if row.get('native_acks') else {}
+            accepted = w._commit_prep_grid(request, committed, failed, current=current, **native)
         except Exception as error:
             failed(error)
             return
@@ -901,14 +902,14 @@ class PrepStateLane(QObject):
         if any(row['kind']=='admit' and row['job']['id']==job_id for row in self.queue):
             self.retired.setdefault(job_id,set()).add(operation_id)
 
-    def save(self, tid, queue, committed, failed):
+    def save(self, tid, queue, committed, failed, *, native_acks=()):
         """An older in-flight source result precedes newer queued gestures."""
         if self.active:
             failed(ValueError('A prep save is already being confirmed'));return
         repository=self.window._state_repository
         self.queue.appendleft(dict(kind='save',tid=tid,binding=_binding(self.window,tid),
             repository=repository,epoch=(repository.generation,repository.area.generation),
-            value=queue,committed=committed,failed=failed))
+            value=queue,committed=committed,failed=failed,native_acks=native_acks))
         self.pump()
 
     def schedule(self):
@@ -1080,7 +1081,8 @@ class PrepStateLane(QObject):
             if row['kind']=='save':row['committed']()
             else:controller.refresh(row['tid'],cue_only=row['cue_only'])
         self.active=True
-        accepted=w._commit_tag_state(replacements,(),committed,failed,
+        native = {'native_acks': row['native_acks']} if row.get('native_acks') else {}
+        accepted=w._commit_tag_state(replacements,(),committed,failed,**native,
             current=lambda:self._current(row,previous) and (record is None or
                 w._analysis_result(w.lib.tracks_by_id[row['tid']]) is record))
         if not accepted:
