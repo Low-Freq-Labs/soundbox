@@ -55,6 +55,10 @@ class PrepEditController(QObject):
         self.window=window; self.tags=window.tag_controller
         self.busy=False; self.closing=False; self.errors={}
         self.quit_requested = False
+        self._quit_retried = False
+        self._quit_prompt = None
+        self._quit_check = None
+        self._quit_discard = ()
         self._native_owner_not_before=0.0
         self._cue_stores=OrderedDict()
         self.tags.prep_priority = not self._queue_valid() or any(
@@ -227,23 +231,152 @@ class PrepEditController(QObject):
         error = self.state_lane.failed[0][1]
         return str(error).strip() or type(error).__name__
 
-    def drain_admissions(self):return self.state_lane.drain()
+    def drain_admissions(self):
+        return self.quit_discard_ready or self.state_lane.drain()
+
+    def _quit_rows(self):
+        w = self.window
+        repository = w._state_repository
+        return (repository, repository.generation, repository.area.generation,
+                w.lib, w._prep_source_occurrence(), *self.state_lane.failed, *self.state_lane.queue)
+
+    def _same_quit(self, rows):
+        if not self.quit_requested or self.busy or self.state_lane.active or self.state_lane._bulk_owner.pending:
+            return False
+        current = self._quit_rows()
+        return len(current) == len(rows) and all(a is b for a, b in zip(current, rows))
+
+    @property
+    def quit_discard_pending(self):
+        return bool(self._quit_discard)
+
+    @property
+    def quit_discard_ready(self):
+        return bool(self._quit_discard) and self._same_quit(self._quit_discard)
+
+    def finish_quit(self):
+        if self.quit_discard_ready:
+            self.state_lane.discard_for_quit()
+        self._quit_discard = ()
 
     def prepare_quit(self):
-        """Finish admitted work; leave durable source recovery for next launch.
-
-        Quit does not require another native transaction. Failed RAM gestures
-        may be abandoned once their workers and callbacks have retired. This
-        grants no permission to publish, replay or remove a saved intention.
-        """
+        """Park durable native work. Only the user can release unsaved gestures."""
+        if self._quit_prompt is not None or self._quit_check is not None:
+            return False
         self.quit_requested = True
         lane = self.state_lane
         if self.busy or lane.active or lane._bulk_owner.pending:
-            return
-        if lane.failed:
-            lane.discard_for_quit()
-        else:
+            return True
+        if lane.queue and not lane.blocked_on_failed_capture:
             lane.schedule()
+            return True
+        if not lane.unsaved_for_quit() or self.quit_discard_ready:
+            return True
+        rows = self._quit_rows()
+        retry = self.window._state_committer is not None and lane.can_retry_quit()
+        if retry and not self._quit_retried:
+            self._check_quit_retry(rows)
+        else:
+            self._ask_quit(rows, retry=retry)
+        return False
+
+    def _check_quit_retry(self, rows):
+        """Prove the previous queue still owns disk before retrying its exact edits."""
+        from soundbox.state_repository import read_state, _same_json
+        w = self.window
+        repository = w._state_repository
+        lane = self.state_lane
+        self._quit_retried = True
+        self._quit_check = rows
+        path = ('settings', edits.KEY)
+
+        def current():
+            return (self._quit_check is rows and self._same_quit(rows)
+                    and repository is w._state_repository and lane.can_retry_quit())
+
+        def capture():
+            if edits.KEY not in w.settings:
+                return {}, {}, (path,)
+            expected = {path: deepcopy(w.settings[edits.KEY])}
+            return expected, expected, ()
+
+        def validate(expected):
+            with repository.area.lock:
+                area = repository.area
+                if (repository.recovery is not None or not repository.writable
+                        or repository.path.parent.resolve(strict=True) != area.root
+                        or repository.path.name != 'library.json'):
+                    raise StateChangedError('Library recovery or reload is required')
+                for journal in (area.journal, area.retired):
+                    try:
+                        journal.lstat()
+                    except FileNotFoundError:
+                        continue
+                    raise StateChangedError('A state transaction still needs recovery')
+                manifest = area.path('library.json')
+                try:
+                    manifest.lstat()
+                except FileNotFoundError:
+                    # The checkpoint also fences the original manifest identity.
+                    settings = {}
+                else:
+                    settings = read_state(manifest).get('settings', {})
+                if ((edits.KEY in settings) != (path in expected)
+                        or not _same_json(settings.get(edits.KEY), expected.get(path))):
+                    raise StateChangedError('Saved prep queue changed')
+
+        def finished(verified):
+            if self._quit_check is not rows:
+                return
+            allowed = verified and current()
+            self._quit_check = None
+            if not self._same_quit(rows):
+                self.cancel_quit()
+            elif allowed and lane.retry():
+                w.close()
+            else:
+                self._ask_quit(rows, retry=False)
+
+        w._state_committer.queue_checkpoint(capture, lambda _: finished(True),
+            lambda _: finished(False), current=current, validate=validate)
+
+    def _ask_quit(self, rows, *, retry):
+        from PySide6.QtWidgets import QMessageBox
+        box = QMessageBox(self.window)
+        self._quit_prompt = box
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle('Unsaved cue or grid edits')
+        box.setText('Some cue or grid edits could not be saved.')
+        box.setInformativeText(
+            ('Check available space and write access, then retry.' if retry else
+             'SoundBox cannot safely retry because the saved state could not be confirmed.')
+            + ' Quitting without saving loses unsaved cue and grid edits. Saved edits are kept.')
+        again = box.addButton('Retry', QMessageBox.ButtonRole.AcceptRole)
+        again.setEnabled(retry)
+        cancel = box.addButton('Cancel Quit', QMessageBox.ButtonRole.RejectRole)
+        discard = box.addButton('Quit Without Saving', QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+
+        def decided(_result):
+            self._quit_prompt = None
+            choice = box.clickedButton()
+            box.deleteLater()
+            if not self._same_quit(rows):
+                self.cancel_quit()
+                return
+            if choice is discard:
+                self._quit_discard = rows
+            elif choice is again and retry:
+                self._quit_retried = False
+                self._quit_discard = ()
+            else:
+                self.cancel_quit()
+                return
+            self.window.close()
+
+        box.finished.connect(decided)
+        box.open()
 
     def requested_cues(self, tid):return self.state_lane.cues(tid)
 
@@ -446,14 +579,23 @@ class PrepEditController(QObject):
         analysis.validate_result(result)
         return result
 
-    def _request(self, tid, kind, operation, value=0, **cue):
+    def revoke_quit_consent(self):
+        self._quit_retried = False
+        self._quit_check = None
+        self._quit_discard = ()
         self.quit_requested = False
+
+    def cancel_quit(self):
+        self.revoke_quit_consent()
         cancel_tag_quit = getattr(self.tags, 'cancel_quit', None)
         if callable(cancel_tag_quit):
             cancel_tag_quit()
         quit_saves = getattr(self.window, '_quit_saves', None)
         if quit_saves is not None:
             quit_saves.requested = False
+
+    def _request(self, tid, kind, operation, value=0, **cue):
+        self.cancel_quit()
         reason = self.reason(tid, grid=kind == 'grid')
         lane = getattr(self, 'state_lane', None)
         bulk = False

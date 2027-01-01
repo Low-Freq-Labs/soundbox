@@ -1,6 +1,7 @@
 """Ordered native prep intentions and acknowledgements on the shared state worker."""
 from collections import deque
 from dataclasses import dataclass
+import errno
 import gc
 from pathlib import Path
 from uuid import uuid4
@@ -395,7 +396,7 @@ class PrepStateLane(QObject):
         for dependent in tuple(self.queue):
             if dependent['kind'] == 'bulk' and dependent['job_id'] == row['job_id']:
                 self.queue.remove(dependent)
-                self.failed.append((dependent, error))
+                self._fail_dependent(dependent, error)
         self.controller.errors[row['tid']] = str(error)
         self.controller._status('Prep edits need attention: ' + str(error))
         self.window._flash_status('Cue/grid intention could not be confirmed: ' + str(error), 15)
@@ -840,7 +841,7 @@ class PrepStateLane(QObject):
             for dependent in tuple(self.queue):
                 if dependent['kind'] == 'fast' and dependent['request'].job_owner.job_id == owner.job_id:
                     self.queue.remove(dependent)
-                    self.failed.append((dependent, error))
+                    self._fail_dependent(dependent, error)
                     self._native_failure(dependent, error)
             if type(request) is grid_admission.SourceAckRequest:
                 self._native_failure(row, error)
@@ -960,6 +961,32 @@ class PrepStateLane(QObject):
         return bool(self.queue and self.queue[0]['kind'] != 'fast'
                     and any(row['kind'] == 'fast' for row, _error in self.failed))
 
+    def _fail_dependent(self, row, error):
+        # A durable predecessor does not make an unsubmitted suffix durable.
+        if getattr(error, 'durable', False):
+            error = StateChangedError('Earlier prep edit was saved but needs reconciliation')
+        self.failed.append((row, error))
+
+    def unsaved_for_quit(self):
+        """Source ACKs have a durable predecessor. New gestures may have none."""
+        return self.blocked_on_failed_capture or any(
+            not getattr(error, 'durable', False)
+            and not isinstance(row.get('request'), grid_admission.SourceAckRequest)
+            for row, error in self.failed)
+
+    def can_retry_quit(self):
+        if (not self.failed or self.active or self._bulk_owner.pending or self.controller.busy
+                or self.controller.needs_reconciliation()):
+            return False
+        for row, error in self.failed:
+            if (type(error) not in (OSError, PermissionError)
+                    or getattr(error, 'durable', False) or error.__cause__ or error.__context__
+                    or error.errno not in (errno.ENOSPC, errno.EDQUOT, errno.EACCES, errno.EROFS)
+                    or isinstance(row.get('request'), grid_admission.SourceAckRequest)
+                    or not self._bound(row)):
+                return False
+        return all(self._bound(row) for row in self.queue)
+
     def retry(self):
         if self.active or not self.failed or self.pending and not self.blocked_on_failed_capture:
             return False
@@ -1032,7 +1059,8 @@ class PrepStateLane(QObject):
                 dependents=[entry for entry in self.queue if entry['kind']=='admit'
                             and entry['job']['id']==row['job']['id']]
                 for entry in dependents:
-                    self.queue.remove(entry);self.failed.append((entry,error))
+                    self.queue.remove(entry)
+                    self._fail_dependent(entry, error)
                 self.staged={entry['tid']:entry['job'] for entry in self.queue if entry['kind']=='admit'}
                 controller._status('Prep edits need attention: '+str(error))
                 w._flash_status('Cue/grid intention could not be confirmed: '+str(error),15)

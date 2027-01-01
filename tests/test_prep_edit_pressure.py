@@ -1,6 +1,7 @@
 """Mixed edit order over real canonical workers and isolated generated sources."""
 from copy import deepcopy
 from dataclasses import replace
+import errno
 import random
 import threading
 import time
@@ -9,14 +10,15 @@ import unittest
 from unittest import mock
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QApplication
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from desktop.prep_state import PrepStateLane
 
 from soundbox import analysis, prep_edits, prep_grid_admission as admission
-from soundbox.state_repository import read_state
+from soundbox.state_repository import StateRepository, read_state
 from soundbox.state_io import StateChangedError
 from tests import test_prep_grid_admission as domain_fixture
 from tests import test_prep_grid_fast_path as window_fixture
@@ -231,19 +233,352 @@ class MixedPrepWhileSaving(unittest.TestCase):
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
 
+    def quit_prompt(self):
+        case = self.case
+        case.wait(lambda: isinstance(QApplication.activeModalWidget(), QMessageBox))
+        box = QApplication.activeModalWidget()
+        buttons = {b.text().replace('&', ''): b for b in box.buttons()}
+        self.assertEqual(set(buttons), {'Retry', 'Cancel Quit', 'Quit Without Saving'})
+        self.assertIs(box.defaultButton(), buttons['Cancel Quit'])
+        self.assertIs(box.escapeButton(), buttons['Cancel Quit'])
+        return box, buttons
+
+    def test_immediate_quit_retries_one_failed_save_after_switch_with_original_ids(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        lane = w.prep_controller.state_lane
+        original = case.repository.commit_prep_record_update
+        attempts = []
+
+        def commit(update):
+            attempts.append(update)
+            if len(attempts) == 1:
+                raise OSError(errno.ENOSPC, 'Generated full volume')
+            return original(update)
+
+        with mock.patch.object(case.repository, 'commit_prep_record_update', side_effect=commit):
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            self.assertTrue(w.prep_controller.request_cue('7', 'hot', 0, 'add', 1000))
+            ids = [row['request'].operation_id for row in lane.queue]
+            self.assertEqual(len(ids), 2)
+            case.open_track('8')
+            event = QEvent(QEvent.Quit)
+            self.assertTrue(w.eventFilter(case.app, event))
+            self.assertFalse(event.isAccepted())
+            case.wait(lambda: getattr(w, '_shutdown_complete', False))
+        saved = StateRepository(case.repository.path).load()['settings'][prep_edits.KEY]
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(saved[1:], case.jobs[1:])
+        self.assertEqual([row['id'] for row in saved[0]['operations']],
+                         [case.jobs[0]['operations'][0]['id'], *ids])
+        self.assertFalse(case.native.attempted)
+
+    def test_denied_quit_preserves_partial_suffix_until_explicit_retry(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        lane = w.prep_controller.state_lane
+        original = case.repository.commit_prep_record_update
+        attempts = []
+
+        def commit(update):
+            attempts.append(update)
+            if len(attempts) != 2:
+                raise PermissionError(errno.EACCES, 'Generated permission loss')
+            return original(update)
+
+        with mock.patch.object(case.repository, 'commit_prep_record_update', side_effect=commit):
+            for value in (1, -1, 1):
+                self.assertTrue(w._edit_grid('shift', value, track_id='7'))
+            ids = [row['request'].operation_id for row in lane.queue]
+            case.wait(lambda: bool(lane.failed) and not lane.pending)
+            case.open_track('8')
+            event = QCloseEvent()
+            w.closeEvent(event)
+            self.assertFalse(event.isAccepted())
+            box, buttons = self.quit_prompt()
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual([row['request'].operation_id for row, _ in lane.failed], ids[1:])
+            self.assertTrue(w.eventFilter(case.app, QEvent(QEvent.Quit)))
+            self.assertIs(QApplication.activeModalWidget(), box)
+            self.assertEqual(len(attempts), 3)
+            self.assertTrue(buttons['Retry'].isEnabled())
+        buttons['Retry'].click()
+        case.wait(lambda: getattr(w, '_shutdown_complete', False))
+        saved = StateRepository(case.repository.path).load()['settings'][prep_edits.KEY]
+        self.assertEqual([row['id'] for row in saved[0]['operations']],
+                         [case.jobs[0]['operations'][0]['id'], *ids])
+        self.assertFalse(case.native.attempted)
+
+    def test_escape_cancels_quit_and_retains_all_failed_gestures(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        prep = w.prep_controller
+        lane = prep.state_lane
+        with mock.patch.object(case.repository, 'commit_prep_record_update',
+                               side_effect=OSError(errno.ENOSPC, 'Generated disk full')) as commit:
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            operation = lane.queue[0]['request'].operation_id
+            self.assertTrue(w.eventFilter(case.app, QEvent(QEvent.Quit)))
+            box, _ = self.quit_prompt()
+            self.assertEqual(commit.call_count, 2)
+            QTest.keyClick(box, Qt.Key.Key_Escape)
+            case.wait(lambda: not prep.quit_requested)
+            self.assertFalse(w.tag_controller.quit_requested)
+            self.assertFalse(w._quit_saves.requested)
+            self.assertEqual([row['request'].operation_id for row, _ in lane.failed], [operation])
+            self.assertFalse(w._shutting_down)
+            self.assertFalse(case.native.attempted)
+        self.assertTrue(lane.retry())
+        case.wait(lambda: not lane.pending)
+        self.assertFalse(lane.failed)
+        self.assertEqual(read_state(case.repository.path)['settings'][prep_edits.KEY][0]['operations'][-1]['id'],
+                         operation)
+
+    def test_quit_refuses_retry_when_storage_error_follows_publication(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        lane = w.prep_controller.state_lane
+        original = case.repository.commit_prep_record_update
+
+        def uncertain(update):
+            original(update)
+            raise OSError(errno.ENOSPC, 'Generated ambiguous return')
+
+        with mock.patch.object(case.repository, 'commit_prep_record_update', side_effect=uncertain) as commit:
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            self.assertTrue(w._edit_grid('shift', -1, track_id='7'))
+            ids = [row['request'].operation_id for row in lane.queue]
+            case.wait(lambda: bool(lane.failed) and not lane.pending)
+            event = QCloseEvent()
+            w.closeEvent(event)
+            self.assertFalse(event.isAccepted())
+            _, buttons = self.quit_prompt()
+            self.assertFalse(buttons['Retry'].isEnabled())
+            self.assertEqual(commit.call_count, 1)
+            buttons['Quit Without Saving'].click()
+            case.wait(lambda: getattr(w, '_shutdown_complete', False))
+        saved = StateRepository(case.repository.path).load()['settings'][prep_edits.KEY]
+        self.assertEqual([row['id'] for row in saved[0]['operations']],
+                         [case.jobs[0]['operations'][0]['id'], ids[0]])
+        self.assertFalse(case.native.attempted)
+
+    def test_quit_never_retries_over_unresolved_journal(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        lane = w.prep_controller.state_lane
+        before = case.repository.path.read_bytes()
+        with mock.patch.object(case.repository, 'commit_prep_record_update',
+                               side_effect=OSError(errno.ENOSPC, 'Generated disk full')) as commit:
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            case.wait(lambda: bool(lane.failed) and not lane.pending)
+            journal = case.repository.area.journal
+            journal.mkdir()
+            try:
+                w.closeEvent(QCloseEvent())
+                box, buttons = self.quit_prompt()
+                self.assertFalse(buttons['Retry'].isEnabled())
+                self.assertEqual(commit.call_count, 1)
+                self.assertEqual(case.repository.path.read_bytes(), before)
+                self.assertTrue(journal.is_dir())
+                box.close()
+                case.wait(lambda: not w.prep_controller.quit_requested)
+                self.assertEqual(len(lane.failed), 1)
+            finally:
+                journal.rmdir()
+
+    def test_chained_marker_failure_never_retries_even_with_permission_errno(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        lane = w.prep_controller.state_lane
+
+        def uncertain(update):
+            try:
+                raise OSError(errno.EIO, 'Generated marker sync failure')
+            except OSError:
+                raise PermissionError(errno.EACCES, 'Generated marker unlink failure')
+
+        with mock.patch.object(case.repository, 'commit_prep_record_update', side_effect=uncertain) as commit:
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            case.wait(lambda: bool(lane.failed) and not lane.pending)
+            w.closeEvent(QCloseEvent())
+            _, buttons = self.quit_prompt()
+            self.assertFalse(buttons['Retry'].isEnabled())
+            self.assertEqual(commit.call_count, 1)
+            buttons['Cancel Quit'].click()
+            self.assertEqual(len(lane.failed), 1)
+            self.assertFalse(w._shutting_down)
+
+    def test_discard_consent_does_not_clear_unsaved_work_when_quit_is_vetoed(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        prep = w.prep_controller
+        lane = prep.state_lane
+        with mock.patch.object(case.repository, 'commit_prep_record_update',
+                               side_effect=PermissionError(errno.EACCES, 'Generated read-only state')):
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            case.wait(lambda: bool(lane.failed) and not lane.pending)
+            w.closeEvent(QCloseEvent())
+            _, buttons = self.quit_prompt()
+            with mock.patch.object(type(w), '_flush_settings_preferences', return_value=False):
+                buttons['Quit Without Saving'].click()
+            self.assertFalse(w._shutting_down)
+            self.assertEqual(len(lane.failed), 1)
+            self.assertFalse(prep.quit_discard_ready)
+            self.assertFalse(prep.quit_requested)
+        self.assertTrue(lane.retry())
+        case.wait(lambda: not lane.pending)
+        self.assertFalse(lane.failed)
+
+    def test_tag_gesture_cancels_quit_before_retry_checkpoint_runs(self):
+        from soundbox.library import LibraryTag
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        lane = w.prep_controller.state_lane
+        tags = w.tag_controller
+        tags._requires_authority = False
+        tags._ready = True
+        tags.prep_priority = True
+        w.lib.source_tags = [LibraryTag('11', 'Generated', source_uuid='tag-uuid')]
+        w.lib.tracks_by_id['7'].source_tag_ids = []
+        with mock.patch.object(case.repository, 'commit_prep_record_update',
+                               side_effect=OSError(errno.ENOSPC, 'Generated disk full')) as commit:
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            case.wait(lambda: bool(lane.failed) and not lane.pending)
+            w.closeEvent(QCloseEvent())
+            self.assertTrue(w.prep_controller.quit_requested)
+            self.assertTrue(tags.request(['7'], '11', True))
+            self.assertFalse(w.prep_controller.quit_requested)
+            case.wait(lambda: not w._state_committer.pending and not tags.tag_state_lane.pending)
+            self.assertEqual(commit.call_count, 1)
+            self.assertEqual(len(lane.failed), 1)
+            self.assertFalse(w._shutting_down)
+            self.assertEqual(len(tags.pending), 1)
+            self.assertEqual(read_state(case.repository.path)['settings']['pending_tag_assignments'], tags.pending)
+
+    def test_deferred_veto_requires_fresh_quit_consent(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        lane = w.prep_controller.state_lane
+        with mock.patch.object(case.repository, 'commit_prep_record_update',
+                               side_effect=OSError(errno.ENOSPC, 'Generated disk full')):
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            case.wait(lambda: bool(lane.failed) and not lane.pending)
+            w.closeEvent(QCloseEvent())
+            _, buttons = self.quit_prompt()
+            with mock.patch.object(type(w), '_pending_save_reason', return_value='Finishing saves') as reason:
+                buttons['Quit Without Saving'].click()
+                self.assertTrue(w._quit_saves.requested)
+                self.assertTrue(w.prep_controller.quit_discard_ready)
+                reason.return_value = 'Save needs attention'
+                with mock.patch.object(w.prep_controller, 'busy', True):
+                    self.assertFalse(w.prep_controller.quit_discard_ready)
+                    w._quit_saves.poll()
+            self.assertFalse(w._quit_saves.requested)
+            self.assertFalse(w.prep_controller.quit_requested)
+            self.assertFalse(w.tag_controller.quit_requested)
+            self.assertEqual(len(lane.failed), 1)
+            w.closeEvent(QCloseEvent())
+            _, buttons = self.quit_prompt()
+            buttons['Cancel Quit'].click()
+            self.assertFalse(w._shutting_down)
+            self.assertEqual(len(lane.failed), 1)
+
+    def test_final_shutdown_retry_keeps_failed_rows_and_canonical_queue_until_success(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        prep = w.prep_controller
+        before = read_state(case.repository.path)['settings'][prep_edits.KEY]
+        with mock.patch.object(case.repository, 'commit_prep_record_update',
+                               side_effect=OSError(errno.ENOSPC, 'Generated disk full')) as commit:
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            case.wait(lambda: bool(prep.admission_error) and not prep.admission_pending)
+            w.closeEvent(QCloseEvent())
+            _, buttons = self.quit_prompt()
+            with mock.patch.object(type(w), '_flush_shutdown_saves', return_value=False):
+                buttons['Quit Without Saving'].click()
+            self.assertTrue(w._shutting_down)
+            self.assertFalse(getattr(w, '_shutdown_complete', False))
+            self.assertTrue(prep.quit_requested)
+            self.assertEqual(len(prep.state_lane.failed), 1)
+            self.assertEqual(read_state(case.repository.path)['settings'][prep_edits.KEY], before)
+            self.assertIsNot(w.shutdown(), False)
+            self.assertTrue(w._shutdown_complete)
+            self.assertFalse(prep.state_lane.failed)
+            self.assertEqual(commit.call_count, 2)
+        self.assertEqual(StateRepository(case.repository.path).load()['settings'][prep_edits.KEY], before)
+        self.assertFalse(case.native.attempted)
+
+    def test_early_shutdown_veto_returns_to_editing_without_discard(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        prep = w.prep_controller
+        with mock.patch.object(case.repository, 'commit_prep_record_update',
+                               side_effect=OSError(errno.ENOSPC, 'Generated disk full')):
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            case.wait(lambda: bool(prep.admission_error) and not prep.admission_pending)
+            w.closeEvent(QCloseEvent())
+            _, buttons = self.quit_prompt()
+            with mock.patch.object(w._state_committer.local, 'flush', return_value=False) as flush:
+                buttons['Quit Without Saving'].click()
+                case.wait(lambda: flush.called)
+            self.assertFalse(w._shutting_down)
+            self.assertFalse(prep.quit_requested)
+            self.assertFalse(w.tag_controller.quit_requested)
+            self.assertEqual(len(prep.state_lane.failed), 1)
+            w.closeEvent(QCloseEvent())
+            _, buttons = self.quit_prompt()
+            buttons['Cancel Quit'].click()
+
+    def test_durable_predecessor_does_not_hide_unsaved_successor_on_quit(self):
+        case = self.case
+        case.ready_selection()
+        w = case.window
+        lane = w.prep_controller.state_lane
+        with mock.patch.object(admission, 'publish_prep_ack', side_effect=StateChangedError('Generated late failure')):
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            self.assertTrue(w._edit_grid('shift', -1, track_id='7'))
+            ids = [row['request'].operation_id for row in lane.queue]
+            case.wait(lambda: bool(lane.failed) and not lane.pending)
+        w.closeEvent(QCloseEvent())
+        _, buttons = self.quit_prompt()
+        self.assertFalse(buttons['Retry'].isEnabled())
+        self.assertEqual(len(lane.failed), 2)
+        buttons['Quit Without Saving'].click()
+        case.wait(lambda: getattr(w, '_shutdown_complete', False))
+        saved = StateRepository(case.repository.path).load()['settings'][prep_edits.KEY]
+        self.assertEqual([row['id'] for row in saved[0]['operations']],
+                         [case.jobs[0]['operations'][0]['id'], ids[0]])
+        self.assertFalse(case.native.attempted)
+
     def test_quit_after_failed_ram_grid_admission_preserves_durable_grid_and_closes(self):
         case = self.case
         case.ready_selection()
         w = case.window
         before = read_state(case.repository.path)['settings'][prep_edits.KEY]
         with mock.patch.object(case.repository, 'commit_prep_record_update',
-                               side_effect=OSError('Generated storage exhaustion')):
+                               side_effect=OSError(errno.ENOSPC, 'Generated storage exhaustion')) as commit:
             self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
             case.wait(lambda: bool(w.prep_controller.admission_error)
                       and not w.prep_controller.admission_pending)
             event = QCloseEvent()
             w.closeEvent(event)
-        self.assertTrue(event.isAccepted())
+            self.assertFalse(event.isAccepted())
+            _, buttons = self.quit_prompt()
+            self.assertEqual(commit.call_count, 2)
+            self.assertTrue(w.prep_controller.state_lane.failed)
+            buttons['Quit Without Saving'].click()
+            case.wait(lambda: getattr(w, '_shutdown_complete', False))
         self.assertTrue(w._shutdown_complete)
         self.assertEqual(read_state(case.repository.path)['settings'][prep_edits.KEY], before)
         self.assertFalse(case.native.attempted)
@@ -378,17 +713,28 @@ class MixedPrepWhileSaving(unittest.TestCase):
 
     def test_quit_with_lineage_failure_and_blocked_suffix_does_not_hold_grid_or_rewrite_state(self):
         case = self.case
-        selection = case.ready_selection()
+        case.ready_selection()
         w = case.window
         lane = w.prep_controller.state_lane
-        row = lane._fast_row(admission.ShiftRequest(selection, str(uuid4()), 1, selection.predecessor_ids))
-        lane.failed.append((row, StateChangedError('Pending prep command has unknown publication lineage')))
-        lane.queue.append(dict(kind='admit', tid='7'))
-        self.assertTrue(lane.blocked_on_failed_capture)
         before = read_state(case.repository.path)
+        error = StateChangedError('Pending prep command has unknown publication lineage')
+        with mock.patch.object(case.repository, 'commit_prep_record_update', side_effect=error):
+            self.assertTrue(w._edit_grid('shift', 1, track_id='7'))
+            with mock.patch.object(lane, 'supports_fast', return_value=False):
+                self.assertTrue(w._edit_grid('double', track_id='7'))
+            case.wait(lambda: bool(lane.failed) and not lane.active)
+        self.assertIs(lane.failed[0][1], error)
+        self.assertTrue(lane.blocked_on_failed_capture)
+        self.assertEqual(lane.queue[0]['job']['operations'][-1]['operation'], 'double')
         event = QCloseEvent()
         w.closeEvent(event)
-        self.assertTrue(event.isAccepted())
+        self.assertFalse(event.isAccepted())
+        _, buttons = self.quit_prompt()
+        self.assertFalse(buttons['Retry'].isEnabled())
+        self.assertEqual(len(lane.queue), 1)
+        self.assertEqual(len(lane.failed), 1)
+        buttons['Quit Without Saving'].click()
+        case.wait(lambda: getattr(w, '_shutdown_complete', False))
         self.assertTrue(w._shutdown_complete)
         self.assertEqual(read_state(case.repository.path)['settings'][prep_edits.KEY],
                          before['settings'][prep_edits.KEY])

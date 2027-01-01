@@ -1864,7 +1864,7 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             # Qt normally asks visible windows to close. Hidden startup windows
             # have no closeEvent, and aboutToQuit is too late to veto exit.
             owns_quit = obj is vars(self).get('_application_event_filter_app')
-            if owns_quit and not self.isVisible() and self.shutdown() is False:
+            if owns_quit and not self.isVisible() and self._shutdown_vetoed():
                 ev.ignore()
                 return True
             return super().eventFilter(obj, ev)
@@ -12991,6 +12991,9 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         dispatcher = vars(self).get('_native_ack_dispatch')
         if dispatcher is not None:
             dispatcher.finish_shutdown()
+        prep = getattr(self, 'prep_controller', None)
+        if getattr(prep, 'quit_discard_pending', False):
+            prep.finish_quit()
         self._shutdown_complete = True
         application = vars(self).pop('_application_event_filter_app', None)
         if application is not None:
@@ -13083,7 +13086,8 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         quitting_prep = bool(getattr(prep, 'quit_requested', False))
         prep_error = getattr(prep, 'admission_error', '')
         if prep_error and not quitting_prep:return 'Cue/grid save needs attention — '+prep_error
-        if getattr(prep, 'admission_pending', False) or quitting_prep and prep.busy:
+        if ((getattr(prep, 'admission_pending', False) and not getattr(prep, 'quit_discard_ready', False))
+                or quitting_prep and prep.busy):
             return 'Finishing cue/grid saves — SoundBox remains open'
         local = getattr(getattr(self, '_state_committer', None), 'local', None)
         if local is not None and local.error:
@@ -13196,14 +13200,18 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
             return True
         prep = getattr(self, 'prep_controller', None)
         if prep is not None and (auto_close or getattr(prep, 'quit_requested', False)):
-            prep.prepare_quit()
+            if prep.prepare_quit() is False:
+                return True
         tags = getattr(self, 'tag_controller', None)
         prepare_tags = getattr(tags, 'prepare_quit', None)
         if callable(prepare_tags) and (auto_close or getattr(tags, 'quit_requested', False)):
             prepare_tags()
         usb_pages=vars(self).get('usb_device_pages')
         if usb_pages is not None:usb_pages.flush_auto_settings()
-        if not MainWindow._flush_settings_preferences(self):return True
+        if not MainWindow._flush_settings_preferences(self):
+            if getattr(prep, 'quit_discard_pending', False):
+                prep.cancel_quit()
+            return True
         committer=getattr(self,'_state_committer',None)
         if (committer is not None and committer.preferences_error is not None
                 and (auto_close or getattr(self,'_quit_saves',None) is None)):
@@ -13228,12 +13236,21 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         self._flash_status(message, 10)
         return True
 
+    def _shutdown_vetoed(self):
+        if self.shutdown() is not False:
+            return False
+        # Once teardown starts the only remaining action is finishing that close.
+        prep = getattr(self, 'prep_controller', None)
+        if not self._shutting_down and getattr(prep, 'quit_discard_pending', False):
+            prep.cancel_quit()
+        return True
+
     def closeEvent(self, event):
         if (getattr(self, "_shutdown_waiting", False)
                 or self._defer_quit_for_saves(auto_close=True)):
             event.ignore()
             return
-        if self.shutdown() is False:
+        if self._shutdown_vetoed():
             event.ignore()
             return
         super().closeEvent(event)

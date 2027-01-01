@@ -13,6 +13,8 @@ from soundbox.library import Library,Track
 
 
 class _RequestHost:
+    cancel_quit = PrepEditController.cancel_quit
+    revoke_quit_consent = PrepEditController.revoke_quit_consent
     _new=PrepEditController._new
     _record=PrepEditController._record
     _job_matches=staticmethod(PrepEditController._job_matches)

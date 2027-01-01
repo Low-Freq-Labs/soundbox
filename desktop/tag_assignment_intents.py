@@ -118,6 +118,10 @@ class TagAssignmentIntents:
         guard = getattr(self._tag_intent_owner, '_quit_saves', None)
         if guard is not None:
             guard.requested = False
+        prep = getattr(self._tag_intent_owner, 'prep_controller', None)
+        revoke = getattr(prep, 'revoke_quit_consent', None)
+        if callable(revoke) and prep.quit_requested:
+            revoke()
         self._schedule_tag_intent()
 
     def quit_retained_intentions(self):
