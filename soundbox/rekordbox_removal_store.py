@@ -251,6 +251,15 @@ def _row(conn,table,key):
     return _encode(dict(zip(names,rows[0]))) if rows else None
 
 
+def _require_removed(conn, native_id, uuid, error):
+    row = _row(conn, 'djmdContent', native_id)
+    if row is not None and (row['UUID'] != uuid or row['rb_local_deleted'] != 1):
+        raise error('The removed Collection identity was restored or replaced')
+    if conn.execute('SELECT 1 FROM djmdContent WHERE UUID=? AND rb_local_deleted=0 LIMIT 1',
+                    (uuid,)).fetchone() is not None:
+        raise error('The selected native UUID is still active in Collection')
+
+
 def _edges(changes):
     before: dict[tuple[str,str],Any]={};after: dict[tuple[str,str],Any]={}
     for change in changes:
@@ -1144,12 +1153,7 @@ class RemovalStore:
                             or _schema(conn)!=self.authority.schema_sha256):
                         raise WriteProofError('Native removal library/schema changed')
                     for target in plan['targets']:
-                        row=_row(conn,'djmdContent',target['id'])
-                        if row is not None and (row['UUID']!=target['uuid'] or row['rb_local_deleted']!=1):
-                            raise ConflictError('The removed Collection identity was restored or replaced')
-                        if conn.execute('SELECT count(*) FROM djmdContent WHERE UUID=? AND rb_local_deleted=0',
-                                (target['uuid'],)).fetchone()!=(0,):
-                            raise ConflictError('The selected native UUID is still active in Collection')
+                        _require_removed(conn, target['id'], target['uuid'], ConflictError)
                 finally:conn.close()
             self.lease._guard()
             return result
@@ -1273,7 +1277,7 @@ def retire_native_ack(repository, ack):
                    for row in (record['current'], record['retiring'])):
                 raise RecoveryRequired('Historical removal recovery must be preserved')
         prepared = native_retirement.prepare_retirement(folder, ack.operation_id, ack.archive_seal,
-                                                        receipt_sha256=ack.receipt_sha256)
+                                                        receipt_sha256=ack.receipt_sha256, proof_last='plan.json')
         rolled_back = ack.queue_id == 'rolled-back'
         if prepared is not None and 'result.json' in prepared.epochs:
             raw = (folder/'result.json').read_bytes()
@@ -1282,6 +1286,7 @@ def retire_native_ack(repository, ack):
                 raise RecoveryRequired('Removal outcome changed')
         ids = set()
         native_only = False
+        recheck = None
         if prepared is not None and 'plan.json' in prepared.epochs:
             raw = (folder/'plan.json').read_bytes()
             plan = json.loads(raw)
@@ -1289,6 +1294,16 @@ def retire_native_ack(repository, ack):
                 raise RecoveryRequired('Removal acknowledgement does not match its plan')
             ids = {row['id'] for row in plan['selections']}
             native_only = plan.get('native_only', False)
+            if not ids:
+                raise RecoveryRequired('Removal plan lacks its confirmed selection')
+            if not rolled_back:
+                def validate(conn):
+                    if _schema(conn) != plan['authority']['schema_sha256']:
+                        raise RecoveryRequired('Removal source schema changed')
+                    for row in plan['selections']:
+                        _require_removed(conn, row['native_id'], row['uuid'], RecoveryRequired)
+
+                recheck = native_retirement.verify_native_rows(ack, validate)
 
         def confirmed(ticket, document):
             if rolled_back or not ids:
@@ -1303,6 +1318,8 @@ def retire_native_ack(repository, ack):
 
         def retire(ticket):
             owner.verify()
+            if recheck is not None:
+                recheck()
             native_retirement.retire_prepared(prepared)
 
         retire_ack(repository, ack, validate=confirmed, retire=retire)

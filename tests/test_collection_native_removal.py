@@ -98,6 +98,86 @@ class NativeOnlyRemoval(unittest.TestCase):
         settings = {source_truth.CURATION: {'active': {'scope': scope, 'pins': {}}}}
         repo.save({'settings': settings, 'hidden_tracks': {job['ids'][0]: ''}}, native_acks=(ticket,))
 
+    def _retirement(self):
+        self.deny_file_disposal()
+        _, repo, job = self._confirmed()
+        args = job['folder'], job['sha256'], job['selection_sha256']
+        self.writer.apply(*args, intent=job)
+        ticket = self.writer.acknowledgement(job, self.writer.verify_removed(*args))
+        self._acknowledge(repo, job, ticket)
+        self.assertEqual(pending_acks(repo), (ticket,))
+        return Path(job['folder']), repo, ticket
+
+    def _refuse_reactivated_selection(self, key):
+        with self.forbid_asset_io():
+            folder, repo, ticket = self._retirement()
+            inode = self.writer.database.stat().st_ino
+            evidence = {p: p.read_bytes() for p in folder.iterdir()}
+            conn = _connect(self.writer.database)
+            try:
+                conn.execute("UPDATE djmdContent SET ID=?,rb_local_deleted=0 WHERE UUID=?",
+                             (key, fixtures.UUID))
+                conn.commit()
+            finally:
+                conn.close()
+            self.assertEqual(self.writer.database.stat().st_ino, inode)
+            with self.assertRaises(RecoveryRequired):
+                store.retire_native_ack(StateRepository(repo.path), ticket)
+            self.assertEqual({p: p.read_bytes() for p in folder.iterdir()}, evidence)
+            self.assertEqual(pending_acks(repo), (ticket,))
+
+    def test_retirement_rechecks_restored_id(self):
+        self._refuse_reactivated_selection('1')
+
+    def test_retirement_rechecks_restored_uuid_under_different_id(self):
+        self._refuse_reactivated_selection('99')
+
+    def test_retirement_refuses_native_drift_after_snapshot(self):
+        from soundbox import native_ack
+        with self.forbid_asset_io():
+            folder, repo, ticket = self._retirement()
+            original = native_ack.retire_ack
+
+            def drift(*args, **kwargs):
+                conn = _connect(self.writer.database)
+                try:
+                    conn.execute("UPDATE djmdContent SET rb_local_deleted=0 WHERE ID='1'")
+                    conn.commit()
+                finally:
+                    conn.close()
+                return original(*args, **kwargs)
+
+            with mock.patch.object(native_ack, 'retire_ack', drift), self.assertRaises(RecoveryRequired):
+                store.retire_native_ack(repo, ticket)
+            self.assertTrue((folder/'before.db').is_file())
+            self.assertEqual(pending_acks(repo), (ticket,))
+
+    def test_interrupted_retirement_rechecks_hidden_selection_until_payloads_gone(self):
+        from soundbox.state_io import StateChangedError
+        with self.forbid_asset_io():
+            folder, repo, ticket = self._retirement()
+            unlink = os.unlink
+
+            def interrupt(name, **kwargs):
+                if name == 'progress.json':
+                    raise OSError('interrupted receipt cleanup')
+                return unlink(name, **kwargs)
+
+            with mock.patch.object(os, 'unlink', interrupt), self.assertRaisesRegex(OSError, 'receipt cleanup'):
+                store.retire_native_ack(repo, ticket)
+            self.assertTrue((folder/'result.json').is_file())
+            remaining = {p: p.read_bytes() for p in folder.iterdir()}
+            repo.save({'hidden_tracks': {}})
+            with self.assertRaises(StateChangedError):
+                store.retire_native_ack(StateRepository(repo.path), ticket)
+            self.assertIn(folder/'plan.json', remaining)
+            self.assertEqual({p: p.read_bytes() for p in folder.iterdir()}, remaining)
+            self.assertEqual(pending_acks(repo), (ticket,))
+            repo.save({'hidden_tracks': {'1': ''}})
+            store.retire_native_ack(StateRepository(repo.path), ticket)
+            self.assertFalse(folder.exists())
+            self.assertFalse(pending_acks(repo))
+
     def test_current_removal_pair_waits_for_verified_durable_ack_then_retires(self):
         self.deny_file_disposal()
         before = self.untouched()

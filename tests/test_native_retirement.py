@@ -164,3 +164,82 @@ class NativeRetirement(unittest.TestCase):
         self.assertEqual((self.archive / 'before.db').read_bytes(), b'edited')
         self.archive = original
         self.assertEqual(self.snapshot(), before)
+
+    def test_plan_outlives_payloads_and_their_directory_sync(self):
+        self.payloads['plan.json'] = b'proof'
+        self.expected['plan.json'] = hashlib.sha256(b'proof').hexdigest()
+        seal = self.prepare()
+        sync = os.fsync
+
+        def stop(fd):
+            if (os.fstat(fd).st_ino == self.archive.stat().st_ino
+                    and not (self.archive / 'result.json').exists()):
+                raise OSError('payload sync failed')
+            sync(fd)
+
+        def prepare():
+            return retirement.prepare_retirement(self.archive, 'op', seal, proof_last='plan.json')
+
+        with patch.object(os, 'fsync', stop), self.assertRaisesRegex(OSError, 'payload sync failed'):
+            retirement.retire_prepared(prepare())
+        self.assertEqual(set(self.snapshot()), {'plan.json'})
+        retirement.retire_prepared(prepare())
+        self.assertEqual([], list(self.root.iterdir()))
+
+    def test_interrupted_retirement_missing_required_proof_preserves_payloads(self):
+        seal = self.prepare()
+        (self.archive / '.sealed').rename(self.root / 'playlist-op.retiring')
+        (self.archive / 'result.json').unlink()
+        before = self.snapshot()
+        with self.assertRaises(RecoveryRequired):
+            retirement.prepare_retirement(self.archive, 'op', seal, proof_last='result.json')
+        self.assertEqual(self.snapshot(), before)
+
+    def test_verified_snapshot_expires_on_source_or_sidecar_change(self):
+        from types import SimpleNamespace
+        from tests.support.native_library import source_fixture
+
+        source_fixture(self.root / 'source')
+        source = self.root / 'source/master.db'
+        info = source.stat()
+        ack = SimpleNamespace(source=str(source), source_file_id=(info.st_dev, info.st_ino),
+                              library_id='123')
+
+        def check(conn):
+            path = Path(conn.execute('PRAGMA database_list').fetchone()[2])
+            self.assertFalse(path.samefile(source))
+
+        recheck = retirement.verify_native_rows(ack, check)
+        recheck()
+        for suffix in ('-wal', '-journal'):
+            sidecar = source.with_name(source.name + suffix)
+            sidecar.write_bytes(b'unexpected')
+            with self.assertRaises(RecoveryRequired):
+                recheck()
+            sidecar.unlink()
+        os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        with self.assertRaises(RecoveryRequired):
+            recheck()
+
+    def test_result_stays_until_resources_are_durably_gone(self):
+        for name in ('plan.json', 'xml-recovery.json'):
+            self.payloads[name] = name.encode()
+            self.expected[name] = hashlib.sha256(self.payloads[name]).hexdigest()
+        seal = self.prepare()
+        unlink = os.unlink
+
+        def stop(name, **kwargs):
+            if name == 'xml-recovery.json':
+                raise OSError('resource removal failed')
+            unlink(name, **kwargs)
+
+        def prepare():
+            return retirement.prepare_retirement(self.archive, 'op', seal, proof_last='plan.json',
+                                                  receipt_sha256=self.expected['result.json'])
+
+        with patch.object(os, 'unlink', stop), self.assertRaisesRegex(OSError, 'resource removal failed'):
+            retirement.retire_prepared(prepare())
+        self.assertEqual(set(self.snapshot()), {'plan.json', 'result.json', 'xml-recovery.json'})
+        (self.archive / 'result.json').unlink()
+        with self.assertRaises(RecoveryRequired):
+            prepare()

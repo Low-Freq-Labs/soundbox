@@ -137,7 +137,7 @@ def retire_archive(folder: Path, operation_id: str, seal_sha256: str) -> None:
 
 
 def prepare_retirement(folder: Path, operation_id: str, seal_sha256: str, *,
-                       receipt_sha256: str | None = None) -> Prepared | None:
+                       receipt_sha256: str | None = None, proof_last: str | None = None) -> Prepared | None:
     """Under the source lease, verify expensive hashes before acquiring the state lock."""
     _require(isinstance(seal_sha256, str) and len(seal_sha256) == 64 and bool(operation_id))
     _require(folder.parent.resolve(strict=True) == folder.parent)
@@ -173,7 +173,14 @@ def prepare_retirement(folder: Path, operation_id: str, seal_sha256: str, *,
                 _require(epochs[name][:3] == identity)
         finally:
             os.close(directory)
-    return Prepared(folder, marker, raw, present, epochs)
+    proofs: tuple[str, ...] = ()
+    if epochs and proof_last is not None:
+        _require(proof_last in epochs)
+        proofs = (proof_last,)
+        if receipt_sha256 is not None and proof_last != 'result.json' and len(epochs) > 1:
+            _require('result.json' in epochs)
+            proofs = ('result.json', proof_last)
+    return Prepared(folder, marker, raw, present, epochs, proofs)
 
 
 @dataclass(frozen=True)
@@ -183,6 +190,7 @@ class Prepared:
     raw: bytes
     present: bool
     epochs: dict[str, list[int]]
+    proofs: tuple[str, ...] = ()
 
     @property
     def resuming(self) -> bool:
@@ -231,7 +239,12 @@ def _remove(archive: Prepared) -> None:
                     exclusive_rename(directory, _SEAL, parent, pending.name)
                     os.fsync(parent)
                     os.fsync(directory)
-                for name in sorted(archive.epochs):
+                # A restart must still be able to validate the operation until
+                # every payload deletion is durable, even on a resumed cleanup.
+                payloads = sorted(archive.epochs.keys() - archive.proofs)
+                for name in (*payloads, *archive.proofs):
+                    if name in archive.proofs:
+                        os.fsync(directory)
                     info = os.stat(name, dir_fd=directory, follow_symlinks=False)
                     _require(_epoch(info) == archive.epochs[name])
                     os.unlink(name, dir_fd=directory)
@@ -285,6 +298,41 @@ def retirement_lease(root: Path, ack):
             yield owner
         finally:
             os.close(fd)
+
+
+def verify_native_rows(ack, validate):
+    """Check a private snapshot under the source lease, then fence cleanup under both locks."""
+    from .rekordbox_write import _connect, _identity as library_identity, encrypted_backup
+
+    source = Path(ack.source)
+
+    def epochs():
+        database = _epoch(source.lstat())
+        _require(tuple(database[:2]) == ack.source_file_id)
+        result: list[list[int] | None] = [database]
+        for suffix in ('-wal', '-journal'):
+            try:
+                info = source.with_name(source.name + suffix).lstat()
+            except FileNotFoundError:
+                result.append(None)
+            else:
+                result.append(_epoch(info))
+        return result
+
+    before = epochs()
+
+    def recheck():
+        _require(epochs() == before)
+
+    with encrypted_backup(source) as snapshot:
+        conn = _connect(snapshot, readonly=True)
+        try:
+            _require(library_identity(conn) == (ack.library_id, '6000'))
+            validate(conn)
+        finally:
+            conn.close()
+    recheck()
+    return recheck
 
 
 def read_seal(folder: Path) -> str:

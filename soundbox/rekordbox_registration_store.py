@@ -586,7 +586,7 @@ def retire_native_ack(repository, ack):
                    for row in (prior['current'], prior['retiring'])):
                 raise RecoveryRequired('Registration archive is historical evidence')
         prepared = native_retirement.prepare_retirement(archive, ack.operation_id,
-            ack.archive_seal, receipt_sha256=ack.receipt_sha256)
+            ack.archive_seal, receipt_sha256=ack.receipt_sha256, proof_last='result.json')
         required = []
         absent = {}
         if prepared is not None and 'result.json' in prepared.epochs:
@@ -607,19 +607,16 @@ def retire_native_ack(repository, ack):
             bindings = registration_bindings(document['settings'], (ticket.source, ticket.library_id))
             return all(bindings.get(row['local_id']) == row for row in required)
 
+        def check_rollback_rows(conn):
+            if (_schema(conn) != receipt['schema_sha256'] or not _matches(conn, absent)):
+                raise RecoveryRequired('Registration rollback rows changed before retirement')
+
+        recheck = native_retirement.verify_native_rows(ack, check_rollback_rows) if absent else None
+
         def retire(ticket):
             owner.verify()
-            if absent:
-                conn = _connect(Path(ticket.source), readonly=True)
-                try:
-                    conn.execute('PRAGMA query_only=ON')
-                    conn.execute('BEGIN')
-                    if (_identity(conn) != (ticket.library_id, '6000')
-                            or _schema(conn) != receipt['schema_sha256']
-                            or not _matches(conn, absent)):
-                        raise RecoveryRequired('Registration rollback rows changed before retirement')
-                finally:
-                    conn.close()
+            if recheck is not None:
+                recheck()
             native_retirement.retire_prepared(prepared)
 
         retire_ack(repository, ack, validate=confirmed, retire=retire)

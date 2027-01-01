@@ -488,6 +488,42 @@ class RegistrationStore(unittest.TestCase):
         self.assertEqual(_inventory(writer.database), before)
         self.assertEqual(self.audio.read_bytes(), audio)
 
+    def test_cancelled_registration_retirement_reads_a_verified_snapshot(self):
+        from soundbox import rekordbox_write
+        writer, repo, archive, job = self._desktop()
+        before = _inventory(writer.database)
+        original_audio = self.audio.read_bytes()
+
+        def stop(phase):
+            if phase == 'payload-ready':
+                raise RuntimeError('generated pre-journal interruption')
+
+        with mock.patch.object(store, '_fault', side_effect=stop), self.assertRaises(RuntimeError):
+            writer.apply(job['request'])
+        ticket = writer.acknowledgement(job['request'], cancelled=True)
+        repo.save({'settings': {shared_imports.KEY: []}}, native_acks=(ticket,))
+        real_connect = store._connect
+        snapshots = []
+
+        def only_snapshot(path, *args, **kwargs):
+            # Model a normal library outside the temporary-path admission of
+            # _connect while retaining the portable generated fixture.
+            if Path(path) == writer.database:
+                raise AssertionError('Cleanup attempted direct source connection')
+            self.assertTrue(kwargs.get('readonly'))
+            snapshots.append(Path(path))
+            return real_connect(path, *args, **kwargs)
+
+        with mock.patch.object(store, '_connect', side_effect=only_snapshot), \
+                mock.patch.object(rekordbox_write, '_connect', side_effect=only_snapshot):
+            store.retire_native_ack(StateRepository(repo.path), ticket)
+        self.assertTrue(snapshots)
+        self.assertTrue(all(path != writer.database for path in snapshots))
+        self.assertFalse(archive.exists())
+        self.assertFalse(pending_acks(StateRepository(repo.path)))
+        self.assertEqual(_inventory(writer.database), before)
+        self.assertEqual(self.audio.read_bytes(), original_audio)
+
     def test_unstarted_registration_renewal_retains_pair_until_queue_replacement(self):
         writer, repo, archive, job = self._desktop()
         def stop(phase):

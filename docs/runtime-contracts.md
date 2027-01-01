@@ -110,6 +110,11 @@ with their own stores.
   shared baseline waits for every changed field. Recheck the canonical ticket
   and file identities before removal. Retire the ticket last so a restart can
   finish interrupted cleanup. Preserve unfamiliar or changed evidence.
+- Before retiring a removal or rolled-back registration, check the affected
+  rows on a verified temporary database snapshot under source ownership.
+  Recheck database and sidecar identities under the state lock. Keep the
+  removal plan or registration receipt until all other file deletions in
+  that archive are durable. If the proof is missing, preserve any payloads.
 - Resume an interrupted database copy only after verifying its allocation,
   source identity and exact byte prefix. Verify the complete copy before SQL.
   For metadata, the first changed field owns the allocation across a retry
