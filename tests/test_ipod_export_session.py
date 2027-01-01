@@ -805,6 +805,8 @@ class NativeSessionIntegration(unittest.TestCase):
         digest = hashlib.sha256(baseline).hexdigest()
         extra = Playlist('Additional', [], ['remaining', 'landed'], pid='extra')
         if damaged:
+            # The export can retire before its device identity preference finishes saving.
+            f.until(lambda: not f.window._state_committer.pending)
             f.window.lib.playlists.append(extra)
             f.window._sync_playlists_cache = None
             self.assertTrue(f.window._save_state(invalidate_views=False))

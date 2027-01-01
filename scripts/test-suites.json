@@ -1023,6 +1023,7 @@
         "test_graveyard_delete_cocoa",
         "test_artwork_completion",
         "test_choices",
+        "test_desktop_logging",
         "test_desktop_runtime",
         "test_duplicate_dialog",
         "test_image_decode",
