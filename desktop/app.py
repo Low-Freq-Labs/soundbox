@@ -149,41 +149,26 @@ def setup_logging() -> Path | None:
     sh.setFormatter(fmt)
     LOG.addHandler(sh)
     logpath = None
-    log_dir = None
     if not QStandardPaths.isTestModeEnabled():
+        from .diagnostic_logs import DesktopLog
         try:
-            log_dir = Path.home() / "Library" / "Logs" / "Soundbox"
-            log_dir.mkdir(parents=True, exist_ok=True)
-            fh = logging.FileHandler(log_dir / "soundbox.log")
-            fh.setFormatter(fmt)
-            LOG.addHandler(fh)
-            logpath = log_dir / "soundbox.log"
+            stream = DesktopLog(Path.home() / "Library" / "Logs" / "Soundbox")
         except OSError:
-            log_dir = None
+            pass
+        else:
+            handler = logging.StreamHandler(stream)
+            handler.setFormatter(fmt)
+            LOG.addHandler(handler)
+            logpath = stream.path
+            if getattr(sys, "frozen", False):
+                # Finder has no console for PySide slot errors.
+                sys.stderr = sys.stdout = stream
 
     def _hook(t, v, tb):
         LOG.error("UNCAUGHT EXCEPTION", exc_info=(t, v, tb))
         sys.__excepthook__(t, v, tb)
 
     sys.excepthook = _hook
-    if log_dir is not None:
-        try:
-            # C-level crashes (Qt fatals, codec faults) dump Python stacks into
-            # the log too — otherwise a native abort leaves nothing to debug.
-            import faulthandler
-            faulthandler.enable(open(log_dir / "crash-stacks.log", "a"))
-        except OSError:
-            pass
-    # PACKAGED app (Finder launch): stderr goes NOWHERE, and PySide prints
-    # swallowed slot exceptions to stderr — so a broken button clicks silently.
-    # Route stderr into the log so every field failure leaves a trace.
-    if getattr(sys, "frozen", False) and log_dir is not None:
-        try:
-            sys.stderr = sys.stdout = open(
-                log_dir / "soundbox.log", "a", buffering=1,
-            )
-        except OSError:
-            pass
     return logpath
 
 from PySide6.QtCore import (

@@ -76,5 +76,13 @@ Building does not install or authorize real-app/native/device control.
 [Runtime contracts](runtime-contracts.md) govern a guarded handoff.
 
 User state is under `~/Library/Application Support/LowFreqLabs/Soundbox/`; logs are
-under `~/Library/Logs/Soundbox/`. Never wipe state to fix a cache/player issue.
+under `~/Library/Logs/Soundbox/diagnostics-v1/`. Never wipe state to fix a cache/player issue.
+SoundBox limits its current and previous desktop logs to 1 MiB each, including
+packaged stdout and stderr. Unexpected oversized desktop files stay untouched.
+On startup SoundBox keeps the latest 1 MiB of the crash log.
+A fatal trace can exceed this limit until the next successful trim. Two fixed
+temporary files allow one interrupted trim. If both are occupied, SoundBox
+preserves them and skips new crash traces when the log needs trimming.
+Older logs outside this directory stay untouched. Editing and Quit remain
+available if logging fails.
 Use bounded Fix Missing Links rather than guessing replacement paths.
