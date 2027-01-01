@@ -1360,10 +1360,7 @@ class WaveformFillWorker(QThread):
 
     def _track_is_hidden(self, track_id: str) -> bool:
         """Read the live global-Graveyard set, including mid-pass changes."""
-        return str(track_id) in {
-            str(value)
-            for value in (getattr(self.lib, "hidden_ids", ()) or ())
-        }
+        return str(track_id) in (getattr(self.lib, "hidden_ids", ()) or ())
 
     def run(self):
         from soundbox.rekordbox_analysis import read as read_analysis, read_beats

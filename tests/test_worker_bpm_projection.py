@@ -78,6 +78,30 @@ class WorkerBpmProjection(unittest.TestCase):
         worker._publish_bpm(self.track)
         self.assertEqual(got, [])
 
+    def test_tempo_projection_observes_live_hidden_membership_without_copying(self):
+        class LiveIds(set):
+            def __iter__(self):
+                raise AssertionError("A single live check must not scan the Graveyard")
+
+        worker, got = self.worker()
+        self.lib.hidden_ids = LiveIds({'other'})
+        original = ta.load_manifest
+
+        def hide_during_read(*args):
+            value = original(*args)
+            self.lib.hidden_ids = LiveIds({self.track.track_id})
+            return value
+
+        with mock.patch.object(ta, 'load_manifest', side_effect=hide_during_read) as read:
+            worker._publish_bpm(self.track)
+            self.assertEqual(got, [])
+            worker._publish_bpm(self.track)
+            read.assert_called_once()
+
+        self.lib.hidden_ids.remove(self.track.track_id)
+        worker._publish_bpm(self.track)
+        self.assertEqual([row['bpm'] for row in got], [120.0])
+
     def test_discovery_survives_an_import_while_scanning_its_library_snapshot(self):
         worker, _got = self.worker()
         original = ta.is_ready
