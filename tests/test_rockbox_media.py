@@ -26,6 +26,7 @@ from soundbox.rockbox_media import (
     RockboxMediaError,
     RockboxMediaCache,
     _audio_essence,
+    _media_entry,
     _riff_info_values,
     _technical_signature,
 )
@@ -326,19 +327,27 @@ class RockboxAudioDerivative(unittest.TestCase):
             second_attempt = threading.Event()
             release = threading.Event()
             errors = []
+            lock_probe = []
             rmdir = os.rmdir
             remove_parents = cache._remove_empty_parents
+            acquisition = _media_entry(cache.root / '.acquisition-owner', canonical=True)
 
             def paused_rmdir(path, *args, **kwargs):
                 if (path == first.payload.parent.name and kwargs.get('dir_fd') is not None
                         and not entered.is_set()):
+                    result = rmdir(path, *args, **kwargs)
                     entered.set()
                     if not release.wait(5):
                         raise AssertionError('First generated cleanup did not resume')
+                    return result
                 return rmdir(path, *args, **kwargs)
 
             def observed_cleanup(session=None):
                 if session is not None and session.entry_name == second.payload.parent.name:
+                    acquired = acquisition.lock.acquire(blocking=False)
+                    lock_probe.append(acquired)
+                    if acquired:
+                        acquisition.lock.release()
                     second_attempt.set()
                 return remove_parents(session)
 
@@ -357,6 +366,9 @@ class RockboxAudioDerivative(unittest.TestCase):
                     self.assertTrue(entered.wait(5))
                     second_thread.start()
                     self.assertTrue(second_attempt.wait(5))
+                    self.assertFalse(first.payload.parent.exists())
+                    self.assertEqual(lock_probe, [False],
+                                     'Parent cleanup released the acquisition lock')
                 finally:
                     release.set()
                     first_thread.join(5)
