@@ -1,5 +1,6 @@
 """Durable source metadata intentions on the one shared native writer lane."""
 from copy import deepcopy
+import errno
 import hashlib
 import json
 import math
@@ -126,6 +127,7 @@ class MetadataController(QObject):
         self._truth_error_progress=None
         self._alias_validation=None;self._validated_origins=None
         self._derived_dirty={};self._derived_context=None;self._derived_epoch=0;self._derived_frozen=None
+        self._derived_retry_at = 0.0
         self._state_commit_pending=False;self._state_commit_error='';self._state_commit_token=None
         self._attention_message=''
         self._retirement_ack=None
@@ -135,7 +137,8 @@ class MetadataController(QObject):
         from .metadata_admission import MetadataIntentAdmission
         self.admission = MetadataIntentAdmission(self)
 
-    def _commit_background_state(self,before,replacements,*,removals=(),committed,failed,message,verified_library=None,native_acks=()):
+    def _commit_background_state(self,before,replacements,*,removals=(),committed,failed,message,verified_library=None,native_acks=(),
+                                 current=None, defer=None):
         """Commit detached selected leaves; no source phase advances on admission.
 
         Older isolated hosts retain synchronous saves. Production restores the
@@ -150,6 +153,8 @@ class MetadataController(QObject):
         if not callable(commit):
             if w._save_state(**options):committed();return True
             restore();failed();return False
+        if current is not None:
+            options['current'] = current
         restore();self._state_commit_pending=True;token=object();self._state_commit_token=token
         def saved():
             if self._state_commit_token is not token:return
@@ -161,7 +166,10 @@ class MetadataController(QObject):
             committed()
         def rejected(error):
             if self._state_commit_token is not token:return
-            self._state_commit_token=None;self._state_commit_pending=False;self._state_commit_error=message
+            self._state_commit_token=None;self._state_commit_pending=False
+            if defer is not None and defer(error):
+                return
+            self._state_commit_error=message
             self.timer.stop();self.status(message,attention=True)
             self._release_readback_group()
         verified_commit=getattr(w,'_commit_verified_metadata_state',None)
@@ -171,7 +179,7 @@ class MetadataController(QObject):
                       else commit(replacements,removals,saved,rejected,**options))
         except (OSError,ValueError,RuntimeError) as exc:
             rejected(exc);return False
-        if not accepted:rejected('State commit was not admitted')
+        if not accepted:rejected(None)
         return accepted
 
     def _pause_error(self):
@@ -523,11 +531,65 @@ class MetadataController(QObject):
     @property
     def planning_pending(self):return bool(self._derived_dirty)
 
+    def _commit_initial_origins(self, origins, committed):
+        """Publish first-read provenance without occupying Qt during record IO."""
+        w = self.window
+        lane = w._state_committer
+        if lane is not None and lane.owner.stopping:
+            return
+        if (w._state_maintenance or not w._rekordbox_source_verified or not self.tags.verified
+                or self._background_state_busy() or self.permission_change_pending
+                or self.admission_pending or self.pending or self.queue_error()
+                or self._state_commit_pending):
+            self.schedule()
+            return
+
+        library = w.lib
+        previous = w.settings.get(alias_intents.ORIGINS)
+        repo = w._state_repository
+        revision = repo.capture_save_revision()
+        message = 'Derived metadata needs storage attention'
+
+        def current():
+            return (w.lib is library and w.settings.get(alias_intents.ORIGINS) is previous
+                    and not previous and w._state_repository is repo)
+
+        def saved():
+            if self._attention_message == message:
+                self.status('')
+            committed()
+
+        def defer(error):
+            # Publication advances the revision or marks it stale. Uncertain
+            # rollback and changed owners have their own error types.
+            if error is not None:
+                if not current() or not repo.current_save_revision(revision):
+                    return False
+                if (type(error) not in (OSError, PermissionError) or error.__cause__ or error.__context__
+                        or getattr(error, 'durable', False)
+                        or error.errno not in (errno.ENOSPC, errno.EDQUOT, errno.EACCES, errno.EROFS,
+                                               errno.EIO, errno.EPERM)):
+                    return False
+                self.status(message, attention=True)
+            # Releasing the tag reservation emits idle and can restart the
+            # timer immediately. Delay only derivation, never editor gestures.
+            self._derived_retry_at = time.monotonic() + 2
+            self.timer.start(2000)
+            return True
+
+        self._commit_background_state({}, {('settings', alias_intents.ORIGINS): origins},
+            committed=saved, failed=self.schedule, message=message, verified_library=library,
+            current=current, defer=defer)
+
     def _resume_derived(self):
         w=self.window
         if (not self._derived_dirty or self._derived_context is None or self.tasks.pending or self.closing
                 or w._shutting_down or w._state_maintenance or getattr(w,'_state_publication',False)
                 or not self.tags.verified or not w.lib or self.queue_error() or self.background_paused):return False
+        delay = self._derived_retry_at - time.monotonic()
+        if delay > 0:
+            self.timer.start(math.ceil(delay * 1000))
+            return True
         scope,context=self._derived_context
         if source_truth.scope(w.lib)!=scope:return False
         if w.settings.get(alias_intents.NEXT) is not None:return False
@@ -565,6 +627,9 @@ class MetadataController(QObject):
         context_owner=self._derived_context
         cleanup=metadata_cleanup_policy.choice_for(w.settings,w.lib)=='clean'
         policy=(tuple(w.settings.get('title_rules_off',())),tuple(w.settings.get('title_words',())),cleanup)
+        def policy_current():
+            return policy == (tuple(w.settings.get('title_rules_off', ())), tuple(w.settings.get('title_words', ())),
+                              metadata_cleanup_policy.choice_for(w.settings, w.lib) == 'clean')
         def build():
             frozen=(cached_context[1] if cached_context is not None and
                 all(a is b for a,b in zip(cached_context[0],context)) else
@@ -584,9 +649,7 @@ class MetadataController(QObject):
                 self.timer.start(2000)
                 return
             if w.settings.get(alias_intents.NEXT) is not None:self.schedule();return
-            if (self._derived_context is not context_owner or
-                    policy!=(tuple(w.settings.get('title_rules_off',())),tuple(w.settings.get('title_words',())),
-                             metadata_cleanup_policy.choice_for(w.settings,w.lib)=='clean')):
+            if self._derived_context is not context_owner or not policy_current():
                 self.schedule();return
             current_main=w.settings.get(source_truth.MIGRATION)
             if current_main is not main:self.schedule();return
@@ -618,6 +681,21 @@ class MetadataController(QObject):
                               original_inputs[local][4].get(field))
                               for field in ('title','artist')})
             if not accepted:self.schedule();return
+            def committed():
+                if not policy_current():
+                    self.schedule()
+                    return
+                for local in accepted:
+                    if self._derived_dirty.get(local)==selected[local]:self._derived_dirty.pop(local)
+                if not targets and not self.planning_pending and getattr(self.tags,'metadata_update_status','')=='Metadata updates pending':
+                    self.status('')
+                self.schedule()
+
+            if (not current_origins and revised and not targets and not (main and main['unresolved'])
+                    and callable(getattr(w, '_commit_metadata_state', None))
+                    and callable(getattr(w, '_commit_verified_metadata_state', None))):
+                self._commit_initial_origins(revised, committed)
+                return
             order=[key for key,row in targets.items() if not row['error']]
             unresolved=[key for key,row in targets.items() if row['error']]
             if main:
@@ -632,11 +710,7 @@ class MetadataController(QObject):
                     state='ready',inputs_sha256=plan['inputs_sha256'],edits={},error='',plan=plan),alias_intents.TARGETS:targets})
             if w.settings is not before and not w._save_state():
                 w.settings=before;self.status('Derived metadata needs storage attention',attention=True);self.timer.start(2000);return
-            for local in accepted:
-                if self._derived_dirty.get(local)==selected[local]:self._derived_dirty.pop(local)
-            if not targets and not self.planning_pending and getattr(self.tags,'metadata_update_status','')=='Metadata updates pending':
-                self.status('')
-            self.schedule()
+            committed()
         worker=OneShotTask(build,log_label='Changed native metadata derivation')
         self.tasks.start(worker, completed)
         return True
