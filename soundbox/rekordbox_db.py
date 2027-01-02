@@ -68,24 +68,28 @@ def load_live(path: str | Path | None = None, *, retain_tracks: dict | None = No
             identities = list(db.get_property())
             library_id = str(identities[0].DBID) if len(identities) == 1 else ""
             active_ids, audio_ids = _track_id_sets(db)
-            playlists = _read_playlists(db, active_ids)
             try:catalog = _playlist_catalog(db)
             except (AttributeError,TypeError,ValueError) as exc:
                 logging.getLogger(__name__).warning('Playlist edit identity unavailable: %s',exc)
                 catalog = {}
+            playlists = _read_playlists(db, active_ids, members=catalog.get('members'))
             # Collection is shared independently of playlist membership. Native
             # FileType 19 rows are placeholders, even when they contain paths.
+            display_cues, raw_cues = _snapshot_cues(db, audio_ids)
             tracks_by_id = _read_tracks(
                 db, source, memberships, track_ids=audio_ids, full_audio=True,
-                tag_times=tag_times, resolve_media_paths=resolve_media_paths)
+                tag_times=tag_times, resolve_media_paths=resolve_media_paths,
+                cues_by_track=display_cues)
+            del display_cues
             metadata_catalogs = _metadata_catalogs(db)
             try:
-                _populate_cue_edit_state(db, tracks_by_id)
+                _populate_cue_edit_state(db, tracks_by_id, grouped=raw_cues)
             except Exception as exc:  # optional write identity must not disable browsing
                 logging.getLogger(__name__).warning('Cue edit identity unavailable: %s', exc)
                 for track in tracks_by_id.values():
                     track.source_cue_revision = ''
                     track.source_cue_refs = []
+            del raw_cues
             # Resolve local path aliases in this reader worker, preserving raw
             # SQL paths separately. Admission can then reuse the same file ID
             # without filesystem walks on the GUI thread.
@@ -160,7 +164,8 @@ def _metadata_catalogs(db):
     except WriteProofError:return {}
 
 
-def _populate_cue_edit_state(db, tracks: dict[str, Track]) -> None:
+def _populate_cue_edit_state(db, tracks: dict[str, Track], *,
+                             grouped: dict[str, list[dict]] | None = None) -> None:
     """Batch raw identity reads on the disposable snapshot, never live SQL.
 
     Raw driver rows keep SQL timestamps/opaque fields identical to the writer's
@@ -172,11 +177,12 @@ def _populate_cue_edit_state(db, tracks: dict[str, Track]) -> None:
     conn = db.session.connection()
     def rows(table):
         return conn.exec_driver_sql('SELECT * FROM "' + table + '"').mappings()
-    grouped: dict[str, list[dict]] = {}
     aggregates = {}
-    for row in rows('djmdCue'):
-        if row['ContentID'] in tracks:
-            grouped.setdefault(row['ContentID'], []).append(dict(row))
+    if grouped is None:
+        grouped = {}
+        for row in rows('djmdCue'):
+            if row['ContentID'] in tracks:
+                grouped.setdefault(row['ContentID'], []).append(dict(row))
     for row in rows('contentCue'):
         if row['ContentID'] in tracks:
             # An ambiguous source never receives a usable revision.
@@ -452,13 +458,15 @@ def _read_tracks(db, source: Path | None = None,
                  track_ids: set[str] | None = None,
                  full_audio: bool = False,
                  tag_times: dict[str, dict[str, float]] | None = None,
+                 cues_by_track: dict[str, list[dict]] | None = None,
                  resolve_media_paths: bool = True) -> dict[str, Track]:
     from .rekordbox_hot_cue_profile import ELIGIBILITY_COLUMNS
 
     # Prepared profile selection needs exact cells from this same private
     # snapshot. Missing cells stay absent; observations grant no authority.
     metadata_columns = tuple(dict.fromkeys((*_METADATA_COLUMNS, *ELIGIBILITY_COLUMNS)))
-    cues_by_track = _read_cues(db)
+    if cues_by_track is None:
+        cues_by_track = _read_cues(db)
     out: dict[str, Track] = {}
     share = (source or REKORDBOX_DB).expanduser().parent / 'share'
     if resolve_media_paths:share=share.resolve()
@@ -580,10 +588,13 @@ def _hot_cue_slot(kind_number: int) -> int | None:
 
 
 def _read_cues(db) -> dict[str, list[dict]]:
-    """Read every active cue once and group it by rekordbox ContentID."""
-    # Display needs numeric/string cue fields, not ORM objects or converted
-    # timestamps. This connection belongs to load_live's disposable snapshot.
-    # Raw lexical rows also remain independent of the native edit revisions.
+    return _snapshot_cues(db)[0]
+
+
+def _snapshot_cues(
+    db, audio_ids: set[str] | None = None,
+) -> tuple[dict[str, list[dict]], dict[str, list[dict]] | None]:
+    """Share a single private snapshot scan, never rows from an earlier read."""
     try:
         connection = db.session.connection()
     except (AttributeError, TypeError):  # source-neutral/older reader fixtures
@@ -591,13 +602,24 @@ def _read_cues(db) -> dict[str, list[dict]]:
     if connection is not None:
         result = connection.exec_driver_sql('SELECT * FROM "djmdCue"')
         names = list(result.keys())
-        return _normalize_cue_rows(SimpleNamespace(**dict(zip(names, row, strict=True)))
-                                   for row in result)
+        grouped: dict[str, list[dict]] | None = None
+        if audio_ids is not None and 'ContentID' in names:
+            grouped = {}
+
+        def display_rows():
+            for row in result:
+                raw = dict(zip(names, row, strict=True))
+                # Revisions need all opaque cells, even for deleted/reserved cues.
+                if grouped is not None and audio_ids is not None and raw['ContentID'] in audio_ids:
+                    grouped.setdefault(raw['ContentID'], []).append(raw)
+                yield SimpleNamespace(**raw)
+
+        return _normalize_cue_rows(display_rows()), grouped
     try:
         rows = db.get_cue()
     except (AttributeError, TypeError):
-        return {}
-    return _normalize_cue_rows(rows)
+        return {}, None
+    return _normalize_cue_rows(rows), None
 
 
 def _normalize_cue_rows(rows) -> dict[str, list[dict]]:
@@ -728,7 +750,7 @@ def _smart_playlist_contents(db, playlist):
 
 def _read_playlists(
         db, active_track_ids: set[str] | None = None, *,
-        selected_ids: set[str] | None = None) -> list[Playlist]:
+        selected_ids: set[str] | None = None, members=None) -> list[Playlist]:
     from pyrekordbox.db6.tables import DjmdSongPlaylist
 
     # Group nodes by parent and sort by Seq so we match rekordbox's exact order.
@@ -770,11 +792,15 @@ def _read_playlists(
     }
     tracks_by_pl: dict[str, list] = {}
     from sqlalchemy.orm import Query
-    membership_query=db.query(DjmdSongPlaylist) if selected_ids is None or normal_ids else None
+    # Full reads already capture all membership rows for the raw edit revision.
+    # These four SQLite scalar fields require no ORM timestamp conversion.
+    fields = {'PlaylistID', 'ContentID', 'TrackNo', 'rb_local_deleted'}
+    from_catalog = selected_ids is None and bool(members) and fields <= members[0].keys()
+    membership_query = None
+    if not from_catalog and (selected_ids is None or normal_ids):
+        membership_query = db.query(DjmdSongPlaylist)
     if isinstance(membership_query,Query):
-        # Manual order needs these raw scalar cells, not ten thousand mapped
-        # instances and their cyclic ORM state. The complete raw catalog below
-        # still preserves every clock/status/opaque column for edit guards.
+        # Selected reads and snapshots without a catalog need only scalar cells.
         membership_query=membership_query.with_entities(DjmdSongPlaylist.ID,
             DjmdSongPlaylist.PlaylistID,DjmdSongPlaylist.ContentID,DjmdSongPlaylist.TrackNo,
             DjmdSongPlaylist.rb_local_deleted).yield_per(500)
@@ -789,7 +815,14 @@ def _read_playlists(
                               if isinstance(membership_query, Query) else [membership_query])
     else:
         membership_queries = []
-    for sp in (row for query in membership_queries for row in (query if isinstance(query,Query) else query.all())):
+    if from_catalog:
+        memberships = (SimpleNamespace(PlaylistID=row['PlaylistID'], ContentID=row['ContentID'],
+                                       TrackNo=row['TrackNo'], rb_local_deleted=row['rb_local_deleted'])
+                       for row in members)
+    else:
+        memberships = (row for query in membership_queries
+                       for row in (query if isinstance(query, Query) else query.all()))
+    for sp in memberships:
         playlist_id = str(sp.PlaylistID)
         if _deleted(sp) or playlist_id not in normal_ids:
             continue

@@ -1,7 +1,9 @@
 """Equivalent full native reads on generated SQLite; no actual source access."""
+from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
+import re
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -101,6 +103,90 @@ class NativeReaderEfficiency(unittest.TestCase):
         self.assertEqual(len(selects), 5)
         content = [statement for statement in selects if 'LEFT OUTER JOIN' in statement]
         self.assertEqual(len(content), 1)
+
+    def test_snapshot_scans_cues_once_for_display_and_exact_edit_revisions(self):
+        for key, kind, deleted, content in (
+            ('active', 0, 0, '4'), ('removed', 1, 1, '4'), ('reserved', 4, 0, '4'),
+            ('orphan', 2, 0, 'missing'), ('placeholder', 1, 0, '6'),
+        ):
+            self.session.add(row(DjmdCue, ID=key, UUID='cue-' + key, ContentID=content,
+                                 Kind=kind, InMsec=1450, OutMsec=-1, rb_local_deleted=deleted))
+        self.session.commit()
+        self.source.write_bytes(b'generated snapshot placeholder')
+        self.db.get_property = lambda: [SimpleNamespace(DBID='fixture')]
+
+        def read():
+            self.session.expunge_all()
+            self.sql.clear()
+            with (mock.patch.object(reader, 'native_snapshot', return_value=nullcontext(self.db)),
+                  mock.patch.object(reader, '_read_tags', return_value=([], {})),
+                  mock.patch.object(reader, '_read_playlists', return_value=[]),
+                  mock.patch.object(reader, '_playlist_catalog', return_value={}),
+                  mock.patch.object(reader, '_metadata_catalogs', return_value={})):
+                return reader.load_live(self.source, resolve_media_paths=False).tracks_by_id
+
+        expected = reader._read_tracks(self.db, self.source, {}, track_ids=reader._audio_track_ids(self.db),
+                                       full_audio=True, resolve_media_paths=False)
+        reader._populate_cue_edit_state(self.db, expected)
+        actual = read()
+        self.assertEqual(list(actual), list(expected))
+        self.assertEqual({key: asdict(track) for key, track in actual.items()},
+                         {key: asdict(track) for key, track in expected.items()})
+        self.assertTrue(actual['4'].source_cue_revision)
+        self.assertEqual([cue['kind'] for cue in actual['4'].source_cues], ['memory'])
+        self.assertEqual([ref['id'] for ref in actual['4'].source_cue_refs], ['active'])
+        first = actual['4']
+        first_reads = list(self.sql)
+        self.session.connection().exec_driver_sql(
+            "UPDATE djmdCue SET Comment='outside change' WHERE ID='removed'")
+        self.session.commit()
+        second = read()['4']
+        self.assertEqual(first.source_cues, second.source_cues)
+        self.assertNotEqual(first.source_cue_revision, second.source_cue_revision)
+        for statements in (first_reads, self.sql):
+            scans = [sql for sql, _ in statements
+                     if re.search(r'\b(?:FROM|JOIN)\s+["`\[]?djmdCue\b', sql, re.IGNORECASE)]
+            self.assertEqual(len(scans), 1, scans)
+
+    def test_full_snapshot_reuses_exact_playlist_members_without_losing_manual_order(self):
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql('CREATE TABLE djmdPlaylist(ID TEXT)')
+            conn.exec_driver_sql("INSERT INTO djmdPlaylist VALUES ('manual')")
+            conn.exec_driver_sql(str(CreateTable(DjmdSongPlaylist.__table__).compile(self.engine)).replace('NOT NULL', ''))
+            conn.exec_driver_sql('INSERT INTO djmdSongPlaylist(ID,PlaylistID,ContentID,TrackNo,rb_local_deleted) '
+                                 'VALUES (?, ?, ?, ?, ?)', [
+                ('first', 'manual', '0001', 1, None), ('last', 'manual', '0001', 4, 0),
+                ('middle', 'manual', '1', 3, 0), ('placeholder', 'manual', '6', 2, 0),
+                ('gone', 'manual', '1', 1, 1), ('deleted-content', 'manual', '0', 1, 0),
+                ('ignored', 'other', '1', None, 0),
+            ])
+        self.db.query = self.session.query
+        self.db.get_property = lambda: [SimpleNamespace(DBID='fixture')]
+        self.db.get_playlist = lambda: [SimpleNamespace(
+            ID='manual', Name='Playlist', ParentID='root', Seq=1, Attribute=0, rb_local_deleted=0)]
+        self.source.write_bytes(b'generated snapshot placeholder')
+
+        def read():
+            self.sql.clear()
+            with (mock.patch.object(reader, 'native_snapshot', return_value=nullcontext(self.db)),
+                  mock.patch.object(reader, '_read_tags', return_value=([], {})),
+                  mock.patch.object(reader, '_metadata_catalogs', return_value={})):
+                return reader.load_live(self.source, resolve_media_paths=False)
+
+        expected = reader._read_playlists(self.db, reader._active_track_ids(self.db))
+        original = reader._playlist_catalog(self.db)
+        library = read()
+        scans = [sql for sql, _ in self.sql
+                 if re.search(r'\b(?:FROM|JOIN)\s+["`\[]?djmdSongPlaylist\b', sql, re.IGNORECASE)]
+        self.assertEqual(library.playlists, expected)
+        self.assertEqual(library.playlists[0].keys, ['0001', '6', '1', '0001'])
+        self.assertEqual(library.source_playlist_catalog, original)
+        with mock.patch.object(reader, '_playlist_catalog', side_effect=ValueError('unavailable')):
+            self.assertEqual(read().playlists, expected)
+        self.session.connection().exec_driver_sql("UPDATE djmdSongPlaylist SET TrackNo=1 WHERE ID='last'")
+        with self.assertRaisesRegex(ValueError, 'duplicate TrackNo'):
+            read()
+        self.assertEqual(len(scans), 1, scans)
 
     def test_selected_id_reader_stays_bounded_and_exact(self):
         selected = {'1', '0001'}
