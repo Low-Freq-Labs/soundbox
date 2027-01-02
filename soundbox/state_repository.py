@@ -940,11 +940,13 @@ class StateRepository:
         """Capture full-checkpoint ownership without visiting or encoding state."""
         return _PatchToken(self._patch_owner,self.generation,self._revision)
 
+    def current_save_revision(self, captured: _PatchToken) -> bool:
+        """Check publication ownership without IO. The commit still checks disk."""
+        return (not self._publication_stale and self.generation == self.area.generation
+                and captured == self.capture_save_revision())
+
     def _check_revision(self, captured: _PatchToken) -> None:
-        token = _PatchToken(self._patch_owner, self.generation, self._revision)
-        if (captured != token
-                or self._publication_stale
-                or self.generation != self.area.generation):
+        if not self.current_save_revision(captured):
             raise StateChangedError('State patch is obsolete; capture it again before saving')
         if self._identity() != self._saved_identity:
             raise StateChangedError('Canonical library changed; reload before saving')

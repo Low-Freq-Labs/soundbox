@@ -1187,15 +1187,17 @@ class MainWindow(TagCreationMixin, NativePlaylistsMixin, PlaylistFoldersMixin, A
         except (OSError,ValueError,TypeError) as exc:
             failed(exc);return True
 
-    def _commit_verified_metadata_state(self,library,replacements,removals,committed,failed, *, native_acks=()):
-        """Persist a native ACK with its independently verified resulting model."""
+    def _commit_verified_metadata_state(self,library,replacements,removals,committed,failed, *, native_acks=(), current=None):
+        """Keep the verified model paired with its metadata when disposal is enabled."""
         from .state_commit import StateCommitter
         from soundbox import graveyard
-        if library.source_kind!='rekordbox-db' or not self.settings.get(graveyard.DISPOSAL_KEY):
+        paired = library.source_kind == 'rekordbox-db' and self.settings.get(graveyard.DISPOSAL_KEY)
+        if not paired and current is None:
             return self._commit_metadata_state(replacements,removals,committed,failed,native_acks=native_acks)
         if self._state_committer is None:self._state_committer=StateCommitter(self)
+        verified = (library, getattr(self, '_cache_process', None)) if paired else None
         try:return self._state_committer.submit(replacements,removals,committed,failed,
-            verified=(library,getattr(self,'_cache_process',None)),native_acks=native_acks)
+            verified=verified,native_acks=native_acks,current=current)
         except (OSError,ValueError,TypeError) as exc:
             failed(exc);return True
 

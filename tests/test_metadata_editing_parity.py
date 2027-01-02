@@ -3,9 +3,12 @@
 The explicit fixture schema pin qualifies test mechanics only. It is not a new
 rekordbox-native acceptance witness. No user config, process or source is read.
 """
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from copy import deepcopy
 from hashlib import sha256
+import errno
+import time
 import json
 from pathlib import Path
 import tempfile
@@ -18,7 +21,7 @@ from PySide6.QtWidgets import QApplication
 
 from desktop.app import MainWindow
 from desktop.metadata_controller import ACKS, KEY
-from soundbox import metadata_cleanup_policy, metadata_protocol_catalog as catalog
+from soundbox import alias_intents, metadata_cleanup_policy, metadata_protocol_catalog as catalog
 from soundbox import rekordbox_metadata_field_store as fields
 from soundbox.providers import Providers
 from soundbox.rekordbox_installations import RekordboxInstallation
@@ -63,14 +66,14 @@ class FixtureReaderIsolation(unittest.TestCase):
                 reader.close()
 
 
-class DefaultMetadataEditing(unittest.TestCase):
+class GeneratedMetadataWindow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def setUp(self):
+    def open_generated(self, count):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.schema = generated_source(self.root / 'sources', 2)
+        self.schema = generated_source(self.root / 'sources', count)
         self.source = self.root / 'sources/master.db'
         self._populate(self.source)
         self.versions = ('6.8.8.0308',)
@@ -169,6 +172,293 @@ class DefaultMetadataEditing(unittest.TestCase):
         return (not w.metadata_controller.admission_pending and not w.metadata_controller.pending and not w.settings.get(ACKS) and
                 not w.tag_controller.owned and not getattr(w._state_committer, 'pending', False) and
                 not w.metadata_controller.tasks.pending and not w._metadata_registry_tasks.pending)
+
+
+class InitialArtistOrigins(GeneratedMetadataWindow):
+    def setUp(self):
+        self.open_generated(1)
+
+    def refresh(self):
+        fresh = self.w.native_reader.read_preview(self.source)
+        self.assertTrue(self.w._on_refresh_done(fresh, metadata_changed_ids=('1',)))
+
+    def _close_windows(self):
+        super()._close_windows()
+        for window in self.windows:
+            self.assertTrue(getattr(window, "_shutdown_complete", False))
+
+    @contextmanager
+    def held_origins(self):
+        w = self.w
+        repo = w._state_repository
+        controller = w.metadata_controller
+        origin = alias_intents.ORIGINS
+        gui = threading.get_ident()
+        entered = threading.Event()
+        release = threading.Event()
+        writes = []
+        save = repo.save
+        commit = repo.commit_patch
+
+        def observe(changes, **kwargs):
+            if changes.get('settings', {}).get(origin):
+                writes.append(('save', threading.get_ident()))
+                entered.set()
+            return save(changes, **kwargs)
+
+        def hold(patch, *args, **kwargs):
+            if ('settings', origin) in patch.edits()[0]:
+                writes.append(('patch', threading.get_ident()))
+                entered.set()
+                if threading.get_ident() != gui and not release.wait(5):
+                    raise RuntimeError('Origin commit was not released')
+            return commit(patch, *args, **kwargs)
+
+        with mock.patch.object(repo, 'save', observe), mock.patch.object(repo, 'commit_patch', hold):
+            try:
+                self.refresh()
+                self.wait(entered.is_set)
+                self.assertNotEqual(writes[0][1], gui, 'First artist origin saved on GUI thread')
+                self.assertEqual(writes[0][0], 'patch')
+                self.assertTrue(controller.planning_pending)
+                self.assertTrue(controller._state_commit_pending)
+                self.assertTrue(w.tag_controller.state_commit_owned)
+                self.assertTrue(w._state_publication)
+                self.assertFalse(w.settings.get(origin))
+                yield
+            finally:
+                release.set()
+            self.wait(self.idle)
+        self.assertEqual(len(writes), 1)
+
+    def test_first_origin_only_commit_keeps_qt_available_and_preserves_preferences(self):
+        w = self.w
+        repo = w._state_repository
+        controller = w.metadata_controller
+        origin = alias_intents.ORIGINS
+        self.assertFalse(w.settings.get(origin))
+        self.assertFalse(read_state(repo.path)['settings'].get(origin))
+        self.assertEqual(set(w.lib.tracks_by_id), {'1'})
+        self.assertTrue(w.tag_controller.verified)
+        self.assertNotEqual(w.settings.get('beat_jump_mode'), '16 BARS')
+        with self.held_origins():
+            turn = []
+            QTimer.singleShot(0, w, lambda: turn.append(w._state_publication))
+            self.wait(lambda: bool(turn), seconds=2)
+            self.assertEqual(turn, [True])
+            w._on_jump_mode_changed('16 BARS')
+            self.assertTrue(w._flush_settings_preferences())
+            self.assertTrue(w._defer_quit_for_saves())
+            self.assertFalse(w._shutting_down)
+        self.assertFalse(controller.planning_pending)
+        saved = read_state(repo.path)['settings']
+        self.assertEqual(saved[origin], w.settings[origin])
+        self.assertEqual(len(saved[origin]), 1)
+        row, = saved[origin].values()
+        self.assertEqual(row['local_id'], '1')
+        self.assertEqual(row['uuid'], w.lib.tracks_by_id['1'].source_uuid)
+        self.assertEqual(saved['beat_jump_mode'], '16 BARS')
+        self.assertEqual(w.settings['beat_jump_mode'], '16 BARS')
+        for key in (alias_intents.NEXT, alias_intents.TARGETS, KEY, ACKS):
+            self.assertFalse(saved.get(key), key)
+
+    def test_refresh_waits_for_first_origins_then_reads_once(self):
+        w = self.w
+        self.assertEqual(w._rekordbox_database_path(), self.source)
+        complete = w._on_refresh_done
+        observed = []
+
+        def record(library, **options):
+            result = complete(library, **options)
+            observed.append((Path(library.source), result))
+            return result
+
+        with mock.patch.object(w, '_on_refresh_done', record):
+            with self.held_origins():
+                self.assertEqual(len(observed), 1)
+                w._refresh_rekordbox()
+                w._refresh_rekordbox()
+                self.assertTrue(w._refresh_pending)
+                self.assertIsNone(w._refresh_worker)
+            self.wait(lambda: len(observed) >= 2 and w._refresh_worker is None and self.idle())
+        self.assertEqual(observed, [(self.source, True)] * 2)
+        self.assertFalse(w._refresh_pending)
+        self.assertFalse(w.metadata_controller.queue_error())
+        self.assertEqual(w.settings[alias_intents.ORIGINS],
+                         read_state(w._state_repository.path)['settings'][alias_intents.ORIGINS])
+
+    def test_newer_dirty_epoch_is_derived_again_before_retirement(self):
+        from soundbox import metadata_provenance
+        controller = self.w.metadata_controller
+        with mock.patch.object(metadata_provenance, 'derive', wraps=metadata_provenance.derive) as derive:
+            with self.held_origins():
+                previous = controller._derived_dirty['1']
+                self.assertTrue(controller.publish_derived(
+                    self.w.lib, changed_ids=['1'], context=controller._derived_context[1]))
+                self.assertGreater(controller._derived_dirty['1'], previous)
+            self.wait(lambda: self.idle() and not controller.planning_pending)
+        self.assertEqual(derive.call_count, 2)
+        self.assertFalse(controller.queue_error())
+
+    def test_new_origin_owner_survives_late_durable_result_and_blocks_quit(self):
+        w = self.w
+        replacement = {}
+        with self.held_origins():
+            self.assertTrue(w._defer_quit_for_saves(auto_close=True))
+            self.assertTrue(w._quit_saves.requested)
+            w.settings[alias_intents.ORIGINS] = replacement
+        self.wait(lambda: not w._quit_saves.requested)
+        self.assertFalse(w._shutting_down)
+        self.assertIs(w.settings[alias_intents.ORIGINS], replacement)
+        self.assertFalse(replacement)
+        self.assertEqual(len(read_state(w._state_repository.path)['settings'][alias_intents.ORIGINS]), 1)
+        self.assertTrue(w.metadata_controller.queue_error())
+        self.assertFalse(w.metadata_controller.can_defer_planning())
+        self.assertIn('attention', w._pending_save_reason())
+
+    def test_refused_then_full_storage_retries_without_a_synchronous_fallback(self):
+        w = self.w
+        repo = w._state_repository
+        controller = w.metadata_controller
+        original = w._commit_verified_metadata_state
+        commit = repo.commit_patch
+        attempts = []
+        writes = []
+
+        def refuse_once(library, *args, **kwargs):
+            attempts.append(time.monotonic())
+            if len(attempts) == 1:
+                return False
+            return original(library, *args, **kwargs)
+
+        def full_once(patch, **kwargs):
+            if ('settings', alias_intents.ORIGINS) in patch.edits()[0]:
+                writes.append(time.monotonic())
+                if len(writes) == 1:
+                    raise OSError(errno.ENOSPC, 'generated storage full')
+            return commit(patch, **kwargs)
+
+        with mock.patch.object(w, '_commit_verified_metadata_state', refuse_once), mock.patch.object(repo, 'commit_patch', full_once):
+            self.refresh()
+            self.wait(lambda: writes and self.idle())
+            self.assertTrue(controller.planning_pending)
+            self.assertFalse(controller.queue_error())
+            self.assertFalse(w.settings.get(alias_intents.ORIGINS))
+            self.assertFalse(read_state(repo.path)['settings'].get(alias_intents.ORIGINS))
+            self.wait(lambda: self.idle() and not controller.planning_pending)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(len(writes), 2)
+        self.assertGreaterEqual(writes[1] - writes[0], 2)
+        self.assertEqual(len(read_state(repo.path)['settings'][alias_intents.ORIGINS]), 1)
+
+    def test_transient_io_and_permission_failure_before_publication_retry(self):
+        w = self.w
+        repo = w._state_repository
+        publish = repo.area.publish
+        attempts = []
+
+        def transient(changes):
+            if 'library.json' in changes and alias_intents.ORIGINS in json.loads(changes['library.json']).get('records', {}):
+                attempts.append(time.monotonic())
+                if len(attempts) <= 2:
+                    raise OSError((errno.EIO, errno.EPERM)[len(attempts)-1], 'generated before publication')
+            return publish(changes)
+
+        with mock.patch.object(repo.area, 'publish', transient):
+            self.refresh()
+            for count in (1, 2):
+                self.wait(lambda: len(attempts) >= count and self.idle())
+                self.assertFalse(w.metadata_controller.queue_error())
+                self.assertFalse(w.settings.get(alias_intents.ORIGINS))
+                self.assertFalse(read_state(repo.path)['settings'].get(alias_intents.ORIGINS))
+            self.wait(lambda: self.idle() and not w.metadata_controller.planning_pending)
+        self.assertEqual(len(attempts), 3)
+        self.assertTrue(all(b-a >= 2 for a, b in zip(attempts, attempts[1:])))
+        self.assertEqual(len(read_state(repo.path)['settings'][alias_intents.ORIGINS]), 1)
+
+    def test_first_origins_pair_missing_graveyard_presentation_in_same_commit(self):
+        from soundbox import graveyard, graveyard_legacy, libcache
+        from test_graveyard_legacy import evidence, encoded
+
+        w = self.w
+        self.wait(lambda: self.idle() and not w._cache_tasks.pending)
+        repo = w._state_repository
+        plan, result, old = evidence()
+        scope = dict(source='/source/master.db', kind='rekordbox-db', library_id='123')
+        history = graveyard_legacy.adopt({'local': old}, scope, [1, 2], encoded(plan), encoded(result))
+        w.settings[graveyard.DISPOSAL_KEY] = history
+        self.assertTrue(w._save_unverified_state())
+        self.assertNotIn(graveyard.PRESENTATION_KEY, read_state(repo.path)['settings'])
+        commit = repo.commit_patch
+        calls = []
+
+        def observe(patch, **kwargs):
+            edits = patch.edits()[0]
+            if ('settings', alias_intents.ORIGINS) in edits:
+                calls.append((edits.get(('settings', graveyard.PRESENTATION_KEY)), kwargs.get('library_cache')))
+            return commit(patch, **kwargs)
+
+        with mock.patch.object(repo, 'commit_patch', observe):
+            self.assertTrue(w.metadata_controller.publish_derived(
+                w.lib, changed_ids=['1'], context=(w.lib.artist_registry, w._metadata_unaliased_registry)))
+            self.wait(lambda: self.idle() and not w.metadata_controller.planning_pending)
+        (receipt, payload), = calls
+        self.assertTrue(payload)
+        self.assertTrue(receipt)
+        self.assertEqual((repo.path.parent / 'libcache.json').read_bytes(), payload)
+        settings = read_state(repo.path)['settings']
+        self.assertEqual(settings[graveyard.DISPOSAL_KEY], history)
+        self.assertEqual(settings[graveyard.PRESENTATION_KEY], receipt)
+        self.assertEqual(w.settings[graveyard.PRESENTATION_KEY], receipt)
+        self.assertEqual(len(settings[alias_intents.ORIGINS]), 1)
+        self.assertTrue(graveyard.presentation_matches(libcache.decode(payload), settings, {'local'}, imported={}))
+
+    def check_blocked_delivery(self, error, *, durable=False):
+        w = self.w
+        repo = w._state_repository
+        controller = w.metadata_controller
+        commit = repo.commit_patch
+        attempts = []
+
+        def fail(patch, **kwargs):
+            if ('settings', alias_intents.ORIGINS) not in patch.edits()[0]:
+                return commit(patch, **kwargs)
+            attempts.append(patch)
+            if durable:
+                commit(patch, **kwargs)
+            raise error
+
+        with mock.patch.object(repo, 'commit_patch', fail):
+            self.refresh()
+            self.wait(lambda: attempts and self.idle())
+            self.assertTrue(controller.queue_error())
+            self.assertTrue(controller.planning_pending)
+            self.assertFalse(controller.can_defer_planning())
+            controller.pump()
+            self.assertFalse(controller.tasks.pending)
+        self.assertEqual(len(attempts), 1)
+        origins = read_state(repo.path)['settings'].get(alias_intents.ORIGINS, {})
+        self.assertEqual(len(origins), int(durable))
+        self.assertFalse(w.settings.get(alias_intents.ORIGINS))
+
+    def test_recovery_required_remains_blocked_even_with_a_storage_errno(self):
+        from soundbox.state_io import StateRecoveryRequired
+        self.check_blocked_delivery(StateRecoveryRequired(errno.ENOSPC, 'generated uncertain rollback'))
+
+    def test_invalid_storage_request_does_not_retry(self):
+        self.check_blocked_delivery(OSError(errno.EINVAL, 'generated invalid request'))
+
+    def test_changed_revision_does_not_retry_even_with_a_storage_errno(self):
+        from soundbox.state_io import StateChangedError
+        self.check_blocked_delivery(StateChangedError(errno.EIO, 'generated changed owner'))
+
+    def test_durable_write_followed_by_storage_error_never_retries(self):
+        self.check_blocked_delivery(OSError(errno.ENOSPC, 'generated delivery failure after commit'), durable=True)
+
+
+class DefaultMetadataEditing(GeneratedMetadataWindow):
+    def setUp(self):
+        self.open_generated(2)
 
     def enqueue_durable(self, identity, changes, *, w=None):
         """Join actual local admission before inspecting/faulting source phases."""
