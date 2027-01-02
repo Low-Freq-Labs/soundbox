@@ -651,6 +651,7 @@ class _MediaEntry:
         self.entities: tuple = ()
         self.session: _CacheRoot | None = None
         self.directory: _EntryDirectorySession | None = None
+        self.deferred_profiles: set[tuple[_CacheRoot, str, tuple[int, int], bytes | None]] = set()
 
     def close_directory(self) -> None:
         directory = self.directory
@@ -683,6 +684,18 @@ class _CacheRoot:
             raise RockboxMediaError('Rockbox staging root changed after admission')
 
 
+def _root_descriptor_path(descriptor: int) -> bytes | None:
+    command = getattr(fcntl, 'F_GETPATH', None)
+    if command is None:
+        return None
+    # macOS returns the current full FD path into MAXPATHLEN (1024) bytes.
+    result = fcntl.fcntl(descriptor, command, bytes(1024))
+    path, separator, _ = result.partition(b'\0')
+    if not path or not separator:
+        raise RockboxMediaError('Rockbox staging descriptor path is unavailable')
+    return path
+
+
 class _EntryDirectorySession:
     """Pinned sibling directories with fresh guards at every metadata phase.
 
@@ -702,7 +715,7 @@ class _EntryDirectorySession:
         self.entry_name = entry.name
         self.profile_identity = self._identity(os.fstat(profile))
         self.entry_identity = self._identity(os.fstat(directory))
-        self.root_path = self._descriptor_path()
+        self.root_path = _root_descriptor_path(self.root)
         self._descriptors: ExitStack | None = None
 
     def close(self) -> None:
@@ -711,21 +724,8 @@ class _EntryDirectorySession:
         if descriptors is not None:
             descriptors.close()
 
-    def _descriptor_path(self) -> bytes | None:
-        command = getattr(fcntl, 'F_GETPATH', None)
-        if command is None:
-            return None
-        # macOS sys/fcntl.h returns the current full FD path into MAXPATHLEN
-        # (1024) bytes. Renaming an ancestor changes this even when a symlink
-        # makes the old spelling resolve to the very same open directory.
-        result = fcntl.fcntl(self.root, command, bytes(1024))
-        path, separator, _ = result.partition(b'\0')
-        if not path or not separator:
-            raise RockboxMediaError('Rockbox staging descriptor path is unavailable')
-        return path
-
     def _require_root_path(self) -> None:
-        if self.root_path is not None and self._descriptor_path() != self.root_path:
+        if self.root_path is not None and _root_descriptor_path(self.root) != self.root_path:
             raise RockboxMediaError('Rockbox staging root alias changed during its owned metadata phase')
 
     @staticmethod
@@ -921,11 +921,14 @@ class RockboxMediaCache:
             with acquisition_owner.lock:
                 acquisition_owner.references.discard(acquisition_token)
                 if not acquisition_owner.references:
-                    try:
-                        (self.root / "acquisition").rmdir()
-                        self.root.rmdir()
-                    except OSError:
-                        pass
+                    if acquisition_owner.deferred_profiles:
+                        self._retire_deferred_profiles(acquisition_owner)
+                    else:
+                        try:
+                            (self.root / "acquisition").rmdir()
+                            self.root.rmdir()
+                        except OSError:
+                            pass
 
     def _prepare_local(
             self,
@@ -1425,6 +1428,9 @@ class RockboxMediaCache:
                 except OSError:
                     return
             if owner.references:
+                if session is not None:
+                    owner.deferred_profiles.add((session.base, session.profile_name,
+                                                 session.profile_identity, session.root_path))
                 return
             if session is not None:
                 session.base.revalidate()
@@ -1443,6 +1449,47 @@ class RockboxMediaCache:
                 self.root.rmdir()
             except OSError:
                 pass  # Other entries or foreign files may remain.
+
+    def _retire_deferred_profiles(self, owner: _MediaEntry) -> None:
+        # Called under the acquisition owner lock when its final token leaves.
+        # Keep identities, not open descriptors, while other preparation runs.
+        pending = tuple(owner.deferred_profiles)
+        owner.deferred_profiles.clear()
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+        for base, profile_name, profile_identity, root_path in pending:
+            try:
+                base.revalidate()
+                with ExitStack() as descriptors:
+                    root = os.open(base.target, flags)
+                    descriptors.callback(os.close, root)
+                    root_details = os.fstat(root)
+                    if (root_details.st_dev, root_details.st_ino) != base.mount_identity:
+                        continue
+                    if root_path is not None and _root_descriptor_path(root) != root_path:
+                        continue
+                    try:
+                        os.rmdir('acquisition', dir_fd=root)
+                    except OSError:
+                        pass
+                    try:
+                        profile = os.open(profile_name, flags, dir_fd=root)
+                    except OSError:
+                        pass
+                    else:
+                        descriptors.callback(os.close, profile)
+                        profile_details = os.fstat(profile)
+                        named_profile = os.stat(profile_name, dir_fd=root,
+                                                follow_symlinks=False)
+                        if (stat_mod.S_ISDIR(named_profile.st_mode)
+                                and (profile_details.st_dev, profile_details.st_ino) == profile_identity
+                                and (named_profile.st_dev, named_profile.st_ino) == profile_identity):
+                            base.revalidate()
+                            os.rmdir(profile_name, dir_fd=root)
+                    base.revalidate()
+                    base.target.rmdir()
+            except (OSError, RockboxMediaError):
+                # A nonempty, missing or replaced profile is not ours to remove.
+                pass
 
     def _verify_entry(self, owner, *, allow_metadata_repair=False, session=None):
         from .stock_delete import capture, verify

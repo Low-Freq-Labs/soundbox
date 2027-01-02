@@ -151,6 +151,103 @@ class InterruptedVerification(unittest.TestCase):
 
 
 class RockboxAudioDerivative(unittest.TestCase):
+    def test_cancelled_other_acquisition_retires_deferred_empty_profile(self):
+        from soundbox import rockbox_media
+        from soundbox.operation_control import OperationCancelled
+
+        with tempfile.TemporaryDirectory() as area:
+            root = Path(area).resolve()
+            source = root / "source.mp3"
+            _tagged_mp3(source)
+            source_hash = _hash(source)
+            cache = RockboxMediaCache(root / "cache")
+            prepared = cache.prepare(source, title="First", artist="Fixture")
+            profile = cache.root / prepared.profile
+
+            @contextmanager
+            def cancelled_acquisition(*args, **kwargs):
+                # The second prepare has registered its acquisition token,
+                # but no second entry exists yet.
+                cache.discard(prepared)
+                self.assertTrue(profile.is_dir())
+                self.assertEqual(list(profile.iterdir()), [])
+                raise OperationCancelled("Generated cancellation before cache entry")
+                yield  # pragma: no cover
+
+            with mock.patch.object(rockbox_media, "acquire_source",
+                                   side_effect=cancelled_acquisition):
+                with self.assertRaises(OperationCancelled):
+                    cache.prepare(source)
+            self.assertFalse(profile.exists())
+            self.assertFalse(cache.root.exists())
+            self.assertEqual(_hash(source), source_hash)
+
+    def test_other_profile_acquisition_retires_only_deferred_empty_profile(self):
+        from soundbox import rockbox_media
+
+        with tempfile.TemporaryDirectory() as area:
+            root = Path(area).resolve()
+            source = root / "source.mp3"
+            _tagged_mp3(source)
+            source_hash = _hash(source)
+            cache = RockboxMediaCache(root / "cache")
+            first = cache.prepare(source, title="First", artist="Fixture")
+            first_profile = cache.root / first.profile
+            acquire = rockbox_media.acquire_source
+
+            @contextmanager
+            def other_profile_acquisition(*args, **kwargs):
+                cache.discard(first)
+                self.assertTrue(first_profile.is_dir())
+                with acquire(*args, **kwargs) as snapshot:
+                    yield snapshot
+
+            with mock.patch.object(rockbox_media, "acquire_source",
+                                   side_effect=other_profile_acquisition):
+                second = cache.prepare(source)
+            self.assertNotEqual(first.profile, second.profile)
+            self.assertFalse(first_profile.exists())
+            self.assertTrue(second.payload.is_file())
+            cache.discard(second)
+            self.assertFalse(cache.root.exists())
+            self.assertEqual(_hash(source), source_hash)
+
+    def test_deferred_profile_cleanup_refuses_replaced_root(self):
+        from soundbox import rockbox_media
+        from soundbox.operation_control import OperationCancelled
+
+        for replacement in ("symlink", "empty-directory"):
+            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as area:
+                root = Path(area).resolve()
+                source = root / "source.mp3"
+                _tagged_mp3(source)
+                source_hash = _hash(source)
+                cache = RockboxMediaCache(root / "cache")
+                first = cache.prepare(source, title="First", artist="Fixture")
+                foreign_profile = root / "foreign" / first.profile
+                foreign_profile.mkdir(parents=True)
+                old_root = root / "old-cache"
+
+                @contextmanager
+                def replaced_root_acquisition(*args, **kwargs):
+                    cache.discard(first)
+                    cache.root.rename(old_root)
+                    if replacement == "symlink":
+                        cache.root.symlink_to(foreign_profile.parent, target_is_directory=True)
+                    else:
+                        cache.root.mkdir()
+                    raise OperationCancelled("Generated cancellation after root replacement")
+                    yield  # pragma: no cover
+
+                with mock.patch.object(rockbox_media, "acquire_source",
+                                       side_effect=replaced_root_acquisition):
+                    with self.assertRaises(OperationCancelled):
+                        cache.prepare(source)
+                self.assertTrue(cache.root.exists())
+                self.assertTrue(foreign_profile.is_dir())
+                self.assertTrue((old_root / first.profile).is_dir())
+                self.assertEqual(_hash(source), source_hash)
+
     def test_clear_preserves_root_while_acquisition_creates_its_directory(self):
         with tempfile.TemporaryDirectory() as area:
             root = Path(area).resolve()
