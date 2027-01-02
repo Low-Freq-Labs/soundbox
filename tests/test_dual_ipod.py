@@ -738,6 +738,68 @@ class DualIpodSyncTests(unittest.TestCase):
         with self.assertRaisesRegex(DualIpodError, 'playlist is missing'):
             dual_ipod._read_historical_playlist_identities(self.ipod, manifest, self.library)
 
+    def test_managed_playlist_distinguishes_missing_parent_and_disappearing_leaf(self):
+        session = DeviceSession(self.ipod, [], create=False)
+        playlist = self.ipod / 'Playlists' / 'First.m3u8'
+
+        def capture():
+            return dual_ipod._read_managed_playlist(session, '/Playlists/First.m3u8', 'first')
+
+        with self.subTest(step='parent'), self.assertRaises(FileNotFoundError):
+            capture()
+        playlist.parent.mkdir()
+        with self.assertRaisesRegex(DualIpodError, 'playlist is missing') as missing:
+            capture()
+        self.assertIsInstance(missing.exception.__cause__, FileNotFoundError)
+
+        playlist.write_bytes(b'#EXTM3U\n')
+        held = self.base / 'held'
+        original_stat = os.stat
+        for step in ('before', 'while'):
+            def disappear(name, *args, **kwargs):
+                if name == playlist.name and 'dir_fd' in kwargs:
+                    if step == 'while' and observed:
+                        playlist.rename(held)
+                    info = original_stat(name, *args, **kwargs)
+                    observed.append(info)
+                    if step == 'before':
+                        playlist.rename(held)
+                    return info
+                return original_stat(name, *args, **kwargs)
+
+            observed = []
+            with self.subTest(step=step), mock.patch.object(os, 'stat', disappear):
+                with self.assertRaisesRegex(DualIpodError, f'playlist changed {step} reading') as changed:
+                    capture()
+                self.assertIsInstance(changed.exception.__cause__, FileNotFoundError)
+                self.assertEqual(len(observed), 1)
+                self.assertEqual(held.read_bytes(), b'#EXTM3U\n')
+            held.rename(playlist)
+        self.assertEqual(capture().payload, b'#EXTM3U\n')
+
+    def test_managed_playlist_keeps_descriptor_errors_after_open(self):
+        session = DeviceSession(self.ipod, [], create=False)
+        playlist = self.ipod / 'First.m3u8'
+        playlist.write_bytes(b'#EXTM3U\n')
+        original_fdopen = os.fdopen
+        for step in ('read', 'close'):
+            error = FileNotFoundError(errno.ENOENT, step)
+
+            @contextmanager
+            def faulty_stream(fd, *args, **kwargs):
+                with original_fdopen(fd, *args, **kwargs) as stream:
+                    if step == 'read':
+                        stream.read = mock.Mock(side_effect=error)
+                    yield stream
+                if step == 'close':
+                    raise error
+
+            with self.subTest(step=step), mock.patch.object(os, 'fdopen', faulty_stream):
+                with self.assertRaises(FileNotFoundError) as caught:
+                    dual_ipod._read_managed_playlist(session, '/First.m3u8', 'first')
+                self.assertIs(caught.exception, error)
+                self.assertEqual(playlist.read_bytes(), b'#EXTM3U\n')
+
     def test_playlist_replacement_before_open_cannot_supply_unrelated_bytes(self):
         commit_dual_ipod_sync(self._plan())
         manifest = device_manifest.load_composite(self.ipod)
